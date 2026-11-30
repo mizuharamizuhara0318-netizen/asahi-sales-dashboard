@@ -352,7 +352,39 @@ def sync_all_from_gdrive(force=False):
                     _download_single(fid, target_path, copy_to_base=True, is_gsheet=is_gsheet)
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
+                    
+        # ③ 「アマゾン売上」フォルダ配下（2022年〜2026年等のサブフォルダ含む）のCSVを同期
+        amz_root_item = next(
+            (it for it in items if it.get("name") == "アマゾン売上" and it.get("mimeType") == "application/vnd.google-apps.folder"),
+            None
+        )
+        if amz_root_item:
+            def _sync_amz_folder_recursive(parent_fid, folder_label=""):
+                q_sub = f"'{parent_fid}' in parents and trashed = false"
+                sub_items = service.files().list(
+                    q=q_sub,
+                    fields="files(id, name, mimeType, modifiedTime)",
+                    pageSize=300,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True
+                ).execute().get("files", [])
+                for sub_it in sub_items:
+                    s_mtype = sub_it.get("mimeType", "")
+                    s_name = sub_it.get("name", "")
+                    s_fid = sub_it["id"]
+                    s_mtime = sub_it.get("modifiedTime", "")
+                    if s_mtype == "application/vnd.google-apps.folder":
+                        _sync_amz_folder_recursive(s_fid, s_name)
+                    elif s_name.lower().endswith(".csv"):
+                        prefix = f"{folder_label}_" if (folder_label and folder_label not in s_name) else ""
+                        save_amz_name = f"amz_{prefix}{s_name}"
+                        t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
+                        if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
+                            _download_single(s_fid, t_amz_path, copy_to_base=False, is_gsheet=False)
+                            local_meta[s_fid] = s_mtime
+                            downloaded_files.append(save_amz_name)
 
+            _sync_amz_folder_recursive(amz_root_item["id"])
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(local_meta, f, ensure_ascii=False, indent=2)
 
@@ -1765,7 +1797,12 @@ def finalize_sales_df(df, cost_master, code_name_dict=None):
 @st.cache_data(ttl=120, show_spinner=False, max_entries=1)
 def _get_data_files_signature():
     sig = []
-    for d in [GDRIVE_SYNC_DIR, BASE_DIR]:
+    scan_dirs = [GDRIVE_SYNC_DIR, BASE_DIR]
+    amz_local_root = os.path.join(BASE_SHARE, "アマゾン売上")
+    if os.path.exists(amz_local_root):
+        for r_dir, _, _ in os.walk(amz_local_root):
+            scan_dirs.append(r_dir)
+    for d in scan_dirs:
         if os.path.exists(d):
             for fn in sorted(os.listdir(d)):
                 if fn.lower().endswith((".csv", ".parquet", ".xlsx")):
@@ -1821,24 +1858,34 @@ def load_and_prep_data(_file_sig=""):
             # ★重要：「2025/11/11 の yayoi_1111.csv」と「2026/11/11 の yayoi_1111.csv」を明確に区別する！
             existing_date_sources = set(zip(cached_df["日付"].fillna("").astype(str), cached_df["_source_file"].fillna("").astype(str)))
 
+    pq_mtime = max([os.path.getmtime(cf) for cf in cache_candidates if os.path.exists(cf)] + [0])
+
     raw_candidates = []
     for search_root in [GDRIVE_SYNC_DIR, BASE_SHARE, BASE_DIR]:
         if os.path.exists(search_root):
             raw_candidates.extend(glob.glob(os.path.join(search_root, "*.csv")))
 
+    amz_folder_root = os.path.join(BASE_SHARE, "アマゾン売上")
+    if os.path.exists(amz_folder_root):
+        raw_candidates.extend(glob.glob(os.path.join(amz_folder_root, "**", "*.csv"), recursive=True))
+
     unique_by_name = {}
     for f in raw_candidates:
         bname = os.path.basename(f)
-        if bname not in unique_by_name or GDRIVE_SYNC_DIR in os.path.abspath(f):
-            unique_by_name[bname] = f
+        norm_key = re.sub(r'^amz_', '', bname)
+        if norm_key not in unique_by_name or GDRIVE_SYNC_DIR in os.path.abspath(f):
+            unique_by_name[norm_key] = f
 
     csv_candidates = []
-    for bname in sorted(unique_by_name.keys()):
-        f = unique_by_name[bname]
+    for norm_key in sorted(unique_by_name.keys()):
+        f = unique_by_name[norm_key]
+        bname = os.path.basename(f)
         if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname:
             continue
         if AMZ_DAILY_STORE_DIR in os.path.abspath(f) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bname):
             continue
+
+        is_amz_monthly = bname.startswith("amz_") or ("アマゾン売上" in os.path.abspath(f))
 
         # yayoi_MMDD.csv の場合、今年の推定日付（例: 2026/11/11）がすでにキャッシュにあるか確認する
         m_yayoi = re.search(r'yayoi_(\d{2})(\d{2})', bname, re.IGNORECASE)
@@ -1846,8 +1893,11 @@ def load_and_prep_data(_file_sig=""):
             mm_s, dd_s = m_yayoi.group(1), m_yayoi.group(2)
             inf_y = 2026 if int(mm_s) >= 7 else 2027
             expected_dt_str = f"{inf_y}/{mm_s}/{dd_s}"
-            # 昨年の yayoi_1111.csv が入っていても、2026/11/11 の yayoi_1111.csv が無ければ必ず取り込む！
             if (expected_dt_str, bname) not in existing_date_sources:
+                csv_candidates.append(f)
+        elif is_amz_monthly:
+            # 未取込の月、またはキャッシュ保存後にCSVが上書き更新された場合は必ず取り込む
+            if (bname not in existing_sources and norm_key not in existing_sources) or (os.path.getmtime(f) > pq_mtime):
                 csv_candidates.append(f)
         else:
             if bname not in existing_sources:
@@ -1857,7 +1907,14 @@ def load_and_prep_data(_file_sig=""):
     new_amz_df = pd.DataFrame()
     if csv_candidates:
         yayoi_files = [f for f in csv_candidates if "yayoi" in os.path.basename(f).lower()]
-        amz_files = [f for f in csv_candidates if f not in yayoi_files and any(k in f.lower() for k in ["アマゾン", "amazon", "businessreport", "月"])]
+        amz_files = [
+            f for f in csv_candidates
+            if f not in yayoi_files and (
+                os.path.basename(f).startswith("amz_")
+                or "アマゾン売上" in os.path.abspath(f)
+                or any(k in f.lower() for k in ["アマゾン", "amazon", "businessreport", "月"])
+            )
+        ]
         if not yayoi_files and not amz_files:
             yayoi_files = csv_candidates
 
