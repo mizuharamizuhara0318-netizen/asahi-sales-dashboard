@@ -356,6 +356,76 @@ def sync_all_from_gdrive(force=False):
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(local_meta, f, ensure_ascii=False, indent=2)
 
+        # ③ 「セラースプライト」フォルダ内のリサーチExcelを同期
+        ss_res_dir = os.path.join(GDRIVE_SYNC_DIR, "amazon_research")
+        os.makedirs(ss_res_dir, exist_ok=True)
+        q_ss_folder = (
+            f"'{folder_id}' in parents and name = 'セラースプライト' "
+            f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        )
+        ss_folders = service.files().list(
+            q=q_ss_folder,
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True
+        ).execute().get("files", [])
+
+        if ss_folders:
+            ss_folder_id = ss_folders[0]["id"]
+            q_ss_files = f"'{ss_folder_id}' in parents and trashed = false"
+            ss_items = service.files().list(
+                q=q_ss_files,
+                fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
+                pageSize=200,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True
+            ).execute().get("files", [])
+
+            current_ss_names = set()
+            for s_it in ss_items:
+                smtype = s_it.get("mimeType", "")
+                if smtype == "application/vnd.google-apps.folder":
+                    continue
+                sfname = s_it.get("name", "")
+                sfid = s_it["id"]
+                smtime = s_it.get("modifiedTime", "")
+                sis_gsheet = (smtype == "application/vnd.google-apps.spreadsheet")
+
+                if smtype == "application/vnd.google-apps.shortcut":
+                    sc_i = s_it.get("shortcutDetails", {})
+                    t_id = sc_i.get("targetId")
+                    if t_id:
+                        sfid = t_id
+                        try:
+                            tm = service.files().get(
+                                fileId=sfid,
+                                fields="name, mimeType, modifiedTime",
+                                supportsAllDrives=True
+                            ).execute()
+                            smtime = tm.get("modifiedTime", smtime)
+                            sis_gsheet = (tm.get("mimeType") == "application/vnd.google-apps.spreadsheet")
+                        except Exception:
+                            pass
+
+                if sis_gsheet and not sfname.lower().endswith(".xlsx"):
+                    sfname = sfname + ".xlsx"
+                if not sfname.lower().endswith((".xlsx", ".xls")):
+                    continue
+
+                current_ss_names.add(sfname)
+                starget_p = os.path.join(ss_res_dir, sfname)
+                if force or not os.path.exists(starget_p) or local_meta.get(sfid) != smtime:
+                    _download_single(sfid, starget_p, copy_to_base=False, is_gsheet=sis_gsheet)
+                    local_meta[sfid] = smtime
+                    downloaded_files.append(f"セラースプライト/{sfname}")
+
+            for old_sf in glob.glob(os.path.join(ss_res_dir, "*")):
+                if os.path.isfile(old_sf) and os.path.basename(old_sf) not in current_ss_names:
+                    try:
+                        os.remove(old_sf)
+                    except Exception:
+                        pass
+
         st.session_state["_gdrive_diag"] = (
             f"☁️ 同期OK（{datetime.now().strftime('%H:%M:%S')}）｜"
             f"マスターExcel: {master_detected_name} ｜ "
@@ -7850,11 +7920,15 @@ def _clean_ss_pct(val):
 def load_sellersprite_competitor_files(file_sig=""):
     """保存済み＆ドライブ内のセラースプライト Competitor Excel をすべて読み込んで統合"""
     search_files = []
-    for d in [AMZ_RESEARCH_DIR, GDRIVE_SYNC_DIR, BASE_SHARE, BASE_DIR]:
+    local_ss_dir = os.path.join(BASE_SHARE, "セラースプライト")
+    for d in [AMZ_RESEARCH_DIR, local_ss_dir, GDRIVE_SYNC_DIR, BASE_SHARE, BASE_DIR]:
         if os.path.exists(d):
-            for pat in ("*Competitor*.xlsx", "*Competitor*.xls", "*セラースプライト*.xlsx", "*Amazonリサーチ*.xlsx"):
-                search_files.extend(glob.glob(os.path.join(d, pat)))
-
+            if d in (AMZ_RESEARCH_DIR, local_ss_dir):
+                for ext in ("*.xlsx", "*.xls"):
+                    search_files.extend(glob.glob(os.path.join(d, ext)))
+            else:
+                for pat in ("*Competitor*.xlsx", "*Competitor*.xls", "*セラースプライト*.xlsx", "*Amazonリサーチ*.xlsx"):
+                    search_files.extend(glob.glob(os.path.join(d, pat)))
     unique_files = {}
     for fp in search_files:
         bn = os.path.basename(fp)
@@ -7958,7 +8032,8 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
     if os.path.exists(AMZ_RESEARCH_DIR):
         for fn in sorted(os.listdir(AMZ_RESEARCH_DIR)):
             fp = os.path.join(AMZ_RESEARCH_DIR, fn)
-            sig_list.append(f"{fn}_{int(os.path.getmtime(fp))}")
+            if os.path.isfile(fp):
+                sig_list.append(f"{fn}_{int(os.path.getmtime(fp))}_{os.path.getsize(fp)}")
     res_df, loaded_file_names = load_sellersprite_competitor_files("|".join(sig_list))
 
     with up_col2:
