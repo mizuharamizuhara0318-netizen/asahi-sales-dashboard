@@ -4272,8 +4272,8 @@ prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_loo
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート']:
-    filtered, ly_filtered, period_text = df.copy(), pd.DataFrame(), ""
+if view_type in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '🔍 Amazon売れ筋リサーチ']:
+    filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
     filtered = df[(df["日付_dt"] >= one_year_ago_date) & (df["商品コード"].isin(true_new_skus))].copy()
@@ -7953,10 +7953,22 @@ if view_type == '💡 商品提案・進捗管理':
         st.info("条件に一致する商品提案がありません。検索条件を変更するか、上の「➕ 新しい商品提案を登録する」から追加してください。")
     st.stop()
 # ========================================================
-# ★ 🔍 Amazon売れ筋リサーチ（セラースプライト Competitor / 商品リサーチ連動）
+# ★ 🔍 Amazon売れ筋リサーチ（高速Parquetキャッシュ＋部分再描画版）
 # ========================================================
 AMZ_RESEARCH_DIR = os.path.join(GDRIVE_SYNC_DIR, "amazon_research")
 os.makedirs(AMZ_RESEARCH_DIR, exist_ok=True)
+AMZ_RESEARCH_PQ = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_cache.parquet")
+AMZ_RESEARCH_META = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_meta.json")
+
+_SS_KEEP_COLS = {
+    "ASIN", "親ASIN", "ブランド", "BuyBoxセラー", "タイトル", "強み", "製品概要",
+    "親カテゴリー", "子カテゴリー", "カテゴリー", "URL", "メイン画像",
+    "月間販売数", "月間販売額(円)", "価格(円)",
+    "月間販売数前月比成長率", "月間販売数前年比成長率",
+    "評価値", "評価数", "月間評価値増加数", "FBA(円)", "粗利益",
+    "LQS", "セラー数", "バリエーション数", "出品日付",
+    "商品サイズ区分", "梱包サイズ", "重量", "A+ページ", "動画紹介", "セラー所在地"
+}
 
 
 def _clean_ss_pct(val):
@@ -7982,9 +7994,21 @@ def _format_amz_file_label(fname):
     return stem
 
 
-@st.cache_data(show_spinner=False, max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=2)
 def load_sellersprite_competitor_files(file_sig=""):
-    """保存済み＆ドライブ内のセラースプライトExcelをすべて読み込んで統合"""
+    """Parquetキャッシュを優先利用し、変更時のみ必要列をExcelから高速読込"""
+    if file_sig and os.path.exists(AMZ_RESEARCH_PQ) and os.path.exists(AMZ_RESEARCH_META):
+        try:
+            with open(AMZ_RESEARCH_META, "r", encoding="utf-8") as fm:
+                meta_j = json.load(fm)
+            if meta_j.get("sig") == file_sig:
+                cached_df = pd.read_parquet(AMZ_RESEARCH_PQ)
+                if not cached_df.empty:
+                    cached_df["出品日付_dt"] = pd.to_datetime(cached_df["出品日付"], errors="coerce")
+                    return cached_df, meta_j.get("loaded_names", [])
+        except Exception:
+            pass
+
     search_files = []
     local_ss_dir = os.path.join(BASE_SHARE, "セラースプライト")
     for d in [AMZ_RESEARCH_DIR, local_ss_dir, GDRIVE_SYNC_DIR, BASE_SHARE, BASE_DIR]:
@@ -8004,13 +8028,16 @@ def load_sellersprite_competitor_files(file_sig=""):
         if bn not in unique_files or AMZ_RESEARCH_DIR in os.path.abspath(fp):
             unique_files[bn] = fp
 
+    def _keep_col_fn(c_name):
+        return re.sub(r'[\u200b-\u200d\ufeff]', '', str(c_name)).strip() in _SS_KEEP_COLS
+
     all_dfs = []
     loaded_names = []
     for bn, fp in sorted(unique_files.items()):
         try:
-            xls = pd.ExcelFile(fp)
-            target_sh = next((s for s in xls.sheet_names if ("Competitor" in s or "Product" in s)), xls.sheet_names[0])
-            raw = pd.read_excel(xls, sheet_name=target_sh)
+            with pd.ExcelFile(fp) as xls:
+                target_sh = next((s for s in xls.sheet_names if ("Competitor" in s or "Product" in s)), xls.sheet_names[0])
+                raw = pd.read_excel(xls, sheet_name=target_sh, usecols=_keep_col_fn)
             if raw.empty or "ASIN" not in raw.columns:
                 continue
 
@@ -8053,7 +8080,6 @@ def load_sellersprite_competitor_files(file_sig=""):
             df_one["バリエーション数"] = _col("バリエーション数").apply(clean_num).round().astype(int)
 
             df_one["出品日付"] = _col("出品日付").fillna("").astype(str).str.slice(0, 10)
-            df_one["出品日付_dt"] = pd.to_datetime(df_one["出品日付"], errors="coerce")
             df_one["商品サイズ区分"] = _col("商品サイズ区分").fillna("").astype(str).str.strip()
             df_one["梱包サイズ"] = _col("梱包サイズ").fillna("").astype(str).str.strip()
             df_one["重量"] = _col("重量").fillna("").astype(str).str.strip()
@@ -8062,6 +8088,12 @@ def load_sellersprite_competitor_files(file_sig=""):
             df_one["セラー所在地"] = _col("セラー所在地").fillna("").astype(str).str.strip()
             df_one["元ファイル"] = bn
             df_one["表示グループ"] = _format_amz_file_label(bn)
+
+            # 検索用テキストを事前結合して検索を高速化
+            df_one["_search_blob"] = (
+                df_one["タイトル"] + " " + df_one["強み"] + " " +
+                df_one["製品概要"] + " " + df_one["子カテゴリー"] + " " + df_one["ASIN"]
+            ).str.lower()
 
             all_dfs.append(df_one)
             loaded_names.append(bn)
@@ -8073,6 +8105,16 @@ def load_sellersprite_competitor_files(file_sig=""):
 
     merged = pd.concat(all_dfs, ignore_index=True)
     merged = merged.sort_values(by=["月間販売数", "月間販売額"], ascending=[False, False]).reset_index(drop=True)
+
+    # ディスクにParquetキャッシュ保存（次回から0.1秒未満で読込）
+    try:
+        merged.to_parquet(AMZ_RESEARCH_PQ, index=False)
+        with open(AMZ_RESEARCH_META, "w", encoding="utf-8") as fm:
+            json.dump({"sig": file_sig, "loaded_names": loaded_names}, fm, ensure_ascii=False)
+    except Exception:
+        pass
+
+    merged["出品日付_dt"] = pd.to_datetime(merged["出品日付"], errors="coerce")
     return merged, loaded_names
 
 
@@ -8095,7 +8137,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                 upload_file_to_gdrive(save_p, uf.name)
             st.cache_data.clear()
             st.success(f"✅ {len(up_ss_files)} 件のリサーチExcelを保存・同期しました！")
-            time.sleep(0.4)
+            time.sleep(0.3)
             st.rerun()
 
     sig_list = []
@@ -8110,388 +8152,414 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
     with up_col2:
         if loaded_file_names:
             st.info(
-                f"📊 読込済みデータ: **{len(res_df):,} 行**（ファイル数: {len(loaded_file_names)}件）\n\n"
+                f"⚡ 読込済みデータ: **{len(res_df):,} 行**（ファイル数: {len(loaded_file_names)}件）\n\n"
                 f"📁 ファイル: `{', '.join(loaded_file_names)}`"
             )
         else:
             st.warning("まだセラースプライトのExcelが登録されていません。左の枠からアップロードするか、Googleドライブの『セラースプライト』フォルダに入れて同期してください。")
             st.stop()
 
-    # --- 狙い目プリセット＆重複集約オプション ---
-    p_col1, p_col2 = st.columns([3.8, 1.4])
-    with p_col1:
-        preset_choice = st.radio(
-            "🎯 発掘プリセット（ワンクリック絞り込み）",
+    _frag_dec = getattr(st, "fragment", lambda fn: fn)
+
+    @_frag_dec
+    def _render_amz_research_interactive():
+        p_col1, p_col2 = st.columns([3.8, 1.4])
+        with p_col1:
+            preset_choice = st.radio(
+                "🎯 発掘プリセット（ワンクリック絞り込み）",
+                [
+                    "📋 すべて表示（標準）",
+                    "🔥 売れ筋定番（月間1,000個以上）",
+                    "🌱 発売1年以内の新星ヒット（直近1年出品 × 月間300個以上）",
+                    "🛠️ 改良して勝てる隙間商品（月間300個以上 × 評価3.9以下）",
+                    "📦 小型・軽量商材（送料コスト安・低単価向け）"
+                ],
+                horizontal=True,
+                key="amz_res_preset_radio"
+            )
+        with p_col2:
+            st.write("")
+            dedup_variations = st.checkbox(
+                "🔁 重複データ（親ASIN・同一画像）を非表示",
+                value=True,
+                key="amz_res_dedup_var"
+            )
+
+        # --- 階層連動フィルターバー（対象データ → 親カテゴリー → 子カテゴリー） ---
+        top_f1, top_f2, top_f3 = st.columns([1.4, 1.3, 1.5])
+        with top_f1:
+            uniq_groups = [g for g in res_df["表示グループ"].dropna().unique().tolist() if str(g).strip()]
+            ym_groups = []
+            other_groups = []
+            for g in uniq_groups:
+                m_g = re.match(r'^商品リサーチ-(\d{4})年(\d{1,2})月$', str(g))
+                if m_g:
+                    ym_groups.append((int(m_g.group(1)), int(m_g.group(2)), g))
+                else:
+                    other_groups.append(g)
+            ym_groups.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            sorted_groups = [x[2] for x in ym_groups] + sorted(other_groups)
+
+            file_opts = ["（すべてのデータ合算）"] + sorted_groups
+            if st.session_state.get("amz_res_file") not in file_opts:
+                st.session_state["amz_res_file"] = "（すべてのデータ合算）"
+            sel_file = st.selectbox("📁 ① 対象データ（年月 / ショップ）", file_opts, key="amz_res_file")
+
+        base_df = res_df[res_df["表示グループ"] == sel_file] if sel_file != "（すべてのデータ合算）" else res_df
+        base_df = base_df.drop_duplicates(subset=["ASIN"], keep="first")
+
+        if dedup_variations and not base_df.empty:
+            base_df = base_df.drop_duplicates(subset=["親ASIN"], keep="first")
+            has_img_mask = base_df["メイン画像"].str.startswith("http", na=False)
+            img_key = base_df["ブランド"].fillna("") + "||" + base_df["メイン画像"].fillna("")
+            base_df = base_df.assign(_img_dedup_key=img_key.where(has_img_mask, base_df["ASIN"]))
+            base_df = base_df.drop_duplicates(subset=["_img_dedup_key"], keep="first").drop(columns=["_img_dedup_key"])
+
+        with top_f2:
+            pcat_counts = base_df["親カテゴリー"].value_counts()
+            pcat_map = {"（すべて）": None}
+            for k, v in pcat_counts.items():
+                if k:
+                    pcat_map[f"{k} ({v}件)"] = k
+            pcat_opts = list(pcat_map.keys())
+            if st.session_state.get("amz_res_pcat") not in pcat_opts:
+                st.session_state["amz_res_pcat"] = "（すべて）"
+            sel_pcat_lbl = st.selectbox("🗂️ ② 親カテゴリー（件数順）", pcat_opts, key="amz_res_pcat")
+
+        sel_pcat_val = pcat_map.get(sel_pcat_lbl)
+        pcat_df = base_df[base_df["親カテゴリー"] == sel_pcat_val] if sel_pcat_val else base_df
+
+        with top_f3:
+            subcat_counts = pcat_df["子カテゴリー"].value_counts()
+            subcat_map = {"（すべて）": None}
+            for k, v in subcat_counts.items():
+                if k:
+                    subcat_map[f"{k} ({v}件)"] = k
+            subcat_opts = list(subcat_map.keys())
+            if st.session_state.get("amz_res_subcat") not in subcat_opts:
+                st.session_state["amz_res_subcat"] = "（すべて）"
+            sel_subcat_lbl = st.selectbox("📂 ③ 子カテゴリー（親に連動）", subcat_opts, key="amz_res_subcat")
+
+        sel_subcat_val = subcat_map.get(sel_subcat_lbl)
+        cat_df = pcat_df[pcat_df["子カテゴリー"] == sel_subcat_val] if sel_subcat_val else pcat_df
+
+        # --- 詳細フィルターバー ---
+        rf1, rf2, rf3 = st.columns([2.2, 1.4, 1.2])
+        with rf1:
+            kw_search = st.text_input(
+                "🔍 キーワード検索（商品名・強み・製品概要を横断検索｜スペース区切りでAND検索）",
+                placeholder="例: 簡易トイレ / 防犯 / 耐震 / 排水口 / 日本製...",
+                key="amz_res_kw"
+            )
+        with rf2:
+            brand_opts = ["（すべて）"] + sorted([b for b in cat_df["ブランド"].unique() if b])
+            if st.session_state.get("amz_res_brand") not in brand_opts:
+                st.session_state["amz_res_brand"] = "（すべて）"
+            sel_brand = st.selectbox("🏷️ ブランド / ショップ", brand_opts, key="amz_res_brand")
+        with rf3:
+            sort_by_col = st.selectbox(
+                "🔃 並び順",
+                ["月間販売数（多い順）", "月間販売額（高い順）", "出品日付（新しい順）", "月間レビュー増（多い順）", "前月比成長率（高い順）", "価格（安い順）", "価格（高い順）"],
+                key="amz_res_sort"
+            )
+
+        rf5, rf6, rf7, rf8, rf9 = st.columns([1.0, 1.0, 1.0, 1.0, 1.0])
+        with rf5:
+            min_sales_qty = st.number_input("月間販売数（下限）", min_value=0, value=0, step=100, key="amz_res_min_qty")
+        with rf6:
+            min_price = st.number_input("価格 下限（円）", min_value=0, value=0, step=100, key="amz_res_min_p")
+        with rf7:
+            max_price = st.number_input("価格 上限（0=無制限）", min_value=0, value=0, step=500, key="amz_res_max_p")
+        with rf8:
+            max_rating = st.number_input("評価値 上限（0=無制限）", min_value=0.0, max_value=5.0, value=0.0, step=0.1, key="amz_res_max_rt")
+        with rf9:
+            sel_loc = st.selectbox("🌏 セラー所在地", ["（すべて）", "🇯🇵 日本(JP)のみ", "🇨🇳 中国(CN系)のみ"], key="amz_res_loc")
+
+        # フィルタリング適用
+        w_df = cat_df
+        if preset_choice.startswith("🔥"):
+            w_df = w_df[w_df["月間販売数"] >= 1000]
+        elif preset_choice.startswith("🌱"):
+            one_yr_ago = pd.Timestamp.now() - pd.Timedelta(days=365)
+            w_df = w_df[(w_df["出品日付_dt"] >= one_yr_ago) & (w_df["月間販売数"] >= 300)]
+        elif preset_choice.startswith("🛠️"):
+            w_df = w_df[(w_df["月間販売数"] >= 300) & (w_df["評価値"] > 0) & (w_df["評価値"] <= 3.9)]
+        elif preset_choice.startswith("📦"):
+            w_df = w_df[w_df["商品サイズ区分"].str.contains("小型", na=False)]
+
+        if sel_brand != "（すべて）":
+            w_df = w_df[w_df["ブランド"] == sel_brand]
+        if sel_loc == "🇯🇵 日本(JP)のみ":
+            w_df = w_df[w_df["セラー所在地"] == "JP"]
+        elif sel_loc == "🇨🇳 中国(CN系)のみ":
+            w_df = w_df[w_df["セラー所在地"].str.startswith("CN", na=False)]
+
+        if min_sales_qty > 0:
+            w_df = w_df[w_df["月間販売数"] >= int(min_sales_qty)]
+        if min_price > 0:
+            w_df = w_df[w_df["価格"] >= int(min_price)]
+        if max_price > 0:
+            w_df = w_df[w_df["価格"] <= int(max_price)]
+        if max_rating > 0:
+            w_df = w_df[(w_df["評価値"] > 0) & (w_df["評価値"] <= float(max_rating))]
+
+        if kw_search.strip():
+            kws = [k.strip().lower() for k in re.split(r'[\s ,、]+', kw_search.strip()) if k.strip()]
+            blob = w_df["_search_blob"] if "_search_blob" in w_df.columns else (w_df["タイトル"].fillna("") + " " + w_df["強み"].fillna("")).str.lower()
+            mask_kw = pd.Series(True, index=w_df.index)
+            for k in kws:
+                mask_kw &= blob.str.contains(k, regex=False, na=False)
+            w_df = w_df[mask_kw]
+
+        sort_map = {
+            "月間販売数（多い順）": (["月間販売数", "月間販売額"], [False, False]),
+            "月間販売額（高い順）": (["月間販売額", "月間販売数"], [False, False]),
+            "出品日付（新しい順）": (["出品日付_dt", "月間販売数"], [False, False]),
+            "月間レビュー増（多い順）": (["月間レビュー増", "月間販売数"], [False, False]),
+            "前月比成長率（高い順）": (["前月比成長率", "月間販売数"], [False, False]),
+            "価格（安い順）": (["価格", "月間販売数"], [True, False]),
+            "価格（高い順）": (["価格", "月間販売数"], [False, False]),
+        }
+        s_cols, s_asc = sort_map.get(sort_by_col, (["月間販売数"], [False]))
+        w_df = w_df.sort_values(by=s_cols, ascending=s_asc, na_position="last").reset_index(drop=True)
+
+        tot_hit = len(w_df)
+        tot_mo_qty = int(w_df["月間販売数"].sum()) if tot_hit > 0 else 0
+        tot_mo_sales = int(w_df["月間販売額"].sum()) if tot_hit > 0 else 0
+        avg_price = int(w_df["価格"].mean()) if tot_hit > 0 else 0
+
+        filter_sig = f"{sel_file}|{sel_pcat_val}|{sel_subcat_val}|{sel_brand}|{sel_loc}|{preset_choice}|{dedup_variations}|{kw_search}|{min_sales_qty}|{min_price}|{max_price}|{max_rating}|{sort_by_col}"
+
+        sc1, sc2 = st.columns([3.8, 1.4])
+        with sc1:
+            st.markdown(f"""
+            <div class="total-card" style="margin-bottom:0;">
+                <b>該当商品数:</b> <span style="color:#1a73e8; font-size:16px; font-weight:bold;">{tot_hit:,} 件</span> &nbsp;|&nbsp;
+                <b>月間販売数 合計:</b> <span style="font-weight:bold;">{tot_mo_qty:,} 個</span> &nbsp;|&nbsp;
+                <b>月間販売額 合計:</b> <span style="color:#d93025; font-size:16px; font-weight:bold;">¥{tot_mo_sales:,}</span> &nbsp;|&nbsp;
+                <b>平均販売価格:</b> ¥{avg_price:,}
+            </div>
+            """, unsafe_allow_html=True)
+        with sc2:
+            if tot_hit > 0:
+                # 押されたときだけExcelを生成（普段のページ送りで無駄なExcel生成をしない）
+                if st.session_state.get("_amz_xls_sig") == filter_sig and st.session_state.get("_amz_xls_bytes"):
+                    st.download_button(
+                        "💾 Excelをダウンロード",
+                        data=st.session_state["_amz_xls_bytes"],
+                        file_name=f"Amazon売れ筋リサーチ_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                        use_container_width=True
+                    )
+                else:
+                    if st.button("📥 抽出結果をExcel出力", use_container_width=True, key="amz_prep_excel_btn"):
+                        exp_df = w_df.drop(columns=["出品日付_dt", "_search_blob"], errors="ignore")
+                        st.session_state["_amz_xls_bytes"] = generate_excel_bytes(exp_df, "Amazon売れ筋リサーチ")
+                        st.session_state["_amz_xls_sig"] = filter_sig
+                        st.rerun()
+
+        st.write("")
+        if tot_hit == 0:
+            st.info("条件に一致する商品がありません。フィルター条件を緩めてみてください。")
+            return
+
+        # st.tabsの代わりに表示切替ラジオを使用（選択中のビューだけ描画して高速化）
+        view_sub_mode = st.radio(
+            "表示形式",
             [
-                "📋 すべて表示（標準）",
-                "🔥 売れ筋定番（月間1,000個以上）",
-                "🌱 発売1年以内の新星ヒット（直近1年出品 × 月間300個以上）",
-                "🛠️ 改良して勝てる隙間商品（月間300個以上 × 評価3.9以下）",
-                "📦 小型・軽量商材（送料コスト安・低単価向け）"
+                "🖼️ 画像付きカード一覧",
+                f"📊 データ一覧テーブル（全 {tot_hit:,} 件）",
+                "📂 子カテゴリー別 売れ筋集計"
             ],
             horizontal=True,
-            key="amz_res_preset_radio"
-        )
-    with p_col2:
-        st.write("")
-        dedup_variations = st.checkbox(
-            "🔁 重複データ（親ASIN・同一画像）を非表示",
-            value=True,
-            key="amz_res_dedup_var"
+            label_visibility="collapsed",
+            key="amz_res_view_sub_mode"
         )
 
-    # --- 階層連動フィルターバー（対象データ → 親カテゴリー → 子カテゴリー） ---
-    top_f1, top_f2, top_f3 = st.columns([1.4, 1.3, 1.5])
-    with top_f1:
-        uniq_groups = [g for g in res_df["表示グループ"].dropna().unique().tolist() if str(g).strip()]
-        ym_groups = []
-        other_groups = []
-        for g in uniq_groups:
-            m_g = re.match(r'^商品リサーチ-(\d{4})年(\d{1,2})月$', str(g))
-            if m_g:
-                ym_groups.append((int(m_g.group(1)), int(m_g.group(2)), g))
-            else:
-                other_groups.append(g)
-        ym_groups.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        sorted_groups = [x[2] for x in ym_groups] + sorted(other_groups)
+        if view_sub_mode.startswith("🖼️"):
+            c_pg1, c_pg2 = st.columns([1.3, 3.7])
+            with c_pg1:
+                card_limit = st.selectbox("1ページの表示件数", [20, 40, 60, 100], index=0, key="amz_card_limit")
+            with c_pg2:
+                st.caption("💡 気になった商品の **「💡 企画提案へ送る」** を押すと、「💡 商品提案・進捗管理」にライバルの強み・参考価格・Amazon URL付きで起案データが作成されます。")
 
-        file_opts = ["（すべてのデータ合算）"] + sorted_groups
-        if st.session_state.get("amz_res_file") not in file_opts:
-            st.session_state["amz_res_file"] = "（すべてのデータ合算）"
-        sel_file = st.selectbox("📁 ① 対象データ（年月 / ショップ）", file_opts, key="amz_res_file")
+            page_sig = f"{filter_sig}|{card_limit}"
+            if st.session_state.get("_amz_card_page_sig") != page_sig:
+                st.session_state["_amz_card_page_sig"] = page_sig
+                st.session_state["amz_card_page"] = 1
 
-    base_df = res_df[res_df["表示グループ"] == sel_file].copy() if sel_file != "（すべてのデータ合算）" else res_df.copy()
-    base_df = base_df.sort_values(by=["月間販売数", "月間販売額"], ascending=[False, False]).drop_duplicates(subset=["ASIN"], keep="first")
+            total_pages = max(1, (tot_hit + int(card_limit) - 1) // int(card_limit))
+            cur_page = max(1, min(int(st.session_state.get("amz_card_page", 1)), total_pages))
+            st.session_state["amz_card_page"] = cur_page
 
-    if dedup_variations and not base_df.empty:
-        # 1) 同じ親ASIN（サイズ・色違いバリエーション）は最も売れている1件に集約
-        base_df = base_df.drop_duplicates(subset=["親ASIN"], keep="first")
-        # 2) 親ASINが別でも同じブランド＆同じメイン画像の重複商品を1件に集約
-        has_img_mask = base_df["メイン画像"].str.startswith("http", na=False)
-        img_key = base_df["ブランド"].fillna("") + "||" + base_df["メイン画像"].fillna("")
-        base_df["_img_dedup_key"] = img_key.where(has_img_mask, base_df["ASIN"])
-        base_df = base_df.drop_duplicates(subset=["_img_dedup_key"], keep="first").drop(columns=["_img_dedup_key"])
+            start_idx = (cur_page - 1) * int(card_limit)
+            end_idx = min(start_idx + int(card_limit), tot_hit)
 
-    with top_f2:
-        pcat_counts = base_df["親カテゴリー"].value_counts()
-        pcat_map = {"（すべて）": None}
-        for k, v in pcat_counts.items():
-            if k:
-                pcat_map[f"{k} ({v}件)"] = k
-        pcat_opts = list(pcat_map.keys())
-        if st.session_state.get("amz_res_pcat") not in pcat_opts:
-            st.session_state["amz_res_pcat"] = "（すべて）"
-        sel_pcat_lbl = st.selectbox("🗂️ ② 親カテゴリー（件数順）", pcat_opts, key="amz_res_pcat")
-
-    sel_pcat_val = pcat_map.get(sel_pcat_lbl)
-    pcat_df = base_df[base_df["親カテゴリー"] == sel_pcat_val].copy() if sel_pcat_val else base_df.copy()
-
-    with top_f3:
-        subcat_counts = pcat_df["子カテゴリー"].value_counts()
-        subcat_map = {"（すべて）": None}
-        for k, v in subcat_counts.items():
-            if k:
-                subcat_map[f"{k} ({v}件)"] = k
-        subcat_opts = list(subcat_map.keys())
-        if st.session_state.get("amz_res_subcat") not in subcat_opts:
-            st.session_state["amz_res_subcat"] = "（すべて）"
-        sel_subcat_lbl = st.selectbox("📂 ③ 子カテゴリー（親に連動）", subcat_opts, key="amz_res_subcat")
-
-    sel_subcat_val = subcat_map.get(sel_subcat_lbl)
-    cat_df = pcat_df[pcat_df["子カテゴリー"] == sel_subcat_val].copy() if sel_subcat_val else pcat_df.copy()
-
-    # --- 詳細フィルターバー ---
-    rf1, rf2, rf3 = st.columns([2.2, 1.4, 1.2])
-    with rf1:
-        kw_search = st.text_input(
-            "🔍 キーワード検索（商品名・強み・製品概要を横断検索｜スペース区切りでAND検索）",
-            placeholder="例: 簡易トイレ / 防犯 / 耐震 / 排水口 / 日本製...",
-            key="amz_res_kw"
-        )
-    with rf2:
-        brand_opts = ["（すべて）"] + sorted([b for b in cat_df["ブランド"].unique() if b])
-        if st.session_state.get("amz_res_brand") not in brand_opts:
-            st.session_state["amz_res_brand"] = "（すべて）"
-        sel_brand = st.selectbox("🏷️ ブランド / ショップ", brand_opts, key="amz_res_brand")
-    with rf3:
-        sort_by_col = st.selectbox(
-            "🔃 並び順",
-            ["月間販売数（多い順）", "月間販売額（高い順）", "出品日付（新しい順）", "月間レビュー増（多い順）", "前月比成長率（高い順）", "価格（安い順）", "価格（高い順）"],
-            key="amz_res_sort"
-        )
-
-    rf5, rf6, rf7, rf8, rf9 = st.columns([1.0, 1.0, 1.0, 1.0, 1.0])
-    with rf5:
-        min_sales_qty = st.number_input("月間販売数（下限）", min_value=0, value=0, step=100, key="amz_res_min_qty")
-    with rf6:
-        min_price = st.number_input("価格 下限（円）", min_value=0, value=0, step=100, key="amz_res_min_p")
-    with rf7:
-        max_price = st.number_input("価格 上限（0=無制限）", min_value=0, value=0, step=500, key="amz_res_max_p")
-    with rf8:
-        max_rating = st.number_input("評価値 上限（0=無制限）", min_value=0.0, max_value=5.0, value=0.0, step=0.1, key="amz_res_max_rt")
-    with rf9:
-        sel_loc = st.selectbox("🌏 セラー所在地", ["（すべて）", "🇯🇵 日本(JP)のみ", "🇨🇳 中国(CN系)のみ"], key="amz_res_loc")
-
-    # フィルタリング適用
-    w_df = cat_df.copy()
-
-    if preset_choice.startswith("🔥"):
-        w_df = w_df[w_df["月間販売数"] >= 1000]
-    elif preset_choice.startswith("🌱"):
-        one_yr_ago = pd.Timestamp.now() - pd.Timedelta(days=365)
-        w_df = w_df[(w_df["出品日付_dt"] >= one_yr_ago) & (w_df["月間販売数"] >= 300)]
-    elif preset_choice.startswith("🛠️"):
-        w_df = w_df[(w_df["月間販売数"] >= 300) & (w_df["評価値"] > 0) & (w_df["評価値"] <= 3.9)]
-    elif preset_choice.startswith("📦"):
-        w_df = w_df[w_df["商品サイズ区分"].str.contains("小型", na=False)]
-
-    if sel_brand != "（すべて）":
-        w_df = w_df[w_df["ブランド"] == sel_brand]
-    if sel_loc == "🇯🇵 日本(JP)のみ":
-        w_df = w_df[w_df["セラー所在地"] == "JP"]
-    elif sel_loc == "🇨🇳 中国(CN系)のみ":
-        w_df = w_df[w_df["セラー所在地"].str.startswith("CN", na=False)]
-
-    if min_sales_qty > 0:
-        w_df = w_df[w_df["月間販売数"] >= int(min_sales_qty)]
-    if min_price > 0:
-        w_df = w_df[w_df["価格"] >= int(min_price)]
-    if max_price > 0:
-        w_df = w_df[w_df["価格"] <= int(max_price)]
-    if max_rating > 0:
-        w_df = w_df[(w_df["評価値"] > 0) & (w_df["評価値"] <= float(max_rating))]
-
-    if kw_search.strip():
-        kws = [k.strip().lower() for k in re.split(r'[\s ,、]+', kw_search.strip()) if k.strip()]
-        search_blob = (
-            w_df["タイトル"].fillna("") + " " +
-            w_df["強み"].fillna("") + " " +
-            w_df["製品概要"].fillna("") + " " +
-            w_df["子カテゴリー"].fillna("") + " " +
-            w_df["ASIN"].fillna("")
-        ).str.lower()
-        for k in kws:
-            w_df = w_df[search_blob.str.contains(re.escape(k), na=False)]
-            search_blob = search_blob.loc[w_df.index]
-
-    sort_map = {
-        "月間販売数（多い順）": (["月間販売数", "月間販売額"], [False, False]),
-        "月間販売額（高い順）": (["月間販売額", "月間販売数"], [False, False]),
-        "出品日付（新しい順）": (["出品日付_dt", "月間販売数"], [False, False]),
-        "月間レビュー増（多い順）": (["月間レビュー増", "月間販売数"], [False, False]),
-        "前月比成長率（高い順）": (["前月比成長率", "月間販売数"], [False, False]),
-        "価格（安い順）": (["価格", "月間販売数"], [True, False]),
-        "価格（高い順）": (["価格", "月間販売数"], [False, False]),
-    }
-    s_cols, s_asc = sort_map.get(sort_by_col, (["月間販売数"], [False]))
-    w_df = w_df.sort_values(by=s_cols, ascending=s_asc, na_position="last").reset_index(drop=True)
-
-    tot_hit = len(w_df)
-    tot_mo_qty = int(w_df["月間販売数"].sum()) if not w_df.empty else 0
-    tot_mo_sales = int(w_df["月間販売額"].sum()) if not w_df.empty else 0
-    avg_price = int(w_df["価格"].mean()) if not w_df.empty else 0
-
-    sc1, sc2 = st.columns([4.0, 1.2])
-    with sc1:
-        st.markdown(f"""
-        <div class="total-card" style="margin-bottom:0;">
-            <b>該当商品数:</b> <span style="color:#1a73e8; font-size:16px; font-weight:bold;">{tot_hit:,} 件</span> &nbsp;|&nbsp;
-            <b>月間販売数 合計:</b> <span style="font-weight:bold;">{tot_mo_qty:,} 個</span> &nbsp;|&nbsp;
-            <b>月間販売額 合計:</b> <span style="color:#d93025; font-size:16px; font-weight:bold;">¥{tot_mo_sales:,}</span> &nbsp;|&nbsp;
-            <b>平均販売価格:</b> ¥{avg_price:,}
-        </div>
-        """, unsafe_allow_html=True)
-    with sc2:
-        if not w_df.empty:
-            exp_df = w_df.drop(columns=["出品日付_dt"], errors="ignore")
-            st.download_button(
-                "📥 抽出結果をExcel保存",
-                data=generate_excel_bytes(exp_df, "Amazon売れ筋リサーチ"),
-                file_name=f"Amazon売れ筋リサーチ_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
-
-    st.write("")
-    if w_df.empty:
-        st.info("条件に一致する商品がありません。フィルター条件を緩めてみてください。")
-        st.stop()
-
-    r_tab1, r_tab2, r_tab3 = st.tabs([
-        "🖼️ 画像付きカード一覧",
-        f"📊 データ一覧テーブル（全 {tot_hit:,} 件）",
-        "📂 子カテゴリー別 売れ筋集計"
-    ])
-
-    with r_tab1:
-        c_pg1, c_pg2 = st.columns([1.3, 3.7])
-        with c_pg1:
-            card_limit = st.selectbox("1ページの表示件数", [20, 40, 60, 100], index=0, key="amz_card_limit")
-        with c_pg2:
-            st.caption("💡 気になった商品の **「💡 企画提案へ送る」** を押すと、「💡 商品提案・進捗管理」にライバルの強み・参考価格・Amazon URL付きで起案データが作成されます。")
-
-        # フィルター条件や表示件数が変わったら1ページ目に自動リセット
-        page_sig = f"{sel_file}|{sel_pcat_val}|{sel_subcat_val}|{sel_brand}|{sel_loc}|{preset_choice}|{dedup_variations}|{kw_search}|{min_sales_qty}|{min_price}|{max_price}|{max_rating}|{sort_by_col}|{card_limit}"
-        if st.session_state.get("_amz_card_page_sig") != page_sig:
-            st.session_state["_amz_card_page_sig"] = page_sig
-            st.session_state["amz_card_page"] = 1
-
-        total_pages = max(1, (tot_hit + int(card_limit) - 1) // int(card_limit))
-        cur_page = int(st.session_state.get("amz_card_page", 1))
-        cur_page = max(1, min(cur_page, total_pages))
-        st.session_state["amz_card_page"] = cur_page
-
-        start_idx = (cur_page - 1) * int(card_limit)
-        end_idx = min(start_idx + int(card_limit), tot_hit)
-
-        if st.session_state.pop("_amz_scroll_top", False):
-            components.html(
-                f"""
-                <script>
-                (function() {{
-                    // {cur_page}_{time.time()}
-                    function scrollToTop() {{
-                        try {{
-                            var pWin = window.parent;
-                            var pDoc = pWin.document;
-                            pWin.scrollTo(0, 0);
-                            if (pDoc.documentElement) pDoc.documentElement.scrollTop = 0;
-                            if (pDoc.body) pDoc.body.scrollTop = 0;
-                            var containers = pDoc.querySelectorAll(
-                                'section.stMain, section.main, [data-testid="stAppViewContainer"], [data-testid="stMain"]'
-                            );
-                            containers.forEach(function(el) {{
-                                el.scrollTop = 0;
-                            }});
-                        }} catch (e) {{}}
-                    }}
-                    scrollToTop();
-                    setTimeout(scrollToTop, 100);
-                    setTimeout(scrollToTop, 300);
-                }})();
-                </script>
-                """,
-                height=0,
-            )
-
-        def _render_amz_pager(pos_tag):
-            pg_c1, pg_c2, pg_c3 = st.columns([1.2, 2.6, 1.2])
-            with pg_c1:
-                if st.button("⬅️ 前のページ", disabled=(cur_page <= 1), use_container_width=True, key=f"amz_prev_{pos_tag}_{cur_page}"):
-                    st.session_state["amz_card_page"] = cur_page - 1
-                    st.session_state["_amz_scroll_top"] = True
-                    st.rerun()
-            with pg_c2:
-                st.markdown(
-                    f"<div style='text-align:center; padding-top:6px; font-weight:bold; color:#334155;'>"
-                    f"ページ {cur_page} / {total_pages} （{start_idx + 1:,}〜{end_idx:,} 件目 / 全 {tot_hit:,} 件）"
-                    f"</div>",
-                    unsafe_allow_html=True
+            if st.session_state.pop("_amz_scroll_top", False):
+                components.html(
+                    f"""
+                    <script>
+                    (function() {{
+                        // {cur_page}_{time.time()}
+                        function scrollToTop() {{
+                            try {{
+                                var pWin = window.parent;
+                                var pDoc = pWin.document;
+                                pWin.scrollTo(0, 0);
+                                if (pDoc.documentElement) pDoc.documentElement.scrollTop = 0;
+                                if (pDoc.body) pDoc.body.scrollTop = 0;
+                                pDoc.querySelectorAll('section.stMain, section.main, [data-testid="stAppViewContainer"], [data-testid="stMain"]').forEach(function(el) {{
+                                    el.scrollTop = 0;
+                                }});
+                            }} catch (e) {{}}
+                        }}
+                        scrollToTop();
+                        setTimeout(scrollToTop, 80);
+                        setTimeout(scrollToTop, 250);
+                    }})();
+                    </script>
+                    """,
+                    height=0,
                 )
-            with pg_c3:
-                if st.button("次のページ ➡️", disabled=(cur_page >= total_pages), use_container_width=True, key=f"amz_next_{pos_tag}_{cur_page}"):
-                    st.session_state["amz_card_page"] = cur_page + 1
-                    st.session_state["_amz_scroll_top"] = True
-                    st.rerun()
 
-        _render_amz_pager("top")
-        
-        disp_cards = w_df.iloc[start_idx:end_idx]
-        for offset_i, (_, row) in enumerate(disp_cards.iterrows()):
-            rank_no = start_idx + offset_i + 1
-            asin = row["ASIN"]
-            img_url = row["メイン画像"]
-            amz_url = row["URL"] or f"https://www.amazon.co.jp/dp/{asin}"
-            title_txt = row["タイトル"]
-            strength_txt = row["強み"]
-            sub_cat = row["子カテゴリー"] or row["親カテゴリー"]
-            rating_val = row["評価値"]
-            rev_cnt = row["評価数"]
-            loc_val = row.get("セラー所在地", "") or "-"
-            rt_color = "#dc2626" if (0 < rating_val <= 3.9) else "#16a34a"
+            def _go_amz_page(target_p):
+                st.session_state["amz_card_page"] = target_p
+                st.session_state["_amz_scroll_top"] = True
 
-            with st.container(border=True):
-                cc_img, cc_body, cc_act = st.columns([0.85, 3.75, 1.2])
-                with cc_img:
-                    if img_url.startswith("http"):
-                        st.image(img_url, use_container_width=True)
-                    else:
-                        st.caption("画像なし")
-                with cc_body:
+            def _render_amz_pager(pos_tag):
+                pg_c1, pg_c2, pg_c3 = st.columns([1.2, 2.6, 1.2])
+                with pg_c1:
+                    st.button(
+                        "⬅️ 前のページ",
+                        disabled=(cur_page <= 1),
+                        use_container_width=True,
+                        on_click=_go_amz_page,
+                        args=(cur_page - 1,),
+                        key=f"amz_prev_{pos_tag}_{cur_page}"
+                    )
+                with pg_c2:
                     st.markdown(
-                        f"**#{rank_no} 【{row['ブランド']}】 [{title_txt}]({amz_url})**\n\n"
-                        f"📦 月間販売数: **<span style='color:#d93025; font-size:15px;'>{row['月間販売数']:,} 個</span>** ｜ "
-                        f"💰 月商: **¥{row['月間販売額']:,}** ｜ "
-                        f"🏷️ 価格: **¥{row['価格']:,}** ｜ "
-                        f"⭐ 評価: **<span style='color:{rt_color};'>{rating_val}</span>** ({rev_cnt:,}件 / 月+{row['月間レビュー増']}) ｜ "
-                        f"📅 出品日: `{row['出品日付']}` ｜ 🌏 `{loc_val}`",
+                        f"<div style='text-align:center; padding-top:6px; font-weight:bold; color:#334155;'>"
+                        f"ページ {cur_page} / {total_pages} （{start_idx + 1:,}〜{end_idx:,} 件目 / 全 {tot_hit:,} 件）"
+                        f"</div>",
                         unsafe_allow_html=True
                     )
-                    st.caption(f"📂 {sub_cat} ｜ ASIN: `{asin}` ｜ バリエーション: {row['バリエーション数']}種 ｜ サイズ: {row['商品サイズ区分']}（{row['梱包サイズ']} / {row['重量']}） ｜ FBA手数料: ¥{row['FBA手数料']:,} ｜ A+: {row['Aプラス'] or '-'} / 動画: {row['動画'] or '-'}")
-                    if strength_txt:
-                        st.markdown(f"<div style='background:#f8fafc; border-left:3px solid #2563eb; padding:5px 9px; font-size:12.5px; color:#1e293b;'><b>💡 特徴・強み：</b>{strength_txt}</div>", unsafe_allow_html=True)
-                with cc_act:
-                    st.link_button("🔗 Amazonで見る", amz_url, use_container_width=True)
-                    if st.button("💡 企画提案へ送る", key=f"send_to_prop_{asin}_{rank_no}", use_container_width=True):
-                        p_list = load_saved_proposals()
-                        ex_nums = [int(re.sub(r'\D', '', str(p.get("prop_id", "0"))) or 0) for p in p_list if str(p.get("prop_id", "")).startswith("P")]
-                        new_pid = f"P{(max(ex_nums) + 1 if ex_nums else 1):03d}"
-                        memo_auto = (
-                            f"【Amazonリサーチ参考】{row['ブランド']} / 価格:¥{row['価格']:,} / 月販:{row['月間販売数']:,}個 / "
-                            f"URL: {amz_url} / 特徴: {strength_txt[:120]}"
+                with pg_c3:
+                    st.button(
+                        "次のページ ➡️",
+                        disabled=(cur_page >= total_pages),
+                        use_container_width=True,
+                        on_click=_go_amz_page,
+                        args=(cur_page + 1,),
+                        key=f"amz_next_{pos_tag}_{cur_page}"
+                    )
+
+            _render_amz_pager("top")
+
+            disp_cards = w_df.iloc[start_idx:end_idx]
+            for offset_i, (_, row) in enumerate(disp_cards.iterrows()):
+                rank_no = start_idx + offset_i + 1
+                asin = row["ASIN"]
+                # サムネイル画像を軽量版(200px)に自動変換して描画を高速化
+                img_url = str(row["メイン画像"]).replace("_AC_US600_", "_AC_US200_")
+                amz_url = row["URL"] or f"https://www.amazon.co.jp/dp/{asin}"
+                title_txt = row["タイトル"]
+                strength_txt = row["強み"]
+                sub_cat = row["子カテゴリー"] or row["親カテゴリー"]
+                rating_val = row["評価値"]
+                rev_cnt = row["評価数"]
+                loc_val = row.get("セラー所在地", "") or "-"
+                rt_color = "#dc2626" if (0 < rating_val <= 3.9) else "#16a34a"
+
+                with st.container(border=True):
+                    cc_img, cc_body, cc_act = st.columns([0.75, 3.85, 1.2])
+                    with cc_img:
+                        if img_url.startswith("http"):
+                            st.markdown(
+                                f"<a href='{amz_url}' target='_blank'>"
+                                f"<img src='{img_url}' loading='lazy' style='width:100%; max-height:130px; object-fit:contain; border-radius:4px;' />"
+                                f"</a>",
+                                unsafe_allow_html=True
+                            )
+                        else:
+                            st.caption("画像なし")
+                    with cc_body:
+                        st.markdown(
+                            f"**#{rank_no} 【{row['ブランド']}】 [{title_txt}]({amz_url})**\n\n"
+                            f"📦 月間販売数: **<span style='color:#d93025; font-size:15px;'>{row['月間販売数']:,} 個</span>** ｜ "
+                            f"💰 月商: **¥{row['月間販売額']:,}** ｜ "
+                            f"🏷️ 価格: **¥{row['価格']:,}** ｜ "
+                            f"⭐ 評価: **<span style='color:{rt_color};'>{rating_val}</span>** ({rev_cnt:,}件 / 月+{row['月間レビュー増']}) ｜ "
+                            f"📅 出品日: `{row['出品日付']}` ｜ 🌏 `{loc_val}`",
+                            unsafe_allow_html=True
                         )
-                        p_list.insert(0, {
-                            "prop_id": new_pid,
-                            "prod_name": f"【参考】{title_txt[:45]}",
-                            "staff": "水原",
-                            "status": "起案中",
-                            "target_date": datetime.now().strftime("%Y-%m"),
-                            "memo": memo_auto,
-                            "comments": [],
-                            "likes": [],
-                            "img_file": "",
-                            "excel_file": "",
-                            "pdf_file": "",
-                            "updated_at": datetime.now().strftime("%Y/%m/%d %H:%M")
-                        })
-                        save_proposals_list(p_list)
-                        st.success(f"✅ {new_pid} として商品提案リストへ登録しました！")
+                        st.caption(f"📂 {sub_cat} ｜ ASIN: `{asin}` ｜ バリエーション: {row['バリエーション数']}種 ｜ サイズ: {row['商品サイズ区分']}（{row['梱包サイズ']} / {row['重量']}） ｜ FBA手数料: ¥{row['FBA手数料']:,} ｜ A+: {row['Aプラス'] or '-'} / 動画: {row['動画'] or '-'}")
+                        if strength_txt:
+                            st.markdown(f"<div style='background:#f8fafc; border-left:3px solid #2563eb; padding:5px 9px; font-size:12.5px; color:#1e293b;'><b>💡 特徴・強み：</b>{strength_txt}</div>", unsafe_allow_html=True)
+                    with cc_act:
+                        st.link_button("🔗 Amazonで見る", amz_url, use_container_width=True)
+                        if st.button("💡 企画提案へ送る", key=f"send_to_prop_{asin}_{rank_no}", use_container_width=True):
+                            p_list = load_saved_proposals()
+                            ex_nums = [int(re.sub(r'\D', '', str(p.get("prop_id", "0"))) or 0) for p in p_list if str(p.get("prop_id", "")).startswith("P")]
+                            new_pid = f"P{(max(ex_nums) + 1 if ex_nums else 1):03d}"
+                            memo_auto = (
+                                f"【Amazonリサーチ参考】{row['ブランド']} / 価格:¥{row['価格']:,} / 月販:{row['月間販売数']:,}個 / "
+                                f"URL: {amz_url} / 特徴: {strength_txt[:120]}"
+                            )
+                            p_list.insert(0, {
+                                "prop_id": new_pid,
+                                "prod_name": f"【参考】{title_txt[:45]}",
+                                "staff": "水原",
+                                "status": "起案中",
+                                "target_date": datetime.now().strftime("%Y-%m"),
+                                "memo": memo_auto,
+                                "comments": [],
+                                "likes": [],
+                                "img_file": "",
+                                "excel_file": "",
+                                "pdf_file": "",
+                                "updated_at": datetime.now().strftime("%Y/%m/%d %H:%M")
+                            })
+                            save_proposals_list(p_list)
+                            st.toast(f"✅ {new_pid} として商品提案リストへ登録しました！")
 
-        st.write("")
-        _render_amz_pager("bottom")
+            st.write("")
+            _render_amz_pager("bottom")
 
-    with r_tab2:
-        tbl_cols = [
-            "表示グループ", "ASIN", "ブランド", "セラー所在地", "タイトル", "子カテゴリー", "月間販売数", "月間販売額",
-            "価格", "前月比成長率", "評価値", "評価数", "月間レビュー増", "出品日付", "商品サイズ区分", "FBA手数料", "URL"
-        ]
-        disp_tbl = w_df[[c for c in tbl_cols if c in w_df.columns]].copy()
-        st.dataframe(
-            disp_tbl,
-            column_config={
-                "URL": st.column_config.LinkColumn("Amazonリンク", display_text="開く"),
-                "月間販売数": st.column_config.NumberColumn("月間販売数", format="%d 個"),
-                "月間販売額": st.column_config.NumberColumn("月間販売額", format="¥%d"),
-                "価格": st.column_config.NumberColumn("価格", format="¥%d"),
-                "FBA手数料": st.column_config.NumberColumn("FBA手数料", format="¥%d"),
-                "前月比成長率": st.column_config.NumberColumn("前月比", format="%.1f%%"),
-            },
-            use_container_width=True,
-            height=600,
-            hide_index=True
-        )
+        elif view_sub_mode.startswith("📊"):
+            tbl_cols = [
+                "表示グループ", "ASIN", "ブランド", "セラー所在地", "タイトル", "子カテゴリー", "月間販売数", "月間販売額",
+                "価格", "前月比成長率", "評価値", "評価数", "月間レビュー増", "出品日付", "商品サイズ区分", "FBA手数料", "URL"
+            ]
+            disp_tbl = w_df[[c for c in tbl_cols if c in w_df.columns]].copy()
+            st.dataframe(
+                disp_tbl,
+                column_config={
+                    "URL": st.column_config.LinkColumn("Amazonリンク", display_text="開く"),
+                    "月間販売数": st.column_config.NumberColumn("月間販売数", format="%d 個"),
+                    "月間販売額": st.column_config.NumberColumn("月間販売額", format="¥%d"),
+                    "価格": st.column_config.NumberColumn("価格", format="¥%d"),
+                    "FBA手数料": st.column_config.NumberColumn("FBA手数料", format="¥%d"),
+                    "前月比成長率": st.column_config.NumberColumn("前月比", format="%.1f%%"),
+                },
+                use_container_width=True,
+                height=600,
+                hide_index=True
+            )
 
-    with r_tab3:
-        cat_agg = w_df.groupby(["親カテゴリー", "子カテゴリー"], as_index=False).agg(
-            商品数=("ASIN", "count"),
-            月間販売数合計=("月間販売数", "sum"),
-            月間販売額合計=("月間販売額", "sum"),
-            平均価格=("価格", "mean"),
-            平均評価=("評価値", "mean")
-        ).sort_values("月間販売額合計", ascending=False).reset_index(drop=True)
-        cat_agg["平均価格"] = cat_agg["平均価格"].round().astype(int)
-        cat_agg["平均評価"] = cat_agg["平均評価"].round(2)
-        cat_agg.insert(0, "順位", range(1, len(cat_agg) + 1))
-        render_universal_table(cat_agg, max_h=560)
+        else:
+            cat_agg = w_df.groupby(["親カテゴリー", "子カテゴリー"], as_index=False).agg(
+                商品数=("ASIN", "count"),
+                月間販売数合計=("月間販売数", "sum"),
+                月間販売額合計=("月間販売額", "sum"),
+                平均価格=("価格", "mean"),
+                平均評価=("評価値", "mean")
+            ).sort_values("月間販売額合計", ascending=False).reset_index(drop=True)
+            cat_agg["平均価格"] = cat_agg["平均価格"].round().astype(int)
+            cat_agg["平均評価"] = cat_agg["平均評価"].round(2)
+            cat_agg.insert(0, "順位", range(1, len(cat_agg) + 1))
+            render_universal_table(cat_agg, max_h=560)
 
+    _render_amz_research_interactive()
     st.stop()
