@@ -8116,15 +8116,47 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
         key="amz_res_preset_radio"
     )
 
-    # --- 対象ファイル選択バー（ライバル調査 / 商品リサーチの切替） ---
-    file_opts = ["（すべてのファイル合算）"] + loaded_file_names
-    sel_file = st.selectbox("📁 対象ファイル（ライバル調査 / 商品リサーチ切替）", file_opts, key="amz_res_file")
+    # --- 階層連動フィルターバー（対象ファイル → 親カテゴリー → 子カテゴリー） ---
+    top_f1, top_f2, top_f3 = st.columns([1.4, 1.3, 1.5])
+    with top_f1:
+        file_opts = ["（すべてのファイル合算）"] + loaded_file_names
+        if st.session_state.get("amz_res_file") not in file_opts:
+            st.session_state["amz_res_file"] = "（すべてのファイル合算）"
+        sel_file = st.selectbox("📁 ① 対象ファイル", file_opts, key="amz_res_file")
 
     base_df = res_df[res_df["元ファイル"] == sel_file].copy() if sel_file != "（すべてのファイル合算）" else res_df.copy()
     base_df = base_df.sort_values(by=["月間販売数", "月間販売額"], ascending=[False, False]).drop_duplicates(subset=["ASIN"], keep="first")
 
+    with top_f2:
+        pcat_counts = base_df["親カテゴリー"].value_counts()
+        pcat_map = {"（すべて）": None}
+        for k, v in pcat_counts.items():
+            if k:
+                pcat_map[f"{k} ({v}件)"] = k
+        pcat_opts = list(pcat_map.keys())
+        if st.session_state.get("amz_res_pcat") not in pcat_opts:
+            st.session_state["amz_res_pcat"] = "（すべて）"
+        sel_pcat_lbl = st.selectbox("🗂️ ② 親カテゴリー（件数順）", pcat_opts, key="amz_res_pcat")
+
+    sel_pcat_val = pcat_map.get(sel_pcat_lbl)
+    pcat_df = base_df[base_df["親カテゴリー"] == sel_pcat_val].copy() if sel_pcat_val else base_df.copy()
+
+    with top_f3:
+        subcat_counts = pcat_df["子カテゴリー"].value_counts()
+        subcat_map = {"（すべて）": None}
+        for k, v in subcat_counts.items():
+            if k:
+                subcat_map[f"{k} ({v}件)"] = k
+        subcat_opts = list(subcat_map.keys())
+        if st.session_state.get("amz_res_subcat") not in subcat_opts:
+            st.session_state["amz_res_subcat"] = "（すべて）"
+        sel_subcat_lbl = st.selectbox("📂 ③ 子カテゴリー（親に連動）", subcat_opts, key="amz_res_subcat")
+
+    sel_subcat_val = subcat_map.get(sel_subcat_lbl)
+    cat_df = pcat_df[pcat_df["子カテゴリー"] == sel_subcat_val].copy() if sel_subcat_val else pcat_df.copy()
+
     # --- 詳細フィルターバー ---
-    rf1, rf2, rf3, rf4 = st.columns([1.8, 1.3, 1.3, 1.2])
+    rf1, rf2, rf3 = st.columns([2.2, 1.4, 1.2])
     with rf1:
         kw_search = st.text_input(
             "🔍 キーワード検索（商品名・強み・製品概要を横断検索｜スペース区切りでAND検索）",
@@ -8132,13 +8164,11 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
             key="amz_res_kw"
         )
     with rf2:
-        brand_opts = ["（すべて）"] + sorted([b for b in base_df["ブランド"].unique() if b])
+        brand_opts = ["（すべて）"] + sorted([b for b in cat_df["ブランド"].unique() if b])
+        if st.session_state.get("amz_res_brand") not in brand_opts:
+            st.session_state["amz_res_brand"] = "（すべて）"
         sel_brand = st.selectbox("🏷️ ブランド / ショップ", brand_opts, key="amz_res_brand")
     with rf3:
-        subcat_counts = base_df["子カテゴリー"].value_counts()
-        subcat_opts = ["（すべて）"] + [f"{k} ({v}件)" for k, v in subcat_counts.items() if k]
-        sel_subcat_lbl = st.selectbox("📂 子カテゴリー（件数順）", subcat_opts, key="amz_res_subcat")
-    with rf4:
         sort_by_col = st.selectbox(
             "🔃 並び順",
             ["月間販売数（多い順）", "月間販売額（高い順）", "出品日付（新しい順）", "月間レビュー増（多い順）", "前月比成長率（高い順）", "価格（安い順）", "価格（高い順）"],
@@ -8158,7 +8188,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
         sel_loc = st.selectbox("🌏 セラー所在地", ["（すべて）", "🇯🇵 日本(JP)のみ", "🇨🇳 中国(CN系)のみ"], key="amz_res_loc")
 
     # フィルタリング適用
-    w_df = base_df.copy()
+    w_df = cat_df.copy()
 
     if preset_choice.startswith("🔥"):
         w_df = w_df[w_df["月間販売数"] >= 1000]
@@ -8172,14 +8202,10 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
 
     if sel_brand != "（すべて）":
         w_df = w_df[w_df["ブランド"] == sel_brand]
-    if sel_subcat_lbl != "（すべて）":
-        target_subcat = re.sub(r'\s*\(\d+件\)$', '', sel_subcat_lbl)
-        w_df = w_df[w_df["子カテゴリー"] == target_subcat]
     if sel_loc == "🇯🇵 日本(JP)のみ":
         w_df = w_df[w_df["セラー所在地"] == "JP"]
     elif sel_loc == "🇨🇳 中国(CN系)のみ":
         w_df = w_df[w_df["セラー所在地"].str.startswith("CN", na=False)]
-
     if min_sales_qty > 0:
         w_df = w_df[w_df["月間販売数"] >= int(min_sales_qty)]
     if min_price > 0:
