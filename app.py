@@ -7960,6 +7960,19 @@ os.makedirs(AMZ_RESEARCH_DIR, exist_ok=True)
 
 
 def _clean_ss_pct(val):
+    def _format_amz_file_label(fname):
+    """ファイル名から表示用グループ名を生成（商品リサーチ系は 'YYYY年M月' に統一）"""
+    stem = os.path.splitext(os.path.basename(str(fname)))[0].strip()
+    if "商品リサーチ" in stem:
+        # 2026.09 / 2026-09 / 2026/09 / 2026_09 / 2026年9月 に対応
+        m = re.search(r'(20\d{2})\s*[.\-_/年]\s*(1[0-2]|0?[1-9])(?!\d)', stem)
+        if not m:
+            # ドットなしの 202609 形式にも念のため対応
+            m = re.search(r'(20\d{2})(1[0-2]|0[1-9])(?!\d)', stem)
+        if m:
+            return f"{int(m.group(1))}年{int(m.group(2))}月"
+    return stem
+    
     if pd.isna(val):
         return 0.0
     s = str(val).strip()
@@ -8047,7 +8060,8 @@ def load_sellersprite_competitor_files(file_sig=""):
             df_one["動画"] = _col("動画紹介").fillna("").astype(str).str.strip()
             df_one["セラー所在地"] = _col("セラー所在地").fillna("").astype(str).str.strip()
             df_one["元ファイル"] = bn
-
+            df_one["表示グループ"] = _format_amz_file_label(bn)
+            
             all_dfs.append(df_one)
             loaded_names.append(bn)
         except Exception:
