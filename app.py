@@ -152,6 +152,135 @@ def clean_product_name(val):
     if "】" in val: val = val.split("】", 1)[-1]
     return re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]', '', val).strip()
 
+# ========================================================
+# ★ 🛡️ Phase 1 安全基盤（年度動的判定・原子的保存・3世代バックアップ・マージ保存）
+# ========================================================
+def _now_jst_safe():
+    return datetime.utcnow() + timedelta(hours=9)
+
+def _infer_fiscal_year_for_month(mm_int, ref_dt=None):
+    """7月始まりの会計年度に基づき、年表記のない月（MM）の西暦を動的に判定する"""
+    ref = ref_dt or _now_jst_safe()
+    fy_start = ref.year if ref.month >= 7 else (ref.year - 1)
+    try:
+        m = int(mm_int)
+    except Exception:
+        return ref.year
+    return fy_start if m >= 7 else (fy_start + 1)
+
+def _get_backup_dir():
+    base = BASE_SHARE if os.path.exists(BASE_SHARE) else GDRIVE_SYNC_DIR
+    bdir = os.path.join(base, "_backups")
+    try:
+        os.makedirs(bdir, exist_ok=True)
+    except Exception:
+        bdir = os.path.join(GDRIVE_SYNC_DIR, "_backups")
+        os.makedirs(bdir, exist_ok=True)
+    return bdir
+
+def _rotate_json_backups(target_path, keep=3):
+    """上書き前に既存JSONを _backups フォルダへ退避し、最新 keep 世代のみ保持する"""
+    if not target_path or not os.path.exists(target_path) or os.path.getsize(target_path) == 0:
+        return
+    try:
+        bdir = _get_backup_dir()
+        base_name = os.path.basename(target_path)
+        stem, _ = os.path.splitext(base_name)
+        ts = _now_jst_safe().strftime("%Y%m%d_%H%M%S")
+        bak_path = os.path.join(bdir, f"{stem}_{ts}.bak.json")
+        # 同一秒内の連続保存時は連番を付与
+        seq = 1
+        while os.path.exists(bak_path):
+            bak_path = os.path.join(bdir, f"{stem}_{ts}_{seq}.bak.json")
+            seq += 1
+        with open(target_path, "rb") as f_in, open(bak_path, "wb") as f_out:
+            f_out.write(f_in.read())
+        existing_baks = sorted(
+            glob.glob(os.path.join(bdir, f"{stem}_*.bak.json")),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True
+        )
+        for old_bak in existing_baks[keep:]:
+            try:
+                os.remove(old_bak)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+def _atomic_write_json(target_path, data, keep_backups=3):
+    """過去3世代バックアップ＋一時ファイル経由の原子的書き込みでJSON破損を防止する"""
+    parent = os.path.dirname(target_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if keep_backups > 0:
+        _rotate_json_backups(target_path, keep=keep_backups)
+    tmp_path = f"{target_path}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fp:
+        json.dump(data, fp, ensure_ascii=False, indent=2)
+        fp.flush()
+        try:
+            os.fsync(fp.fileno())
+        except Exception:
+            pass
+    os.replace(tmp_path, target_path)
+
+def _mirror_json_to_sync_cache(data, filename):
+    """読み込みキャッシュとのズレを防ぐため GDRIVE_SYNC_DIR にも原子的反映する"""
+    try:
+        dst = os.path.join(GDRIVE_SYNC_DIR, filename)
+        _atomic_write_json(dst, data, keep_backups=0)
+    except Exception:
+        pass
+
+def _load_newest_json_from_paths(paths, expected_type=None):
+    """複数候補パスのうち、更新日時が最も新しい有効JSONを読み込む"""
+    existing = [p for p in paths if p and os.path.exists(p)]
+    existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for p in existing:
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            if expected_type is None or isinstance(data, expected_type):
+                return data
+        except Exception:
+            continue
+    return None
+
+def _fetch_latest_json_from_gdrive(drive_filename, expected_type=None):
+    """マージ保存直前にGoogleドライブ上の最新JSONを直接取得する（同時編集の上書き防止）"""
+    if os.path.exists(BASE_SHARE):
+        # 社内PC（Gドライブ直結環境）ではローカルファイルが最新のため通信を省略
+        return None
+    try:
+        service, folder_id = get_gdrive_service_and_folder()
+        if not service or not folder_id:
+            return None
+        from googleapiclient.http import MediaIoBaseDownload
+        esc_fn = drive_filename.replace("'", "\'")
+        q = f"'{folder_id}' in parents and name = '{esc_fn}' and trashed = false"
+        res = service.files().list(
+            q=q,
+            fields="files(id, name, modifiedTime)",
+            orderBy="modifiedTime desc",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True
+        ).execute().get("files", [])
+        if not res:
+            return None
+        req = service.files().get_media(fileId=res[0]["id"], supportsAllDrives=True)
+        fh = io.BytesIO()
+        dl = MediaIoBaseDownload(fh, req)
+        done = False
+        while not done:
+            _, done = dl.next_chunk()
+        data = json.loads(fh.getvalue().decode("utf-8", errors="replace"))
+        if expected_type is None or isinstance(data, expected_type):
+            return data
+    except Exception:
+        pass
+    return None
+
 @st.cache_data(ttl=120, show_spinner=False)
 def find_file_multidir(filename_pattern, exclude_substr=None):
     search_dirs = [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]
@@ -1126,29 +1255,65 @@ def get_hanko_bytes():
                     except Exception: pass
     return None, None
 
-def load_saved_quotes():
-    for f in [SAVED_QUOTES_FILE, LOCAL_QUOTES_FILE, os.path.join(GDRIVE_SYNC_DIR, "saved_estimates.json")]:
-        if os.path.exists(f):
-            try:
-                with open(f, "r", encoding="utf-8") as fp: return json.load(fp)
-            except Exception: pass
-    return []
+def _estimate_uid(est):
+    if not isinstance(est, dict):
+        return ""
+    u = str(est.get("uid", "") or "").strip()
+    if u:
+        return u
+    return f"{est.get('id', '')}|{est.get('q_no', '')}|{est.get('created_at', '')}|{est.get('cust_comp', '')}"
+
+def load_saved_quotes(prefer_drive=False):
+    if prefer_drive:
+        remote = _fetch_latest_json_from_gdrive("saved_estimates.json", list)
+        if remote is not None:
+            return remote
+    data = _load_newest_json_from_paths(
+        [SAVED_QUOTES_FILE, LOCAL_QUOTES_FILE, os.path.join(GDRIVE_SYNC_DIR, "saved_estimates.json")],
+        expected_type=list
+    )
+    return data if data is not None else []
 
 def save_quotes_list(q_list):
     target_f = SAVED_QUOTES_FILE if os.path.exists(os.path.dirname(SAVED_QUOTES_FILE)) else LOCAL_QUOTES_FILE
     try:
-        with open(target_f, "w", encoding="utf-8") as f:
-            json.dump(q_list, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(target_f, q_list, keep_backups=3)
+        _mirror_json_to_sync_cache(q_list, "saved_estimates.json")
         upload_file_to_gdrive(target_f, "saved_estimates.json")
     except Exception:
         try:
-            with open(LOCAL_QUOTES_FILE, "w", encoding="utf-8") as f:
-                json.dump(q_list, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(LOCAL_QUOTES_FILE, q_list, keep_backups=3)
+            _mirror_json_to_sync_cache(q_list, "saved_estimates.json")
             upload_file_to_gdrive(LOCAL_QUOTES_FILE, "saved_estimates.json")
         except Exception:
             pass
 
-def load_saved_meeting_sheet_data():
+def upsert_saved_quote(est_obj):
+    """保存直前に最新JSONを読み直し、対象見積1件だけをマージ追加・更新する"""
+    latest = load_saved_quotes(prefer_drive=True)
+    new_item = dict(est_obj)
+    if not new_item.get("uid"):
+        new_item["uid"] = f"est_{_now_jst_safe().strftime('%Y%m%d%H%M%S%f')}"
+    t_uid = _estimate_uid(new_item)
+    merged = [x for x in latest if _estimate_uid(x) != t_uid]
+    merged.insert(0, new_item)
+    save_quotes_list(merged)
+    return merged
+
+def delete_saved_quote(est_obj):
+    """保存直前に最新JSONを読み直し、対象見積1件だけを安全に削除する"""
+    latest = load_saved_quotes(prefer_drive=True)
+    t_uid = _estimate_uid(est_obj)
+    merged = [x for x in latest if _estimate_uid(x) != t_uid]
+    save_quotes_list(merged)
+    return merged
+
+def load_saved_meeting_sheet_data(prefer_drive=False):
+    if prefer_drive:
+        for fn in ["meeting_sheet_saved.json", "saved_meeting_sheet.json"]:
+            remote = _fetch_latest_json_from_gdrive(fn, dict)
+            if remote is not None:
+                return remote
     candidates = [
         SAVED_MEETING_FILE,
         LOCAL_MEETING_FILE,
@@ -1157,30 +1322,38 @@ def load_saved_meeting_sheet_data():
         os.path.join(GDRIVE_SYNC_DIR, "saved_meeting_sheet.json"),
         os.path.join(BASE_DIR, "meeting_data_cache.json")
     ]
-    for f in candidates:
-        if os.path.exists(f):
-            try:
-                with open(f, "r", encoding="utf-8") as fp:
-                    data = json.load(fp)
-                    if isinstance(data, dict):
-                        return data
-            except Exception:
-                pass
-    return {}
+    data = _load_newest_json_from_paths(candidates, expected_type=dict)
+    return data if data is not None else {}
 
 def save_meeting_sheet_data(data_dict):
     target_f = SAVED_MEETING_FILE if os.path.exists(os.path.dirname(SAVED_MEETING_FILE)) else LOCAL_MEETING_FILE
     try:
-        with open(target_f, "w", encoding="utf-8") as fp:
-            json.dump(data_dict, fp, ensure_ascii=False, indent=2)
+        _atomic_write_json(target_f, data_dict, keep_backups=3)
+        _mirror_json_to_sync_cache(data_dict, "meeting_sheet_saved.json")
+        _mirror_json_to_sync_cache(data_dict, "saved_meeting_sheet.json")
         upload_file_to_gdrive(target_f, "meeting_sheet_saved.json")
     except Exception:
         try:
-            with open(LOCAL_MEETING_FILE, "w", encoding="utf-8") as fp:
-                json.dump(data_dict, fp, ensure_ascii=False, indent=2)
+            _atomic_write_json(LOCAL_MEETING_FILE, data_dict, keep_backups=3)
+            _mirror_json_to_sync_cache(data_dict, "meeting_sheet_saved.json")
+            _mirror_json_to_sync_cache(data_dict, "saved_meeting_sheet.json")
             upload_file_to_gdrive(LOCAL_MEETING_FILE, "meeting_sheet_saved.json")
         except Exception:
             pass
+
+def merge_and_save_meeting_sheet(target_ym, cust_updates=None, reset_cust=None):
+    """保存直前に最新JSONを読み直し、編集した月度・得意先分だけをマージ保存する"""
+    latest = load_saved_meeting_sheet_data(prefer_drive=True)
+    if target_ym not in latest or not isinstance(latest.get(target_ym), dict):
+        latest[target_ym] = {}
+    if reset_cust and reset_cust in latest[target_ym] and isinstance(latest[target_ym][reset_cust], dict):
+        latest[target_ym][reset_cust].pop("custom_next_rows", None)
+        latest[target_ym][reset_cust].pop("custom_next_other", None)
+    if cust_updates:
+        for cn, val in cust_updates.items():
+            latest[target_ym][cn] = val
+    save_meeting_sheet_data(latest)
+    return latest
 def _split_pref_and_addr(full_addr_str, fallback_pref=""):
     s = str(full_addr_str or "").strip()
     if not s or s.lower() == "nan":
@@ -1613,8 +1786,8 @@ def _read_single_csv(f, explicit_name=None):
             path_date = f"{y_m.group(1)}{d_m.group(1)}{d_m.group(2)}"
         elif d_m:
             mm_str, dd_str = d_m.group(1), d_m.group(2)
-            mm_int = int(mm_str) if mm_str.isdigit() else 11
-            inferred_y = 2026 if mm_int >= 7 else 2027
+            mm_int = int(mm_str) if mm_str.isdigit() else _now_jst_safe().month
+            inferred_y = _infer_fiscal_year_for_month(mm_int)
             path_date = f"{inferred_y}{mm_str}{dd_str}"
 
     for enc in ["cp932", "shift_jis", "utf-8", "utf-8-sig"]:
@@ -1670,7 +1843,7 @@ def _parse_ym_from_filename_or_override(fname, override_ym=None):
     m_month_only = re.search(r'(?<!\d)(1[0-2]|0?[1-9])月', norm_f)
     if m_month_only:
         m_i = int(m_month_only.group(1))
-        return (2026 if m_i >= 7 else 2027), m_i
+        return _infer_fiscal_year_for_month(m_i), m_i
     now_dt = datetime.now()
     return now_dt.year, now_dt.month
 
@@ -1888,7 +2061,7 @@ def load_and_prep_data(_file_sig=""):
         m_yayoi = re.search(r'yayoi_(\d{2})(\d{2})', bname, re.IGNORECASE)
         if m_yayoi:
             mm_s, dd_s = m_yayoi.group(1), m_yayoi.group(2)
-            inf_y = 2026 if int(mm_s) >= 7 else 2027
+            inf_y = _infer_fiscal_year_for_month(int(mm_s))
             expected_dt_str = f"{inf_y}/{mm_s}/{dd_s}"
             if (expected_dt_str, bname) not in existing_date_sources:
                 csv_candidates.append(f)
@@ -2592,14 +2765,26 @@ with col_upload:
             st.download_button("💾 ② 保存済み見積 (saved_estimates.json) DL", data=json.dumps(quotes_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_estimates.json", mime="application/json", use_container_width=True)
             meeting_now = load_saved_meeting_sheet_data()
             st.download_button("💾 ③ 会議シート (saved_meeting_sheet.json) DL", data=json.dumps(meeting_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_meeting_sheet.json", mime="application/json", use_container_width=True)
+            _prop_raw_bak = _load_newest_json_from_paths([os.path.join(BASE_SHARE, "saved_proposals.json"), os.path.join(BASE_DIR, "saved_proposals.json"), os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")], list) or []
+            st.download_button("💾 ④ 商品提案 (saved_proposals.json) DL", data=json.dumps(_prop_raw_bak, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_proposals.json", mime="application/json", use_container_width=True)
+            _bak_cnt = len(glob.glob(os.path.join(_get_backup_dir(), "*.bak.json")))
+            st.caption(f"🛡️ 自動世代バックアップ保護中（直近3世代自動退避／現在 {_bak_cnt} ファイル保持）")
             restore_json = st.file_uploader("📂 JSONバックアップを復元", type=["json"], key="restore_json_up")
             if restore_json and st.button("♻️ JSONを復元反映", use_container_width=True):
                 try:
                     loaded_j = json.loads(restore_json.getvalue().decode("utf-8"))
                     if isinstance(loaded_j, list):
-                        save_quotes_list(loaded_j)
-                        st.session_state.saved_estimates = loaded_j
-                        st.success("✅ 保存済み見積を復元しました！")
+                        is_prop_json = ("proposal" in restore_json.name.lower()) or any(isinstance(x, dict) and "prop_id" in x for x in loaded_j[:5])
+                        if is_prop_json:
+                            _t_pf = os.path.join(BASE_SHARE, "saved_proposals.json") if os.path.exists(BASE_SHARE) else os.path.join(BASE_DIR, "saved_proposals.json")
+                            _atomic_write_json(_t_pf, loaded_j, keep_backups=3)
+                            _mirror_json_to_sync_cache(loaded_j, "saved_proposals.json")
+                            upload_file_to_gdrive(_t_pf, "saved_proposals.json")
+                            st.success(f"✅ 商品提案データ（{len(loaded_j)}件）を復元しました！")
+                        else:
+                            save_quotes_list(loaded_j)
+                            st.session_state.saved_estimates = loaded_j
+                            st.success(f"✅ 保存済み見積（{len(loaded_j)}件）を復元しました！")
                     elif isinstance(loaded_j, dict):
                         save_meeting_sheet_data(loaded_j)
                         st.success("✅ 営業会議シートを復元しました！")
@@ -2613,14 +2798,14 @@ if df.empty:
     st.stop()
 
 valid_ym = sorted([str(x).strip() for x in df["年月"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
-latest_ym = valid_ym[-1] if valid_ym else "2026年01月"
+latest_ym = valid_ym[-1] if valid_ym else _now_jst_safe().strftime("%Y年%m月")
 desc_valid_ym = sorted(valid_ym, reverse=True)
 
 valid_dts = df["日付_dt"].dropna()
 min_date = valid_dts.min().date() if not valid_dts.empty else datetime(2022, 1, 1).date()
 max_date = valid_dts.max().date() if not valid_dts.empty else datetime.now().date()
 
-curr_y = int(latest_ym[:4]) if len(latest_ym) >= 4 else 2026
+curr_y = int(latest_ym[:4]) if len(latest_ym) >= 4 else _now_jst_safe().year
 curr_m = int(latest_ym[5:7]) if len(latest_ym) >= 7 else 1
 fiscal_year = curr_y if curr_m >= 7 else curr_y - 1
 
@@ -3982,9 +4167,8 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             btn_c1, btn_c2, btn_c3 = st.columns([1.4, 1.4, 1.8])
             with btn_c1:
                 if st.button("💾 この見積を保存して一覧へ登録", use_container_width=True, key=f"save_btn_{s_key}"):
-                    st.session_state.saved_estimates.insert(0, current_estimate_obj)
-                    save_quotes_list(st.session_state.saved_estimates)
-                    st.success("✅ 保存済み見積一覧に登録しました！")
+                    st.session_state.saved_estimates = upsert_saved_quote(current_estimate_obj)
+                    st.success("✅ 保存済み見積一覧に登録しました！（同時編集マージ保存＆バックアップ済）")
             with btn_c2:
                 st.download_button(
                     label="📥 御見積書（Excel・角印付き）",
@@ -4074,11 +4258,26 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                     if st.button("✏️ 編集画面に読込", use_container_width=True, key=f"load_est_{idx_q}"):
                         st.session_state["load_target_estimate"] = est
                         st.rerun()
+                _est_del_key = f"_confirm_del_est_{idx_q}_{est.get('q_no', '')}"
                 with b_col3:
                     if st.button("🗑️ 削除", use_container_width=True, key=f"del_est_{idx_q}"):
-                        st.session_state.saved_estimates.pop(idx_q)
-                        save_quotes_list(st.session_state.saved_estimates)
+                        st.session_state[_est_del_key] = True
                         st.rerun()
+                if st.session_state.get(_est_del_key):
+                    dc_warn, dc_yes, dc_no = st.columns([3.4, 1.3, 1.0])
+                    with dc_warn:
+                        st.warning(f"⚠️ 見積番号 **{est.get('q_no', '')}**（{est.get('cust_comp', '')}）を本当に削除しますか？")
+                    with dc_yes:
+                        st.write("")
+                        if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"del_est_yes_{idx_q}"):
+                            st.session_state.pop(_est_del_key, None)
+                            st.session_state.saved_estimates = delete_saved_quote(est)
+                            st.rerun()
+                    with dc_no:
+                        st.write("")
+                        if st.button("キャンセル", use_container_width=True, key=f"del_est_no_{idx_q}"):
+                            st.session_state.pop(_est_del_key, None)
+                            st.rerun()
                 st.markdown("<hr style='margin:12px 0; border:0; border-top:1px dashed #cbd5e1;'>", unsafe_allow_html=True)
 
     st.stop()
@@ -4696,10 +4895,7 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
             with col_title: st.markdown(f"##### 🏢 **{cn}**")
             with col_rst:
                 if st.button(f"🔄 {cn} の進捗表を自動集計に戻す", key=f"rst_btn_{target_meeting_ym}_{cn}_{m_ver}"):
-                    if target_meeting_ym in all_saved_meeting_dict and cn in all_saved_meeting_dict[target_meeting_ym]:
-                        all_saved_meeting_dict[target_meeting_ym][cn].pop("custom_next_rows", None)
-                        all_saved_meeting_dict[target_meeting_ym][cn].pop("custom_next_other", None)
-                        save_meeting_sheet_data(all_saved_meeting_dict)
+                    merge_and_save_meeting_sheet(target_meeting_ym, reset_cust=cn)
                     st.session_state["m_ed_ver"] += 1
                     st.rerun()
 
@@ -4729,7 +4925,7 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
             st.markdown("---")
 
         if st.button("💾 この月度の入力内容を保存する", type="primary", use_container_width=True):
-            if target_meeting_ym not in all_saved_meeting_dict: all_saved_meeting_dict[target_meeting_ym] = {}
+            month_cust_updates = {}
             for c_item in cards_data:
                 cn = c_item["cust_name"]
                 t_df = current_edit_results.get(cn, pd.DataFrame())
@@ -4744,15 +4940,15 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
                         if a_val == 0 and p_val > 0 and q_val > 0: a_val = p_val * q_val
                         rows_to_save.append({"sku": sku_v, "price": p_val, "qty": q_val, "amt": a_val})
                 while len(rows_to_save) < 5: rows_to_save.append({"sku": "", "price": 0, "qty": 0, "amt": 0})
-                all_saved_meeting_dict[target_meeting_ym][cn] = {
+                month_cust_updates[cn] = {
                     "activity": st.session_state.get(act_k, ""),
                     "plan": st.session_state.get(pln_k, ""),
                     "custom_next_rows": rows_to_save[:5],
                     "custom_next_other": int(clean_num(st.session_state.get(o_key, 0)))
                 }
-            save_meeting_sheet_data(all_saved_meeting_dict)
+            merge_and_save_meeting_sheet(target_meeting_ym, cust_updates=month_cust_updates)
             st.session_state["m_ed_ver"] += 1
-            st.success("✅ 入力内容を保存しました！カード表示とExcel出力に反映されました。")
+            st.success("✅ 入力内容をマージ保存しました！カード表示とExcel出力に反映されました。")
             time.sleep(0.4)
             st.rerun()
 
@@ -6943,45 +7139,60 @@ def load_drive_extracted_proposals():
     return [], ""
 
 
-def load_saved_proposals():
-    saved_list = []
-    for f in [SAVED_PROPOSALS_FILE, LOCAL_PROPOSALS_FILE, os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")]:
-        if os.path.exists(f):
-            try:
-                with open(f, "r", encoding="utf-8") as fp:
-                    loaded = json.load(fp)
-                    if isinstance(loaded, list):
-                        saved_list = loaded
-                        break
-            except Exception:
-                pass
+def _load_raw_saved_proposals(prefer_drive=False):
+    if prefer_drive:
+        remote = _fetch_latest_json_from_gdrive("saved_proposals.json", list)
+        if remote is not None:
+            return [p for p in remote if isinstance(p, dict) and "/" not in str(p.get("prop_id", ""))]
+    loaded = _load_newest_json_from_paths(
+        [SAVED_PROPOSALS_FILE, LOCAL_PROPOSALS_FILE, os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")],
+        expected_type=list
+    )
+    if not loaded:
+        return []
+    return [p for p in loaded if isinstance(p, dict) and "/" not in str(p.get("prop_id", ""))]
 
-    saved_list = [
-        p for p in saved_list
-        if "/" not in str(p.get("prop_id", ""))
-    ]
+
+def load_saved_proposals(prefer_drive=False, include_deleted=False):
+    saved_list = _load_raw_saved_proposals(prefer_drive=prefer_drive)
+    deleted_ids = set()
+    deleted_rels = set()
+    active_saved = []
     for p in saved_list:
+        if p.get("_deleted"):
+            pid_del = str(p.get("prop_id", "")).strip()
+            rel_del = str(p.get("drive_rel_path", "")).strip()
+            if pid_del:
+                deleted_ids.add(pid_del)
+            if rel_del:
+                deleted_rels.add(rel_del)
+            if include_deleted:
+                active_saved.append(p)
+            continue
         if not isinstance(p.get("comments"), list):
             p["comments"] = []
         if not isinstance(p.get("likes"), list):
             p["likes"] = []
+        active_saved.append(p)
 
     drive_list, _ = load_drive_extracted_proposals()
     if not drive_list:
-        return saved_list
+        return active_saved
 
-    saved_by_id = {str(p.get("prop_id", "")).strip(): p for p in saved_list if str(p.get("prop_id", "")).strip()}
+    saved_by_id = {str(p.get("prop_id", "")).strip(): p for p in active_saved if str(p.get("prop_id", "")).strip()}
     saved_by_rel = {
         str(p.get("drive_rel_path", "")).strip(): p
-        for p in saved_list
+        for p in active_saved
         if str(p.get("drive_rel_path", "")).strip()
     }
 
-    merged = list(saved_list)
+    merged = list(active_saved)
     for d_item in drive_list:
         did = d_item["prop_id"]
         drel = d_item.get("drive_rel_path", "")
         is_child_item = bool(d_item.get("parent_id"))
+        if did in deleted_ids or (not is_child_item and drel and drel in deleted_rels):
+            continue
         if did in saved_by_id or (not is_child_item and drel and drel in saved_by_rel):
             continue
         merged.append(d_item)
@@ -6991,13 +7202,124 @@ def load_saved_proposals():
 def save_proposals_list(p_list):
     target_f = SAVED_PROPOSALS_FILE if os.path.exists(os.path.dirname(SAVED_PROPOSALS_FILE)) else LOCAL_PROPOSALS_FILE
     try:
-        with open(target_f, "w", encoding="utf-8") as f:
-            json.dump(p_list, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(target_f, p_list, keep_backups=3)
+        _mirror_json_to_sync_cache(p_list, "saved_proposals.json")
         upload_file_to_gdrive(target_f, "saved_proposals.json")
     except Exception:
-        with open(LOCAL_PROPOSALS_FILE, "w", encoding="utf-8") as f:
-            json.dump(p_list, f, ensure_ascii=False, indent=2)
-        upload_file_to_gdrive(LOCAL_PROPOSALS_FILE, "saved_proposals.json")
+        try:
+            _atomic_write_json(LOCAL_PROPOSALS_FILE, p_list, keep_backups=3)
+            _mirror_json_to_sync_cache(p_list, "saved_proposals.json")
+            upload_file_to_gdrive(LOCAL_PROPOSALS_FILE, "saved_proposals.json")
+        except Exception:
+            pass
+
+
+def merge_and_save_proposals(
+    upsert_items=None,
+    delete_ids=None,
+    comment_add=None,
+    comment_delete=None,
+    like_toggle=None,
+    status_update=None,
+    insert_front=False
+):
+    """保存直前に最新JSONを読み直し、変更対象だけをマージして安全に保存する（同時編集の上書き防止）"""
+    base_list = load_saved_proposals(prefer_drive=True, include_deleted=True)
+    idx_map = {str(p.get("prop_id", "")).strip(): i for i, p in enumerate(base_list)}
+
+    if status_update:
+        pid, new_st, ts_str = status_update
+        pid_s = str(pid).strip()
+        if pid_s in idx_map:
+            base_list[idx_map[pid_s]]["status"] = new_st
+            base_list[idx_map[pid_s]]["updated_at"] = ts_str
+
+    if like_toggle:
+        pid, user_nm = like_toggle
+        pid_s = str(pid).strip()
+        if pid_s in idx_map:
+            cur_likes = list(base_list[idx_map[pid_s]].get("likes", []) or [])
+            if user_nm in cur_likes:
+                cur_likes = [u for u in cur_likes if u != user_nm]
+            else:
+                cur_likes.append(user_nm)
+            base_list[idx_map[pid_s]]["likes"] = cur_likes
+
+    if comment_add:
+        pid, cm_obj = comment_add
+        pid_s = str(pid).strip()
+        if pid_s in idx_map:
+            cur_cms = list(base_list[idx_map[pid_s]].get("comments", []) or [])
+            cur_cms.append(cm_obj)
+            base_list[idx_map[pid_s]]["comments"] = cur_cms
+            base_list[idx_map[pid_s]]["updated_at"] = cm_obj.get("dt", _now_jst_safe().strftime("%Y/%m/%d %H:%M"))
+
+    if comment_delete:
+        pid, target_cm, fallback_idx = comment_delete
+        pid_s = str(pid).strip()
+        if pid_s in idx_map:
+            cur_cms = list(base_list[idx_map[pid_s]].get("comments", []) or [])
+            removed = False
+            if isinstance(target_cm, dict):
+                for ci, c_it in enumerate(cur_cms):
+                    if (
+                        c_it.get("dt") == target_cm.get("dt")
+                        and c_it.get("author") == target_cm.get("author")
+                        and c_it.get("text") == target_cm.get("text")
+                    ):
+                        cur_cms.pop(ci)
+                        removed = True
+                        break
+            if not removed and isinstance(fallback_idx, int) and 0 <= fallback_idx < len(cur_cms):
+                cur_cms.pop(fallback_idx)
+            base_list[idx_map[pid_s]]["comments"] = cur_cms
+
+    if upsert_items:
+        to_insert = []
+        for u_item in upsert_items:
+            u_pid = str(u_item.get("prop_id", "")).strip()
+            if not u_pid:
+                continue
+            if u_pid in idx_map:
+                existing_obj = base_list[idx_map[u_pid]]
+                merged_obj = dict(existing_obj)
+                merged_obj.update(u_item)
+                merged_obj.pop("_deleted", None)
+                # 他の人が追記したコメント・いいねを消さないよう最新側を保持（明示指定時除く）
+                if "comments" not in u_item:
+                    merged_obj["comments"] = existing_obj.get("comments", [])
+                if "likes" not in u_item:
+                    merged_obj["likes"] = existing_obj.get("likes", [])
+                base_list[idx_map[u_pid]] = merged_obj
+            else:
+                to_insert.append(dict(u_item))
+        if to_insert:
+            if insert_front:
+                for it_new in reversed(to_insert):
+                    base_list.insert(0, it_new)
+            else:
+                base_list.extend(to_insert)
+
+    if delete_ids:
+        del_set = {str(x).strip() for x in delete_ids if str(x).strip()}
+        new_base = []
+        for p in base_list:
+            p_id = str(p.get("prop_id", "")).strip()
+            if p_id in del_set:
+                # ドライブ抽出由来の提案は再表示を防ぐため削除マーク（tombstone）を残す
+                if p.get("from_drive_scan") or p.get("drive_rel_path"):
+                    new_base.append({
+                        "prop_id": p_id,
+                        "drive_rel_path": p.get("drive_rel_path", ""),
+                        "_deleted": True,
+                        "deleted_at": _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+                    })
+                continue
+            new_base.append(p)
+        base_list = new_base
+
+    save_proposals_list(base_list)
+    return base_list
 
 
 def convert_excel_to_1page_pdf_via_gdrive(excel_bytes, temp_name="temp_proposal_xls"):
@@ -7288,12 +7610,7 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
             liked_by_me = current_user in likes_list
             like_lbl = f"👍 いいね済 ({len(likes_list)})" if liked_by_me else f"👍 いいね ({len(likes_list)})"
             if st.button(like_lbl, type=("primary" if liked_by_me else "secondary"), use_container_width=True, key=f"btn_like_{prop_id}_{pos_suffix}"):
-                if liked_by_me:
-                    item["likes"] = [u for u in likes_list if u != current_user]
-                else:
-                    item["likes"] = likes_list + [current_user]
-                proposals[target_idx] = item
-                save_proposals_list(proposals)
+                merge_and_save_proposals(like_toggle=(prop_id, current_user))
                 st.rerun()
         with nb5:
             if st.button("✖️ 詳細を閉じる", use_container_width=True, key=f"close_prop_{prop_id}_{pos_suffix}"):
@@ -7326,18 +7643,17 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
             new_memo = st.text_area("📝 概要・進捗メモ", value=item.get("memo", ""), height=70)
             new_file = st.file_uploader("📎 提案書（Excel / PDF / 画像）を追加・差し替え ※Excelは自動で1ページPDF化されます", type=["xlsx", "xls", "pdf", "png", "jpg", "jpeg"])
 
-            col_s1, col_s2 = st.columns([3, 1])
-            with col_s1:
-                submitted = st.form_submit_button("💾 進捗・内容を保存してGoogleドライブへ同期", type="primary", use_container_width=True)
-            with col_s2:
-                deleted = st.form_submit_button("🗑️ この提案を削除", use_container_width=True)
+            submitted = st.form_submit_button("💾 進捗・内容を保存してGoogleドライブへ同期", type="primary", use_container_width=True)
 
             if submitted:
-                item["staff"] = new_staff
-                item["status"] = new_status
-                item["target_date"] = new_target_dt
-                item["memo"] = new_memo
-                item["updated_at"] = datetime.now().strftime("%Y/%m/%d %H:%M")
+                upd_fields = {
+                    "prop_id": item["prop_id"],
+                    "staff": new_staff,
+                    "status": new_status,
+                    "target_date": new_target_dt,
+                    "memo": new_memo,
+                    "updated_at": _now_jst_safe().strftime("%Y/%m/%d %H:%M"),
+                }
 
                 if new_file is not None:
                     ext = os.path.splitext(new_file.name)[1].lower()
@@ -7348,11 +7664,11 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                     upload_file_to_gdrive(save_path, save_fname)
 
                     if ext in (".png", ".jpg", ".jpeg"):
-                        item["img_file"] = save_fname
+                        upd_fields["img_file"] = save_fname
                     elif ext == ".pdf":
-                        item["pdf_file"] = save_fname
+                        upd_fields["pdf_file"] = save_fname
                     elif ext in (".xlsx", ".xls"):
-                        item["excel_file"] = save_fname
+                        upd_fields["excel_file"] = save_fname
                         with st.spinner("Excelを1ページPDFに自動変換しています..."):
                             pdf_bytes, conv_err = convert_excel_to_1page_pdf_via_gdrive(new_file.getvalue(), f"tmp_{prop_id}")
                             if pdf_bytes:
@@ -7361,23 +7677,35 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                                 with open(pdf_path, "wb") as f_pdf:
                                     f_pdf.write(pdf_bytes)
                                 upload_file_to_gdrive(pdf_path, pdf_fname)
-                                item["pdf_file"] = pdf_fname
+                                upd_fields["pdf_file"] = pdf_fname
                             else:
                                 st.warning(f"PDF自動変換をスキップしました: {conv_err}")
 
-                proposals[target_idx] = item
-                save_proposals_list(proposals)
-                st.success("✅ 保存しました！")
+                merge_and_save_proposals(upsert_items=[upd_fields])
+                st.success("✅ マージ保存しました！")
                 time.sleep(0.4)
                 st.rerun()
 
-            if deleted:
-                proposals.pop(target_idx)
-                save_proposals_list(proposals)
-                st.session_state.pop("selected_prop_id", None)
-                st.warning("🗑️ 削除しました。")
-                time.sleep(0.4)
+        _prop_del_key = f"_confirm_del_prop_{prop_id}"
+        if not st.session_state.get(_prop_del_key):
+            if st.button("🗑️ この提案を削除", key=f"req_del_prop_{prop_id}"):
+                st.session_state[_prop_del_key] = True
                 st.rerun()
+        else:
+            st.warning(f"⚠️ 提案 **【{item['prop_id']}】{item['prod_name']}** を本当に削除しますか？（誤操作防止の確認）")
+            pd_c1, pd_c2 = st.columns([1.5, 1.5])
+            with pd_c1:
+                if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"cfm_del_prop_yes_{prop_id}"):
+                    st.session_state.pop(_prop_del_key, None)
+                    merge_and_save_proposals(delete_ids=[prop_id])
+                    st.session_state.pop("selected_prop_id", None)
+                    st.warning("🗑️ 削除しました。")
+                    time.sleep(0.4)
+                    st.rerun()
+            with pd_c2:
+                if st.button("キャンセル", use_container_width=True, key=f"cfm_del_prop_no_{prop_id}"):
+                    st.session_state.pop(_prop_del_key, None)
+                    st.rerun()
 
     with st.expander(f"💬 会議コメント・時系列メモ履歴（{len(comments_list)}件）", expanded=bool(comments_list)):
         if comments_list:
@@ -7391,13 +7719,20 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                         f"</div>",
                         unsafe_allow_html=True
                     )
+                _cm_del_key = f"_confirm_del_cm_{prop_id}_{c_idx}"
                 with cm_c2:
-                    if st.button("🗑️", key=f"del_cm_{prop_id}_{c_idx}", help="このコメントを削除"):
-                        comments_list.pop(c_idx)
-                        item["comments"] = comments_list
-                        proposals[target_idx] = item
-                        save_proposals_list(proposals)
-                        st.rerun()
+                    if not st.session_state.get(_cm_del_key):
+                        if st.button("🗑️", key=f"del_cm_{prop_id}_{c_idx}", help="このコメントを削除"):
+                            st.session_state[_cm_del_key] = True
+                            st.rerun()
+                    else:
+                        if st.button("⚠️確定", key=f"del_cm_yes_{prop_id}_{c_idx}", type="primary", help="クリックで削除確定"):
+                            st.session_state.pop(_cm_del_key, None)
+                            merge_and_save_proposals(comment_delete=(prop_id, cm, c_idx))
+                            st.rerun()
+                        if st.button("戻す", key=f"del_cm_no_{prop_id}_{c_idx}"):
+                            st.session_state.pop(_cm_del_key, None)
+                            st.rerun()
         else:
             st.caption("まだコメント履歴はありません。下から会議メモやフィードバックを追記できます。")
 
@@ -7413,16 +7748,13 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                 cm_submit = st.form_submit_button("💬 追記", type="primary", use_container_width=True)
 
             if cm_submit and cm_text.strip():
-                now_ts = datetime.now().strftime("%Y/%m/%d %H:%M")
-                comments_list.append({
+                now_ts = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+                new_cm_obj = {
                     "dt": now_ts,
                     "author": cm_author,
                     "text": cm_text.strip()
-                })
-                item["comments"] = comments_list
-                item["updated_at"] = now_ts
-                proposals[target_idx] = item
-                save_proposals_list(proposals)
+                }
+                merge_and_save_proposals(comment_add=(prop_id, new_cm_obj))
                 st.rerun()
 
     img_paths, excel_paths, pdf_paths = find_proposal_attachments_all(
@@ -7467,7 +7799,7 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                             (str(p.get("excel_file", "")), str(p.get("drive_rel_path", "")), str(p.get("sheet_name", "")))
                             for p in proposals
                         }
-                        added_cnt = 0
+                        new_sub_items = []
                         for s_idx, s_name in enumerate(sheet_names, 1):
                             s_key = (str(item.get("excel_file", "")), str(item.get("drive_rel_path", "")), str(s_name))
                             if s_key in existing_sheet_keys:
@@ -7478,11 +7810,11 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                             new_sub["sheet_name"] = s_name
                             new_sub["comments"] = []
                             new_sub["likes"] = []
-                            new_sub["updated_at"] = datetime.now().strftime("%Y/%m/%d %H:%M")
-                            proposals.insert(target_idx + 1 + added_cnt, new_sub)
-                            added_cnt += 1
+                            new_sub["updated_at"] = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+                            new_sub_items.append(new_sub)
+                        added_cnt = len(new_sub_items)
                         if added_cnt > 0:
-                            save_proposals_list(proposals)
+                            merge_and_save_proposals(upsert_items=new_sub_items)
                             st.success(f"✅ {added_cnt} 件のシート別提案を一覧に追加しました！")
                             time.sleep(0.5)
                             st.rerun()
@@ -7672,8 +8004,9 @@ if view_type == '💡 商品提案・進捗管理':
 
                     now_str = datetime.now().strftime("%Y/%m/%d %H:%M")
                     if len(reg_sheets) > 1:
+                        new_regs = []
                         for s_idx, s_name in enumerate(reg_sheets, 1):
-                            proposals_list.insert(0, {
+                            new_regs.append({
                                 "prop_id": f"{new_pid.strip()}-S{s_idx:02d}",
                                 "prod_name": f"{s_name}（{new_pname.strip()}）",
                                 "sheet_name": s_name,
@@ -7688,10 +8021,10 @@ if view_type == '💡 商品提案・進捗管理':
                                 "pdf_file": pdf_f,
                                 "updated_at": now_str
                             })
-                        save_proposals_list(proposals_list)
-                        st.success(f"✅ {len(reg_sheets)} シート分を個別の提案として登録しました！")
+                        merge_and_save_proposals(upsert_items=new_regs, insert_front=True)
+                        st.success(f"✅ {len(reg_sheets)} シート分を個別の提案としてマージ登録しました！")
                     else:
-                        proposals_list.insert(0, {
+                        new_reg = {
                             "prop_id": new_pid.strip(),
                             "prod_name": new_pname.strip(),
                             "sheet_name": reg_sheets[0] if reg_sheets else "",
@@ -7705,9 +8038,9 @@ if view_type == '💡 商品提案・進捗管理':
                             "excel_file": xls_f,
                             "pdf_file": pdf_f,
                             "updated_at": now_str
-                        })
-                        save_proposals_list(proposals_list)
-                        st.success(f"✅ 【{new_pid}】{new_pname} を登録しました！")
+                        }
+                        merge_and_save_proposals(upsert_items=[new_reg], insert_front=True)
+                        st.success(f"✅ 【{new_pid}】{new_pname} をマージ登録しました！")
                     time.sleep(0.4)
                     st.rerun()
 
@@ -7891,12 +8224,7 @@ if view_type == '💡 商品提案・進捗管理':
                     t_pid = str(clicked_prop.get("pid", ""))
                     new_st = str(clicked_prop.get("status", ""))
                     if t_pid and new_st in PROPOSAL_STATUS_LIST:
-                        for p_item in proposals_list:
-                            if str(p_item.get("prop_id")) == t_pid:
-                                p_item["status"] = new_st
-                                p_item["updated_at"] = datetime.now().strftime("%Y/%m/%d %H:%M")
-                                break
-                        save_proposals_list(proposals_list)
+                        merge_and_save_proposals(status_update=(t_pid, new_st, _now_jst_safe().strftime("%Y/%m/%d %H:%M")))
                         st.rerun()
 
                 elif clicked_prop.get("sku"):
@@ -7923,6 +8251,7 @@ if view_type == '💡 商品提案・進捗管理':
                                 if ep_target and os.path.exists(ep_target):
                                     try:
                                         s_names = pd.ExcelFile(ep_target).sheet_names
+                                        new_children = []
                                         for s_i, s_nm in enumerate(s_names, 1):
                                             new_ch = dict(par_obj)
                                             new_ch["prop_id"] = f"{t_pid}-S{s_i:02d}"
@@ -7931,8 +8260,9 @@ if view_type == '💡 商品提案・進捗管理':
                                             new_ch["prod_name"] = s_nm
                                             new_ch["comments"] = []
                                             new_ch["likes"] = []
-                                            proposals_list.append(new_ch)
-                                        save_proposals_list(proposals_list)
+                                            new_children.append(new_ch)
+                                        if new_children:
+                                            merge_and_save_proposals(upsert_items=new_children)
                                     except Exception as e_sh:
                                         st.error(f"シート読込エラー: {e_sh}")
                         st.rerun()
@@ -8507,21 +8837,21 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                                 f"【Amazonリサーチ参考】{row['ブランド']} / 価格:¥{row['価格']:,} / 月販:{row['月間販売数']:,}個 / "
                                 f"URL: {amz_url} / 特徴: {strength_txt[:120]}"
                             )
-                            p_list.insert(0, {
+                            amz_prop_item = {
                                 "prop_id": new_pid,
                                 "prod_name": f"【参考】{title_txt[:45]}",
                                 "staff": "水原",
                                 "status": "起案中",
-                                "target_date": datetime.now().strftime("%Y-%m"),
+                                "target_date": _now_jst_safe().strftime("%Y-%m"),
                                 "memo": memo_auto,
                                 "comments": [],
                                 "likes": [],
                                 "img_file": "",
                                 "excel_file": "",
                                 "pdf_file": "",
-                                "updated_at": datetime.now().strftime("%Y/%m/%d %H:%M")
-                            })
-                            save_proposals_list(p_list)
+                                "updated_at": _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+                            }
+                            merge_and_save_proposals(upsert_items=[amz_prop_item], insert_front=True)
                             st.toast(f"✅ {new_pid} として商品提案リストへ登録しました！")
 
             st.write("")
