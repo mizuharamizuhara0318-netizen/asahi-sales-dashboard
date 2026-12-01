@@ -17,25 +17,37 @@ from openpyxl.drawing.image import Image as OpenpyxlImage
 from openpyxl.utils import get_column_letter
 
 warnings.filterwarnings("ignore")
-st.set_page_config(page_title="売上管理＆営業分析表", layout="wide")
+st.set_page_config(page_title="売上管理＆営業分析表", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown("""
 <style>
-    .main-header { background-color: #2a75d3; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 10px; }
+    .main-header { background-color: #2a75d3; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
     .total-card { background-color: #f0f4f8; padding: 10px 14px; border-radius: 6px; border-left: 5px solid #2a75d3; margin-bottom: 8px; }
     .side-panel-header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: white; padding: 8px 14px; border-radius: 6px; font-size: 15px; font-weight: bold; margin-bottom: 8px; }
     .est-card { border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff; margin-bottom: 16px; overflow: hidden; }
     .est-header { background-color: #f8fafc; padding: 10px 14px; border-bottom: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
     .badge-green { background-color: #16a34a; color: white; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; }
+    /* Phase 2: 同期鮮度アラートバー */
+    .health-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; padding: 6px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; }
+    .h-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+    .h-ok { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+    .h-info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
+    .h-warn { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+    .h-err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; font-weight: 700; }
+    /* Phase 2: サイドバーのカテゴリメニュー調整 */
+    .sb-cat-title { font-size: 12px; font-weight: 800; color: #475569; margin: 10px 0 4px 2px; padding-bottom: 2px; border-bottom: 1px solid #e2e8f0; letter-spacing: 0.3px; }
+    section[data-testid="stSidebar"] div.stButton > button { justify-content: flex-start; text-align: left; padding: 5px 10px; font-size: 13px; min-height: 32px; margin-bottom: 2px; }
+    .active-mode-banner { background: #eff6ff; border: 1px solid #bfdbfe; border-left: 5px solid #2563eb; border-radius: 6px; padding: 7px 12px; font-size: 14px; font-weight: 700; color: #1e3a8a; }
     @media (max-width: 768px) {
         .main-header { font-size: 16px; padding: 6px 10px; }
         .total-card { font-size: 12px; padding: 8px 10px; }
+        .health-bar { font-size: 11px; padding: 5px 7px; }
     }
 
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown('<div class="main-header">売上管理＆営業分析表 (Phase1)</div>', unsafe_allow_html=True)
+st.markdown('<div class="main-header">売上管理＆営業分析表</div>', unsafe_allow_html=True)
 
 BASE_SHARE = r"G:\マイドライブ\売上ダッシュボード"
 OTHER_DATA_DIR = os.path.join(BASE_SHARE, "その他データ")
@@ -257,7 +269,7 @@ def _fetch_latest_json_from_gdrive(drive_filename, expected_type=None):
         if not service or not folder_id:
             return None
         from googleapiclient.http import MediaIoBaseDownload
-        esc_fn = drive_filename.replace("'", "\'")
+        esc_fn = drive_filename.replace("'", "\\'")
         q = f"'{folder_id}' in parents and name = '{esc_fn}' and trashed = false"
         res = service.files().list(
             q=q,
@@ -280,6 +292,152 @@ def _fetch_latest_json_from_gdrive(drive_filename, expected_type=None):
     except Exception:
         pass
     return None
+
+# ========================================================
+# ★ 📡 Phase 2 同期鮮度アラートバー（高速・軽量監視エンジン）
+# ========================================================
+def _read_b2b_cache_updated_at_fast():
+    """巨大なb2b_orders_cache.jsonを全読込せず、末尾からupdated_atだけを高速取得する"""
+    cands = [
+        os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
+        os.path.join(BASE_DIR, "b2b_orders_cache.json"),
+        os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
+    ]
+    existing = [p for p in cands if os.path.exists(p)]
+    if not existing:
+        return None, 0.0
+    existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    best_p = existing[0]
+    mt = os.path.getmtime(best_p)
+    try:
+        fsize = os.path.getsize(best_p)
+        with open(best_p, "rb") as fp:
+            if fsize > 1024:
+                fp.seek(fsize - 1024)
+            tail = fp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'"updated_at"\s*:\s*"([^"]+)"', tail)
+        if not m and fsize > 1024:
+            with open(best_p, "rb") as fp:
+                head = fp.read(1024).decode("utf-8", errors="ignore")
+            m = re.search(r'"updated_at"\s*:\s*"([^"]+)"', head)
+        if m:
+            return m.group(1).strip(), mt
+    except Exception:
+        pass
+    return None, mt
+
+def _read_b2b_token_remaining_days():
+    """b2b_oauth_token.json から残日数を算出する"""
+    cands = [
+        os.path.join(GDRIVE_SYNC_DIR, "b2b_oauth_token.json"),
+        os.path.join(BASE_DIR, "b2b_oauth_token.json"),
+        os.path.join(BASE_SHARE, "b2b_oauth_token.json"),
+    ]
+    existing = [p for p in cands if os.path.exists(p)]
+    existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for p in existing:
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                raw = json.load(fp)
+            d = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+            if isinstance(d, dict) and str(d.get("access_token", "")).strip():
+                saved_at = float(d.get("saved_at") or os.path.getmtime(p))
+                expires_in = float(d.get("expires_in") or 8640000)
+                rem_sec = (saved_at + expires_in) - time.time()
+                return int(rem_sec // 86400), "file"
+        except Exception:
+            continue
+    try:
+        if str(st.secrets.get("b2b_access_token", "") or "").strip():
+            return None, "secret"
+    except Exception:
+        pass
+    return None, "missing"
+
+def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""):
+    now_jst = _now_jst_safe()
+    pills = []
+
+    # 1. B2B同期鮮度
+    b2b_up_str, b2b_mt = _read_b2b_cache_updated_at_fast()
+    b2b_dt = None
+    if b2b_up_str:
+        for fmt in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+            try:
+                b2b_dt = datetime.strptime(b2b_up_str, fmt)
+                break
+            except Exception:
+                continue
+    if b2b_dt is None and b2b_mt > 0:
+        b2b_dt = datetime.utcfromtimestamp(b2b_mt) + timedelta(hours=9)
+
+    if b2b_dt is None:
+        pills.append('<span class="h-pill h-err">🚨 B2B同期: 未取得</span>')
+    else:
+        diff_min = max(0, int((now_jst - b2b_dt).total_seconds() // 60))
+        is_biz_hours = (now_jst.weekday() < 5) and (9 <= now_jst.hour < 19)
+        if diff_min <= 35:
+            pills.append(f'<span class="h-pill h-ok">⚡ B2B同期: 正常 ({diff_min}分前)</span>')
+        elif diff_min < 180:
+            cls = "h-warn" if (is_biz_hours and diff_min >= 60) else "h-ok"
+            icon = "⚠️" if cls == "h-warn" else "⚡"
+            lbl = f"{diff_min}分前" if diff_min < 60 else f"{diff_min // 60}時間{diff_min % 60}分前"
+            pills.append(f'<span class="h-pill {cls}">{icon} B2B同期: {lbl}</span>')
+        elif diff_min < 1440:
+            hrs = diff_min // 60
+            cls = "h-warn" if is_biz_hours else "h-info"
+            icon = "⚠️" if cls == "h-warn" else "⚡"
+            pills.append(f'<span class="h-pill {cls}">{icon} B2B同期: {hrs}時間前 ({b2b_dt.strftime("%H:%M")})</span>')
+        else:
+            days = diff_min // 1440
+            pills.append(f'<span class="h-pill h-err">🚨 B2B同期停止注意: {days}日前 ({b2b_dt.strftime("%m/%d %H:%M")})</span>')
+
+    # 2. B2Bトークン残日数
+    rem_days, tok_src = _read_b2b_token_remaining_days()
+    if tok_src == "file" and rem_days is not None:
+        if rem_days > 14:
+            pills.append(f'<span class="h-pill h-ok">🔑 トークン残: {rem_days}日</span>')
+        elif rem_days >= 1:
+            pills.append(f'<span class="h-pill h-warn">⚠️ トークン残: {rem_days}日 (更新間近)</span>')
+        else:
+            pills.append('<span class="h-pill h-err">🚨 トークン期限切れ (要再認可)</span>')
+    elif tok_src == "secret":
+        pills.append('<span class="h-pill h-info">🔑 トークン: Secrets設定済</span>')
+    else:
+        pills.append('<span class="h-pill h-warn">🔑 トークン: 未設定</span>')
+
+    # 3. ロジザード在庫更新日
+    inv_mt = max(float(ao_mtime or 0), float(ng_mtime or 0))
+    if inv_mt > 0:
+        inv_dt = datetime.utcfromtimestamp(inv_mt) + timedelta(hours=9)
+        inv_days = (now_jst.date() - inv_dt.date()).days
+        if inv_days <= 0:
+            pills.append(f'<span class="h-pill h-ok">📦 ロジザード在庫: 今日 {inv_dt.strftime("%H:%M")}更新</span>')
+        elif inv_days <= 3:
+            pills.append(f'<span class="h-pill h-info">📦 ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前)</span>')
+        elif inv_days <= 7:
+            pills.append(f'<span class="h-pill h-warn">⚠️ ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前)</span>')
+        else:
+            pills.append(f'<span class="h-pill h-err">🚨 ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前)</span>')
+    else:
+        pills.append('<span class="h-pill h-warn">📦 ロジザード在庫: 未検出</span>')
+
+    # 4. 弥生売上最新日
+    if max_yayoi_dt is not None and pd.notna(max_yayoi_dt):
+        y_date = max_yayoi_dt.date() if hasattr(max_yayoi_dt, "date") else max_yayoi_dt
+        y_days = (now_jst.date() - y_date).days
+        if y_days <= 4:
+            pills.append(f'<span class="h-pill h-ok">📊 弥生売上最新: {y_date.strftime("%m/%d")}</span>')
+        elif y_days <= 10:
+            pills.append(f'<span class="h-pill h-warn">⚠️ 弥生売上最新: {y_date.strftime("%m/%d")} ({y_days}日前)</span>')
+        else:
+            pills.append(f'<span class="h-pill h-err">🚨 弥生売上最新: {y_date.strftime("%m/%d")} ({y_days}日前)</span>')
+
+    if active_staff:
+        pills.append(f'<span class="h-pill h-info">👤 ブックマーク担当: {active_staff}</span>')
+
+    return f'<div class="health-bar">{"".join(pills)}</div>'
+
 
 @st.cache_data(ttl=120, show_spinner=False)
 def find_file_multidir(filename_pattern, exclude_substr=None):
@@ -2619,10 +2777,26 @@ for k_t, v_t in (jan_title_dict or {}).items():
     if sk_trim not in raw_prod_title_map:
         raw_prod_title_map[sk_trim] = str(v_t).strip()
 
+_yayoi_only = df[df["得意先名"] != "アマゾンセラー"] if not df.empty and "得意先名" in df.columns else df
+_max_yayoi_dt = _yayoi_only["日付_dt"].max() if (not _yayoi_only.empty and "日付_dt" in _yayoi_only.columns and _yayoi_only["日付_dt"].notna().any()) else None
+_max_dt_str = _max_yayoi_dt.strftime("%Y/%m/%d") if pd.notna(_max_yayoi_dt) else "未取得"
+
+# Phase 2: URLパラメータ ?staff=... とサイドバーの「マイ担当者」を先に初期化
+_valid_staff_names = list(STAFF_MAP.values())
+_qp_staff_raw = st.query_params.get("staff", "")
+_qp_staff_str = _qp_staff_raw[0] if isinstance(_qp_staff_raw, list) else str(_qp_staff_raw or "")
+_qp_staff_norm = convert_staff_name(_qp_staff_str.strip()) if _qp_staff_str.strip() else ""
+if "_bookmark_staff_sel" not in st.session_state:
+    st.session_state["_bookmark_staff_sel"] = _qp_staff_norm if _qp_staff_norm in _valid_staff_names else "（指定なし）"
+
+_cur_bm_staff_preview = "" if st.session_state.get("_bookmark_staff_sel", "（指定なし）") == "（指定なし）" else st.session_state.get("_bookmark_staff_sel", "")
+st.markdown(
+    build_sync_health_bar_html(_max_yayoi_dt, ao_info[1], ng_info[1], active_staff=_cur_bm_staff_preview),
+    unsafe_allow_html=True
+)
+
 col_status, col_mob_toggle, col_upload = st.columns([2.4, 1.0, 1.8])
 with col_status:
-    _yayoi_only = df[df["得意先名"] != "アマゾンセラー"] if not df.empty and "得意先名" in df.columns else df
-    _max_dt_str = _yayoi_only["日付_dt"].max().strftime("%Y/%m/%d") if (not _yayoi_only.empty and "日付_dt" in _yayoi_only.columns and _yayoi_only["日付_dt"].notna().any()) else "未取得"
     _diag_msg = st.session_state.get("_gdrive_diag", "同期ステータス未実行")
     st.caption(f"📊 **反映済データ最新日: {_max_dt_str}** （全 {len(df):,} 行）\n\n🔍 {_diag_msg}")
 with col_mob_toggle:
@@ -2809,37 +2983,132 @@ curr_y = int(latest_ym[:4]) if len(latest_ym) >= 4 else _now_jst_safe().year
 curr_m = int(latest_ym[5:7]) if len(latest_ym) >= 7 else 1
 fiscal_year = curr_y if curr_m >= 7 else curr_y - 1
 
-VIEW_MODES = [
-    '🏢 得意先別ランキング',
-    '📦 商品別売上ランキング',
-    '🧮 簡易見積＆利益シミュレーター',
-    '📊 営業会議用：上位社 売上比較シート',
-    '📑 営業会議用：上位客先別売上実績',
-    '🛒 アマゾン日別注文数＆利益計算出力',
-    '🏷️ ランク価格マスタ一覧',
-    '👤 担当者別 売上＆目標達成分析',
-    '🏭 在庫・確保数＆発注検討アラート',
-    '✨ 新商品売上分析（直近1年）',
-    '📈 商品別 前年実績比較',
-    '📊 得意先別 前年実績比較',
-    '🚀 次回値上げ・価格改定シミュレーター',
-    '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
-    '💡 商品提案・進捗管理',
-    '🔍 Amazon売れ筋リサーチ'
-]
+VIEW_CATEGORIES = {
+    "📊 売上分析": [
+        '🏢 得意先別ランキング',
+        '📦 商品別売上ランキング',
+        '👤 担当者別 売上＆目標達成分析',
+        '✨ 新商品売上分析（直近1年）',
+        '📈 商品別 前年実績比較',
+        '📊 得意先別 前年実績比較',
+    ],
+    "⚡ B2B・在庫・Amazon": [
+        '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
+        '🏭 在庫・確保数＆発注検討アラート',
+        '🛒 アマゾン日別注文数＆利益計算出力',
+        '🔍 Amazon売れ筋リサーチ',
+    ],
+    "🧮 見積・価格改定": [
+        '🧮 簡易見積＆利益シミュレーター',
+        '🚀 次回値上げ・価格改定シミュレーター',
+        '🏷️ ランク価格マスタ一覧',
+    ],
+    "💡 企画・営業会議": [
+        '💡 商品提案・進捗管理',
+        '📊 営業会議用：上位社 売上比較シート',
+        '📑 営業会議用：上位客先別売上実績',
+    ],
+}
+VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
+
 _qp_view_raw = st.query_params.get("view", "")
 _qp_view = _qp_view_raw[0] if isinstance(_qp_view_raw, list) else str(_qp_view_raw)
-_default_v_idx = VIEW_MODES.index(_qp_view) if _qp_view in VIEW_MODES else 0
+if "active_view_mode" not in st.session_state or st.session_state["active_view_mode"] not in VIEW_MODES:
+    st.session_state["active_view_mode"] = _qp_view if _qp_view in VIEW_MODES else VIEW_MODES[0]
 
-col_top1, col_top2 = st.columns([1.6, 2])
-with col_top1:
-    view_type = st.selectbox("表示モード", VIEW_MODES, index=_default_v_idx, key="main_view_mode_sel")
+# ★ Phase 2: サイドバー（マイ担当者URLブックマーク ＋ 4カテゴリメニュー）
+with st.sidebar:
+    st.markdown("### 🧭 ナビゲーション")
+    _bm_opts = ["（指定なし）"] + _valid_staff_names
+    if st.session_state.get("_bookmark_staff_sel") not in _bm_opts:
+        st.session_state["_bookmark_staff_sel"] = "（指定なし）"
+    _sel_bm_staff = st.selectbox(
+        "👤 マイ担当者（URLブックマーク）",
+        _bm_opts,
+        key="_bookmark_staff_sel",
+        help="担当者を選ぶとURLに ?staff=担当者名 が自動付与され、各画面の担当者が初期選択されます。そのままブックマークすれば毎回ワンクリックで自分専用画面が開きます。"
+    )
+    active_bookmark_staff = "" if _sel_bm_staff == "（指定なし）" else _sel_bm_staff
+
+    try:
+        _cur_qp_st = st.query_params.get("staff", "")
+        _cur_qp_st = _cur_qp_st[0] if isinstance(_cur_qp_st, list) else str(_cur_qp_st or "")
+        if active_bookmark_staff:
+            if _cur_qp_st != active_bookmark_staff:
+                st.query_params["staff"] = active_bookmark_staff
+        elif "staff" in st.query_params:
+            del st.query_params["staff"]
+    except Exception:
+        pass
+
+    if active_bookmark_staff:
+        st.caption(f"🔖 **?staff={active_bookmark_staff}** 適用中（このままブックマークOK）")
+    else:
+        st.caption("💡 担当者を選ぶと専用URLでブックマークできます")
+
+    # マイ担当者が変更された（または初回URL指定時）に各画面の担当者フィルタへ一括反映
+    if st.session_state.get("_last_applied_bookmark_staff") != active_bookmark_staff:
+        st.session_state["_last_applied_bookmark_staff"] = active_bookmark_staff
+        if active_bookmark_staff:
+            st.session_state["est_staff_selector_box_v3"] = active_bookmark_staff
+            st.session_state["prop_current_operator"] = active_bookmark_staff
+            st.session_state["analysis_staff_sel_v2"] = active_bookmark_staff
+            st.session_state["meeting_staff_sel_v3"] = active_bookmark_staff
+            st.session_state["topcust_staff_sel_v3"] = active_bookmark_staff
+            st.session_state["b2b_drill_staff"] = active_bookmark_staff
+        else:
+            st.session_state["analysis_staff_sel_v2"] = "（すべて）"
+            st.session_state["meeting_staff_sel_v3"] = "（すべて）"
+            st.session_state["topcust_staff_sel_v3"] = "（すべて）"
+            st.session_state["b2b_drill_staff"] = "（すべて）"
+
+    st.markdown("---")
+    _cur_active_view = st.session_state["active_view_mode"]
+    for _cat_idx, (_cat_name, _cat_modes) in enumerate(VIEW_CATEGORIES.items()):
+        st.markdown(f"<div class='sb-cat-title'>{_cat_name}</div>", unsafe_allow_html=True)
+        for _m_idx, _m_name in enumerate(_cat_modes):
+            _is_cur = (_m_name == _cur_active_view)
+            if st.button(
+                _m_name,
+                key=f"sb_nav_btn_{_cat_idx}_{_m_idx}",
+                type="primary" if _is_cur else "secondary",
+                use_container_width=True
+            ):
+                if not _is_cur:
+                    st.session_state["active_view_mode"] = _m_name
+                    st.session_state["main_view_mode_sel"] = _m_name
+                    try:
+                        st.query_params["view"] = _m_name
+                    except Exception:
+                        pass
+                    st.rerun()
+
+view_type = st.session_state["active_view_mode"]
+_active_cat_name = next((c for c, ms in VIEW_CATEGORIES.items() if view_type in ms), "📊 売上分析")
 
 try:
     if _qp_view != view_type:
         st.query_params["view"] = view_type
 except Exception:
     pass
+
+col_top1, col_top2 = st.columns([1.6, 2])
+with col_top1:
+    if is_mobile_view:
+        _mob_idx = VIEW_MODES.index(view_type) if view_type in VIEW_MODES else 0
+        _mob_view = st.selectbox("📂 表示モード切替", VIEW_MODES, index=_mob_idx, key="mobile_view_mode_sel")
+        if _mob_view != view_type:
+            st.session_state["active_view_mode"] = _mob_view
+            try:
+                st.query_params["view"] = _mob_view
+            except Exception:
+                pass
+            st.rerun()
+    else:
+        st.markdown(
+            f"<div class='active-mode-banner'>{_active_cat_name} &nbsp;›&nbsp; {view_type}</div>",
+            unsafe_allow_html=True
+        )
 
 with col_top2:
     if view_type == '🧮 簡易見積＆利益シミュレーター':
@@ -3570,7 +3839,10 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
     est_staff_list = list(STAFF_MAP.values()) + ["（すべて表示）"]
     col_menu_left, col_menu_right = st.columns([2.3, 1.3])
     with col_menu_right:
-        est_staff = st.selectbox("👤 担当者（バッティング防止）", est_staff_list, index=7 if "水原" in est_staff_list else 0, key="est_staff_selector_box_v3")
+        _est_def_staff = active_bookmark_staff if active_bookmark_staff in est_staff_list else ("水原" if "水原" in est_staff_list else est_staff_list[0])
+        if st.session_state.get("est_staff_selector_box_v3") not in est_staff_list:
+            st.session_state["est_staff_selector_box_v3"] = _est_def_staff
+        est_staff = st.selectbox("👤 担当者（バッティング防止）", est_staff_list, key="est_staff_selector_box_v3")
 
     s_key = est_staff
     k_items, k_ver = f"quotation_items_{s_key}", f"editor_version_{s_key}"
@@ -4407,7 +4679,10 @@ if view_type not in ['📑 営業会議用：上位客先別売上実績', '📊
 
     with col_staff:
         staff_options = ["（すべて）"] + sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
-        sel_staff = st.selectbox("担当者指定", staff_options)
+        _ana_def_st = active_bookmark_staff if active_bookmark_staff in staff_options else "（すべて）"
+        if st.session_state.get("analysis_staff_sel_v2") not in staff_options:
+            st.session_state["analysis_staff_sel_v2"] = _ana_def_st
+        sel_staff = st.selectbox("担当者指定", staff_options, key="analysis_staff_sel_v2")
 
     all_unique_custs = sorted([str(x).strip() for x in df["得意先名"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
     c1, c2, c3, c4 = st.columns(4)
@@ -4851,6 +5126,9 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
     with col_m2: compare_cust_count = st.selectbox("比較上位社数", [4, 6, 8, 10, 20, 30], index=0, key="compare_cust_count_meeting_v3")
     with col_m3:
         staff_options_meeting = ["（すべて）"] + sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
+        _mtg_def_st = active_bookmark_staff if active_bookmark_staff in staff_options_meeting else "（すべて）"
+        if st.session_state.get("meeting_staff_sel_v3") not in staff_options_meeting:
+            st.session_state["meeting_staff_sel_v3"] = _mtg_def_st
         sel_staff_m = st.selectbox("担当者指定", staff_options_meeting, key="meeting_staff_sel_v3")
 
     tgt_y, tgt_m = int(target_meeting_ym[:4]), int(target_meeting_ym[5:7])
@@ -4976,6 +5254,9 @@ elif view_type == '📑 営業会議用：上位客先別売上実績':
     with col_m2: meeting_cust_count = st.selectbox("表示上位数", [10, 20, 30, 50, 100], index=0, key="meeting_cust_count_v3")
     with col_m3:
         staff_options_topcust = ["（すべて）"] + sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
+        _tc_def_st = active_bookmark_staff if active_bookmark_staff in staff_options_topcust else "（すべて）"
+        if st.session_state.get("topcust_staff_sel_v3") not in staff_options_topcust:
+            st.session_state["topcust_staff_sel_v3"] = _tc_def_st
         sel_staff_tc = st.selectbox("担当者指定", staff_options_topcust, key="topcust_staff_sel_v3")
 
     tgt_y, tgt_m = int(target_meeting_ym[:4]), int(target_meeting_ym[5:7])
@@ -6321,7 +6602,10 @@ if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API
         sel_cust_label = st.selectbox("🏢 得意先を選択して『売れた商品』を確認（売上順）", cust_options, index=0, key="b2b_drill_cust")
     with s_bar2:
         b2b_staff_opts = ["（すべて）"] + sorted([s for s in hdr_df["担当者"].unique().tolist() if s])
-        sel_b2b_staff = st.selectbox("👤 担当者で絞り込み", b2b_staff_opts, index=0, key="b2b_drill_staff")
+        _b2b_def_st = active_bookmark_staff if active_bookmark_staff in b2b_staff_opts else "（すべて）"
+        if st.session_state.get("b2b_drill_staff") not in b2b_staff_opts:
+            st.session_state["b2b_drill_staff"] = _b2b_def_st
+        sel_b2b_staff = st.selectbox("👤 担当者で絞り込み", b2b_staff_opts, key="b2b_drill_staff")
     with s_bar3:
         sort_col_choice = st.selectbox("🔃 並び替え項目", ["受注日時", "出荷日", "受注ID", "商品代金(税別)", "粗利額", "粗利率", "点数合計"], index=0, key="b2b_sort_col")
     with s_bar4:
@@ -7942,10 +8226,12 @@ if view_type == '💡 商品提案・進捗管理':
         )
     with c_sync_p2:
         staff_vals = list(STAFF_MAP.values())
+        _prop_def_op = active_bookmark_staff if active_bookmark_staff in staff_vals else ("水原" if "水原" in staff_vals else staff_vals[0])
+        if st.session_state.get("prop_current_operator") not in staff_vals:
+            st.session_state["prop_current_operator"] = _prop_def_op
         cur_op_user = st.selectbox(
             "👤 操作ユーザー（いいね・コメント用）",
             staff_vals,
-            index=staff_vals.index("水原") if "水原" in staff_vals else 0,
             key="prop_current_operator"
         )
     with c_sync_p3:
@@ -7963,7 +8249,9 @@ if view_type == '💡 商品提案・進捗管理':
             nc1, nc2, nc3, nc4 = st.columns([1.0, 2.2, 1.2, 1.3])
             with nc1: new_pid = st.text_input("提案ID", value=next_id)
             with nc2: new_pname = st.text_input("提案商品名", placeholder="例: シリカゲル乾燥剤")
-            with nc3: new_pstaff = st.selectbox("提案者", list(STAFF_MAP.values()), index=7)
+            _np_staff_vals = list(STAFF_MAP.values())
+            _np_def_idx = _np_staff_vals.index(active_bookmark_staff) if active_bookmark_staff in _np_staff_vals else (7 if len(_np_staff_vals) > 7 else 0)
+            with nc3: new_pstaff = st.selectbox("提案者", _np_staff_vals, index=_np_def_idx)
             with nc4: new_pstat = st.selectbox("初期ステータス", PROPOSAL_STATUS_LIST, index=0)
 
             nc5, nc6 = st.columns([2.5, 1.5])
@@ -8840,7 +9128,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                             amz_prop_item = {
                                 "prop_id": new_pid,
                                 "prod_name": f"【参考】{title_txt[:45]}",
-                                "staff": "水原",
+                                "staff": active_bookmark_staff or "水原",
                                 "status": "起案中",
                                 "target_date": _now_jst_safe().strftime("%Y-%m"),
                                 "memo": memo_auto,
