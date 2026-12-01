@@ -35,7 +35,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown('<div class="main-header">売上管理＆営業分析表</div>', unsafe_allow_html=True)
+st.markdown('<div class="main-header">売上管理＆営業分析表 (Phase1)</div>', unsafe_allow_html=True)
 
 BASE_SHARE = r"G:\マイドライブ\売上ダッシュボード"
 OTHER_DATA_DIR = os.path.join(BASE_SHARE, "その他データ")
