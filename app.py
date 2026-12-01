@@ -5887,7 +5887,7 @@ if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API
     with col_cap_l:
         st.caption(f"⚡ **省メモリ高速モード** ｜ 最終API取得(日本時間): **{last_up_str}** ／ キャッシュ件数: **{len(cached_orders_list):,} 件**（上部の4カードや表の会社名をクリックすると詳細POPが開きます）")
     with col_cap_r:
-        enable_auto_timer = st.toggle("⏱️ 放置時も5分自動更新", value=False, key="b2b_auto_timer_toggle")
+        enable_auto_timer = st.toggle("⏱️ 放置時も5分自動更新", value=True, key="b2b_auto_timer_toggle")
 
     if enable_auto_timer and hasattr(st, "fragment"):
         st.session_state.setdefault("_last_b2b_auto_sync_ts", time.time())
