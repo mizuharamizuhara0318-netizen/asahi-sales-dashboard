@@ -7960,7 +7960,17 @@ os.makedirs(AMZ_RESEARCH_DIR, exist_ok=True)
 
 
 def _clean_ss_pct(val):
-    def _format_amz_file_label(fname):
+    if pd.isna(val):
+        return 0.0
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "-"):
+        return 0.0
+    has_pct = "%" in s
+    num = clean_num(s)
+    return num if has_pct else (num * 100.0 if abs(num) <= 20 else num)
+
+
+def _format_amz_file_label(fname):
     """ファイル名から表示用グループ名を生成（商品リサーチ系は 'YYYY年M月' に統一）"""
     stem = os.path.splitext(os.path.basename(str(fname)))[0].strip()
     if "商品リサーチ" in stem:
