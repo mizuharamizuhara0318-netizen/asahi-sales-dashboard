@@ -8133,12 +8133,24 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
     # --- 階層連動フィルターバー（対象ファイル → 親カテゴリー → 子カテゴリー） ---
     top_f1, top_f2, top_f3 = st.columns([1.4, 1.3, 1.5])
     with top_f1:
-        file_opts = ["（すべてのファイル合算）"] + loaded_file_names
-        if st.session_state.get("amz_res_file") not in file_opts:
-            st.session_state["amz_res_file"] = "（すべてのファイル合算）"
-        sel_file = st.selectbox("📁 ① 対象ファイル", file_opts, key="amz_res_file")
+        uniq_groups = [g for g in res_df["表示グループ"].dropna().unique().tolist() if str(g).strip()]
+        ym_groups = []
+        other_groups = []
+        for g in uniq_groups:
+            m_g = re.match(r'^(\d{4})年(\d{1,2})月$', str(g))
+            if m_g:
+                ym_groups.append((int(m_g.group(1)), int(m_g.group(2)), g))
+            else:
+                other_groups.append(g)
+        ym_groups.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        sorted_groups = [x[2] for x in ym_groups] + sorted(other_groups)
 
-    base_df = res_df[res_df["元ファイル"] == sel_file].copy() if sel_file != "（すべてのファイル合算）" else res_df.copy()
+        file_opts = ["（すべてのデータ合算）"] + sorted_groups
+        if st.session_state.get("amz_res_file") not in file_opts:
+            st.session_state["amz_res_file"] = "（すべてのデータ合算）"
+        sel_file = st.selectbox("📁 ① 対象データ（年月 / ショップ）", file_opts, key="amz_res_file")
+
+    base_df = res_df[res_df["表示グループ"] == sel_file].copy() if sel_file != "（すべてのデータ合算）" else res_df.copy()
     base_df = base_df.sort_values(by=["月間販売数", "月間販売額"], ascending=[False, False]).drop_duplicates(subset=["ASIN"], keep="first")
 
     with top_f2:
