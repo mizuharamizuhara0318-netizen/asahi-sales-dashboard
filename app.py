@@ -808,7 +808,7 @@ def get_inventory_files_info():
     p_hc, m_hc = find_file_multidir("*発注検討表*.xls*")
     return (p_ao, m_ao), (p_ng, m_ng), (p_kk, m_kk), (p_hc, m_hc)
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
     logi_map = {}
     for p, _ in [ao_info, ng_info]:
@@ -930,7 +930,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
 def get_target_file_info():
     return find_file_multidir("*今期目標*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_staff_target_master(file_path, file_mtime):
     targets = {k: dict(v) for k, v in DEFAULT_STAFF_TARGETS.items()}
     if file_path and os.path.exists(file_path):
@@ -1142,7 +1142,7 @@ def get_cost_master_file_info():
     if p: return p, m
     return find_file_multidir("*原価*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_cost_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
@@ -1172,7 +1172,7 @@ def get_member_price_file_info():
     if p: return p, m
     return find_file_multidir("*加盟店価格*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_member_price_master_v2(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
@@ -1208,7 +1208,7 @@ def get_lotmember_template_file_info():
     if p: return p, m
     return find_file_multidir("*加盟店価格データ*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_lotmember_sku_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
@@ -1236,7 +1236,7 @@ def get_member_group_file_info():
     if p: return p, m
     return find_file_multidir("*加盟店グループ管理*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_member_group_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
@@ -1324,7 +1324,7 @@ def get_rank_price_file_info():
         if p: return p, mt
     return None, 0
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_rank_price_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
@@ -1346,7 +1346,7 @@ def get_jan_file_info():
     if p: return p, m
     return find_file_multidir("*JAN*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_jan_master_v2(file_path, file_mtime):
     jan_dict, full_title_dict, std_price_dict = {}, {}, {}
     m_p, m_t = get_order_r_master_info()
@@ -1387,7 +1387,7 @@ def get_customer_file_info():
     if p: return p, m
     return find_file_multidir("*注文者会社名*.xls*")
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_customer_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
@@ -1399,7 +1399,7 @@ def load_customer_master(file_path, file_mtime):
         except Exception: pass
     return pd.DataFrame()
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def get_hanko_bytes():
     for d in [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]:
         if os.path.exists(d):
@@ -2142,13 +2142,11 @@ def _get_data_files_signature():
     return "|".join(sig)
 
 @st.cache_data(show_spinner=False, max_entries=1)
-def load_and_prep_data(_file_sig=""):
+def load_and_prep_data(file_sig=""):
     import gc
     gc.collect()
     cost_path, cost_mtime = get_cost_master_file_info()
-    cost_master = load_cost_master(cost_path, cost_mtime)
-    jan_path, jan_mtime = get_jan_file_info()
-    _, jan_title_dict_local, _ = load_jan_master_v2(jan_path, jan_mtime)
+    cost_master = {}
     cached_df = pd.DataFrame()
     existing_sources = set()
     existing_date_sources = set()
@@ -2273,16 +2271,30 @@ def load_and_prep_data(_file_sig=""):
     df = pd.concat(all_parts, ignore_index=True) if all_parts else pd.DataFrame()
 
     if not df.empty:
-        name_lookup = dict(jan_title_dict_local or {})
-        valid_names = df[(df["商品名"].notna()) & (df["商品名"].astype(str) != df["商品コード"].astype(str)) & (df["商品名"].astype(str).str.strip() != "")]
-        if not valid_names.empty:
-            name_lookup.update(valid_names.drop_duplicates("商品コード").set_index("商品コード")["商品名"].to_dict())
-        df = finalize_sales_df(df, cost_master, name_lookup)
-        if not new_yayoi_df.empty or not new_amz_df.empty:
-            try:
-                save_parquet_and_sync(df, CACHE_FILE, "sales_cache.parquet")
-            except Exception:
-                pass
+        has_new_csvs = (not new_yayoi_df.empty) or (not new_amz_df.empty)
+        required_cols_ok = all(c in df.columns for c in ("日付_dt", "単価原価", "原価合計", "粗利額"))
+        cost_updated_after_pq = bool(cost_mtime and pq_mtime and (cost_mtime > pq_mtime + 1))
+
+        if has_new_csvs or (not required_cols_ok) or cost_updated_after_pq:
+            # 新規CSV追加・初回・原価マスタ更新時のみ order_r を開いて再計算
+            cost_master = load_cost_master(cost_path, cost_mtime)
+            jan_path, jan_mtime = get_jan_file_info()
+            _, jan_title_dict_local, _ = load_jan_master_v2(jan_path, jan_mtime)
+            name_lookup = dict(jan_title_dict_local or {})
+            valid_names = df[(df["商品名"].notna()) & (df["商品名"].astype(str) != df["商品コード"].astype(str)) & (df["商品名"].astype(str).str.strip() != "")]
+            if not valid_names.empty:
+                name_lookup.update(valid_names.drop_duplicates("商品コード").set_index("商品コード")["商品名"].to_dict())
+            df = finalize_sales_df(df, cost_master, name_lookup)
+            if has_new_csvs or cost_updated_after_pq:
+                try:
+                    save_parquet_and_sync(df, CACHE_FILE, "sales_cache.parquet")
+                except Exception:
+                    pass
+        else:
+            # 高速起動パス：すでに確定済みのParquetを最小メモリ変換だけで即返す
+            if not pd.api.types.is_datetime64_any_dtype(df["日付_dt"]):
+                df["日付_dt"] = pd.to_datetime(df["日付_dt"], errors="coerce")
+        gc.collect()
     return df, len(csv_candidates), cost_master
 
 def render_universal_table(df_data, max_h=600):
@@ -2744,41 +2756,143 @@ def generate_meeting_top_cust_excel(res_df, title_str):
     return out.getvalue()
 
 # ========================================================
-# ★ データ読込 & マスタ初期化（ファイル変化シグネチャを渡して自動更新）
+# ★ ⚡ Phase 3 高速化・省メモリ：使う画面だけマスタ遅延読み込みエンジン
 # ========================================================
-df, file_count, cost_master_dict = load_and_prep_data(_get_data_files_signature())
-member_p_path, member_p_mtime = get_member_price_file_info()
-member_cust_sku_map, member_default_min_map = load_member_price_master_v2(member_p_path, member_p_mtime)
-lot_tpl_path, lot_tpl_mtime = get_lotmember_template_file_info()
-lotmember_sku_meta_dict = load_lotmember_sku_master(lot_tpl_path, lot_tpl_mtime)
-grp_path, grp_mtime = get_member_group_file_info()
-member_group_master_dict = load_member_group_master(grp_path, grp_mtime)
-jan_path, jan_mtime = get_jan_file_info()
-jan_master_dict, jan_title_dict, jan_std_price_dict = load_jan_master_v2(jan_path, jan_mtime)
-cust_path, cust_mtime = get_customer_file_info()
-customer_master_df = load_customer_master(cust_path, cust_mtime)
-target_path, target_mtime = get_target_file_info()
-staff_target_master = load_staff_target_master(target_path, target_mtime)
-hanko_bytes, hanko_file_path = get_hanko_bytes()
+_data_sig = _get_data_files_signature()
+df, file_count, cost_master_dict = load_and_prep_data(_data_sig)
 
+# 軽量なファイル更新日時だけ取得（CSV/Excel本体はまだ読まない）
 ao_info, ng_info, kk_info, hc_info = get_inventory_files_info()
-logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info)
 
+# 遅延読み込み対象マスタの初期プレースホルダ（必要な画面でのみ実体を読込）
+member_p_path, member_p_mtime = None, 0
+member_cust_sku_map, member_default_min_map = {}, {}
+lotmember_sku_meta_dict = {}
+member_group_master_dict = {}
+jan_master_dict, jan_title_dict, jan_std_price_dict = {}, {}, {}
+customer_master_df = pd.DataFrame()
+staff_target_master = DEFAULT_STAFF_TARGETS
+hanko_bytes, hanko_file_path = None, None
+logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map = {}, {}, pd.DataFrame(), {}
 raw_prod_title_map = {}
-if "元商品名" in df.columns and "商品コード" in df.columns:
-    raw_prod_title_map = df.dropna(subset=["商品コード", "元商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["元商品名"].to_dict()
-_m_p_raw, _m_t_raw = get_order_r_master_info()
-if _m_p_raw:
-    _m_data_raw = _load_order_r_all_sheets(_m_p_raw, _m_t_raw)
-    if _m_data_raw and _m_data_raw.get("raw_title_dict"):
-        raw_prod_title_map.update(_m_data_raw["raw_title_dict"])
-for k_t, v_t in (jan_title_dict or {}).items():
-    sk_trim = str(k_t).strip()
-    if sk_trim not in raw_prod_title_map:
-        raw_prod_title_map[sk_trim] = str(v_t).strip()
 
-_yayoi_only = df[df["得意先名"] != "アマゾンセラー"] if not df.empty and "得意先名" in df.columns else df
-_max_yayoi_dt = _yayoi_only["日付_dt"].max() if (not _yayoi_only.empty and "日付_dt" in _yayoi_only.columns and _yayoi_only["日付_dt"].notna().any()) else None
+_loaded_master_flags = set()
+
+def ensure_cost_master():
+    global cost_master_dict
+    if not cost_master_dict:
+        _cp, _cm = get_cost_master_file_info()
+        cost_master_dict = load_cost_master(_cp, _cm)
+    _loaded_master_flags.add("cost")
+    return cost_master_dict
+
+def ensure_jan_master():
+    global jan_master_dict, jan_title_dict, jan_std_price_dict
+    if "jan" not in _loaded_master_flags:
+        _jp, _jm = get_jan_file_info()
+        jan_master_dict, jan_title_dict, jan_std_price_dict = load_jan_master_v2(_jp, _jm)
+        _loaded_master_flags.add("jan")
+    return jan_master_dict, jan_title_dict, jan_std_price_dict
+
+def ensure_member_price_master():
+    global member_p_path, member_p_mtime, member_cust_sku_map, member_default_min_map
+    if "member_price" not in _loaded_master_flags:
+        member_p_path, member_p_mtime = get_member_price_file_info()
+        member_cust_sku_map, member_default_min_map = load_member_price_master_v2(member_p_path, member_p_mtime)
+        _loaded_master_flags.add("member_price")
+    return member_cust_sku_map, member_default_min_map
+
+def ensure_lotmember_and_group_masters():
+    global lotmember_sku_meta_dict, member_group_master_dict
+    if "lot_grp" not in _loaded_master_flags:
+        _lp, _lm = get_lotmember_template_file_info()
+        lotmember_sku_meta_dict = load_lotmember_sku_master(_lp, _lm)
+        _gp, _gm = get_member_group_file_info()
+        member_group_master_dict = load_member_group_master(_gp, _gm)
+        _loaded_master_flags.add("lot_grp")
+    return lotmember_sku_meta_dict, member_group_master_dict
+
+def ensure_customer_master():
+    global customer_master_df
+    if "customer" not in _loaded_master_flags:
+        _cup, _cum = get_customer_file_info()
+        customer_master_df = load_customer_master(_cup, _cum)
+        _loaded_master_flags.add("customer")
+    return customer_master_df
+
+def ensure_target_master():
+    global staff_target_master
+    if "target" not in _loaded_master_flags:
+        _tp, _tm = get_target_file_info()
+        staff_target_master = load_staff_target_master(_tp, _tm)
+        _loaded_master_flags.add("target")
+    return staff_target_master
+
+def ensure_hanko():
+    global hanko_bytes, hanko_file_path
+    if "hanko" not in _loaded_master_flags:
+        hanko_bytes, hanko_file_path = get_hanko_bytes()
+        _loaded_master_flags.add("hanko")
+    return hanko_bytes, hanko_file_path
+
+def ensure_inventory_masters():
+    global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
+    if "inventory" not in _loaded_master_flags:
+        logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info)
+        _loaded_master_flags.add("inventory")
+    return logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def _build_raw_prod_title_map_cached(df_len, sig, m_p_raw, m_t_raw):
+    rmap = {}
+    if not df.empty and "元商品名" in df.columns and "商品コード" in df.columns:
+        rmap = df.dropna(subset=["商品コード", "元商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["元商品名"].to_dict()
+    if m_p_raw:
+        _m_data_raw = _load_order_r_all_sheets(m_p_raw, m_t_raw)
+        if _m_data_raw and _m_data_raw.get("raw_title_dict"):
+            rmap.update(_m_data_raw["raw_title_dict"])
+    return rmap
+
+def ensure_raw_prod_title_map():
+    global raw_prod_title_map
+    if "raw_title" not in _loaded_master_flags:
+        _, _j_titles, _ = ensure_jan_master()
+        _mp, _mt = get_order_r_master_info()
+        raw_prod_title_map = dict(_build_raw_prod_title_map_cached(len(df), _data_sig, _mp, _mt))
+        for k_t, v_t in (_j_titles or {}).items():
+            sk_trim = str(k_t).strip()
+            if sk_trim not in raw_prod_title_map:
+                raw_prod_title_map[sk_trim] = str(v_t).strip()
+        _loaded_master_flags.add("raw_title")
+    return raw_prod_title_map
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def _get_sales_summary_meta(df_len, sig):
+    """27万行フルスキャンを毎回走らせず、最新日・年月一覧・担当者辞書を1回だけキャッシュ"""
+    if df.empty:
+        return None, [], [], datetime(2022, 1, 1).date(), datetime.now().date(), [], {}
+    if "得意先名" in df.columns and "日付_dt" in df.columns:
+        _y_mask = df["得意先名"] != "アマゾンセラー"
+        _max_y_dt = df.loc[_y_mask, "日付_dt"].max()
+    elif "日付_dt" in df.columns:
+        _max_y_dt = df["日付_dt"].max()
+    else:
+        _max_y_dt = None
+
+    _v_ym = sorted([str(x).strip() for x in df["年月"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]]) if "年月" in df.columns else []
+    _desc_ym = sorted(_v_ym, reverse=True)
+    _v_dts = df["日付_dt"].dropna() if "日付_dt" in df.columns else pd.Series(dtype="datetime64[ns]")
+    _min_d = _v_dts.min().date() if not _v_dts.empty else datetime(2022, 1, 1).date()
+    _max_d = _v_dts.max().date() if not _v_dts.empty else datetime.now().date()
+    _staffs = sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]]) if "担当者" in df.columns else []
+    _c2s = {}
+    if "得意先名" in df.columns and "担当者" in df.columns:
+        _st_non_empty = df[df["担当者"].astype(str).str.strip().ne("")]
+        if not _st_non_empty.empty:
+            _c2s = _st_non_empty.groupby("得意先名")["担当者"].last().to_dict()
+    return _max_y_dt, _v_ym, _desc_ym, _min_d, _max_d, _staffs, _c2s
+
+_max_yayoi_dt, valid_ym, desc_valid_ym, min_date, max_date, cached_staff_list, cached_cust_to_staff_map = _get_sales_summary_meta(len(df), _data_sig)
 _max_dt_str = _max_yayoi_dt.strftime("%Y/%m/%d") if pd.notna(_max_yayoi_dt) else "未取得"
 
 # Phase 2: URLパラメータ ?staff=... とサイドバーの「マイ担当者」を先に初期化
@@ -2853,6 +2967,8 @@ with col_upload:
                 if valid_r:
                     re_df = _parse_raw_df_to_standard(pd.concat(valid_r, ignore_index=True))
                     re_dates = set(re_df["日付"].dropna().unique())
+                    ensure_cost_master()
+                    ensure_jan_master()
                     kept_df = df[~df["日付"].isin(re_dates) | (df["得意先名"] == "アマゾンセラー")].copy()
                     fixed_df = finalize_sales_df(pd.concat([kept_df, re_df], ignore_index=True), cost_master_dict, jan_title_dict)
                     save_parquet_and_sync(fixed_df, CACHE_FILE, "sales_cache.parquet")
@@ -2895,6 +3011,8 @@ with col_upload:
                     added_yayoi.append(amz_concat)
 
                 if added_yayoi:
+                    ensure_cost_master()
+                    ensure_jan_master()
                     new_merged = pd.concat([base_df] + added_yayoi, ignore_index=True)
                     name_lookup = dict(jan_title_dict or {})
                     valid_names = new_merged[(new_merged["商品名"].notna()) & (new_merged["商品名"].astype(str) != new_merged["商品コード"].astype(str)) & (new_merged["商品名"].astype(str).str.strip() != "")]
@@ -2971,13 +3089,7 @@ if df.empty:
     st.error("売上データが見つかりませんでした。右上の「📥 データ追加・在庫更新・バックアップ」から「☁️ Googleドライブの最新ファイルを今すぐ同期」を押すか、GitHubの `sales_cache.parquet` を確認してください。")
     st.stop()
 
-valid_ym = sorted([str(x).strip() for x in df["年月"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
 latest_ym = valid_ym[-1] if valid_ym else _now_jst_safe().strftime("%Y年%m月")
-desc_valid_ym = sorted(valid_ym, reverse=True)
-
-valid_dts = df["日付_dt"].dropna()
-min_date = valid_dts.min().date() if not valid_dts.empty else datetime(2022, 1, 1).date()
-max_date = valid_dts.max().date() if not valid_dts.empty else datetime.now().date()
 
 curr_y = int(latest_ym[:4]) if len(latest_ym) >= 4 else _now_jst_safe().year
 curr_m = int(latest_ym[5:7]) if len(latest_ym) >= 7 else 1
@@ -3086,6 +3198,39 @@ with st.sidebar:
 view_type = st.session_state["active_view_mode"]
 _active_cat_name = next((c for c, ms in VIEW_CATEGORIES.items() if view_type in ms), "📊 売上分析")
 
+# ★ Phase 3: 選択中の表示モードに必要なマスタだけをオンデマンド読込（不要マスタはメモリ消費ゼロ）
+if view_type == '🧮 簡易見積＆利益シミュレーター':
+    ensure_cost_master()
+    ensure_member_price_master()
+    ensure_lotmember_and_group_masters()
+    ensure_jan_master()
+    ensure_customer_master()
+    ensure_hanko()
+    ensure_inventory_masters()
+    ensure_raw_prod_title_map()
+elif view_type == '🚀 次回値上げ・価格改定シミュレーター':
+    ensure_cost_master()
+    ensure_member_price_master()
+    ensure_lotmember_and_group_masters()
+    ensure_jan_master()
+elif view_type == '🏷️ ランク価格マスタ一覧':
+    ensure_cost_master()
+    ensure_member_price_master()
+    ensure_jan_master()
+elif view_type == '🏭 在庫・確保数＆発注検討アラート':
+    ensure_inventory_masters()
+    ensure_jan_master()
+elif view_type == '🛒 アマゾン日別注文数＆利益計算出力':
+    ensure_cost_master()
+    ensure_jan_master()
+elif view_type == '👤 担当者別 売上＆目標達成分析':
+    ensure_target_master()
+elif view_type == '📊 営業会議用：上位社 売上比較シート':
+    ensure_customer_master()
+elif view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)':
+    ensure_cost_master()
+    ensure_inventory_masters()
+
 try:
     if _qp_view != view_type:
         st.query_params["view"] = view_type
@@ -3131,7 +3276,7 @@ with col_top2:
 # ========================================================
 # ★ 🛒 アマゾン日別注文数＆利益計算出力（セラー日次CSV ＆ 弥生ベンダー自動連動）
 # ========================================================
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_amazon_sku_and_profit_masters():
     asin_to_sku = {}
     sku_to_clean_name = {}
@@ -3638,6 +3783,7 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
 
 @st.dialog("📦 商品別 在庫・確保数・発注検討ステータス詳細", width="large")
 def show_product_inventory_dialog(sku_code, prod_name):
+    ensure_inventory_masters()
     l_info = logi_inv_map.get(sku_code, {})
     h_info = hacchu_master_map.get(sku_code, {})
     y_res = yayoi_kakuho_map.get(sku_code, h_info.get("sheet_yayoi_res", 0))
@@ -3735,7 +3881,7 @@ def show_product_inventory_dialog(sku_code, prod_name):
 # ★ 🧮 簡易見積＆利益シミュレーター（＋ 🏷️ 加盟店価格登録CSV作成）
 # ========================================================
 @st.cache_data(show_spinner=False, max_entries=1)
-def _build_simulator_master_cache(_df_len, _jan_title_dict, _cost_master_dict, _jan_master_dict, _member_default_min_map, _lotmember_sku_meta_dict):
+def _build_simulator_master_cache(df_len, _jan_title_dict, _cost_master_dict, _jan_master_dict, _member_default_min_map, _lotmember_sku_meta_dict):
     code_to_name_map = df.dropna(subset=["商品コード", "商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict() if not df.empty else {}
     for k_t, v_t in _jan_title_dict.items():
         sk_trim = str(k_t).strip()
@@ -4664,7 +4810,39 @@ if "analysis_ym_start_v3" not in st.session_state:
 if "analysis_ym_end_v3" not in st.session_state:
     st.session_state["analysis_ym_end_v3"] = e_def if e_def in desc_valid_ym else desc_valid_ym[0]
 
-if view_type not in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '🔍 Amazon売れ筋リサーチ']:
+@st.cache_data(show_spinner=False, max_entries=1)
+def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
+    first_seen = df.groupby("商品コード")["日付_dt"].min().to_dict() if not df.empty else {}
+    c2n = (
+        df.dropna(subset=["商品コード", "商品名"])
+        .drop_duplicates(subset=["商品コード"])
+        .set_index("商品コード")["商品名"]
+        .to_dict()
+        if not df.empty
+        else {}
+    )
+    for k_t, v_t in (jan_title_dict or {}).items():
+        sk_t = str(k_t).strip()
+        if v_t and str(v_t).strip() not in ["", "nan"]:
+            c2n[sk_t] = str(v_t).strip()
+
+    p_pairs = df[["商品コード", "商品名"]].dropna().drop_duplicates() if not df.empty else pd.DataFrame(columns=["商品コード", "商品名"])
+    p_codes = p_pairs["商品コード"].astype(str).str.strip()
+    p_names = p_pairs["商品名"].astype(str).str.strip()
+    valid_p = ~p_codes.isin(["", "nan", "None"])
+    p_list = ["（すべて）"] + sorted((p_codes[valid_p] + " : " + p_names[valid_p]).tolist())
+    u_custs = (
+        sorted([str(x).strip() for x in df["得意先名"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
+        if not df.empty
+        else []
+    )
+    return first_seen, c2n, p_list, u_custs
+
+_is_sales_analysis_view = view_type not in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '🔍 Amazon売れ筋リサーチ']
+if _is_sales_analysis_view:
+    prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_lookup_cache(
+        len(df), str(max_date), len(jan_title_dict or {})
+    )
     col_mode, col_p1, col_p2, col_staff = st.columns([1, 1.2, 1.2, 1.6])
     with col_mode:
         date_mode = st.radio("指定単位", ["年月で指定", "日で指定"], horizontal=True, key="date_mode_radio_analysis")
@@ -4678,20 +4856,16 @@ if view_type not in ['📑 営業会議用：上位客先別売上実績', '📊
         with col_p2: d_end = st.date_input("終了日", value=e_date_calc, min_value=min_date, max_value=max_date)
 
     with col_staff:
-        staff_options = ["（すべて）"] + sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
+        staff_options = ["（すべて）"] + list(cached_staff_list)
         _ana_def_st = active_bookmark_staff if active_bookmark_staff in staff_options else "（すべて）"
         if st.session_state.get("analysis_staff_sel_v2") not in staff_options:
             st.session_state["analysis_staff_sel_v2"] = _ana_def_st
         sel_staff = st.selectbox("担当者指定", staff_options, key="analysis_staff_sel_v2")
 
-    all_unique_custs = sorted([str(x).strip() for x in df["得意先名"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
     c1, c2, c3, c4 = st.columns(4)
     with c1: sel_cust = st.selectbox("得意先名", ["（すべて）"] + all_unique_custs)
     with c2: search_cust = st.text_input("得意先検索", placeholder="会社名の一部を入力（例：丸藤、アマゾン）...")
-    with c3:
-        prod_pairs = df[["商品コード", "商品名"]].dropna().drop_duplicates()
-        prod_list = ["（すべて）"] + sorted([f"{str(r['商品コード']).strip()} : {str(r['商品名']).strip()}" for _, r in prod_pairs.iterrows() if str(r['商品コード']).strip() not in ["", "nan", "None"]])
-        sel_prod = st.selectbox("商品選択", prod_list)
+    with c3: sel_prod = st.selectbox("商品選択", prod_list)
     with c4: search_prod = st.text_input("商品検索", placeholder="商品コード・品名の一部を入力...")
 
     matched_custs = []
@@ -4706,43 +4880,11 @@ if view_type not in ['📑 営業会議用：上位客先別売上実績', '📊
     limit_col, _, _, _ = st.columns(4)
     with limit_col: limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0)
 else:
+    prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = {}, {}, ["（すべて）"], []
     date_mode = "年月で指定"
     ym_start = st.session_state.get("analysis_ym_start_v3", latest_ym)
     ym_end = st.session_state.get("analysis_ym_end_v3", latest_ym)
     sel_staff, sel_cust, search_cust, sel_prod, search_prod, limit_val, matched_custs, chosen_sub_branch = "（すべて）", "（すべて）", "", "（すべて）", "", 50, [], ""
-
-@st.cache_data(show_spinner=False, max_entries=1)
-def _build_sales_lookup_cache(_df_len, _max_dt_str, _jan_title_dict):
-    first_seen = df.groupby("商品コード")["日付_dt"].min().to_dict() if not df.empty else {}
-    c2n = (
-        df.dropna(subset=["商品コード", "商品名"])
-        .drop_duplicates(subset=["商品コード"])
-        .set_index("商品コード")["商品名"]
-        .to_dict()
-        if not df.empty
-        else {}
-    )
-    for k_t, v_t in (_jan_title_dict or {}).items():
-        sk_t = str(k_t).strip()
-        if v_t and str(v_t).strip() not in ["", "nan"]:
-            c2n[sk_t] = str(v_t).strip()
-
-    p_pairs = df[["商品コード", "商品名"]].dropna().drop_duplicates() if not df.empty else pd.DataFrame(columns=["商品コード", "商品名"])
-    p_list = ["（すべて）"] + sorted([
-        f"{str(r['商品コード']).strip()} : {str(r['商品名']).strip()}"
-        for _, r in p_pairs.iterrows()
-        if str(r["商品コード"]).strip() not in ["", "nan", "None"]
-    ])
-    u_custs = (
-        sorted([str(x).strip() for x in df["得意先名"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
-        if not df.empty
-        else []
-    )
-    return first_seen, c2n, p_list, u_custs
-
-prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_lookup_cache(
-    len(df), str(max_date), jan_title_dict
-)
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
@@ -4954,43 +5096,56 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
         def calc_annual_target(st_name):
             return int(staff_target_master.get(normalize_target_staff_name(st_name), {}).get("annual", 0))
 
-        # ★B2Bの「未出荷受注残」と弥生の「在庫確保残」から、担当者別の『未出荷注文残（見込売上）』を算出！
-        b2b_unship_by_staff = {}
-        b2b_cache_path = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
-        if os.path.exists(b2b_cache_path):
+        # ★Phase 3: B2B未出荷残をキャッシュ付き集計（毎回4.5MB JSONを再読込しない）
+        @st.cache_data(show_spinner=False, max_entries=1)
+        def _calc_b2b_unship_by_staff_cached(b_path, b_mtime, b_size, df_len):
+            res_map = {}
+            if not b_path or not os.path.exists(b_path):
+                return res_map
             try:
-                with open(b2b_cache_path, "r", encoding="utf-8") as f_b:
+                with open(b_path, "r", encoding="utf-8") as f_b:
                     b_orders = json.load(f_b).get("orders_map", {}).values()
-                cust_to_staff_map = df[df["担当者"].str.strip().ne("")].groupby("得意先名")["担当者"].last().to_dict() if not df.empty else {}
                 for od in b_orders:
                     st_nm = str(od.get("order_status_name", "")).strip()
                     if "キャンセル" in st_nm or "取消" in st_nm:
                         continue
                     c_dt = str(od.get("commit_date", "") or "").strip()
                     if c_dt and len(c_dt) >= 10 and not c_dt.startswith("0000"):
-                        continue  # すでに出荷済のものは除外
+                        continue
                     comp_b = clean_cust_name(str(od.get("order_company_name", "")).strip()) or str(od.get("order_name01", "")).strip()
                     s_raw = str(od.get("customer_charge", "") or "").strip()
-                    s_norm = normalize_target_staff_name(s_raw) if s_raw else cust_to_staff_map.get(comp_b, "")
+                    s_norm = normalize_target_staff_name(s_raw) if s_raw else cached_cust_to_staff_map.get(comp_b, "")
                     amt_b = sum(int(clean_num(dt.get("product_price_notax", dt.get("product_price", 0)))) * int(clean_num(dt.get("product_quantity", 0))) for dt in (od.get("details") or []))
                     if s_norm and amt_b > 0:
-                        b2b_unship_by_staff[s_norm] = b2b_unship_by_staff.get(s_norm, 0) + amt_b
+                        res_map[s_norm] = res_map.get(s_norm, 0) + amt_b
             except Exception:
                 pass
+            return res_map
 
-        # 弥生の在庫確保データ（yayoi_kakuho_df）の金額換算も合算（不要な場合はチェックボックスで切替可能）
-        yayoi_kakuho_by_staff = {}
-        if not yayoi_kakuho_df.empty:
-            sku_avg_price = df[df["数量"] > 0].groupby("商品コード")["単価"].last().to_dict() if not df.empty else {}
-            for _, kr in yayoi_kakuho_df.iterrows():
-                st_k = normalize_target_staff_name(str(kr.get("担当者", "")).strip())
-                sk_k = str(kr.get("商品コード", "")).strip()
-                q_k = int(clean_num(kr.get("確保残数", 0)))
-                u_p = int(sku_avg_price.get(sk_k, member_default_min_map.get(sk_k, 0)))
-                if st_k and q_k > 0 and u_p > 0:
-                    yayoi_kakuho_by_staff[st_k] = yayoi_kakuho_by_staff.get(st_k, 0) + (q_k * u_p)
+        b2b_cache_path = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
+        if os.path.exists(b2b_cache_path):
+            b2b_unship_by_staff = _calc_b2b_unship_by_staff_cached(
+                b2b_cache_path, os.path.getmtime(b2b_cache_path), os.path.getsize(b2b_cache_path), len(df)
+            )
+        else:
+            b2b_unship_by_staff = {}
 
         inc_kakuho = st.checkbox("📦 B2B未出荷残に加えて『弥生・在庫確保残（引当残）』の見込金額も着地予測に含める", value=False, key="st_inc_yayoi_kakuho_chk")
+
+        # 弥生の在庫確保データ（yayoi_kakuho_df）はチェックON時のみ遅延読込
+        yayoi_kakuho_by_staff = {}
+        if inc_kakuho:
+            ensure_inventory_masters()
+            ensure_member_price_master()
+            if not yayoi_kakuho_df.empty:
+                sku_avg_price = df[df["数量"] > 0].groupby("商品コード")["単価"].last().to_dict() if not df.empty else {}
+                for _, kr in yayoi_kakuho_df.iterrows():
+                    st_k = normalize_target_staff_name(str(kr.get("担当者", "")).strip())
+                    sk_k = str(kr.get("商品コード", "")).strip()
+                    q_k = int(clean_num(kr.get("確保残数", 0)))
+                    u_p = int(sku_avg_price.get(sk_k, member_default_min_map.get(sk_k, 0)))
+                    if st_k and q_k > 0 and u_p > 0:
+                        yayoi_kakuho_by_staff[st_k] = yayoi_kakuho_by_staff.get(st_k, 0) + (q_k * u_p)
 
         def get_staff_backlog_amt(st_name):
             norm_s = normalize_target_staff_name(st_name)
@@ -5125,7 +5280,7 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
     with col_m1: target_meeting_ym = st.selectbox("対象月度（期間ショートカット連動）", desc_valid_ym, key="tgt_ym_meeting_v3")
     with col_m2: compare_cust_count = st.selectbox("比較上位社数", [4, 6, 8, 10, 20, 30], index=0, key="compare_cust_count_meeting_v3")
     with col_m3:
-        staff_options_meeting = ["（すべて）"] + sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
+        staff_options_meeting = ["（すべて）"] + list(cached_staff_list)
         _mtg_def_st = active_bookmark_staff if active_bookmark_staff in staff_options_meeting else "（すべて）"
         if st.session_state.get("meeting_staff_sel_v3") not in staff_options_meeting:
             st.session_state["meeting_staff_sel_v3"] = _mtg_def_st
@@ -5253,7 +5408,7 @@ elif view_type == '📑 営業会議用：上位客先別売上実績':
     with col_m1: target_meeting_ym = st.selectbox("対象月度（期間ショートカット連動）", desc_valid_ym, key="tgt_ym_topcust_v3")
     with col_m2: meeting_cust_count = st.selectbox("表示上位数", [10, 20, 30, 50, 100], index=0, key="meeting_cust_count_v3")
     with col_m3:
-        staff_options_topcust = ["（すべて）"] + sorted([str(x).strip() for x in df["担当者"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
+        staff_options_topcust = ["（すべて）"] + list(cached_staff_list)
         _tc_def_st = active_bookmark_staff if active_bookmark_staff in staff_options_topcust else "（すべて）"
         if st.session_state.get("topcust_staff_sel_v3") not in staff_options_topcust:
             st.session_state["topcust_staff_sel_v3"] = _tc_def_st
@@ -5357,7 +5512,7 @@ def _roundup_100(val):
     except Exception:
         return 0
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=1)
 def load_price_revision_master(file_path, file_mtime):
     if not file_path or not os.path.exists(file_path):
         return pd.DataFrame()
@@ -6070,8 +6225,6 @@ def get_valid_b2b_access_token():
 
 B2B_ORDERS_CACHE_FILE = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
 
-B2B_ORDERS_CACHE_FILE = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
-
 def _slim_b2b_order(od):
     """1伝票あたり約150個ある不要項目を削ぎ落とし、メモリ使用量を93%削減する"""
     if not isinstance(od, dict):
@@ -6107,6 +6260,17 @@ def _slim_b2b_order(od):
         "details": slim_details
     }
 
+@st.cache_data(show_spinner=False, max_entries=1)
+def _parse_b2b_orders_json_cached(file_path, file_mtime, file_size):
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_map = data.get("orders_map", {})
+        slim_map = {k: _slim_b2b_order(v) for k, v in raw_map.items()}
+        return {"orders_map": slim_map, "updated_at": data.get("updated_at", "")}
+    except Exception:
+        return {"orders_map": {}, "updated_at": ""}
+
 def _load_b2b_orders_disk_cache():
     if not os.path.exists(B2B_ORDERS_CACHE_FILE):
         service, folder_id = get_gdrive_service_and_folder()
@@ -6131,11 +6295,9 @@ def _load_b2b_orders_disk_cache():
                 pass
     if os.path.exists(B2B_ORDERS_CACHE_FILE):
         try:
-            with open(B2B_ORDERS_CACHE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            raw_map = data.get("orders_map", {})
-            slim_map = {k: _slim_b2b_order(v) for k, v in raw_map.items()}
-            return {"orders_map": slim_map, "updated_at": data.get("updated_at", "")}
+            mt = os.path.getmtime(B2B_ORDERS_CACHE_FILE)
+            sz = os.path.getsize(B2B_ORDERS_CACHE_FILE)
+            return _parse_b2b_orders_json_cached(B2B_ORDERS_CACHE_FILE, mt, sz)
         except Exception:
             pass
     return {"orders_map": {}, "updated_at": ""}
@@ -6398,128 +6560,126 @@ if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API
         if not raw_orders:
             st.stop()
 
-    # 受注ヘッダ＆商品明細の展開（スマレジEC・B2Bの期間別売上CSVと完全同一の計算式）
-    order_header_rows = []
-    detail_rows = []
-    for od in raw_orders:
-        oid = str(od.get("serial_order_id", "")).strip()
-        comp = clean_cust_name(str(od.get("order_company_name", "")).strip()) or str(od.get("order_name01", "")).strip()
-        status_nm = str(od.get("order_status_name", "")).strip()
-        if "キャンセル" in status_nm or "取消" in status_nm:
-            continue
-
-        hasso_dt = str(od.get("hasso_date", "") or "").strip()
-        commit_dt = str(od.get("commit_date", "") or "").strip()
-        ord_dt_raw = str(
-            od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or hasso_dt or commit_dt or ""
-        ).strip()
-
-        ord_date_10 = ord_dt_raw[:10].replace("/", "-") if len(ord_dt_raw) >= 10 else ""
-        commit_date_10 = commit_dt[:10].replace("/", "-") if (commit_dt and len(commit_dt) >= 10 and not commit_dt.startswith("0000")) else ""
-
-        # 出荷日(commit_date_10)が入っている全伝票（キャンセル除く）を出荷済とする
-        is_shipped = bool(commit_date_10)
-        ship_badge = "✅ 出荷済" if is_shipped else "⏳ 未出荷(見込み)"
-
-        # 期間フィルタリング（出荷日基準 or 受注日基準）
-        if date_basis_mode.startswith("🚚"):
-            if is_shipped:
-                target_d = commit_date_10 or ord_date_10
-                if not (d_from_str <= target_d <= d_to_str):
-                    continue
-            else:
-                if ord_date_10 and not (d_from_str <= ord_date_10 <= d_to_str):
-                    continue
-        else:
-            if ord_date_10 and not (d_from_str <= ord_date_10 <= d_to_str):
+    # ★Phase 3: B2B受注ヘッダ＆商品明細の展開をキャッシュ化＋担当者O(1)辞書参照で爆速化
+    @st.cache_data(show_spinner=False, max_entries=2)
+    def _build_b2b_tables_cached(cache_sig, d_from, d_to, basis_mode, cost_len, df_len):
+        order_header_rows = []
+        detail_rows = []
+        for od in raw_orders:
+            oid = str(od.get("serial_order_id", "")).strip()
+            comp = clean_cust_name(str(od.get("order_company_name", "")).strip()) or str(od.get("order_name01", "")).strip()
+            status_nm = str(od.get("order_status_name", "")).strip()
+            if "キャンセル" in status_nm or "取消" in status_nm:
                 continue
 
-        staff_raw = str(od.get("customer_charge", "") or "").strip()
-        staff_nm = normalize_target_staff_name(staff_raw) if staff_raw else ""
-        if not staff_nm and not df.empty and comp:
-            matched_st = df[df["得意先名"] == comp]["担当者"]
-            if not matched_st.empty:
-                staff_nm = matched_st.iloc[-1]
+            hasso_dt = str(od.get("hasso_date", "") or "").strip()
+            commit_dt = str(od.get("commit_date", "") or "").strip()
+            ord_dt_raw = str(
+                od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or hasso_dt or commit_dt or ""
+            ).strip()
 
-        details = od.get("details", [])
-        ord_notax_sum = 0
-        ord_cost_sum = 0
-        ord_qty_sum = 0
-        item_summary_list = []
+            ord_date_10 = ord_dt_raw[:10].replace("/", "-") if len(ord_dt_raw) >= 10 else ""
+            commit_date_10 = commit_dt[:10].replace("/", "-") if (commit_dt and len(commit_dt) >= 10 and not commit_dt.startswith("0000")) else ""
 
-        for dt_item in (details if isinstance(details, list) else []):
-            sku = clean_code_str(dt_item.get("product_code") or dt_item.get("order_product_code") or "")
-            pname = clean_product_name(str(dt_item.get("product_name", "")).strip())
-            jan = str(dt_item.get("product_jan_cd", "") or "").strip()
-            qty = int(clean_num(dt_item.get("product_quantity", 0)))
-            u_price = int(clean_num(dt_item.get("product_price_notax", dt_item.get("product_price", 0))))
-            line_amt = u_price * qty
-            # スマレジAPI側の原価（plg_raku2_stock_price）を優先し、0のときだけマスタ原価を使用
-            api_cost = clean_num(dt_item.get("plg_raku2_stock_price", 0))
-            u_cost = int(round(api_cost)) if api_cost > 0 else int(round(clean_num(cost_master_dict.get(sku, 0))))
-            line_cost = u_cost * qty
-            line_prof = line_amt - line_cost
-            line_margin = round(line_prof / line_amt * 100.0, 1) if line_amt > 0 else 0.0
+            is_shipped = bool(commit_date_10)
+            ship_badge = "✅ 出荷済" if is_shipped else "⏳ 未出荷(見込み)"
 
-            ord_notax_sum += line_amt
-            ord_cost_sum += line_cost
-            ord_qty_sum += qty
-            if sku or pname:
-                item_summary_list.append(f"{sku}({qty})")
+            if basis_mode.startswith("🚚"):
+                if is_shipped:
+                    target_d = commit_date_10 or ord_date_10
+                    if not (d_from <= target_d <= d_to):
+                        continue
+                else:
+                    if ord_date_10 and not (d_from <= ord_date_10 <= d_to):
+                        continue
+            else:
+                if ord_date_10 and not (d_from <= ord_date_10 <= d_to):
+                    continue
 
-            detail_rows.append({
+            staff_raw = str(od.get("customer_charge", "") or "").strip()
+            staff_nm = normalize_target_staff_name(staff_raw) if staff_raw else ""
+            if not staff_nm and comp:
+                staff_nm = cached_cust_to_staff_map.get(comp, "")
+
+            details = od.get("details", [])
+            ord_notax_sum = 0
+            ord_cost_sum = 0
+            ord_qty_sum = 0
+            item_summary_list = []
+
+            for dt_item in (details if isinstance(details, list) else []):
+                sku = clean_code_str(dt_item.get("product_code") or dt_item.get("order_product_code") or "")
+                pname = clean_product_name(str(dt_item.get("product_name", "")).strip())
+                jan = str(dt_item.get("product_jan_cd", "") or "").strip()
+                qty = int(clean_num(dt_item.get("product_quantity", 0)))
+                u_price = int(clean_num(dt_item.get("product_price_notax", dt_item.get("product_price", 0))))
+                line_amt = u_price * qty
+                api_cost = clean_num(dt_item.get("plg_raku2_stock_price", 0))
+                u_cost = int(round(api_cost)) if api_cost > 0 else int(round(clean_num(cost_master_dict.get(sku, 0))))
+                line_cost = u_cost * qty
+                line_prof = line_amt - line_cost
+                line_margin = round(line_prof / line_amt * 100.0, 1) if line_amt > 0 else 0.0
+
+                ord_notax_sum += line_amt
+                ord_cost_sum += line_cost
+                ord_qty_sum += qty
+                if sku or pname:
+                    item_summary_list.append(f"{sku}({qty})")
+
+                detail_rows.append({
+                    "区分": ship_badge,
+                    "受注日時": ord_dt_raw[:16],
+                    "出荷予定日": hasso_dt[:10] if hasso_dt else "",
+                    "受注ID": int(oid) if oid.isdigit() else oid,
+                    "受注ステータス": status_nm,
+                    "得意先名": comp,
+                    "商品コード": sku,
+                    "商品名": pname,
+                    "JANコード": jan,
+                    "数量": qty,
+                    "単価(税別)": u_price,
+                    "金額(税別)": line_amt,
+                    "原価合計": line_cost,
+                    "粗利額": line_prof,
+                    "粗利率_数値": line_margin,
+                    "粗利率": f"{line_margin:.1f}%" if line_amt > 0 else "-",
+                    "出荷日": commit_date_10,
+                    "担当者": staff_nm
+                })
+
+            disc_val = int(round(clean_num(od.get("discount", 0))))
+            if ord_notax_sum == 0:
+                sub_tax_in = int(clean_num(od.get("subtotal", 0)))
+                tax_v = int(clean_num(od.get("tax", 0)))
+                ord_notax_sum = (sub_tax_in - tax_v) if tax_v > 0 else int(round(sub_tax_in / 1.10))
+
+            ord_prof_sum = ord_notax_sum - ord_cost_sum + disc_val
+            ord_margin_pct = round(ord_prof_sum / ord_notax_sum * 100.0, 1) if ord_notax_sum > 0 else 0.0
+
+            order_header_rows.append({
                 "区分": ship_badge,
                 "受注日時": ord_dt_raw[:16],
                 "出荷予定日": hasso_dt[:10] if hasso_dt else "",
                 "受注ID": int(oid) if oid.isdigit() else oid,
                 "受注ステータス": status_nm,
                 "得意先名": comp,
-                "商品コード": sku,
-                "商品名": pname,
-                "JANコード": jan,
-                "数量": qty,
-                "単価(税別)": u_price,
-                "金額(税別)": line_amt,
-                "原価合計": line_cost,
-                "粗利額": line_prof,
-                "粗利率_数値": line_margin,
-                "粗利率": f"{line_margin:.1f}%" if line_amt > 0 else "-",
+                "注文商品内訳(抜粋)": " / ".join(item_summary_list[:4]) + (" 他" if len(item_summary_list) > 4 else ""),
+                "点数合計": ord_qty_sum,
+                "商品代金(税別)": ord_notax_sum,
+                "調整額": disc_val,
+                "原価合計": ord_cost_sum,
+                "粗利額": ord_prof_sum,
+                "粗利率_数値": ord_margin_pct,
+                "粗利率": f"{ord_margin_pct:.1f}%" if ord_notax_sum > 0 else "-",
                 "出荷日": commit_date_10,
                 "担当者": staff_nm
             })
+        return pd.DataFrame(order_header_rows), pd.DataFrame(detail_rows)
 
-        # ★スマレジ「期間別売上」CSVと完全一致させる計算式：
-        # 商品代金合計(税別) は純粋な商品合計、粗利合計 ＝ 商品代金合計(税別) － 原価合計(税別) ＋ 調整額(discount)
-        disc_val = int(round(clean_num(od.get("discount", 0))))
-        if ord_notax_sum == 0:
-            sub_tax_in = int(clean_num(od.get("subtotal", 0)))
-            tax_v = int(clean_num(od.get("tax", 0)))
-            ord_notax_sum = (sub_tax_in - tax_v) if tax_v > 0 else int(round(sub_tax_in / 1.10))
-
-        ord_prof_sum = ord_notax_sum - ord_cost_sum + disc_val
-        ord_margin_pct = round(ord_prof_sum / ord_notax_sum * 100.0, 1) if ord_notax_sum > 0 else 0.0
-
-        order_header_rows.append({
-            "区分": ship_badge,
-            "受注日時": ord_dt_raw[:16],
-            "出荷予定日": hasso_dt[:10] if hasso_dt else "",
-            "受注ID": int(oid) if oid.isdigit() else oid,
-            "受注ステータス": status_nm,
-            "得意先名": comp,
-            "注文商品内訳(抜粋)": " / ".join(item_summary_list[:4]) + (" 他" if len(item_summary_list) > 4 else ""),
-            "点数合計": ord_qty_sum,
-            "商品代金(税別)": ord_notax_sum,
-            "調整額": disc_val,
-            "原価合計": ord_cost_sum,
-            "粗利額": ord_prof_sum,
-            "粗利率_数値": ord_margin_pct,
-            "粗利率": f"{ord_margin_pct:.1f}%" if ord_notax_sum > 0 else "-",
-            "出荷日": commit_date_10,
-            "担当者": staff_nm
-        })
-
-    hdr_df = pd.DataFrame(order_header_rows)
-    det_df = pd.DataFrame(detail_rows)
+    _b2b_sig = f"{last_up_str}_{len(raw_orders)}"
+    hdr_df, det_df = _build_b2b_tables_cached(_b2b_sig, d_from_str, d_to_str, date_basis_mode, len(cost_master_dict), len(df))
+    hdr_df = hdr_df.copy()
+    det_df = det_df.copy()
 
     if hdr_df.empty:
         st.info("指定期間の受注データはありませんでした。")
@@ -7369,55 +7529,65 @@ def _fetch_proposal_file_from_gdrive(rel_path):
     return ""
 
 
+@st.cache_data(show_spinner=False, max_entries=1)
+def _parse_drive_extracted_proposals_cached(cp_path, cp_mtime, cp_size):
+    try:
+        with open(cp_path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        raw_items = data.get("items", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        converted = []
+        for idx, it in enumerate(raw_items, 1):
+            if not isinstance(it, dict):
+                continue
+            rel_p = str(it.get("rel_path", "") or "").strip()
+            fname = str(it.get("file_name", "") or "").strip()
+            ext_u = str(it.get("ext", "") or "").upper()
+            ym_s = str(it.get("ym") or "").strip()
+            short_ym = ym_s.replace("-", "")[2:] if len(ym_s) >= 7 else "DRV"
+            pid = f"{short_ym}-{idx:03d}"
+            par_obj = {
+                "prop_id": pid,
+                "prod_name": str(it.get("title") or os.path.splitext(fname)[0] or pid).strip(),
+                "staff": str(it.get("member") or "未設定").strip(),
+                "status": "起案中",
+                "target_date": ym_s,
+                "memo": "",
+                "comments": [],
+                "likes": [],
+                "img_file": "",
+                "excel_file": "",
+                "pdf_file": "",
+                "drive_rel_path": rel_p,
+                "drive_ext": ext_u,
+                "file_name": fname,
+                "updated_at": str(it.get("updated_at") or "").strip(),
+                "from_drive_scan": True,
+            }
+            converted.append(par_obj)
+
+            sheets_in_json = it.get("sheets") or []
+            if isinstance(sheets_in_json, list):
+                for s_i, s_nm in enumerate(sheets_in_json, 1):
+                    ch_obj = dict(par_obj)
+                    ch_obj["prop_id"] = f"{pid}-S{s_i:02d}"
+                    ch_obj["parent_id"] = pid
+                    ch_obj["sheet_name"] = str(s_nm)
+                    ch_obj["prod_name"] = str(s_nm)
+                    ch_obj["comments"] = []
+                    ch_obj["likes"] = []
+                    converted.append(ch_obj)
+        return converted, str(data.get("updated_at", "") if isinstance(data, dict) else "")
+    except Exception:
+        return [], ""
+
+
 def load_drive_extracted_proposals():
     for cp in PROPOSALS_DRIVE_CACHE_CANDIDATES:
         if os.path.exists(cp):
             try:
-                with open(cp, "r", encoding="utf-8") as fp:
-                    data = json.load(fp)
-                raw_items = data.get("items", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-                converted = []
-                for idx, it in enumerate(raw_items, 1):
-                    if not isinstance(it, dict):
-                        continue
-                    rel_p = str(it.get("rel_path", "") or "").strip()
-                    fname = str(it.get("file_name", "") or "").strip()
-                    ext_u = str(it.get("ext", "") or "").upper()
-                    ym_s = str(it.get("ym") or "").strip()
-                    short_ym = ym_s.replace("-", "")[2:] if len(ym_s) >= 7 else "DRV"
-                    pid = f"{short_ym}-{idx:03d}"
-                    par_obj = {
-                        "prop_id": pid,
-                        "prod_name": str(it.get("title") or os.path.splitext(fname)[0] or pid).strip(),
-                        "staff": str(it.get("member") or "未設定").strip(),
-                        "status": "起案中",
-                        "target_date": ym_s,
-                        "memo": "",
-                        "comments": [],
-                        "likes": [],
-                        "img_file": "",
-                        "excel_file": "",
-                        "pdf_file": "",
-                        "drive_rel_path": rel_p,
-                        "drive_ext": ext_u,
-                        "file_name": fname,
-                        "updated_at": str(it.get("updated_at") or "").strip(),
-                        "from_drive_scan": True,
-                    }
-                    converted.append(par_obj)
-
-                    sheets_in_json = it.get("sheets") or []
-                    if isinstance(sheets_in_json, list):
-                        for s_i, s_nm in enumerate(sheets_in_json, 1):
-                            ch_obj = dict(par_obj)
-                            ch_obj["prop_id"] = f"{pid}-S{s_i:02d}"
-                            ch_obj["parent_id"] = pid
-                            ch_obj["sheet_name"] = str(s_nm)
-                            ch_obj["prod_name"] = str(s_nm)
-                            ch_obj["comments"] = []
-                            ch_obj["likes"] = []
-                            converted.append(ch_obj)
-                return converted, str(data.get("updated_at", "") if isinstance(data, dict) else "")
+                converted, up_at = _parse_drive_extracted_proposals_cached(cp, os.path.getmtime(cp), os.path.getsize(cp))
+                if converted or up_at:
+                    return [dict(x) for x in converted], up_at
             except Exception:
                 pass
     return [], ""
@@ -7719,6 +7889,24 @@ def render_excel_sheet_as_1page_png(excel_path, file_mtime, sheet_name):
         return None, str(e)
 
 
+@st.cache_data(ttl=60, show_spinner=False, max_entries=1)
+def _get_proposal_files_index():
+    """提案資料フォルダのファイル一覧を60秒キャッシュし、毎回globスキャンする負荷を削減"""
+    search_dirs = [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]
+    entries = []
+    for d in search_dirs:
+        if not os.path.exists(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in (".png", ".jpg", ".jpeg", ".xlsx", ".xls", ".pdf"):
+                    entries.append((fn.lower(), ext, os.path.join(d, fn)))
+        except Exception:
+            continue
+    return entries
+
+
 def find_proposal_attachments_all(prop_id, img_hint="", xls_hint="", pdf_hint=""):
     search_dirs = [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]
     found_imgs, found_excels, found_pdfs = [], [], []
@@ -7743,17 +7931,16 @@ def find_proposal_attachments_all(prop_id, img_hint="", xls_hint="", pdf_hint=""
                         _add_unique(p, target_list)
                         break
 
-    for d in search_dirs:
-        if not os.path.exists(d):
-            continue
-        for ext in ("*.png", "*.jpg", "*.jpeg"):
-            for fp in glob.glob(os.path.join(d, f"*{prop_id}*{ext[1:]}")):
-                _add_unique(fp, found_imgs)
-        for ext in ("*.xlsx", "*.xls"):
-            for fp in glob.glob(os.path.join(d, f"*{prop_id}*{ext[1:]}")):
-                _add_unique(fp, found_excels)
-        for fp in glob.glob(os.path.join(d, f"*{prop_id}*.pdf")):
-            _add_unique(fp, found_pdfs)
+    pid_low = str(prop_id or "").lower()
+    if pid_low:
+        for fn_low, ext, full_p in _get_proposal_files_index():
+            if pid_low in fn_low:
+                if ext in (".png", ".jpg", ".jpeg"):
+                    _add_unique(full_p, found_imgs)
+                elif ext in (".xlsx", ".xls"):
+                    _add_unique(full_p, found_excels)
+                elif ext == ".pdf":
+                    _add_unique(full_p, found_pdfs)
 
     return found_imgs, found_excels, found_pdfs
 
@@ -8466,8 +8653,12 @@ if view_type == '💡 商品提案・進捗管理':
                 return False
             if f_pstat != "（すべて）" and obj.get("status") != f_pstat:
                 return False
-            if f_pkw.strip() and f_pkw.strip().lower() not in json.dumps(obj, ensure_ascii=False).lower():
-                return False
+            if f_pkw.strip():
+                kw_low = f_pkw.strip().lower()
+                cm_txt = " ".join(str(c.get("text", "")) + " " + str(c.get("author", "")) for c in (obj.get("comments") or []))
+                hay = f"{obj.get('prop_id','')} {obj.get('prod_name','')} {obj.get('staff','')} {obj.get('status','')} {obj.get('memo','')} {obj.get('target_date','')} {cm_txt}".lower()
+                if kw_low not in hay:
+                    return False
             if only_stale_chk:
                 sd = _get_proposal_stale_days(obj)
                 if not (sd is not None and sd >= stale_threshold_days):
