@@ -8344,8 +8344,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
         start_idx = (cur_page - 1) * int(card_limit)
         end_idx = min(start_idx + int(card_limit), tot_hit)
 
-        def _render_amz_pager(pos_tag):
-            if st.session_state.pop("_amz_scroll_top", False):
+        if st.session_state.pop("_amz_scroll_top", False):
             components.html(
                 f"""
                 <script>
@@ -8396,7 +8395,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                     st.rerun()
 
         _render_amz_pager("top")
-
+        
         disp_cards = w_df.iloc[start_idx:end_idx]
         for offset_i, (_, row) in enumerate(disp_cards.iterrows()):
             rank_no = start_idx + offset_i + 1
