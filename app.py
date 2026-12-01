@@ -8345,10 +8345,42 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
         end_idx = min(start_idx + int(card_limit), tot_hit)
 
         def _render_amz_pager(pos_tag):
+            if st.session_state.pop("_amz_scroll_top", False):
+            components.html(
+                f"""
+                <script>
+                (function() {{
+                    // {cur_page}_{time.time()}
+                    function scrollToTop() {{
+                        try {{
+                            var pWin = window.parent;
+                            var pDoc = pWin.document;
+                            pWin.scrollTo(0, 0);
+                            if (pDoc.documentElement) pDoc.documentElement.scrollTop = 0;
+                            if (pDoc.body) pDoc.body.scrollTop = 0;
+                            var containers = pDoc.querySelectorAll(
+                                'section.stMain, section.main, [data-testid="stAppViewContainer"], [data-testid="stMain"]'
+                            );
+                            containers.forEach(function(el) {{
+                                el.scrollTop = 0;
+                            }});
+                        }} catch (e) {{}}
+                    }}
+                    scrollToTop();
+                    setTimeout(scrollToTop, 100);
+                    setTimeout(scrollToTop, 300);
+                }})();
+                </script>
+                """,
+                height=0,
+            )
+
+        def _render_amz_pager(pos_tag):
             pg_c1, pg_c2, pg_c3 = st.columns([1.2, 2.6, 1.2])
             with pg_c1:
                 if st.button("⬅️ 前のページ", disabled=(cur_page <= 1), use_container_width=True, key=f"amz_prev_{pos_tag}_{cur_page}"):
                     st.session_state["amz_card_page"] = cur_page - 1
+                    st.session_state["_amz_scroll_top"] = True
                     st.rerun()
             with pg_c2:
                 st.markdown(
@@ -8360,6 +8392,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
             with pg_c3:
                 if st.button("次のページ ➡️", disabled=(cur_page >= total_pages), use_container_width=True, key=f"amz_next_{pos_tag}_{cur_page}"):
                     st.session_state["amz_card_page"] = cur_page + 1
+                    st.session_state["_amz_scroll_top"] = True
                     st.rerun()
 
         _render_amz_pager("top")
