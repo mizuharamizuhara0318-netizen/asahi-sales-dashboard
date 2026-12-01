@@ -8345,7 +8345,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
         end_idx = min(start_idx + int(card_limit), tot_hit)
 
         def _render_amz_pager(pos_tag):
-            if st.session_state.pop("_amz_scroll_top", False):
+        if st.session_state.pop("_amz_scroll_top", False):
             components.html(
                 f"""
                 <script>
