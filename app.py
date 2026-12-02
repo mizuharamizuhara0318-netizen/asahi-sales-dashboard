@@ -6271,28 +6271,84 @@ def _parse_b2b_orders_json_cached(file_path, file_mtime, file_size):
     except Exception:
         return {"orders_map": {}, "updated_at": ""}
 
-def _load_b2b_orders_disk_cache():
-    if not os.path.exists(B2B_ORDERS_CACHE_FILE):
-        service, folder_id = get_gdrive_service_and_folder()
-        if service and folder_id:
-            try:
-                from googleapiclient.http import MediaIoBaseDownload
-                q = f"'{folder_id}' in parents and name = 'b2b_orders_cache.json' and trashed = false"
-                res = service.files().list(
-                    q=q, fields="files(id, name)",
-                    supportsAllDrives=True, includeItemsFromAllDrives=True
-                ).execute().get("files", [])
-                if res:
-                    req = service.files().get_media(fileId=res[0]["id"], supportsAllDrives=True)
-                    fh = io.BytesIO()
-                    dl = MediaIoBaseDownload(fh, req)
-                    done = False
-                    while not done:
-                        _, done = dl.next_chunk()
-                    with open(B2B_ORDERS_CACHE_FILE, "wb") as f_out:
-                        f_out.write(fh.getvalue())
-            except Exception:
-                pass
+def _sync_b2b_cache_from_source(force_drive=False, min_check_interval=60):
+    """Googleドライブ(最新順)またはローカルGドライブに新しい b2b_orders_cache.json があれば自動取得する"""
+    # 1) 社内PC（Gドライブ直結環境）では共有フォルダ側が新しければ直接反映
+    local_share_b2b = os.path.join(BASE_SHARE, "b2b_orders_cache.json")
+    if os.path.exists(local_share_b2b):
+        try:
+            if (not os.path.exists(B2B_ORDERS_CACHE_FILE)) or (os.path.getmtime(local_share_b2b) > os.path.getmtime(B2B_ORDERS_CACHE_FILE)):
+                tmp_p = B2B_ORDERS_CACHE_FILE + f".{os.getpid()}.tmp"
+                with open(local_share_b2b, "rb") as f_in, open(tmp_p, "wb") as f_out:
+                    f_out.write(f_in.read())
+                os.replace(tmp_p, B2B_ORDERS_CACHE_FILE)
+                return True
+        except Exception:
+            pass
+        return False
+
+    # 2) Streamlit Cloud環境：一定間隔ごと（または強制時）にDrive上の最新 modifiedTime を確認して自動DL
+    now_ts = time.time()
+    last_chk = float(st.session_state.get("_b2b_drive_check_ts", 0.0))
+    need_chk = force_drive or (not os.path.exists(B2B_ORDERS_CACHE_FILE)) or ((now_ts - last_chk) >= min_check_interval)
+    if not need_chk:
+        return False
+
+    st.session_state["_b2b_drive_check_ts"] = now_ts
+    mtime_marker_file = B2B_ORDERS_CACHE_FILE + ".drive_mtime"
+    saved_drive_mtime = ""
+    if os.path.exists(mtime_marker_file):
+        try:
+            with open(mtime_marker_file, "r", encoding="utf-8") as fm:
+                saved_drive_mtime = fm.read().strip()
+        except Exception:
+            saved_drive_mtime = ""
+
+    service, folder_id = get_gdrive_service_and_folder()
+    if not service or not folder_id:
+        return False
+
+    try:
+        from googleapiclient.http import MediaIoBaseDownload
+        q = f"'{folder_id}' in parents and name = 'b2b_orders_cache.json' and trashed = false"
+        res = service.files().list(
+            q=q,
+            fields="files(id, name, modifiedTime)",
+            orderBy="modifiedTime desc",
+            pageSize=5,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True
+        ).execute().get("files", [])
+        if not res:
+            return False
+        latest_item = res[0]
+        drive_mtime = str(latest_item.get("modifiedTime", "") or "")
+        if force_drive or (not os.path.exists(B2B_ORDERS_CACHE_FILE)) or (drive_mtime and drive_mtime != saved_drive_mtime):
+            req = service.files().get_media(fileId=latest_item["id"], supportsAllDrives=True)
+            fh = io.BytesIO()
+            dl = MediaIoBaseDownload(fh, req)
+            done = False
+            while not done:
+                _, done = dl.next_chunk()
+            raw_bytes = fh.getvalue()
+            if raw_bytes:
+                tmp_p = B2B_ORDERS_CACHE_FILE + f".{os.getpid()}.tmp"
+                with open(tmp_p, "wb") as f_out:
+                    f_out.write(raw_bytes)
+                os.replace(tmp_p, B2B_ORDERS_CACHE_FILE)
+                try:
+                    with open(mtime_marker_file, "w", encoding="utf-8") as fm:
+                        fm.write(drive_mtime)
+                except Exception:
+                    pass
+                return True
+    except Exception:
+        pass
+    return False
+
+def _load_b2b_orders_disk_cache(check_drive=True, force_drive=False):
+    if check_drive or force_drive or (not os.path.exists(B2B_ORDERS_CACHE_FILE)):
+        _sync_b2b_cache_from_source(force_drive=force_drive, min_check_interval=60)
     if os.path.exists(B2B_ORDERS_CACHE_FILE):
         try:
             mt = os.path.getmtime(B2B_ORDERS_CACHE_FILE)
@@ -6507,13 +6563,7 @@ if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API
     with c_ap5:
         st.write("")
         if st.button("⚡ ドライブから最新を読込", type="primary", use_container_width=True):
-            # ローカルキャッシュを一度消してGoogleドライブの最新 b2b_orders_cache.json を取り直す
-            if os.path.exists(B2B_ORDERS_CACHE_FILE):
-                try:
-                    os.remove(B2B_ORDERS_CACHE_FILE)
-                except Exception:
-                    pass
-            cache_obj = _load_b2b_orders_disk_cache()
+            cache_obj = _load_b2b_orders_disk_cache(check_drive=True, force_drive=True)
             cached_orders_list = list(cache_obj.get("orders_map", {}).values())
             last_up_str = cache_obj.get("updated_at", "未取得")
             st.rerun()
@@ -6524,7 +6574,7 @@ if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API
 
     col_cap_l, col_cap_r = st.columns([3.8, 1.2])
     with col_cap_l:
-        st.caption(f"⚡ **省メモリ高速モード** ｜ 最終API取得(日本時間): **{last_up_str}** ／ キャッシュ件数: **{len(cached_orders_list):,} 件**（上部の4カードや表の会社名をクリックすると詳細POPが開きます）")
+        st.caption(f"⚡ **省メモリ高速モード** ｜ 最終API取得(日本時間): **{last_up_str}** ／ キャッシュ件数: **{len(cached_orders_list):,} 件**（60秒ごとにドライブの最新を自動検知／上部の4カードや会社名クリックで詳細POP）")
     with col_cap_r:
         enable_auto_timer = st.toggle("⏱️ 放置時も5分自動更新", value=True, key="b2b_auto_timer_toggle")
 
@@ -6536,18 +6586,14 @@ if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API
             import gc
             prev_ts = st.session_state.get("_last_b2b_auto_sync_ts", 0.0)
             if (time.time() - prev_ts) >= 290:
-                if os.path.exists(B2B_ORDERS_CACHE_FILE):
-                    try:
-                        os.remove(B2B_ORDERS_CACHE_FILE)
-                    except Exception:
-                        pass
-                _load_b2b_orders_disk_cache()
+                updated_now = _sync_b2b_cache_from_source(force_drive=False, min_check_interval=0)
                 st.session_state["_last_b2b_auto_sync_ts"] = time.time()
                 gc.collect()
-                try:
-                    st.rerun(scope="app")
-                except TypeError:
-                    st.rerun()
+                if updated_now:
+                    try:
+                        st.rerun(scope="app")
+                    except TypeError:
+                        st.rerun()
         _b2b_background_poller()
 
     raw_orders = cached_orders_list
