@@ -4117,7 +4117,7 @@ components.html(f"""<script>
     var pWin = window.parent;
     var pDoc = pWin.document;
     var ENABLED = {"true" if _sb_auto_close_on else "false"};
-    var DELAY_MS = 10000;
+    var DELAY_MS = 5000;
 
     if (!pWin.__asahiSbAutoClose) {{
       pWin.__asahiSbAutoClose = {{
