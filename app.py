@@ -4210,7 +4210,7 @@ def render_clickable_staff_backlog_table(df_data, comp_key="staff_backlog_tbl_v1
 
 
 @st.dialog("⏳ 担当者別 未出荷注文残の注文内容・内訳", width="large")
-def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df=None, inc_kakuho=False):
+def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df=None, inc_kakuho=False, period_note=""):
     norm_s = normalize_target_staff_name(staff_name)
     sub_o = orders_df[orders_df["担当者"] == norm_s].copy() if (orders_df is not None and not orders_df.empty) else pd.DataFrame()
     sub_d = details_df[details_df["担当者"] == norm_s].copy() if (details_df is not None and not details_df.empty) else pd.DataFrame()
@@ -4223,6 +4223,8 @@ def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df
     tot_amt = b2b_amt + (kk_amt if inc_kakuho else 0)
 
     st.markdown(f"#### 👤 担当：**{staff_name}** の未出荷注文残 内訳")
+    if period_note:
+        st.caption(f"📅 {period_note}")
     st.markdown(
         f"<div class='total-card' style='border-left-color:#ea580c; margin-bottom:10px;'>"
         f"<b>⏳ 楽楽B2B 未出荷注文:</b> <span style='color:#c2410c; font-weight:bold;'>{b2b_cnt:,} 伝票 / ¥{b2b_amt:,}</span>"
@@ -5530,14 +5532,30 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
         def calc_annual_target(st_name):
             return int(staff_target_master.get(normalize_target_staff_name(st_name), {}).get("annual", 0))
 
-        # ★Phase 3: B2B未出荷残（担当者別合計＋伝票一覧＋商品明細一覧）をキャッシュ付き一括集計
+        # ★対象期間の開始日〜終了日（YYYY-MM-DD）を確定し、他月（例: 11月表示時の12月注文・来年1月先物・過去月滞留）を厳密に分離
+        if date_mode == "年月で指定":
+            bl_start_str = f"{s_y:04d}-{s_m:02d}-01"
+            bl_end_str = (pd.Timestamp(year=e_y, month=e_m, day=1) + pd.offsets.MonthEnd(1)).strftime("%Y-%m-%d")
+        else:
+            bl_start_str = dt_s.strftime("%Y-%m-%d")
+            bl_end_str = dt_e.strftime("%Y-%m-%d")
+        today_jst_str = _now_jst_safe().strftime("%Y-%m-%d")
+        is_past_closed_period = (bl_end_str < today_jst_str)
+
+        def _norm_ymd10(val_s):
+            s = str(val_s or "").strip()
+            if len(s) < 10 or s.startswith("0000"):
+                return ""
+            cand = s[:10].replace("/", "-")
+            return cand if re.match(r'^20\d{2}-\d{2}-\d{2}$', cand) else ""
+
+        # ★Phase 3: B2B未出荷残（全件をキャッシュ展開し、対象期間内のみ着地見込へ算入＋期間外は参考分離）
         @st.cache_data(show_spinner=False, max_entries=1)
-        def _calc_b2b_unship_full_cached(b_path, b_mtime, b_size, df_len):
-            res_map = {}
+        def _calc_b2b_unship_raw_all_cached(b_path, b_mtime, b_size, df_len):
             order_rows = []
             detail_rows = []
             if not b_path or not os.path.exists(b_path):
-                return res_map, pd.DataFrame(), pd.DataFrame()
+                return pd.DataFrame(), pd.DataFrame()
             try:
                 with open(b_path, "r", encoding="utf-8") as f_b:
                     b_orders = json.load(f_b).get("orders_map", {}).values()
@@ -5554,8 +5572,11 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                     s_raw = str(od.get("customer_charge", "") or "").strip()
                     s_norm = normalize_target_staff_name(s_raw) if s_raw else cached_cust_to_staff_map.get(comp_b, "")
                     ord_dt = str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "").strip()[:16]
+                    ord_ymd = _norm_ymd10(ord_dt)
                     hasso_dt = str(od.get("hasso_date", "") or "").strip()
-                    hasso_disp = hasso_dt[:10] if (hasso_dt and not hasso_dt.startswith("0000")) else ""
+                    hasso_ymd = _norm_ymd10(hasso_dt)
+                    # 出荷予定日がある場合は出荷予定日を売上計上月基準、未設定の場合は受注日を基準にする
+                    basis_ymd = hasso_ymd or ord_ymd
 
                     details_list = od.get("details") or []
                     amt_b = 0
@@ -5579,7 +5600,8 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                             "受注ID": oid,
                             "EC注文番号": ec_oid,
                             "受注日時": ord_dt,
-                            "出荷予定日": hasso_disp,
+                            "出荷予定日": hasso_ymd,
+                            "_基準日": basis_ymd,
                             "ステータス": st_nm,
                             "得意先名": comp_b,
                             "商品コード": sku_i,
@@ -5590,15 +5612,14 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                         })
 
                     if amt_b > 0:
-                        if s_norm:
-                            res_map[s_norm] = res_map.get(s_norm, 0) + amt_b
                         summary_str = " / ".join(item_tags[:3]) + (f" 他{len(item_tags)-3}品" if len(item_tags) > 3 else "")
                         order_rows.append({
                             "担当者": s_norm or "（未設定）",
                             "受注ID": oid,
                             "EC注文番号": ec_oid,
                             "受注日時": ord_dt,
-                            "出荷予定日": hasso_disp,
+                            "出荷予定日": hasso_ymd,
+                            "_基準日": basis_ymd,
                             "ステータス": st_nm,
                             "得意先名": comp_b,
                             "品目数": len(per_order_details),
@@ -5609,7 +5630,7 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                         detail_rows.extend(per_order_details)
             except Exception:
                 pass
-            return res_map, pd.DataFrame(order_rows), pd.DataFrame(detail_rows)
+            return pd.DataFrame(order_rows), pd.DataFrame(detail_rows)
 
         _b2b_cands = [
             p for p in [
@@ -5621,23 +5642,59 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
         _b2b_cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
         b2b_cache_path = _b2b_cands[0] if _b2b_cands else ""
         if b2b_cache_path:
-            b2b_unship_by_staff, b2b_unship_orders_df, b2b_unship_details_df = _calc_b2b_unship_full_cached(
+            _all_b2b_ord_df, _all_b2b_det_df = _calc_b2b_unship_raw_all_cached(
                 b2b_cache_path, os.path.getmtime(b2b_cache_path), os.path.getsize(b2b_cache_path), len(df)
             )
         else:
-            b2b_unship_by_staff, b2b_unship_orders_df, b2b_unship_details_df = {}, pd.DataFrame(), pd.DataFrame()
+            _all_b2b_ord_df, _all_b2b_det_df = pd.DataFrame(), pd.DataFrame()
 
-        inc_kakuho = st.checkbox("📦 B2B未出荷残に加えて『弥生・在庫確保残（引当残）』の見込金額も着地予測に含める", value=False, key="st_inc_yayoi_kakuho_chk")
+        # 対象期間に属する未出荷注文だけを抽出（終了済の過去月・過去期間は未出荷見込＝0円）
+        if is_past_closed_period or _all_b2b_ord_df.empty:
+            b2b_unship_orders_df = _all_b2b_ord_df.iloc[0:0].copy() if not _all_b2b_ord_df.empty else pd.DataFrame()
+            b2b_unship_details_df = _all_b2b_det_df.iloc[0:0].copy() if not _all_b2b_det_df.empty else pd.DataFrame()
+            b2b_excluded_orders_df = _all_b2b_ord_df.copy()
+            b2b_unship_by_staff = {}
+        else:
+            _in_ord_mask = (_all_b2b_ord_df["_基準日"] >= bl_start_str) & (_all_b2b_ord_df["_基準日"] <= bl_end_str)
+            _in_det_mask = (_all_b2b_det_df["_基準日"] >= bl_start_str) & (_all_b2b_det_df["_基準日"] <= bl_end_str)
+            b2b_unship_orders_df = _all_b2b_ord_df[_in_ord_mask].copy()
+            b2b_unship_details_df = _all_b2b_det_df[_in_det_mask].copy()
+            b2b_excluded_orders_df = _all_b2b_ord_df[~_in_ord_mask].copy()
+            b2b_unship_by_staff = (
+                b2b_unship_orders_df[b2b_unship_orders_df["担当者"] != "（未設定）"]
+                .groupby("担当者")["未出荷金額"]
+                .sum()
+                .to_dict()
+                if not b2b_unship_orders_df.empty else {}
+            )
 
-        # 弥生の在庫確保データ（yayoi_kakuho_df）はチェックON時のみ遅延読込
+        if is_past_closed_period:
+            bl_period_note = f"終了済の過去期間（{bl_start_str} 〜 {bl_end_str}）のため、現在未出荷の注文（今後の出荷分）は着地見込に含めていません（確定実績のみ）。"
+        else:
+            _ex_cnt = len(b2b_excluded_orders_df) if not b2b_excluded_orders_df.empty else 0
+            _ex_amt = int(b2b_excluded_orders_df["未出荷金額"].sum()) if not b2b_excluded_orders_df.empty else 0
+            bl_period_note = (
+                f"着地見込の未出荷残は対象期間（{bl_start_str} 〜 {bl_end_str}）の出荷予定分（予定日空欄は受注日）のみ計上しています。"
+                + (f" ※期間外（他月出荷予定／過去滞留）の {_ex_cnt:,}件 / ¥{_ex_amt:,} は自動除外済。" if _ex_cnt > 0 else "")
+            )
+
+        inc_kakuho = st.checkbox("📦 B2B未出荷残に加えて『弥生・在庫確保残（引当残）』の見込金額も着地予測に含める（対象期間の納入期日分のみ）", value=False, key="st_inc_yayoi_kakuho_chk")
+        st.caption(f"🗓️ {bl_period_note}")
+
+        # 弥生の在庫確保データ（yayoi_kakuho_df）はチェックON時かつ進行中期間のみ遅延読込・期間一致抽出
         yayoi_kakuho_by_staff = {}
         yayoi_kakuho_items_rows = []
-        if inc_kakuho:
+        if inc_kakuho and not is_past_closed_period:
             ensure_inventory_masters()
             ensure_member_price_master()
             if not yayoi_kakuho_df.empty:
                 sku_avg_price = df[df["数量"] > 0].groupby("商品コード")["単価"].last().to_dict() if not df.empty else {}
                 for _, kr in yayoi_kakuho_df.iterrows():
+                    due_ymd = _norm_ymd10(kr.get("納入期日", ""))
+                    rec_ymd = _norm_ymd10(kr.get("受注日", ""))
+                    kk_basis = due_ymd or rec_ymd
+                    if kk_basis and not (bl_start_str <= kk_basis <= bl_end_str):
+                        continue
                     st_k = normalize_target_staff_name(str(kr.get("担当者", "")).strip())
                     sk_k = str(kr.get("商品コード", "")).strip()
                     q_k = int(clean_num(kr.get("確保残数", 0)))
@@ -5730,20 +5787,22 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                     b2b_unship_details_df,
                     kakuho_items_df=yayoi_kakuho_items_df,
                     inc_kakuho=inc_kakuho,
+                    period_note=bl_period_note,
                 )
 
-        # ★ 未出荷注文残の中身・注文明細パネル（常設：担当者絞り込み・検索・Excel出力）
-        if not b2b_unship_orders_df.empty or (inc_kakuho and not yayoi_kakuho_items_df.empty):
+        # ★ 未出荷注文残の中身・注文明細パネル（常設：対象期間内＋参考・期間外除外分も確認可）
+        if not b2b_unship_orders_df.empty or not b2b_excluded_orders_df.empty or (inc_kakuho and not yayoi_kakuho_items_df.empty):
             st.markdown("---")
             st.markdown("##### ⏳ 未出荷注文残の注文内容・内訳一覧（楽楽B2B未出荷" + (" ＋ 弥生在庫確保残" if inc_kakuho else "") + "）")
             bl_staff_choices = ["（すべての担当者）"] + [
                 s for s in staff_agg["担当者"].tolist() if int(get_staff_backlog_amt(s)) > 0
             ]
             # 表に無い担当者（当月確定売上0だが未出荷残あり）も漏れなく選択肢に追加
-            if not b2b_unship_orders_df.empty:
-                for extra_s in sorted(b2b_unship_orders_df["担当者"].dropna().unique().tolist()):
-                    if extra_s and extra_s not in bl_staff_choices:
-                        bl_staff_choices.append(extra_s)
+            for _src_bl_df in (b2b_unship_orders_df, b2b_excluded_orders_df):
+                if not _src_bl_df.empty:
+                    for extra_s in sorted(_src_bl_df["担当者"].dropna().unique().tolist()):
+                        if extra_s and extra_s not in bl_staff_choices:
+                            bl_staff_choices.append(extra_s)
 
             bl_f1, bl_f2, bl_f3, bl_f4 = st.columns([1.3, 1.5, 1.5, 1.2])
             with bl_f1:
@@ -5763,16 +5822,19 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                 bl_sort_mode = st.selectbox("並び替え", ["金額が高い順", "受注日が新しい順", "受注日が古い順(滞留確認)"], key="staff_bl_panel_sort")
 
             w_ord = b2b_unship_orders_df.copy() if not b2b_unship_orders_df.empty else pd.DataFrame()
+            w_ex = b2b_excluded_orders_df.copy() if not b2b_excluded_orders_df.empty else pd.DataFrame()
             w_det = b2b_unship_details_df.copy() if not b2b_unship_details_df.empty else pd.DataFrame()
             w_kk = yayoi_kakuho_items_df.copy() if (inc_kakuho and not yayoi_kakuho_items_df.empty) else pd.DataFrame()
 
             if sel_bl_staff != "（すべての担当者）":
                 norm_bl_s = normalize_target_staff_name(sel_bl_staff)
                 if not w_ord.empty: w_ord = w_ord[w_ord["担当者"] == norm_bl_s]
+                if not w_ex.empty: w_ex = w_ex[w_ex["担当者"] == norm_bl_s]
                 if not w_det.empty: w_det = w_det[w_det["担当者"] == norm_bl_s]
                 if not w_kk.empty: w_kk = w_kk[w_kk["担当者"] == norm_bl_s]
             if sel_bl_status != "（すべてのステータス）":
                 if not w_ord.empty: w_ord = w_ord[w_ord["ステータス"] == sel_bl_status]
+                if not w_ex.empty: w_ex = w_ex[w_ex["ステータス"] == sel_bl_status]
                 if not w_det.empty: w_det = w_det[w_det["ステータス"] == sel_bl_status]
             if kw_bl.strip():
                 k_b = kw_bl.strip()
@@ -5782,6 +5844,13 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                         | w_ord["受注ID"].str.contains(k_b, case=False, na=False)
                         | w_ord["EC注文番号"].str.contains(k_b, case=False, na=False)
                         | w_ord["商品概要"].str.contains(k_b, case=False, na=False)
+                    ]
+                if not w_ex.empty:
+                    w_ex = w_ex[
+                        w_ex["得意先名"].str.contains(k_b, case=False, na=False)
+                        | w_ex["受注ID"].str.contains(k_b, case=False, na=False)
+                        | w_ex["EC注文番号"].str.contains(k_b, case=False, na=False)
+                        | w_ex["商品概要"].str.contains(k_b, case=False, na=False)
                     ]
                 if not w_det.empty:
                     w_det = w_det[
@@ -5799,9 +5868,10 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                     ]
 
             bl_view_opts = [
-                f"🧾 伝票別一覧（{len(w_ord)}件 / ¥{int(w_ord['未出荷金額'].sum()) if not w_ord.empty else 0:,}）",
+                f"🧾 対象期間の未出荷伝票（{len(w_ord)}件 / ¥{int(w_ord['未出荷金額'].sum()) if not w_ord.empty else 0:,}）",
                 f"🏢 得意先別サマリー（{w_ord['得意先名'].nunique() if not w_ord.empty else 0}社）",
                 f"📦 商品明細一覧（{len(w_det)}行）",
+                f"🚫 参考：期間外の未出荷（他月・滞留 {len(w_ex)}件 / ¥{int(w_ex['未出荷金額'].sum()) if not w_ex.empty else 0:,}）",
             ]
             if inc_kakuho:
                 bl_view_opts.append(f"🔒 弥生在庫確保残（{len(w_kk)}行 / ¥{int(w_kk['見込金額'].sum()) if not w_kk.empty else 0:,}）")
@@ -5861,6 +5931,15 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                     render_universal_table(d_disp, max_h=420)
                 else:
                     st.info("条件に一致する商品明細はありません。")
+            elif bl_mode.startswith("🚫"):
+                if not w_ex.empty:
+                    w_ex = w_ex.sort_values(["出荷予定日", "未出荷金額"], ascending=[False, False]).reset_index(drop=True)
+                    w_ex.insert(0, "番号", range(1, len(w_ex) + 1))
+                    ex_cols = ["番号", "担当者", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "得意先名", "品目数", "数量計", "未出荷金額", "商品概要"]
+                    st.info("※以下の注文は選択中の期間（" + period_text + "）外のため、上の表の『未出荷注文残』『着地見込額』には含めていません。")
+                    render_universal_table(w_ex[[c for c in ex_cols if c in w_ex.columns]], max_h=420)
+                else:
+                    st.success("期間外の未出荷注文はありません。")
             else:
                 if not w_kk.empty:
                     w_kk = w_kk.sort_values(["見込金額", "受注日"], ascending=[False, False]).reset_index(drop=True)
