@@ -2524,11 +2524,11 @@ def render_universal_table(df_data, max_h=600):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return
-    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS"}
+    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)"}
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
         "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
-        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分"
+        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号"
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -2549,7 +2549,7 @@ def render_universal_table(df_data, max_h=600):
             align = "center" if c in center_cols else ("left" if c in left_cols else "right")
             w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
             if isinstance(val, (int, float)) and c not in center_cols:
-                val_str = f"{int(val):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減"] else f"{int(val):,}"
+                val_str = f"{int(val):+,}" if c in ["増減", "増減額", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減"] else f"{int(val):,}"
             is_neg = (isinstance(val, (int, float)) and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "color: #0f172a;")
             cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} white-space:nowrap;'>{val_str}</td>")
@@ -4108,6 +4108,199 @@ def show_product_inventory_dialog(sku_code, prod_name):
         st.info("現在、弥生で確保（受注残）されている明細はありません。")
 
 # ========================================================
+# ★ ⏳ 担当者別 未出荷注文残クリック対応テーブル ＆ 注文内容詳細POP
+# ========================================================
+_CLICKABLE_STAFF_DIR = os.path.join(BASE_DIR, "_staff_table_comp_v1")
+os.makedirs(_CLICKABLE_STAFF_DIR, exist_ok=True)
+_CLICKABLE_STAFF_HTML = os.path.join(_CLICKABLE_STAFF_DIR, "index.html")
+_STAFF_COMP_CONTENT = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 13px; background: transparent; }
+  .tbl-wrap { overflow-x: auto; max-height: 600px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff; }
+  table { width: 100%; border-collapse: collapse; }
+  th { border: 1px solid #cbd5e1; padding: 8px 10px; background: #f1f5f9; white-space: nowrap; position: sticky; top: 0; z-index: 1; color: #0f172a; }
+  td { border: 1px solid #e2e8f0; padding: 6px 10px; font-variant-numeric: tabular-nums; white-space: nowrap; color: #0f172a; }
+  tr:nth-child(even) { background: #f8fafc; }
+  tr:nth-child(odd) { background: #ffffff; }
+  tr:hover { background: #eff6ff !important; }
+  .backlog-link { color: #c2410c; font-weight: 800; text-decoration: underline; cursor: pointer; background: #fff7ed; padding: 2px 7px; border-radius: 4px; border: 1px solid #fed7aa; display: inline-block; }
+  .backlog-link:hover { background: #ffedd5; color: #9a3412; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+function sendMessageToStreamlitClient(type, data) {
+  var outData = Object.assign({ isStreamlitMessage: true, type: type }, data);
+  window.parent.postMessage(outData, "*");
+}
+function init() { sendMessageToStreamlitClient("streamlit:componentReady", {apiVersion: 1}); }
+function setFrameHeight(height) { sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: height}); }
+function sendValue(value) { sendMessageToStreamlitClient("streamlit:setComponentValue", {value: value}); }
+
+window.addEventListener("message", function(event) {
+  if (event.data.type !== "streamlit:render") return;
+  var args = event.data.args;
+  var root = document.getElementById("root");
+  root.innerHTML = args.table_html || "";
+  var links = root.querySelectorAll(".backlog-link");
+  links.forEach(function(el) {
+    el.addEventListener("click", function() {
+      var st_name = this.getAttribute("data-staff");
+      sendValue({staff: st_name, ts: Date.now()});
+    });
+  });
+  setFrameHeight(args.height || 460);
+});
+init();
+</script>
+</body>
+</html>"""
+try:
+    with open(_CLICKABLE_STAFF_HTML, "w", encoding="utf-8") as _f:
+        _f.write(_STAFF_COMP_CONTENT)
+except Exception:
+    pass
+_clickable_staff_table_func = components.declare_component("clickable_staff_table_v1", path=_CLICKABLE_STAFF_DIR)
+
+
+def render_clickable_staff_backlog_table(df_data, comp_key="staff_backlog_tbl_v1", max_h=540):
+    if df_data is None or df_data.empty:
+        st.info("該当するデータがありません。")
+        return None
+    center_cols = {"順位", "目標達成率", "見込達成率(残含)", "通期進捗率", "前年比", "粗利率", "構成比"}
+    left_cols = {"担当者"}
+    signed_cols = {"増減", "増減額", "目標差額", "見込目標差額"}
+
+    header_cells = []
+    for c in df_data.columns:
+        align = 'center' if c in center_cols else ('left' if c in left_cols else 'right')
+        w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c == "順位" else ""
+        header_cells.append(f"<th style='text-align:{align}; {w_style}'>{c}</th>")
+
+    body_rows = []
+    for _, row in df_data.iterrows():
+        st_name = str(row.get("担当者", "") or "").strip()
+        safe_st = st_name.replace('"', '&quot;')
+        cells = []
+        for c in df_data.columns:
+            val = row[c]
+            val_str = "" if pd.isna(val) else str(val)
+            align = "center" if c in center_cols else ("left" if c in left_cols else "right")
+            w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c == "順位" else ""
+            if c == "未出荷注文残" and isinstance(val, (int, float)) and int(val) > 0:
+                cells.append(
+                    f"<td style='text-align:right;' title='クリックして {safe_st} の未出荷注文一覧を表示'>"
+                    f"<span class='backlog-link' data-staff=\"{safe_st}\">🔍 {int(val):,}</span></td>"
+                )
+                continue
+            if isinstance(val, (int, float)) and c not in center_cols:
+                val_str = f"{int(val):+,}" if c in signed_cols else f"{int(val):,}"
+            is_neg = (isinstance(val, (int, float)) and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-")))
+            style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if "✅" in val_str else "")
+            cells.append(f"<td style='text-align:{align}; {w_style} {style_extra}'>{val_str}</td>")
+        body_rows.append(f"<tr>{''.join(cells)}</tr>")
+
+    full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
+    calc_h = min(max_h + 20, 80 + len(df_data) * 38)
+    return _clickable_staff_table_func(table_html=full_html, height=calc_h, key=comp_key)
+
+
+@st.dialog("⏳ 担当者別 未出荷注文残の注文内容・内訳", width="large")
+def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df=None, inc_kakuho=False):
+    norm_s = normalize_target_staff_name(staff_name)
+    sub_o = orders_df[orders_df["担当者"] == norm_s].copy() if (orders_df is not None and not orders_df.empty) else pd.DataFrame()
+    sub_d = details_df[details_df["担当者"] == norm_s].copy() if (details_df is not None and not details_df.empty) else pd.DataFrame()
+    sub_k = kakuho_items_df[kakuho_items_df["担当者"] == norm_s].copy() if (inc_kakuho and kakuho_items_df is not None and not kakuho_items_df.empty) else pd.DataFrame()
+
+    b2b_amt = int(sub_o["未出荷金額"].sum()) if not sub_o.empty else 0
+    b2b_cnt = len(sub_o)
+    kk_amt = int(sub_k["見込金額"].sum()) if not sub_k.empty else 0
+    kk_cnt = len(sub_k)
+    tot_amt = b2b_amt + (kk_amt if inc_kakuho else 0)
+
+    st.markdown(f"#### 👤 担当：**{staff_name}** の未出荷注文残 内訳")
+    st.markdown(
+        f"<div class='total-card' style='border-left-color:#ea580c; margin-bottom:10px;'>"
+        f"<b>⏳ 楽楽B2B 未出荷注文:</b> <span style='color:#c2410c; font-weight:bold;'>{b2b_cnt:,} 伝票 / ¥{b2b_amt:,}</span>"
+        + (f" &nbsp;|&nbsp; <b>🔒 弥生在庫確保残:</b> <span style='color:#1d4ed8; font-weight:bold;'>{kk_cnt:,} 明細 / ¥{kk_amt:,}</span>" if inc_kakuho else "")
+        + f" &nbsp;|&nbsp; <b>合計未出荷残:</b> <span style='color:#dc2626; font-size:16px; font-weight:bold;'>¥{tot_amt:,}</span>"
+        f"</div>",
+        unsafe_allow_html=True
+    )
+
+    tab_labels = [
+        f"🧾 伝票別一覧（{b2b_cnt}件）",
+        f"🏢 得意先別集計（{sub_o['得意先名'].nunique() if not sub_o.empty else 0}社）",
+        f"📦 商品明細一覧（{len(sub_d)}行）",
+    ]
+    if inc_kakuho:
+        tab_labels.append(f"🔒 弥生在庫確保残（{kk_cnt}行）")
+    tabs = st.tabs(tab_labels)
+
+    with tabs[0]:
+        if not sub_o.empty:
+            o_show = sub_o.sort_values(["未出荷金額", "受注日時"], ascending=[False, False]).reset_index(drop=True)
+            o_show.insert(0, "番号", range(1, len(o_show) + 1))
+            o_cols = ["番号", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "得意先名", "品目数", "数量計", "未出荷金額", "商品概要"]
+            o_out = o_show[[c for c in o_cols if c in o_show.columns]]
+            st.download_button(
+                f"📥 {staff_name}の未出荷伝票一覧をExcel保存",
+                data=generate_excel_bytes(o_out, f"未出荷伝票_{staff_name}"),
+                file_name=f"未出荷注文残_伝票一覧_{staff_name}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"dl_dlg_ord_{norm_s}"
+            )
+            render_universal_table(o_out, max_h=430)
+        else:
+            st.info("楽楽B2Bの未出荷注文はありません。")
+
+    with tabs[1]:
+        if not sub_o.empty:
+            c_agg = sub_o.groupby("得意先名", as_index=False).agg(
+                伝票数=("受注ID", "count"),
+                数量計=("数量計", "sum"),
+                未出荷金額=("未出荷金額", "sum"),
+                最古受注日=("受注日時", "min"),
+                最新受注日=("受注日時", "max"),
+            ).sort_values("未出荷金額", ascending=False).reset_index(drop=True)
+            c_agg.insert(0, "順位", range(1, len(c_agg) + 1))
+            render_universal_table(c_agg, max_h=430)
+        else:
+            st.info("該当データがありません。")
+
+    with tabs[2]:
+        if not sub_d.empty:
+            d_show = sub_d.sort_values(["金額", "受注日時"], ascending=[False, False]).reset_index(drop=True)
+            d_show.insert(0, "番号", range(1, len(d_show) + 1))
+            d_cols = ["番号", "受注ID", "受注日時", "出荷予定日", "ステータス", "得意先名", "商品コード", "商品名", "数量", "単価", "金額"]
+            d_out = d_show[[c for c in d_cols if c in d_show.columns]]
+            st.download_button(
+                f"📥 {staff_name}の未出荷商品明細をExcel保存",
+                data=generate_excel_bytes(d_out, f"未出荷明細_{staff_name}"),
+                file_name=f"未出荷注文残_商品明細_{staff_name}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"dl_dlg_det_{norm_s}"
+            )
+            render_universal_table(d_out, max_h=430)
+        else:
+            st.info("商品明細がありません。")
+
+    if inc_kakuho:
+        with tabs[3]:
+            if not sub_k.empty:
+                k_show = sub_k.sort_values(["見込金額", "受注日"], ascending=[False, False]).reset_index(drop=True)
+                k_show.insert(0, "番号", range(1, len(k_show) + 1))
+                k_cols = ["番号", "受注日", "受注番号", "得意先名", "倉庫", "商品コード", "商品名", "確保残数", "単価", "見込金額", "納入期日", "備考"]
+                render_universal_table(k_show[[c for c in k_cols if c in k_show.columns]], max_h=430)
+            else:
+                st.info("弥生・在庫確保残はありません。")
+
+
+# ========================================================
 # ★ 🧮 簡易見積＆利益シミュレーター（＋ 🏷️ 加盟店価格登録CSV作成）
 # ========================================================
 @st.cache_data(show_spinner=False, max_entries=1)
@@ -5337,12 +5530,14 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
         def calc_annual_target(st_name):
             return int(staff_target_master.get(normalize_target_staff_name(st_name), {}).get("annual", 0))
 
-        # ★Phase 3: B2B未出荷残をキャッシュ付き集計（毎回4.5MB JSONを再読込しない）
+        # ★Phase 3: B2B未出荷残（担当者別合計＋伝票一覧＋商品明細一覧）をキャッシュ付き一括集計
         @st.cache_data(show_spinner=False, max_entries=1)
-        def _calc_b2b_unship_by_staff_cached(b_path, b_mtime, b_size, df_len):
+        def _calc_b2b_unship_full_cached(b_path, b_mtime, b_size, df_len):
             res_map = {}
+            order_rows = []
+            detail_rows = []
             if not b_path or not os.path.exists(b_path):
-                return res_map
+                return res_map, pd.DataFrame(), pd.DataFrame()
             try:
                 with open(b_path, "r", encoding="utf-8") as f_b:
                     b_orders = json.load(f_b).get("orders_map", {}).values()
@@ -5353,28 +5548,90 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                     c_dt = str(od.get("commit_date", "") or "").strip()
                     if c_dt and len(c_dt) >= 10 and not c_dt.startswith("0000"):
                         continue
+                    oid = str(od.get("serial_order_id", "") or "").strip()
+                    ec_oid = str(od.get("ec_order_id", "") or "").strip()
                     comp_b = clean_cust_name(str(od.get("order_company_name", "")).strip()) or str(od.get("order_name01", "")).strip()
                     s_raw = str(od.get("customer_charge", "") or "").strip()
                     s_norm = normalize_target_staff_name(s_raw) if s_raw else cached_cust_to_staff_map.get(comp_b, "")
-                    amt_b = sum(int(clean_num(dt.get("product_price_notax", dt.get("product_price", 0)))) * int(clean_num(dt.get("product_quantity", 0))) for dt in (od.get("details") or []))
-                    if s_norm and amt_b > 0:
-                        res_map[s_norm] = res_map.get(s_norm, 0) + amt_b
+                    ord_dt = str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "").strip()[:16]
+                    hasso_dt = str(od.get("hasso_date", "") or "").strip()
+                    hasso_disp = hasso_dt[:10] if (hasso_dt and not hasso_dt.startswith("0000")) else ""
+
+                    details_list = od.get("details") or []
+                    amt_b = 0
+                    qty_b = 0
+                    item_tags = []
+                    per_order_details = []
+                    for dt_i in details_list:
+                        if not isinstance(dt_i, dict):
+                            continue
+                        sku_i = clean_code_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
+                        pnm_i = clean_product_name(str(dt_i.get("product_name", "") or "").strip())
+                        q_i = int(clean_num(dt_i.get("product_quantity", 0)))
+                        up_i = int(clean_num(dt_i.get("product_price_notax", dt_i.get("product_price", 0))))
+                        line_i = up_i * q_i
+                        amt_b += line_i
+                        qty_b += q_i
+                        if sku_i or pnm_i:
+                            item_tags.append(f"{sku_i or pnm_i[:10]}({q_i})")
+                        per_order_details.append({
+                            "担当者": s_norm or "（未設定）",
+                            "受注ID": oid,
+                            "EC注文番号": ec_oid,
+                            "受注日時": ord_dt,
+                            "出荷予定日": hasso_disp,
+                            "ステータス": st_nm,
+                            "得意先名": comp_b,
+                            "商品コード": sku_i,
+                            "商品名": pnm_i or sku_i,
+                            "数量": q_i,
+                            "単価": up_i,
+                            "金額": line_i,
+                        })
+
+                    if amt_b > 0:
+                        if s_norm:
+                            res_map[s_norm] = res_map.get(s_norm, 0) + amt_b
+                        summary_str = " / ".join(item_tags[:3]) + (f" 他{len(item_tags)-3}品" if len(item_tags) > 3 else "")
+                        order_rows.append({
+                            "担当者": s_norm or "（未設定）",
+                            "受注ID": oid,
+                            "EC注文番号": ec_oid,
+                            "受注日時": ord_dt,
+                            "出荷予定日": hasso_disp,
+                            "ステータス": st_nm,
+                            "得意先名": comp_b,
+                            "品目数": len(per_order_details),
+                            "数量計": qty_b,
+                            "未出荷金額": amt_b,
+                            "商品概要": summary_str,
+                        })
+                        detail_rows.extend(per_order_details)
             except Exception:
                 pass
-            return res_map
+            return res_map, pd.DataFrame(order_rows), pd.DataFrame(detail_rows)
 
-        b2b_cache_path = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
-        if os.path.exists(b2b_cache_path):
-            b2b_unship_by_staff = _calc_b2b_unship_by_staff_cached(
+        _b2b_cands = [
+            p for p in [
+                os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
+                os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
+                os.path.join(BASE_DIR, "b2b_orders_cache.json"),
+            ] if os.path.exists(p)
+        ]
+        _b2b_cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        b2b_cache_path = _b2b_cands[0] if _b2b_cands else ""
+        if b2b_cache_path:
+            b2b_unship_by_staff, b2b_unship_orders_df, b2b_unship_details_df = _calc_b2b_unship_full_cached(
                 b2b_cache_path, os.path.getmtime(b2b_cache_path), os.path.getsize(b2b_cache_path), len(df)
             )
         else:
-            b2b_unship_by_staff = {}
+            b2b_unship_by_staff, b2b_unship_orders_df, b2b_unship_details_df = {}, pd.DataFrame(), pd.DataFrame()
 
         inc_kakuho = st.checkbox("📦 B2B未出荷残に加えて『弥生・在庫確保残（引当残）』の見込金額も着地予測に含める", value=False, key="st_inc_yayoi_kakuho_chk")
 
         # 弥生の在庫確保データ（yayoi_kakuho_df）はチェックON時のみ遅延読込
         yayoi_kakuho_by_staff = {}
+        yayoi_kakuho_items_rows = []
         if inc_kakuho:
             ensure_inventory_masters()
             ensure_member_price_master()
@@ -5386,7 +5643,23 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                     q_k = int(clean_num(kr.get("確保残数", 0)))
                     u_p = int(sku_avg_price.get(sk_k, member_default_min_map.get(sk_k, 0)))
                     if st_k and q_k > 0 and u_p > 0:
-                        yayoi_kakuho_by_staff[st_k] = yayoi_kakuho_by_staff.get(st_k, 0) + (q_k * u_p)
+                        est_amt_k = q_k * u_p
+                        yayoi_kakuho_by_staff[st_k] = yayoi_kakuho_by_staff.get(st_k, 0) + est_amt_k
+                        yayoi_kakuho_items_rows.append({
+                            "担当者": st_k,
+                            "受注日": str(kr.get("受注日", "") or ""),
+                            "受注番号": str(kr.get("受注番号", "") or ""),
+                            "得意先名": str(kr.get("得意先名", "") or ""),
+                            "倉庫": str(kr.get("倉庫", "") or ""),
+                            "商品コード": sk_k,
+                            "商品名": str(kr.get("商品名", "") or ""),
+                            "確保残数": q_k,
+                            "単価": u_p,
+                            "見込金額": est_amt_k,
+                            "納入期日": str(kr.get("納入期日", "") or ""),
+                            "備考": str(kr.get("備考", "") or ""),
+                        })
+        yayoi_kakuho_items_df = pd.DataFrame(yayoi_kakuho_items_rows)
 
         def get_staff_backlog_amt(st_name):
             norm_s = normalize_target_staff_name(st_name)
@@ -5444,7 +5717,158 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
         with c_sum2:
             st.download_button(label="📥 Excelで保存", data=generate_excel_bytes(show_st_df, "担当者別分析"), file_name=f"担当者別売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
         st.write("")
-        render_universal_table(show_st_df)
+        st.caption("💡 表内の **「🔍 未出荷注文残」** の金額をクリックすると、その担当者の未出荷注文一覧・商品明細POPが開きます（下の内訳パネルでも全員分を横断検索・Excel保存できます）。")
+        clicked_st_bl = render_clickable_staff_backlog_table(show_st_df, comp_key="staff_backlog_clickable_tbl_v1", max_h=480)
+        if clicked_st_bl and isinstance(clicked_st_bl, dict) and clicked_st_bl.get("staff"):
+            last_st_bl_ts = st.session_state.get("_last_staff_bl_click_ts", 0)
+            cur_st_bl_ts = clicked_st_bl.get("ts", 0)
+            if cur_st_bl_ts != last_st_bl_ts:
+                st.session_state["_last_staff_bl_click_ts"] = cur_st_bl_ts
+                show_staff_backlog_dialog(
+                    clicked_st_bl["staff"],
+                    b2b_unship_orders_df,
+                    b2b_unship_details_df,
+                    kakuho_items_df=yayoi_kakuho_items_df,
+                    inc_kakuho=inc_kakuho,
+                )
+
+        # ★ 未出荷注文残の中身・注文明細パネル（常設：担当者絞り込み・検索・Excel出力）
+        if not b2b_unship_orders_df.empty or (inc_kakuho and not yayoi_kakuho_items_df.empty):
+            st.markdown("---")
+            st.markdown("##### ⏳ 未出荷注文残の注文内容・内訳一覧（楽楽B2B未出荷" + (" ＋ 弥生在庫確保残" if inc_kakuho else "") + "）")
+            bl_staff_choices = ["（すべての担当者）"] + [
+                s for s in staff_agg["担当者"].tolist() if int(get_staff_backlog_amt(s)) > 0
+            ]
+            # 表に無い担当者（当月確定売上0だが未出荷残あり）も漏れなく選択肢に追加
+            if not b2b_unship_orders_df.empty:
+                for extra_s in sorted(b2b_unship_orders_df["担当者"].dropna().unique().tolist()):
+                    if extra_s and extra_s not in bl_staff_choices:
+                        bl_staff_choices.append(extra_s)
+
+            bl_f1, bl_f2, bl_f3, bl_f4 = st.columns([1.3, 1.5, 1.5, 1.2])
+            with bl_f1:
+                _def_bl_idx = 0
+                if sel_staff != "（すべて）" and sel_staff in bl_staff_choices:
+                    _def_bl_idx = bl_staff_choices.index(sel_staff)
+                sel_bl_staff = st.selectbox("👤 担当者で絞り込み", bl_staff_choices, index=_def_bl_idx, key="staff_bl_panel_staff_sel")
+            with bl_f2:
+                bl_status_opts = ["（すべてのステータス）"] + (
+                    sorted([x for x in b2b_unship_orders_df["ステータス"].dropna().unique().tolist() if str(x).strip()])
+                    if not b2b_unship_orders_df.empty else []
+                )
+                sel_bl_status = st.selectbox("📌 ステータス", bl_status_opts, key="staff_bl_panel_status_sel")
+            with bl_f3:
+                kw_bl = st.text_input("🔍 得意先・受注ID・品番・商品名検索", placeholder="例: 丸藤, 102, ABO-...", key="staff_bl_panel_kw")
+            with bl_f4:
+                bl_sort_mode = st.selectbox("並び替え", ["金額が高い順", "受注日が新しい順", "受注日が古い順(滞留確認)"], key="staff_bl_panel_sort")
+
+            w_ord = b2b_unship_orders_df.copy() if not b2b_unship_orders_df.empty else pd.DataFrame()
+            w_det = b2b_unship_details_df.copy() if not b2b_unship_details_df.empty else pd.DataFrame()
+            w_kk = yayoi_kakuho_items_df.copy() if (inc_kakuho and not yayoi_kakuho_items_df.empty) else pd.DataFrame()
+
+            if sel_bl_staff != "（すべての担当者）":
+                norm_bl_s = normalize_target_staff_name(sel_bl_staff)
+                if not w_ord.empty: w_ord = w_ord[w_ord["担当者"] == norm_bl_s]
+                if not w_det.empty: w_det = w_det[w_det["担当者"] == norm_bl_s]
+                if not w_kk.empty: w_kk = w_kk[w_kk["担当者"] == norm_bl_s]
+            if sel_bl_status != "（すべてのステータス）":
+                if not w_ord.empty: w_ord = w_ord[w_ord["ステータス"] == sel_bl_status]
+                if not w_det.empty: w_det = w_det[w_det["ステータス"] == sel_bl_status]
+            if kw_bl.strip():
+                k_b = kw_bl.strip()
+                if not w_ord.empty:
+                    w_ord = w_ord[
+                        w_ord["得意先名"].str.contains(k_b, case=False, na=False)
+                        | w_ord["受注ID"].str.contains(k_b, case=False, na=False)
+                        | w_ord["EC注文番号"].str.contains(k_b, case=False, na=False)
+                        | w_ord["商品概要"].str.contains(k_b, case=False, na=False)
+                    ]
+                if not w_det.empty:
+                    w_det = w_det[
+                        w_det["得意先名"].str.contains(k_b, case=False, na=False)
+                        | w_det["受注ID"].str.contains(k_b, case=False, na=False)
+                        | w_det["商品コード"].str.contains(k_b, case=False, na=False)
+                        | w_det["商品名"].str.contains(k_b, case=False, na=False)
+                    ]
+                if not w_kk.empty:
+                    w_kk = w_kk[
+                        w_kk["得意先名"].str.contains(k_b, case=False, na=False)
+                        | w_kk["受注番号"].str.contains(k_b, case=False, na=False)
+                        | w_kk["商品コード"].str.contains(k_b, case=False, na=False)
+                        | w_kk["商品名"].str.contains(k_b, case=False, na=False)
+                    ]
+
+            bl_view_opts = [
+                f"🧾 伝票別一覧（{len(w_ord)}件 / ¥{int(w_ord['未出荷金額'].sum()) if not w_ord.empty else 0:,}）",
+                f"🏢 得意先別サマリー（{w_ord['得意先名'].nunique() if not w_ord.empty else 0}社）",
+                f"📦 商品明細一覧（{len(w_det)}行）",
+            ]
+            if inc_kakuho:
+                bl_view_opts.append(f"🔒 弥生在庫確保残（{len(w_kk)}行 / ¥{int(w_kk['見込金額'].sum()) if not w_kk.empty else 0:,}）")
+
+            bl_mode = st.radio("内訳の表示形式", bl_view_opts, horizontal=True, key="staff_bl_view_radio")
+
+            if bl_mode.startswith("🧾"):
+                if not w_ord.empty:
+                    if bl_sort_mode == "金額が高い順":
+                        w_ord = w_ord.sort_values(["未出荷金額", "受注日時"], ascending=[False, False])
+                    elif bl_sort_mode == "受注日が新しい順":
+                        w_ord = w_ord.sort_values(["受注日時", "未出荷金額"], ascending=[False, False])
+                    else:
+                        w_ord = w_ord.sort_values(["受注日時", "未出荷金額"], ascending=[True, False])
+                    w_ord = w_ord.reset_index(drop=True)
+                    w_ord.insert(0, "番号", range(1, len(w_ord) + 1))
+                    o_disp_cols = ["番号", "担当者", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "得意先名", "品目数", "数量計", "未出荷金額", "商品概要"]
+                    o_disp = w_ord[[c for c in o_disp_cols if c in w_ord.columns]]
+                    bc1, bc2 = st.columns([3.8, 1.2])
+                    with bc1:
+                        st.markdown(f"<div class='total-card' style='border-left-color:#ea580c; margin-bottom:6px;'><b>抽出伝票数:</b> {len(o_disp):,} 件 &nbsp;|&nbsp; <b>数量合計:</b> {int(w_ord['数量計'].sum()):,} 個 &nbsp;|&nbsp; <b>未出荷金額計:</b> <span style='color:#c2410c; font-weight:bold;'>¥{int(w_ord['未出荷金額'].sum()):,}</span></div>", unsafe_allow_html=True)
+                    with bc2:
+                        st.download_button("📥 伝票一覧Excel", data=generate_excel_bytes(o_disp, "未出荷伝票一覧"), file_name=f"未出荷注文残_伝票一覧_{_now_jst_safe().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_panel_bl_ord")
+                    render_universal_table(o_disp, max_h=420)
+                else:
+                    st.info("条件に一致する未出荷伝票はありません。")
+            elif bl_mode.startswith("🏢"):
+                if not w_ord.empty:
+                    c_bl_agg = w_ord.groupby(["担当者", "得意先名"], as_index=False).agg(
+                        伝票数=("受注ID", "count"),
+                        数量計=("数量計", "sum"),
+                        未出荷金額=("未出荷金額", "sum"),
+                        最古受注日=("受注日時", "min"),
+                        最新受注日=("受注日時", "max"),
+                    ).sort_values("未出荷金額", ascending=False).reset_index(drop=True)
+                    c_bl_agg.insert(0, "順位", range(1, len(c_bl_agg) + 1))
+                    render_universal_table(c_bl_agg, max_h=420)
+                else:
+                    st.info("該当データがありません。")
+            elif bl_mode.startswith("📦"):
+                if not w_det.empty:
+                    if bl_sort_mode == "金額が高い順":
+                        w_det = w_det.sort_values(["金額", "受注日時"], ascending=[False, False])
+                    elif bl_sort_mode == "受注日が新しい順":
+                        w_det = w_det.sort_values(["受注日時", "金額"], ascending=[False, False])
+                    else:
+                        w_det = w_det.sort_values(["受注日時", "金額"], ascending=[True, False])
+                    w_det = w_det.reset_index(drop=True)
+                    w_det.insert(0, "番号", range(1, len(w_det) + 1))
+                    d_disp_cols = ["番号", "担当者", "受注ID", "受注日時", "出荷予定日", "ステータス", "得意先名", "商品コード", "商品名", "数量", "単価", "金額"]
+                    d_disp = w_det[[c for c in d_disp_cols if c in w_det.columns]]
+                    dc1, dc2 = st.columns([3.8, 1.2])
+                    with dc1:
+                        st.markdown(f"<div class='total-card' style='border-left-color:#ea580c; margin-bottom:6px;'><b>抽出明細行数:</b> {len(d_disp):,} 行 &nbsp;|&nbsp; <b>数量合計:</b> {int(w_det['数量'].sum()):,} 個 &nbsp;|&nbsp; <b>金額計:</b> <span style='color:#c2410c; font-weight:bold;'>¥{int(w_det['金額'].sum()):,}</span></div>", unsafe_allow_html=True)
+                    with dc2:
+                        st.download_button("📥 商品明細Excel", data=generate_excel_bytes(d_disp, "未出荷商品明細"), file_name=f"未出荷注文残_商品明細_{_now_jst_safe().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_panel_bl_det")
+                    render_universal_table(d_disp, max_h=420)
+                else:
+                    st.info("条件に一致する商品明細はありません。")
+            else:
+                if not w_kk.empty:
+                    w_kk = w_kk.sort_values(["見込金額", "受注日"], ascending=[False, False]).reset_index(drop=True)
+                    w_kk.insert(0, "番号", range(1, len(w_kk) + 1))
+                    k_disp_cols = ["番号", "担当者", "受注日", "受注番号", "得意先名", "倉庫", "商品コード", "商品名", "確保残数", "単価", "見込金額", "納入期日", "備考"]
+                    render_universal_table(w_kk[[c for c in k_disp_cols if c in w_kk.columns]], max_h=420)
+                else:
+                    st.info("条件に一致する弥生在庫確保残はありません。")
         # ★ 担当者ズレ確認＆ワンクリック修復パネル（松平⇔原の2,520,735円ズレ解消用）
         with st.expander("🔧 担当者の内訳確認 ＆ 得意先別・担当者の一括修正（sales_cache.parquet 即時反映）", expanded=False):
             st.caption("※過去のキャッシュで別の担当者（例：原 ➔ 松平）に紐付いてしまった得意先を確認し、正しい担当者へ一発で修正・保存できます。")
