@@ -9555,6 +9555,210 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
 # ========================================================
 # ★ 📢 Amazon広告ROAS・損益分岐分析（ベンダー＆セラー統合・原価マスタ突合版）
 # ========================================================
+def _parse_gdrive_mtime_ts(mtime_str):
+    if not mtime_str:
+        return None
+    try:
+        s = str(mtime_str).strip().replace("Z", "+00:00")
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def _sync_amazon_ad_csvs_from_gdrive(force=False, min_interval_sec=90):
+    """Amazon広告画面専用の超軽量・自動Googleドライブ同期（アマゾン売上・広告済み・アマゾン広告を自動巡回し、古いキャッシュを完全削除）"""
+    now_ts = time.time()
+    last_ts = float(st.session_state.get("_amz_ad_autosync_ts", 0.0))
+    if not force and (now_ts - last_ts) < min_interval_sec:
+        return False
+
+    # 社内PC（Gドライブ直結環境）ではローカルGドライブを直接読むため通信不要
+    if os.path.exists(os.path.join(BASE_SHARE, "アマゾン売上")) or os.path.exists(os.path.join(BASE_SHARE, "アマゾン広告")):
+        st.session_state["_amz_ad_autosync_ts"] = now_ts
+        st.session_state["_amz_ad_autosync_msg"] = f"💻 ローカルGドライブ直結読込（{_now_jst_safe().strftime('%H:%M:%S')}）"
+        return False
+
+    service, folder_id = get_gdrive_service_and_folder()
+    if not service or not folder_id:
+        st.session_state["_amz_ad_autosync_ts"] = now_ts
+        st.session_state["_amz_ad_autosync_msg"] = "⚠️ Googleドライブ未接続（ローカルキャッシュのみ表示）"
+        return False
+
+    try:
+        from googleapiclient.http import MediaIoBaseDownload
+        os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
+        ad_meta_path = os.path.join(GDRIVE_SYNC_DIR, "_ad_sync_meta.json")
+        ad_meta = {}
+        if os.path.exists(ad_meta_path):
+            try:
+                with open(ad_meta_path, "r", encoding="utf-8") as fm:
+                    ad_meta = json.load(fm)
+            except Exception:
+                ad_meta = {}
+
+        def _list_all_children(pfid):
+            out = []
+            ptok = None
+            while True:
+                kw = dict(
+                    q=f"'{pfid}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name, mimeType, modifiedTime, shortcutDetails)",
+                    pageSize=300,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                if ptok:
+                    kw["pageToken"] = ptok
+                res = service.files().list(**kw).execute()
+                out.extend(res.get("files", []))
+                ptok = res.get("nextPageToken")
+                if not ptok:
+                    break
+            return out
+
+        def _resolve_shortcut(item_obj):
+            fid = item_obj["id"]
+            mt = item_obj.get("mimeType", "")
+            mod = item_obj.get("modifiedTime", "")
+            nm = item_obj.get("name", "")
+            if mt == "application/vnd.google-apps.shortcut":
+                sc = item_obj.get("shortcutDetails") or {}
+                tid = sc.get("targetId")
+                if tid:
+                    fid = tid
+                    mt = sc.get("targetMimeType", mt)
+                    try:
+                        tm = service.files().get(
+                            fileId=fid, fields="name, mimeType, modifiedTime", supportsAllDrives=True
+                        ).execute()
+                        mod = tm.get("modifiedTime", mod)
+                        mt = tm.get("mimeType", mt)
+                    except Exception:
+                        pass
+            return fid, nm, mt, mod
+
+        def _dl_ad_file(fid, dst_path, is_gsheet=False, mod_str=""):
+            if is_gsheet:
+                req = service.files().export_media(
+                    fileId=fid,
+                    mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            else:
+                req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+            fh = io.BytesIO()
+            dl = MediaIoBaseDownload(fh, req)
+            done = False
+            while not done:
+                _, done = dl.next_chunk()
+            tmp_p = f"{dst_path}.{os.getpid()}.tmp"
+            with open(tmp_p, "wb") as f_o:
+                f_o.write(fh.getvalue())
+            os.replace(tmp_p, dst_path)
+            ts_v = _parse_gdrive_mtime_ts(mod_str)
+            if ts_v:
+                try:
+                    os.utime(dst_path, (ts_v, ts_v))
+                except Exception:
+                    pass
+
+        def _is_candidate_ad_file(name_s, mime_s, in_ad_folder):
+            low = str(name_s or "").lower()
+            m_low = str(mime_s or "").lower()
+            is_ch_named = any(k in low for k in ("ベンダー", "セラー", "vendor", "seller"))
+            is_ad_named = _is_amazon_ad_csv_name(name_s) or (in_ad_folder and is_ch_named)
+            if not is_ad_named:
+                return False, False, name_s
+            is_gsheet = (m_low == "application/vnd.google-apps.spreadsheet")
+            if low.endswith(".csv") or ("csv" in m_low):
+                out_nm = name_s if low.endswith(".csv") else f"{name_s}.csv"
+                return True, False, out_nm
+            if low.endswith((".xlsx", ".xls")) or is_gsheet:
+                out_nm = name_s if low.endswith((".xlsx", ".xls")) else f"{name_s}.xlsx"
+                return True, is_gsheet, out_nm
+            # 拡張子なしで「広告」と付いているテキスト/バイナリもCSVとして試す
+            if in_ad_folder and is_ch_named and ("text/" in m_low or "octet-stream" in m_low or "excel" in m_low):
+                return True, False, f"{name_s}.csv"
+            return False, False, name_s
+
+        keep_ad_names = set()
+        found_diag = []
+        changed_cnt = 0
+
+        def _walk_drive(pfid, folder_label="", in_ad_folder=False, depth=0):
+            nonlocal changed_cnt
+            if depth > 5:
+                return
+            for it in _list_all_children(pfid):
+                fid, nm, mt, mod = _resolve_shortcut(it)
+                if mt == "application/vnd.google-apps.folder":
+                    # ルート直下(depth==0)は「アマゾン売上」「アマゾン広告」「広告」系フォルダのみ潜る
+                    if depth == 0:
+                        if any(k in nm for k in ("アマゾン売上", "アマゾン広告", "広告")):
+                            _walk_drive(fid, nm, in_ad_folder=("広告" in nm), depth=depth + 1)
+                    else:
+                        _walk_drive(fid, nm, in_ad_folder=(in_ad_folder or ("広告" in nm)), depth=depth + 1)
+                    continue
+
+                ok_ad, is_gs, norm_nm = _is_candidate_ad_file(nm, mt, in_ad_folder)
+                if not ok_ad:
+                    continue
+
+                # フォルダ名に「広告済」が含まれる場合は必ずファイル名に残す
+                if "広告済" in str(folder_label) and "広告済" not in norm_nm:
+                    save_nm = f"amz_ad_広告済み_{norm_nm}"
+                elif norm_nm.startswith("amz_ad_"):
+                    save_nm = norm_nm
+                else:
+                    save_nm = f"amz_ad_{norm_nm}"
+
+                keep_ad_names.add(save_nm)
+                found_diag.append(f"{folder_label or '直下'}/{nm}")
+                dst_p = os.path.join(GDRIVE_SYNC_DIR, save_nm)
+                meta_key = f"{fid}|{save_nm}"
+                if force or (not os.path.exists(dst_p)) or ad_meta.get(meta_key) != mod:
+                    _dl_ad_file(fid, dst_p, is_gsheet=is_gs, mod_str=mod)
+                    ad_meta[meta_key] = mod
+                    changed_cnt += 1
+
+        _walk_drive(folder_id, folder_label="", in_ad_folder=False, depth=0)
+
+        # 古いキャッシュファイル（amz_ベンダー広告.csv / amz_セラー広告.csv 含む）を完全削除
+        removed_cnt = 0
+        for old_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*")):
+            if not os.path.isfile(old_f):
+                continue
+            bn = os.path.basename(old_f)
+            if bn.lower().endswith((".csv", ".xlsx", ".xls")) and _is_amazon_ad_csv_name(bn) and bn not in keep_ad_names:
+                try:
+                    os.remove(old_f)
+                    removed_cnt += 1
+                except Exception:
+                    pass
+
+        with open(ad_meta_path, "w", encoding="utf-8") as fm:
+            json.dump(ad_meta, fm, ensure_ascii=False, indent=2)
+
+        st.session_state["_amz_ad_autosync_ts"] = now_ts
+        st.session_state["_gdrive_ad_diag"] = found_diag
+        t_str = _now_jst_safe().strftime("%H:%M:%S")
+        if found_diag:
+            st.session_state["_amz_ad_autosync_msg"] = (
+                f"☁️ 広告CSV自動同期OK（{t_str}）｜ドライブ検出 {len(found_diag)}件"
+                f"（更新 {changed_cnt}件 / 旧キャッシュ掃除 {removed_cnt}件）：" + " / ".join(found_diag[:6])
+            )
+        else:
+            st.session_state["_amz_ad_autosync_msg"] = f"⚠️ ドライブ同期完了（{t_str}）ですが広告CSVが0件でした（フォルダ名・共有権限を確認してください）"
+
+        if changed_cnt > 0 or removed_cnt > 0:
+            _load_amazon_ad_csv_cached.clear()
+            return True
+        return False
+    except Exception as e:
+        st.session_state["_amz_ad_autosync_ts"] = now_ts
+        st.session_state["_amz_ad_autosync_msg"] = f"❌ 広告CSV自動同期エラー: {e}"
+        return False
+
+
 def _normalize_ad_fname_digits(text):
     """全角数字・全角スペース等を半角へ正規化する（例: １１月 -> 11月）"""
     trans = str.maketrans(
@@ -10661,7 +10865,13 @@ def _render_ad_insights_panel(eval_df, prev_snapshot, bad_news, good_news, is_mo
 
 if view_type == '📢 Amazon広告ROAS・損益分岐分析':
     st.markdown("#### 📢 Amazon広告ROAS・損益分岐分析（月別自動切替・直近1年保持・ROAS変動NEWS）")
-    st.caption("※`アマゾン売上`（進行中）と `アマゾン売上\\広告済み`（確定済）の `11月ベンダー広告.csv`・`12月セラー広告.csv` 等を月別に自動検出し（直近1年分を保持・売上DBへは誤取込しません）、日々の変化・前月比較のNEWS速報と改善アドバイスを自動表示します。")
+    # 画面を開いた瞬間にGoogleドライブの「アマゾン売上」「広告済み」から最新広告CSVだけ超軽量自動同期（古い11:02キャッシュも自動掃除）
+    _sync_amazon_ad_csvs_from_gdrive(force=False, min_interval_sec=90)
+    _ad_sync_msg = st.session_state.get("_amz_ad_autosync_msg", "")
+    if _ad_sync_msg:
+        st.caption(f"{_ad_sync_msg}")
+    else:
+        st.caption("※`アマゾン売上`（進行中）と `アマゾン売上\\広告済み`（確定済）の `11月ベンダー広告.csv`・`12月セラー広告.csv` 等を月別に自動検出します。")
 
     monthly_ad_map, ad_file_diag_rows = _discover_monthly_amazon_ad_csvs(keep_months=AMAZON_AD_RETENTION_MONTHS, return_diag=True)
     avail_ad_yms = list(monthly_ad_map.keys())
@@ -10725,14 +10935,18 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
         )
 
     with top_m3:
-        with st.expander("📥 広告CSV更新・ドライブ再同期", expanded=(not v_ad_path and not s_ad_path)):
+        if st.button("🔄 ドライブから最新広告CSVを今すぐ取得", type="primary", use_container_width=True, key="sync_amz_ad_fast_btn"):
+            _sync_amazon_ad_csvs_from_gdrive(force=True)
+            _load_amazon_ad_csv_cached.clear()
+            st.rerun()
+        with st.expander("📥 広告CSVを手動アップロード", expanded=(not v_ad_path and not s_ad_path)):
             up_ad_files = st.file_uploader(
                 "月別広告CSV（例: 12月ベンダー広告.csv / 12月セラー広告.csv）を直接登録",
-                type=["csv"],
+                type=["csv", "xlsx"],
                 accept_multiple_files=True,
                 key="amz_ad_csv_direct_up"
             )
-            if up_ad_files and st.button("💾 広告CSVを保存してNEWS更新", type="primary", use_container_width=True, key="save_amz_ad_csv_btn"):
+            if up_ad_files and st.button("💾 広告CSVを保存してNEWS更新", use_container_width=True, key="save_amz_ad_csv_btn"):
                 saved_ad_cnt = 0
                 for af in up_ad_files:
                     fn_ad = af.name
@@ -10743,14 +10957,11 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
                     upload_file_to_gdrive(dst_ad, save_fn_ad)
                     saved_ad_cnt += 1
                 if saved_ad_cnt > 0:
-                    st.cache_data.clear()
+                    _load_amazon_ad_csv_cached.clear()
+                    st.session_state["_amz_ad_autosync_ts"] = time.time()
                     st.success(f"✅ {saved_ad_cnt} 件の広告CSVを保存しました！")
                     time.sleep(0.4)
                     st.rerun()
-            if st.button("☁️ Googleドライブ（広告済み含む）を再同期", use_container_width=True, key="sync_amz_ad_drive_btn"):
-                sync_all_from_gdrive(force=True)
-                st.cache_data.clear()
-                st.rerun()
 
     with st.expander(f"🔍 読込済み広告CSVファイル一覧・検算診断（検出 {len(ad_file_diag_rows)} ファイル / 対象月 {len(avail_ad_yms)} ヶ月）", expanded=False):
         st.caption("※他月のデータが混ざることはありません（選択中の対象月＝1ファイルずつ単独読込）。Amazon管理画面の数値と違う場合は、下の『採用中』ファイル名と『CSV単独計』を確認し、Amazonコンソールで日付を正しく選んでダウンロードしたか照合してください。")
