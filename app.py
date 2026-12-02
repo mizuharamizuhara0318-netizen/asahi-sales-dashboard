@@ -164,6 +164,10 @@ def clean_product_name(val):
     if "】" in val: val = val.split("】", 1)[-1]
     return re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]', '', val).strip()
 
+def _is_amazon_ad_csv_name(fname):
+    bn = os.path.basename(str(fname or "")).lower()
+    return any(k in bn for k in ("広告", "amz_ad_", "campaign", "キャンペーン"))
+
 # ========================================================
 # ★ 🛡️ Phase 1 安全基盤（年度動的判定・原子的保存・3世代バックアップ・マージ保存）
 # ========================================================
@@ -661,7 +665,10 @@ def sync_all_from_gdrive(force=False):
                         _sync_amz_folder_recursive(s_fid, s_name)
                     elif s_name.lower().endswith(".csv"):
                         prefix = f"{folder_label}_" if (folder_label and folder_label not in s_name) else ""
-                        save_amz_name = f"amz_{prefix}{s_name}"
+                        if _is_amazon_ad_csv_name(s_name):
+                            save_amz_name = f"amz_ad_{prefix}{s_name}"
+                        else:
+                            save_amz_name = f"amz_{prefix}{s_name}"
                         t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
                         if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
                             _download_single(s_fid, t_amz_path, copy_to_base=False, is_gsheet=False)
@@ -669,6 +676,32 @@ def sync_all_from_gdrive(force=False):
                             downloaded_files.append(save_amz_name)
 
             _sync_amz_folder_recursive(amz_root_item["id"])
+
+        # ③-b 「アマゾン広告」フォルダが独立して存在する場合も同期
+        amz_ad_root_item = next(
+            (it for it in items if it.get("name") == "アマゾン広告" and it.get("mimeType") == "application/vnd.google-apps.folder"),
+            None
+        )
+        if amz_ad_root_item:
+            q_ad_sub = f"'{amz_ad_root_item['id']}' in parents and trashed = false"
+            ad_sub_items = service.files().list(
+                q=q_ad_sub,
+                fields="files(id, name, mimeType, modifiedTime)",
+                pageSize=200,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True
+            ).execute().get("files", [])
+            for a_it in ad_sub_items:
+                if a_it.get("mimeType") == "application/vnd.google-apps.folder":
+                    continue
+                a_name = a_it.get("name", "")
+                if a_name.lower().endswith(".csv"):
+                    save_ad_name = a_name if a_name.startswith("amz_ad_") else f"amz_ad_{a_name}"
+                    t_ad_p = os.path.join(GDRIVE_SYNC_DIR, save_ad_name)
+                    if force or not os.path.exists(t_ad_p) or local_meta.get(a_it["id"]) != a_it.get("modifiedTime", ""):
+                        _download_single(a_it["id"], t_ad_p, copy_to_base=False, is_gsheet=False)
+                        local_meta[a_it["id"]] = a_it.get("modifiedTime", "")
+                        downloaded_files.append(save_ad_name)
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(local_meta, f, ensure_ascii=False, indent=2)
 
@@ -2012,11 +2045,16 @@ def _read_amazon_seller_csv(f, explicit_name=None, override_ym=None):
     try: dt_last = pd.Timestamp(year=y_i, month=m_i, day=1) + pd.offsets.MonthEnd(1)
     except Exception: dt_last = pd.Timestamp(year=y_i, month=m_i, day=28)
 
+    if _is_amazon_ad_csv_name(fname):
+        return None
     for enc in ["utf-8-sig", "utf-8", "cp932", "shift_jis"]:
         try:
             if hasattr(f, "seek"): f.seek(0)
             d = pd.read_csv(f, encoding=enc, encoding_errors="replace", low_memory=False)
             if d.empty: continue
+            _col_set = {str(c).strip() for c in d.columns}
+            if {"キャンペーン名", "キャンペーンID", "合計費用", "ROAS"} & _col_set:
+                return None
             sku_series = next((d[c].astype(str).str.strip() for c in d.columns if str(c).strip().upper() == "SKU"), None)
             if sku_series is None:
                 sku_series = d.iloc[:, 3].astype(str).str.strip() if len(d.columns) >= 4 else d.iloc[:, 0].astype(str).str.strip()
@@ -2178,7 +2216,12 @@ def load_and_prep_data(file_sig=""):
         else:
             cached_df = base_pq
 
+    _purged_ad_rows = False
     if not cached_df.empty and "_source_file" in cached_df.columns:
+        _ad_src_mask = cached_df["_source_file"].fillna("").astype(str).map(_is_amazon_ad_csv_name)
+        if _ad_src_mask.any():
+            cached_df = cached_df[~_ad_src_mask].copy()
+            _purged_ad_rows = True
         existing_sources = set(cached_df["_source_file"].dropna().astype(str).unique())
         if "日付" in cached_df.columns:
             # ★重要：「2025/11/11 の yayoi_1111.csv」と「2026/11/11 の yayoi_1111.csv」を明確に区別する！
@@ -2206,7 +2249,7 @@ def load_and_prep_data(file_sig=""):
     for norm_key in sorted(unique_by_name.keys()):
         f = unique_by_name[norm_key]
         bname = os.path.basename(f)
-        if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname:
+        if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname or _is_amazon_ad_csv_name(bname):
             continue
         if AMZ_DAILY_STORE_DIR in os.path.abspath(f) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bname):
             continue
@@ -2271,7 +2314,7 @@ def load_and_prep_data(file_sig=""):
     df = pd.concat(all_parts, ignore_index=True) if all_parts else pd.DataFrame()
 
     if not df.empty:
-        has_new_csvs = (not new_yayoi_df.empty) or (not new_amz_df.empty)
+        has_new_csvs = (not new_yayoi_df.empty) or (not new_amz_df.empty) or _purged_ad_rows
         required_cols_ok = all(c in df.columns for c in ("日付_dt", "単価原価", "原価合計", "粗利額"))
         cost_updated_after_pq = bool(cost_mtime and pq_mtime and (cost_mtime > pq_mtime + 1))
 
@@ -2301,12 +2344,13 @@ def render_universal_table(df_data, max_h=600):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return
-    center_cols = {"番号", "順位", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日"}
+    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比"}
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
-        "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時"
+        "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
+        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング"
     }
-    narrow_cols = {"番号", "順位"}
+    narrow_cols = {"番号", "順位", "優先"}
 
     header_cells = []
     for c in df_data.columns:
@@ -2325,7 +2369,7 @@ def render_universal_table(df_data, max_h=600):
             align = "center" if c in center_cols else ("left" if c in left_cols else "right")
             w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
             if isinstance(val, (int, float)) and c not in center_cols:
-                val_str = f"{int(val):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減", "発注検討差", "確保ズレ"] else f"{int(val):,}"
+                val_str = f"{int(val):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益"] else f"{int(val):,}"
             is_neg = (isinstance(val, (int, float)) and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if "✅" in val_str else "color: #0f172a;")
             cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} white-space:nowrap;'>{val_str}</td>")
@@ -3108,6 +3152,7 @@ VIEW_CATEGORIES = {
         '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
         '🏭 在庫・確保数＆発注検討アラート',
         '🛒 アマゾン日別注文数＆利益計算出力',
+        '📢 Amazon広告ROAS・損益分岐分析',
         '🔍 Amazon売れ筋リサーチ',
     ],
     "🧮 見積・価格改定": [
@@ -3230,6 +3275,10 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
 elif view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)':
     ensure_cost_master()
     ensure_inventory_masters()
+elif view_type == '📢 Amazon広告ROAS・損益分岐分析':
+    ensure_cost_master()
+    ensure_member_price_master()
+    ensure_jan_master()
 
 try:
     if _qp_view != view_type:
@@ -3267,7 +3316,7 @@ with col_top2:
         st.write("")
         st.info(f"📦 ロジザード登録: **{len(logi_inv_map):,} 品番** | 🔒 弥生確保: **{len(yayoi_kakuho_map):,} 品番** | 📋 発注検討表: **{len(hacchu_master_map):,} 品番**")
         quick_choice = '当月'
-    elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '🔍 Amazon売れ筋リサーチ']:
+    elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ']:
         st.write("")
         quick_choice = '当月'
     else:
@@ -3744,12 +3793,13 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return None
-    center_cols = {"番号", "順位", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比"}
+    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "判定", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS"}
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
-        "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時"
+        "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
+        "キャンペーン名", "原価根拠", "ターゲティング"
     }
-    narrow_cols = {"番号", "順位"}
+    narrow_cols = {"番号", "順位", "優先"}
 
     header_cells = []
     for c in df_data.columns:
@@ -3766,9 +3816,9 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
             align = "center" if c in center_cols else ("left" if c in left_cols else "right")
             w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
             if isinstance(val, (int, float)) and c not in center_cols:
-                val_str = f"{int(val):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減"] else f"{int(val):,}"
-            is_neg = (isinstance(val, (int, float)) and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-")))
-            style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ""
+                val_str = f"{int(val):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減", "広告純利益"] else f"{int(val):,}"
+            is_neg = (isinstance(val, (int, float)) and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str))
+            style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if ("✅" in val_str or "🌟" in val_str) else "")
 
             if c == "商品コード":
                 safe_s = val_str.replace('"', '&quot;')
@@ -4838,7 +4888,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     )
     return first_seen, c2n, p_list, u_custs
 
-_is_sales_analysis_view = view_type not in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '🔍 Amazon売れ筋リサーチ']
+_is_sales_analysis_view = view_type not in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ']
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_lookup_cache(
         len(df), str(max_date), len(jan_title_dict or {})
@@ -4888,7 +4938,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '🔍 Amazon売れ筋リサーチ']:
+if view_type in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ']:
     filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
@@ -4912,7 +4962,7 @@ else:
         ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力']:
+if view_type not in ['📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析']:
     if sel_cust != "（すべて）":
         filtered = filtered[filtered["得意先名"] == sel_cust]
         if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == sel_cust]
@@ -9417,4 +9467,654 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
             render_universal_table(cat_agg, max_h=560)
 
     _render_amz_research_interactive()
+    st.stop()
+# ========================================================
+# ★ 📢 Amazon広告ROAS・損益分岐分析（ベンダー＆セラー統合・原価マスタ突合版）
+# ========================================================
+def _find_amazon_ad_csvs():
+    """ベンダー広告.csv / セラー広告.csv を複数フォルダから最新優先で自動検出する"""
+    search_dirs = [
+        GDRIVE_SYNC_DIR,
+        BASE_DIR,
+        os.path.join(BASE_SHARE, "アマゾン広告"),
+        os.path.join(BASE_SHARE, "アマゾン売上"),
+        BASE_SHARE,
+    ]
+    best = {"ベンダー": (None, 0.0), "セラー": (None, 0.0)}
+    for d in search_dirs:
+        if not d or not os.path.exists(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                if not fn.lower().endswith(".csv"):
+                    continue
+                if not _is_amazon_ad_csv_name(fn):
+                    continue
+                fp = os.path.join(d, fn)
+                if not os.path.isfile(fp):
+                    continue
+                mt = os.path.getmtime(fp)
+                if "ベンダー" in fn or "vendor" in fn.lower():
+                    if mt > best["ベンダー"][1]:
+                        best["ベンダー"] = (fp, mt)
+                elif "セラー" in fn or "seller" in fn.lower():
+                    if mt > best["セラー"][1]:
+                        best["セラー"] = (fp, mt)
+        except Exception:
+            continue
+    return best["ベンダー"], best["セラー"]
+
+
+def _extract_sku_from_ad_campaign(name):
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    trans = str.maketrans(
+        "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ０１２３４５６７８９－ー＿",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789---"
+    )
+    s_u = s.translate(trans).upper()
+    for pat in (
+        r'\b([A-Z]{2,5}-[0-9]{2,5}[A-Z0-9-]*)\b',
+        r'([A-Z]{2,5}-[0-9]{2,5}[A-Z0-9]*)',
+        r'([A-Z]{2,5}[0-9]{2,5}-[A-Z0-9]+)',
+    ):
+        m = re.search(pat, s_u)
+        if m:
+            return m.group(1).rstrip("-")
+    return ""
+
+
+def _lookup_sku_in_map(sku, target_map):
+    """完全一致を最優先し、色違い親品番（例: ADC-07 -> ADC-07BK）の場合は前方一致で補完する"""
+    if not sku or not target_map:
+        return None, False
+    if sku in target_map:
+        return target_map[sku], True
+    # 前方一致フォールバック（色違いバリエーション平均／先頭）
+    matches = [v for k, v in target_map.items() if str(k).startswith(sku) and len(str(k)) > len(sku)]
+    if matches:
+        if all(isinstance(v, (int, float)) for v in matches):
+            return float(sum(matches) / len(matches)), False
+        return matches[0], False
+    return None, False
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _load_amazon_ad_csv_cached(file_path, file_mtime, channel_label):
+    if not file_path or not os.path.exists(file_path):
+        return pd.DataFrame()
+    raw_df = None
+    for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+        try:
+            raw_df = pd.read_csv(file_path, encoding=enc, encoding_errors="replace", low_memory=False)
+            if raw_df is not None and not raw_df.empty:
+                break
+        except Exception:
+            continue
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+
+    cols = list(raw_df.columns)
+    c_state = next((c for c in cols if str(c).strip() == "状態"), None)
+    c_name = next((c for c in cols if "キャンペーン名" in str(c)), cols[0])
+    c_cid = next((c for c in cols if "キャンペーンID" in str(c)), None)
+    c_status = next((c for c in cols if "ステータス" in str(c)), None)
+    c_type = next((c for c in cols if "タイプ" in str(c)), None)
+    c_target = next((c for c in cols if "ターゲティング" in str(c)), None)
+    c_start = next((c for c in cols if "開始日" in str(c)), None)
+    c_budget = next((c for c in cols if str(c).strip() == "キャンペーン予算額"), None) or next((c for c in cols if "予算額" in str(c)), None)
+    c_spend = next((c for c in cols if str(c).strip() == "合計費用"), None) or next((c for c in cols if "費用" in str(c)), None)
+    c_sales = next((c for c in cols if str(c).strip() == "売上"), None) or next((c for c in cols if "売上" in str(c)), None)
+    c_orders = next((c for c in cols if "購入数" in str(c) or "注文" in str(c)), None)
+    c_clicks = next((c for c in cols if "クリック数" in str(c)), None)
+    c_ctr = next((c for c in cols if str(c).strip() == "CTR"), None)
+    c_cpc = next((c for c in cols if str(c).strip() == "CPC"), None) or next((c for c in cols if "CPC" in str(c)), None)
+    c_roas = next((c for c in cols if str(c).strip() == "ROAS"), None)
+    c_imp_share = next((c for c in cols if "インプレッションシェア" in str(c)), None)
+
+    out_rows = []
+    for _, r in raw_df.iterrows():
+        cname = str(r.get(c_name, "") or "").strip()
+        if not cname or cname.lower() == "nan":
+            continue
+        spend = clean_num(r.get(c_spend, 0)) if c_spend else 0.0
+        sales = clean_num(r.get(c_sales, 0)) if c_sales else 0.0
+        budget = clean_num(r.get(c_budget, 0)) if c_budget else 0.0
+        orders = int(round(clean_num(r.get(c_orders, 0)))) if c_orders else 0
+        clicks = int(round(clean_num(r.get(c_clicks, 0)))) if c_clicks else 0
+        ctr_raw = clean_num(r.get(c_ctr, 0)) if c_ctr else 0.0
+        ctr_pct = (ctr_raw * 100.0) if (0 < ctr_raw <= 1.0) else ctr_raw
+        cpc_val = clean_num(r.get(c_cpc, 0)) if c_cpc else (spend / clicks if clicks > 0 else 0.0)
+        roas_csv = clean_num(r.get(c_roas, 0)) if c_roas else 0.0
+        imp_s = str(r.get(c_imp_share, "") or "").strip() if c_imp_share else ""
+        if imp_s.lower() == "nan":
+            imp_s = ""
+
+        out_rows.append({
+            "チャネル": channel_label,
+            "状態": str(r.get(c_state, "") or "").strip() if c_state else "",
+            "ステータス": str(r.get(c_status, "") or "").strip() if c_status else "",
+            "ターゲティング": str(r.get(c_target, "") or "").strip() if c_target else "",
+            "タイプ": str(r.get(c_type, "") or "").strip() if c_type else "",
+            "開始日": str(r.get(c_start, "") or "").strip() if c_start else "",
+            "キャンペーンID": str(r.get(c_cid, "") or "").strip() if c_cid else "",
+            "キャンペーン名": cname,
+            "商品コード": _extract_sku_from_ad_campaign(cname),
+            "日予算": int(round(budget)),
+            "広告費用": int(round(spend)),
+            "広告売上": int(round(sales)),
+            "購入数": orders,
+            "クリック数": clicks,
+            "CTR_pct": round(ctr_pct, 2),
+            "CPC": round(cpc_val, 1),
+            "ROAS_csv": round(roas_csv, 2),
+            "検索上部IS": imp_s,
+        })
+    return pd.DataFrame(out_rows)
+
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def _build_amazon_hist_price_maps(df_len, sig):
+    """売上DBからベンダー／セラー別の実績平均単価をキャッシュ算出"""
+    v_map, s_map = {}, {}
+    if df.empty or "得意先名" not in df.columns or "商品コード" not in df.columns:
+        return v_map, s_map
+    sub_pos = df[(df["数量"] > 0) & (df["金額"] > 0)]
+    if sub_pos.empty:
+        return v_map, s_map
+    v_sub = sub_pos[sub_pos["得意先名"].str.contains("アマゾンベンダー", na=False)]
+    if not v_sub.empty:
+        v_agg = v_sub.groupby("商品コード").agg(a=("金額", "sum"), q=("数量", "sum"))
+        v_map = (v_agg["a"] / v_agg["q"]).to_dict()
+    s_sub = sub_pos[sub_pos["得意先名"] == "アマゾンセラー"]
+    if not s_sub.empty:
+        s_agg = s_sub.groupby("商品コード").agg(a=("金額", "sum"), q=("数量", "sum"))
+        s_map = (s_agg["a"] / s_agg["q"]).to_dict()
+    return v_map, s_map
+
+
+def _evaluate_amazon_ads_profitability(
+    ads_df,
+    cost_dict,
+    min_price_dict,
+    seller_prof_map,
+    vendor_prof_map,
+    hist_v_price_map,
+    hist_s_price_map,
+    default_vendor_margin_pct=30.0,
+    default_seller_margin_pct=30.0,
+    seller_fee_pct=25.0,
+    star_roas_th=15.0,
+    star_sales_th=30000,
+    bleed_click_th=20,
+):
+    """各キャンペーンに原価マスタ・利益計算マスタを突合し、損益分岐ROAS・推定広告純利益・赤字判定を付与する"""
+    if ads_df is None or ads_df.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for _, r in ads_df.iterrows():
+        ch = r["チャネル"]
+        sku = str(r["商品コード"] or "").strip()
+        spend = float(r["広告費用"])
+        sales = float(r["広告売上"])
+        orders = int(r["購入数"])
+        clicks = int(r["クリック数"])
+        roas = (sales / spend) if spend > 0 else 0.0
+        acos_pct = (spend / sales * 100.0) if sales > 0 else None
+        cvr_pct = (orders / clicks * 100.0) if clicks > 0 else 0.0
+        cpa = (spend / orders) if orders > 0 else None
+
+        unit_cost = 0.0
+        unit_profit = None
+        eff_margin_pct = None
+        cost_basis = "想定粗利率"
+
+        c_val, _ = _lookup_sku_in_map(sku, cost_dict)
+        if c_val is not None and float(c_val) > 0:
+            unit_cost = float(c_val)
+
+        if ch == "ベンダー":
+            vp, _ = _lookup_sku_in_map(sku, vendor_prof_map)
+            if isinstance(vp, dict) and vp.get("unit_profit", 0) > 0:
+                unit_profit = float(vp["unit_profit"])
+                if vp.get("cost", 0) > 0:
+                    unit_cost = float(vp["cost"])
+                cost_basis = "利益計算マスタ(V)"
+            elif unit_cost > 0:
+                hv_p, _ = _lookup_sku_in_map(sku, hist_v_price_map)
+                if hv_p is not None and float(hv_p) > unit_cost:
+                    unit_profit = float(hv_p) - unit_cost
+                    cost_basis = "原価+弥生ベンダー単価"
+                else:
+                    mp_v, _ = _lookup_sku_in_map(sku, min_price_dict)
+                    if mp_v is not None and float(mp_v) > unit_cost:
+                        unit_profit = float(mp_v) - unit_cost
+                        cost_basis = "原価+最低下代"
+
+            if unit_profit is not None and orders > 0 and sales > 0:
+                est_gross_profit = unit_profit * orders
+                eff_margin_pct = (est_gross_profit / sales) * 100.0
+            else:
+                # 売上0円または原価不明時は、単価が分かれば小売想定比、無ければデフォルト粗利率
+                eff_margin_pct = float(default_vendor_margin_pct)
+                est_gross_profit = sales * (eff_margin_pct / 100.0) if sales > 0 else 0.0
+        else:
+            # セラー広告
+            sp, _ = _lookup_sku_in_map(sku, seller_prof_map)
+            if isinstance(sp, dict) and sp.get("unit_profit", 0) > 0:
+                unit_profit = float(sp["unit_profit"])
+                m_raw = float(sp.get("margin_rate", 0) or 0)
+                m_norm = (m_raw * 100.0) if (0 < m_raw <= 1.0) else m_raw
+                cost_basis = "利益計算マスタ(S)"
+                if orders > 0 and sales > 0:
+                    est_gross_profit = unit_profit * orders
+                    eff_margin_pct = (est_gross_profit / sales) * 100.0
+                elif m_norm > 0:
+                    eff_margin_pct = m_norm
+                    est_gross_profit = 0.0
+                else:
+                    eff_margin_pct = float(default_seller_margin_pct)
+                    est_gross_profit = 0.0
+            elif unit_cost > 0:
+                if orders > 0 and sales > 0:
+                    aov_ex_tax = (sales / orders) / 1.10
+                    unit_profit = aov_ex_tax * (1.0 - seller_fee_pct / 100.0) - unit_cost
+                    est_gross_profit = unit_profit * orders
+                    eff_margin_pct = (est_gross_profit / sales) * 100.0
+                    cost_basis = f"原価+広告単価(手数料{int(seller_fee_pct)}%)"
+                else:
+                    hs_p, _ = _lookup_sku_in_map(sku, hist_s_price_map)
+                    if hs_p is not None and float(hs_p) > 0:
+                        unit_profit = float(hs_p) * (1.0 - seller_fee_pct / 100.0) - unit_cost
+                        eff_margin_pct = (unit_profit / (float(hs_p) * 1.10)) * 100.0
+                        cost_basis = f"原価+実績単価(手数料{int(seller_fee_pct)}%)"
+                    else:
+                        eff_margin_pct = float(default_seller_margin_pct)
+                    est_gross_profit = 0.0
+            else:
+                eff_margin_pct = float(default_seller_margin_pct)
+                est_gross_profit = sales * (eff_margin_pct / 100.0) if sales > 0 else 0.0
+
+        # 損益分岐ROAS（粗利率<=0なら算出不可＝常に赤字）
+        if eff_margin_pct is not None and eff_margin_pct > 0.5:
+            be_roas = 100.0 / eff_margin_pct
+        else:
+            be_roas = None
+
+        ad_net_profit = est_gross_profit - spend
+
+        # 赤字・黒字・チャンス判定
+        is_low_is = ("<5%" in str(r["検索上部IS"])) or (str(r["検索上部IS"]).strip() == "0")
+        if spend <= 0:
+            verdict = "⚪ 未消化(費用0)"
+        elif sales <= 0:
+            if clicks >= bleed_click_th or spend >= 300:
+                verdict = "🚨 赤字(売上0円・要停止)"
+            else:
+                verdict = "⚠️ 様子見(売上0円・少額)"
+        elif ad_net_profit < 0 or (be_roas is not None and roas < be_roas):
+            verdict = "🚨 赤字(ROAS不足)"
+        elif be_roas is not None and roas < (be_roas * 1.3):
+            verdict = "⚠️ ギリギリ黒字(要注意)"
+        elif roas >= star_roas_th and sales >= star_sales_th and is_low_is and r["状態"] == "有効":
+            verdict = "🌟 増額チャンス"
+        else:
+            verdict = "✅ 黒字(良好)"
+
+        if spend <= 0:
+            roas_band = "0. 稼働なし(費用0円)"
+        elif sales <= 0:
+            roas_band = "1. 売上0円(赤字)"
+        elif roas < 3.0:
+            roas_band = "2. ROAS 3倍未満"
+        elif roas < 5.0:
+            roas_band = "3. ROAS 3〜5倍"
+        elif roas < 10.0:
+            roas_band = "4. ROAS 5〜10倍"
+        else:
+            roas_band = "5. ROAS 10倍以上"
+
+        row_out = dict(r)
+        row_out.update({
+            "ROAS": round(roas, 2),
+            "ROAS表示": f"{roas:.2f}倍" if spend > 0 else "-",
+            "ACOS_数値": round(acos_pct, 1) if acos_pct is not None else None,
+            "ACOS": f"{acos_pct:.1f}%" if acos_pct is not None else ("∞" if spend > 0 else "-"),
+            "CVR": f"{cvr_pct:.1f}%" if clicks > 0 else "-",
+            "CPA": int(round(cpa)) if cpa is not None else 0,
+            "単価原価": int(round(unit_cost)),
+            "1個粗利": int(round(unit_profit)) if unit_profit is not None else 0,
+            "実効粗利率_数値": round(eff_margin_pct, 1) if eff_margin_pct is not None else 0.0,
+            "実効粗利率": f"{eff_margin_pct:.1f}%" if eff_margin_pct is not None else "-",
+            "損益分岐ROAS_数値": round(be_roas, 2) if be_roas is not None else 999.0,
+            "損益分岐ROAS": f"{be_roas:.2f}倍" if be_roas is not None else "赤字原価",
+            "推定粗利額": int(round(est_gross_profit)),
+            "広告純利益": int(round(ad_net_profit)),
+            "原価根拠": cost_basis,
+            "判定": verdict,
+            "ROAS帯": roas_band,
+        })
+        rows.append(row_out)
+
+    return pd.DataFrame(rows)
+
+
+if view_type == '📢 Amazon広告ROAS・損益分岐分析':
+    st.markdown("#### 📢 Amazon広告ROAS・損益分岐分析（ベンダー＆セラー統合・原価マスタ自動突合）")
+    st.caption("※`アマゾン売上` / `アマゾン広告` フォルダ内の `ベンダー広告.csv`・`セラー広告.csv` を自動読込し（売上DBへは誤取込しません）、`アマゾン利益計算.xlsx`・`order_r（マスター）.xlsx` と突合してキャンペーンごとの損益分岐ROASと赤字判定を行います。")
+
+    (v_ad_path, v_ad_mt), (s_ad_path, s_ad_mt) = _find_amazon_ad_csvs()
+
+    c_ad_st1, c_ad_st2, c_ad_up = st.columns([1.8, 1.8, 1.8])
+    with c_ad_st1:
+        if v_ad_path:
+            _v_dt_s = (datetime.utcfromtimestamp(v_ad_mt) + timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
+            st.success(f"🏢 ベンダー広告: **{os.path.basename(v_ad_path)}**\n\n更新: {_v_dt_s}")
+        else:
+            st.warning("🏢 ベンダー広告.csv: 未検出")
+    with c_ad_st2:
+        if s_ad_path:
+            _s_dt_s = (datetime.utcfromtimestamp(s_ad_mt) + timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
+            st.success(f"🛒 セラー広告: **{os.path.basename(s_ad_path)}**\n\n更新: {_s_dt_s}")
+        else:
+            st.warning("🛒 セラー広告.csv: 未検出")
+    with c_ad_up:
+        with st.expander("📥 広告CSVを直接アップロード・同期", expanded=(not v_ad_path and not s_ad_path)):
+            up_ad_files = st.file_uploader(
+                "ベンダー広告.csv / セラー広告.csv を選択（複数可）",
+                type=["csv"],
+                accept_multiple_files=True,
+                key="amz_ad_csv_direct_up"
+            )
+            if up_ad_files and st.button("💾 広告CSVを保存して分析反映", type="primary", use_container_width=True, key="save_amz_ad_csv_btn"):
+                saved_ad_cnt = 0
+                for af in up_ad_files:
+                    fn_ad = af.name
+                    if not _is_amazon_ad_csv_name(fn_ad):
+                        fn_ad = f"amz_ad_{fn_ad}"
+                    save_fn_ad = fn_ad if fn_ad.startswith("amz_ad_") else f"amz_ad_{fn_ad}"
+                    dst_ad = os.path.join(GDRIVE_SYNC_DIR, save_fn_ad)
+                    with open(dst_ad, "wb") as f_out:
+                        f_out.write(af.getbuffer())
+                    upload_file_to_gdrive(dst_ad, save_fn_ad)
+                    saved_ad_cnt += 1
+                if saved_ad_cnt > 0:
+                    st.cache_data.clear()
+                    st.success(f"✅ {saved_ad_cnt} 件の広告CSVを保存・同期しました！")
+                    time.sleep(0.4)
+                    st.rerun()
+            if st.button("☁️ Googleドライブから最新広告CSVを再同期", use_container_width=True, key="sync_amz_ad_drive_btn"):
+                sync_all_from_gdrive(force=True)
+                st.cache_data.clear()
+                st.rerun()
+
+    df_ad_v = _load_amazon_ad_csv_cached(v_ad_path, v_ad_mt, "ベンダー") if v_ad_path else pd.DataFrame()
+    df_ad_s = _load_amazon_ad_csv_cached(s_ad_path, s_ad_mt, "セラー") if s_ad_path else pd.DataFrame()
+    raw_ads_df = pd.concat([d for d in [df_ad_v, df_ad_s] if not d.empty], ignore_index=True) if (not df_ad_v.empty or not df_ad_s.empty) else pd.DataFrame()
+
+    if raw_ads_df.empty:
+        st.info("まだ広告CSVが読み込まれていません。上の「📥 広告CSVを直接アップロード・同期」から `ベンダー広告.csv`・`セラー広告.csv` を入れてください。")
+        st.stop()
+
+    _, _, _amz_seller_prof_map, _amz_vendor_prof_map = load_amazon_sku_and_profit_masters()
+    _hist_v_pmap, _hist_s_pmap = _build_amazon_hist_price_maps(len(df), _data_sig)
+
+    with st.expander("⚙️ 損益分岐・赤字判定パラメータ設定（利益計算マスタ未登録SKUに適用）", expanded=False):
+        p_c1, p_c2, p_c3, p_c4 = st.columns(4)
+        with p_c1:
+            ad_def_v_mgn = st.slider("ベンダー未登録時の想定粗利率(%)", 10, 60, 30, step=5, key="ad_def_v_mgn")
+        with p_c2:
+            ad_def_s_mgn = st.slider("セラー未登録時の想定粗利率(%)", 10, 60, 30, step=5, key="ad_def_s_mgn")
+        with p_c3:
+            ad_seller_fee = st.slider("セラーAmazon手数料＋FBA率(%)", 10, 45, 25, step=1, key="ad_seller_fee")
+        with p_c4:
+            ad_star_roas = st.slider("🌟 増額チャンス判定ROAS下限(倍)", 8, 30, 15, step=1, key="ad_star_roas")
+
+    eval_df = _evaluate_amazon_ads_profitability(
+        raw_ads_df,
+        cost_master_dict,
+        member_default_min_map,
+        _amz_seller_prof_map,
+        _amz_vendor_prof_map,
+        _hist_v_pmap,
+        _hist_s_pmap,
+        default_vendor_margin_pct=ad_def_v_mgn,
+        default_seller_margin_pct=ad_def_s_mgn,
+        seller_fee_pct=ad_seller_fee,
+        star_roas_th=float(ad_star_roas),
+    )
+
+    # 全体KPIサマリー（フィルター前の全体健全性＋配信中の赤字額）
+    tot_spend = int(eval_df["広告費用"].sum())
+    tot_sales = int(eval_df["広告売上"].sum())
+    tot_gp = int(eval_df["推定粗利額"].sum())
+    tot_net = int(eval_df["広告純利益"].sum())
+    tot_roas = (tot_sales / tot_spend) if tot_spend > 0 else 0.0
+    tot_acos = (tot_spend / tot_sales * 100.0) if tot_sales > 0 else 0.0
+
+    v_sub_kpi = eval_df[eval_df["チャネル"] == "ベンダー"]
+    s_sub_kpi = eval_df[eval_df["チャネル"] == "セラー"]
+    v_roas_k = (v_sub_kpi["広告売上"].sum() / v_sub_kpi["広告費用"].sum()) if v_sub_kpi["広告費用"].sum() > 0 else 0.0
+    s_roas_k = (s_sub_kpi["広告売上"].sum() / s_sub_kpi["広告費用"].sum()) if s_sub_kpi["広告費用"].sum() > 0 else 0.0
+
+    act_red_df = eval_df[(eval_df["状態"] == "有効") & (eval_df["判定"].str.contains("🚨"))]
+    act_red_spend = int(act_red_df["広告費用"].sum())
+    act_star_df = eval_df[eval_df["判定"] == "🌟 増額チャンス"]
+    matched_cnt = int((eval_df["原価根拠"] != "想定粗利率").sum())
+
+    st.markdown(f"""
+    <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; margin:8px 0 12px 0;">
+        <div style="border:1px solid #cbd5e1; border-top:4px solid #2563eb; border-radius:6px; padding:10px 12px; background:#f8fafc;">
+            <div style="font-size:12px; color:#475569; font-weight:700;">💸 広告費用合計（全{len(eval_df):,}件）</div>
+            <div style="font-size:21px; font-weight:800; color:#0f172a; margin-top:2px;">¥{tot_spend:,}</div>
+            <div style="font-size:11px; color:#64748b; margin-top:2px;">ベンダー: <b>¥{int(v_sub_kpi['広告費用'].sum()):,}</b> ｜ セラー: <b>¥{int(s_sub_kpi['広告費用'].sum()):,}</b></div>
+        </div>
+        <div style="border:1px solid #cbd5e1; border-top:4px solid #0284c7; border-radius:6px; padding:10px 12px; background:#eff6ff;">
+            <div style="font-size:12px; color:#1e40af; font-weight:700;">💰 広告経由売上 ／ ROAS（ACOS）</div>
+            <div style="font-size:21px; font-weight:800; color:#1d4ed8; margin-top:2px;">¥{tot_sales:,} <span style="font-size:14px;">({tot_roas:.2f}倍)</span></div>
+            <div style="font-size:11px; color:#1e3a8a; margin-top:2px;">ACOS: <b>{tot_acos:.1f}%</b> ｜ V: <b>{v_roas_k:.2f}倍</b> / S: <b>{s_roas_k:.2f}倍</b></div>
+        </div>
+        <div style="border:1px solid #cbd5e1; border-top:4px solid {'#16a34a' if tot_net >= 0 else '#dc2626'}; border-radius:6px; padding:10px 12px; background:{'#f0fdf4' if tot_net >= 0 else '#fef2f2'};">
+            <div style="font-size:12px; color:{'#166534' if tot_net >= 0 else '#991b1b'}; font-weight:700;">📈 推定広告純利益（粗利 − 広告費）</div>
+            <div style="font-size:21px; font-weight:800; color:{'#15803d' if tot_net >= 0 else '#dc2626'}; margin-top:2px;">¥{tot_net:+,}</div>
+            <div style="font-size:11px; color:#334155; margin-top:2px;">推定粗利: <b>¥{tot_gp:,}</b> ｜ 原価突合済: <b>{matched_cnt:,}/{len(eval_df):,}件</b></div>
+        </div>
+        <div style="border:1px solid #cbd5e1; border-top:4px solid #dc2626; border-radius:6px; padding:10px 12px; background:#fef2f2;">
+            <div style="font-size:12px; color:#991b1b; font-weight:700;">🚨 配信中の赤字警戒 ／ 🌟 増額チャンス</div>
+            <div style="font-size:21px; font-weight:800; color:#dc2626; margin-top:2px;">{len(act_red_df):,} 件 <span style="font-size:13px; color:#7f1d1d;">(¥{act_red_spend:,})</span></div>
+            <div style="font-size:11px; color:#166534; margin-top:2px;">🌟 高ROAS＆露出5%未満の主力: <b>{len(act_star_df):,} 件</b></div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    ad_sub_view = st.radio(
+        "表示切替",
+        [
+            "📋 ① 全キャンペーン損益分岐・赤字判定一覧",
+            f"🚨 ② 即アクション：停止候補({len(act_red_df)}件) ＆ 増額チャンス({len(act_star_df)}件)",
+            "⚖️ ③ ベンダー×セラー 重複出稿チェック",
+            "📊 ④ ROAS帯別パフォーマンス集計",
+        ],
+        horizontal=True,
+        key="amz_ad_sub_view_radio"
+    )
+
+    if ad_sub_view.startswith("📋"):
+        fc1, fc2, fc3, fc4, fc5 = st.columns([1.0, 1.0, 1.4, 1.5, 1.2])
+        with fc1:
+            sel_ad_ch = st.selectbox("チャネル", ["（すべて）", "ベンダー", "セラー"], key="ad_f_ch")
+        with fc2:
+            sel_ad_state = st.selectbox("配信状態", ["有効のみ", "（すべて）", "一時停止・終了"], index=0, key="ad_f_state")
+        with fc3:
+            verdict_opts = ["（すべて）", "🚨 赤字のみ(売上0円＋ROAS不足)", "🚨 赤字(売上0円・要停止)", "🚨 赤字(ROAS不足)", "⚠️ ギリギリ黒字(要注意)", "🌟 増額チャンス", "✅ 黒字(良好)"]
+            sel_ad_verdict = st.selectbox("赤字・黒字判定", verdict_opts, key="ad_f_verdict")
+        with fc4:
+            kw_ad = st.text_input("🔍 品番(SKU)・キャンペーン名検索", placeholder="例: AKS-201, ADC-07, トイレ...", key="ad_f_kw")
+        with fc5:
+            sort_ad_col = st.selectbox("並び替え", ["広告費用 (高い順)", "広告純利益 (低い順=赤字優先)", "広告純利益 (高い順)", "広告売上 (高い順)", "ROAS (低い順)", "ROAS (高い順)"], index=0, key="ad_f_sort")
+
+        chk_c1, chk_c2 = st.columns([2.5, 1.5])
+        with chk_c1:
+            only_spend_pos = st.checkbox("💸 費用が発生しているキャンペーンのみ表示（費用0円を隠す）", value=True, key="ad_only_spend_chk")
+
+        w_ad = eval_df.copy()
+        if sel_ad_ch != "（すべて）":
+            w_ad = w_ad[w_ad["チャネル"] == sel_ad_ch]
+        if sel_ad_state == "有効のみ":
+            w_ad = w_ad[w_ad["状態"] == "有効"]
+        elif sel_ad_state == "一時停止・終了":
+            w_ad = w_ad[w_ad["状態"] != "有効"]
+        if only_spend_pos:
+            w_ad = w_ad[w_ad["広告費用"] > 0]
+        if sel_ad_verdict == "🚨 赤字のみ(売上0円＋ROAS不足)":
+            w_ad = w_ad[w_ad["判定"].str.contains("🚨")]
+        elif sel_ad_verdict != "（すべて）":
+            w_ad = w_ad[w_ad["判定"] == sel_ad_verdict]
+        if kw_ad.strip():
+            k_a = kw_ad.strip()
+            w_ad = w_ad[w_ad["商品コード"].str.contains(k_a, case=False, na=False) | w_ad["キャンペーン名"].str.contains(k_a, case=False, na=False)]
+
+        if sort_ad_col == "広告費用 (高い順)":
+            w_ad = w_ad.sort_values(["広告費用", "広告純利益"], ascending=[False, True])
+        elif sort_ad_col == "広告純利益 (低い順=赤字優先)":
+            w_ad = w_ad.sort_values(["広告純利益", "広告費用"], ascending=[True, False])
+        elif sort_ad_col == "広告純利益 (高い順)":
+            w_ad = w_ad.sort_values("広告純利益", ascending=False)
+        elif sort_ad_col == "広告売上 (高い順)":
+            w_ad = w_ad.sort_values("広告売上", ascending=False)
+        elif sort_ad_col == "ROAS (低い順)":
+            w_ad = w_ad.sort_values(["ROAS", "広告費用"], ascending=[True, False])
+        else:
+            w_ad = w_ad.sort_values(["ROAS", "広告売上"], ascending=[False, False])
+
+        w_ad = w_ad.reset_index(drop=True)
+        disp_cols_ad = [
+            "判定", "チャネル", "状態", "商品コード", "キャンペーン名",
+            "日予算", "広告費用", "広告売上", "ROAS表示", "損益分岐ROAS", "ACOS",
+            "推定粗利額", "広告純利益", "購入数", "クリック数", "CPC", "CVR",
+            "単価原価", "1個粗利", "実効粗利率", "検索上部IS", "原価根拠"
+        ]
+        out_ad_tbl = w_ad[[c for c in disp_cols_ad if c in w_ad.columns]].rename(columns={"ROAS表示": "ROAS"}).copy()
+        out_ad_tbl.insert(0, "番号", range(1, len(out_ad_tbl) + 1))
+
+        f_sp = int(w_ad["広告費用"].sum())
+        f_sl = int(w_ad["広告売上"].sum())
+        f_np = int(w_ad["広告純利益"].sum())
+        f_roas = (f_sl / f_sp) if f_sp > 0 else 0.0
+        with chk_c2:
+            st.download_button(
+                "📥 抽出結果をExcel保存",
+                data=generate_excel_bytes(out_ad_tbl, "Amazon広告ROAS分析"),
+                file_name=f"Amazon広告ROAS分析_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_amz_ad_all_xlsx"
+            )
+        st.markdown(
+            f"<div class='total-card' style='margin-bottom:6px;'>"
+            f"<b>抽出件数:</b> {len(w_ad):,} 件 &nbsp;|&nbsp; "
+            f"<b>広告費計:</b> ¥{f_sp:,} &nbsp;|&nbsp; "
+            f"<b>広告売上計:</b> ¥{f_sl:,}（ROAS: <b>{f_roas:.2f}倍</b>） &nbsp;|&nbsp; "
+            f"<b>推定広告純利益:</b> <span style='color:{'#16a34a' if f_np >= 0 else '#dc2626'}; font-weight:bold;'>¥{f_np:+,}</span>"
+            f"</div>",
+            unsafe_allow_html=True
+        )
+        st.caption("💡 表内の **「🔍 商品コード」** をクリックすると、ロジザード現在庫・弥生確保数の詳細POPが開きます（在庫が少ない商品の広告停止判断にも使えます）。")
+        clicked_ad_sku = render_clickable_product_table(out_ad_tbl, comp_key="amz_ad_main_tbl_v1", max_h=560)
+        if clicked_ad_sku and isinstance(clicked_ad_sku, dict) and clicked_ad_sku.get("sku"):
+            last_ad_ts = st.session_state.get("_last_ad_sku_click_ts", 0)
+            cur_ad_ts = clicked_ad_sku.get("ts", 0)
+            if cur_ad_ts != last_ad_ts:
+                st.session_state["_last_ad_sku_click_ts"] = cur_ad_ts
+                c_sk = clicked_ad_sku["sku"]
+                show_product_inventory_dialog(c_sk, jan_title_dict.get(c_sk, c_sk))
+
+    elif ad_sub_view.startswith("🚨"):
+        st.markdown("##### 🚨 ① 今すぐ停止・入札見直しすべき配信中キャンペーン（赤字・売上0円）")
+        red_list = eval_df[(eval_df["状態"] == "有効") & (eval_df["判定"].str.contains("🚨"))].sort_values("広告純利益", ascending=True).reset_index(drop=True)
+        if not red_list.empty:
+            red_cols = ["判定", "チャネル", "ターゲティング", "商品コード", "キャンペーン名", "日予算", "広告費用", "広告売上", "ROAS表示", "損益分岐ROAS", "広告純利益", "クリック数", "購入数", "CPC", "原価根拠"]
+            red_out = red_list[red_cols].rename(columns={"ROAS表示": "ROAS"})
+            red_out.insert(0, "優先", range(1, len(red_out) + 1))
+            r_c1, r_c2 = st.columns([3.8, 1.2])
+            with r_c1:
+                st.markdown(f"<div class='total-card' style='border-left-color:#dc2626;'><b>配信中の赤字件数:</b> {len(red_list)} 件 &nbsp;|&nbsp; <b>ムダ広告費計:</b> <span style='color:#dc2626; font-weight:bold;'>¥{int(red_list['広告費用'].sum()):,}</span> &nbsp;|&nbsp; <b>推定赤字額:</b> <span style='color:#dc2626; font-weight:bold;'>¥{int(red_list['広告純利益'].sum()):+,}</span></div>", unsafe_allow_html=True)
+            with r_c2:
+                st.download_button("📥 停止候補Excel", data=generate_excel_bytes(red_out, "広告停止候補"), file_name=f"Amazon広告_停止候補_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_ad_red_xlsx")
+            render_universal_table(red_out, max_h=340)
+        else:
+            st.success("✅ 現在配信中の赤字キャンペーンはありません。")
+
+        st.markdown("---")
+        st.markdown(f"##### 🌟 ② 日予算・検索上部入札を引き上げるべき主力キャンペーン（有効・ROAS {ad_star_roas}倍以上・検索上部露出5%未満）")
+        star_list = eval_df[eval_df["判定"] == "🌟 増額チャンス"].sort_values("広告純利益", ascending=False).reset_index(drop=True)
+        if not star_list.empty:
+            star_cols = ["チャネル", "商品コード", "キャンペーン名", "日予算", "広告費用", "広告売上", "ROAS表示", "損益分岐ROAS", "広告純利益", "購入数", "CPC", "CVR", "検索上部IS", "原価根拠"]
+            star_out = star_list[star_cols].rename(columns={"ROAS表示": "ROAS"})
+            star_out.insert(0, "順位", range(1, len(star_out) + 1))
+            s_c1, s_c2 = st.columns([3.8, 1.2])
+            with s_c1:
+                st.markdown(f"<div class='total-card' style='border-left-color:#16a34a;'><b>増額チャンス:</b> {len(star_list)} 件 &nbsp;|&nbsp; <b>売上計:</b> ¥{int(star_list['広告売上'].sum()):,} &nbsp;|&nbsp; <b>平均ROAS:</b> <b>{(star_list['広告売上'].sum()/max(1, star_list['広告費用'].sum())):.2f}倍</b> &nbsp;|&nbsp; <b>推定純利益:</b> <span style='color:#16a34a; font-weight:bold;'>¥{int(star_list['広告純利益'].sum()):+,}</span></div>", unsafe_allow_html=True)
+            with s_c2:
+                st.download_button("📥 増額候補Excel", data=generate_excel_bytes(star_out, "広告増額チャンス"), file_name=f"Amazon広告_増額チャンス_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_ad_star_xlsx")
+            render_universal_table(star_out, max_h=380)
+        else:
+            st.info("現在の基準に該当する増額チャンスはありません。パラメータのROAS下限を下げて確認してください。")
+
+    elif ad_sub_view.startswith("⚖️"):
+        st.markdown("##### ⚖️ ベンダー広告 × セラー広告 重複出稿SKUチェック（自社競合の洗い出し）")
+        sp_pos = eval_df[(eval_df["広告費用"] > 0) & (eval_df["商品コード"] != "")]
+        v_g = sp_pos[sp_pos["チャネル"] == "ベンダー"].groupby("商品コード", as_index=False).agg(
+            V費用=("広告費用", "sum"), V売上=("広告売上", "sum"), V純利益=("広告純利益", "sum"), V有効=("状態", lambda x: int((x == "有効").sum()))
+        )
+        s_g = sp_pos[sp_pos["チャネル"] == "セラー"].groupby("商品コード", as_index=False).agg(
+            S費用=("広告費用", "sum"), S売上=("広告売上", "sum"), S純利益=("広告純利益", "sum"), S有効=("状態", lambda x: int((x == "有効").sum()))
+        )
+        ov_df = pd.merge(v_g, s_g, on="商品コード", how="inner")
+        if not ov_df.empty:
+            ov_df["商品名"] = ov_df["商品コード"].map(lambda c: jan_title_dict.get(c, ""))
+            ov_df["V_ROAS"] = ov_df.apply(lambda r: f"{(r['V売上']/r['V費用']):.2f}倍" if r["V費用"] > 0 else "-", axis=1)
+            ov_df["S_ROAS"] = ov_df.apply(lambda r: f"{(r['S売上']/r['S費用']):.2f}倍" if r["S費用"] > 0 else "-", axis=1)
+            ov_df["合計費用"] = ov_df["V費用"] + ov_df["S費用"]
+            def _ov_rec(r):
+                if r["V売上"] == 0 and r["S売上"] == 0:
+                    return "🚨 両方売上0（両方停止）"
+                if r["V売上"] == 0 and r["S売上"] > 0:
+                    return "🛒 セラーへ一本化"
+                if r["S売上"] == 0 and r["V売上"] > 0:
+                    return "🏢 ベンダーへ一本化"
+                return "🏢 ベンダー優勢" if r["V純利益"] >= r["S純利益"] else "🛒 セラー優勢"
+            ov_df["整理方針"] = ov_df.apply(_ov_rec, axis=1)
+            ov_df = ov_df.sort_values("合計費用", ascending=False).reset_index(drop=True)
+            ov_df.insert(0, "番号", range(1, len(ov_df) + 1))
+            ov_show = ov_df[["番号", "整理方針", "商品コード", "商品名", "V有効", "V費用", "V売上", "V_ROAS", "V純利益", "S有効", "S費用", "S売上", "S_ROAS", "S純利益"]]
+            st.markdown(f"<div class='total-card'><b>両チャネル重複出稿SKU:</b> <span style='color:#d93025; font-weight:bold;'>{len(ov_df)} 品番</span> &nbsp;|&nbsp; <b>重複合計広告費:</b> ¥{int(ov_df['合計費用'].sum()):,}</div>", unsafe_allow_html=True)
+            render_universal_table(ov_show, max_h=480)
+        else:
+            st.success("✅ ベンダー・セラー間で費用が重複しているSKUはありません。")
+
+    else:
+        st.markdown("##### 📊 ROAS帯別 パフォーマンス集計（どこで稼いで・どこで損しているか）")
+        band_ch_filter = st.radio("集計対象チャネル", ["合計（ベンダー＋セラー）", "ベンダーのみ", "セラーのみ"], horizontal=True, key="ad_band_ch_radio")
+        b_src = eval_df if band_ch_filter.startswith("合計") else eval_df[eval_df["チャネル"] == ("ベンダー" if "ベンダー" in band_ch_filter else "セラー")]
+        b_agg = b_src.groupby("ROAS帯", as_index=False).agg(
+            件数=("キャンペーン名", "count"),
+            有効件数=("状態", lambda x: int((x == "有効").sum())),
+            広告費用=("広告費用", "sum"),
+            広告売上=("広告売上", "sum"),
+            推定粗利額=("推定粗利額", "sum"),
+            広告純利益=("広告純利益", "sum"),
+            購入数=("購入数", "sum"),
+            クリック数=("クリック数", "sum"),
+        ).sort_values("ROAS帯")
+        tot_b_sp = max(1, b_agg["広告費用"].sum())
+        tot_b_sl = max(1, b_agg["広告売上"].sum())
+        b_agg["ROAS"] = b_agg.apply(lambda r: f"{(r['広告売上']/r['広告費用']):.2f}倍" if r["広告費用"] > 0 else "-", axis=1)
+        b_agg["ACOS"] = b_agg.apply(lambda r: f"{(r['広告費用']/r['広告売上']*100):.1f}%" if r["広告売上"] > 0 else "-", axis=1)
+        b_agg["費用構成比"] = b_agg["広告費用"].map(lambda x: f"{x/tot_b_sp*100:.1f}%")
+        b_agg["売上構成比"] = b_agg["広告売上"].map(lambda x: f"{x/tot_b_sl*100:.1f}%")
+        render_universal_table(b_agg[["ROAS帯", "件数", "有効件数", "広告費用", "費用構成比", "広告売上", "売上構成比", "ROAS", "ACOS", "推定粗利額", "広告純利益", "購入数", "クリック数"]], max_h=380)
+
     st.stop()
