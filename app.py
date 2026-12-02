@@ -1699,47 +1699,143 @@ def _get_b2b_token_anywhere():
             pass
     return ""
 
-def get_next_smaregi_order_id():
-    """スマレジEC・B2Bの最新受注IDをAPI＆キャッシュからリアルタイム取得し、次の連番（+1）を返す"""
-    max_id = 0
+SMAREGI_ORDER_SEQ_FILENAME = "smaregi_order_seq.json"
+SAVED_SMAREGI_SEQ_FILE = os.path.join(BASE_SHARE, SMAREGI_ORDER_SEQ_FILENAME)
+LOCAL_SMAREGI_SEQ_FILE = os.path.join(BASE_DIR, SMAREGI_ORDER_SEQ_FILENAME)
+
+
+def _smaregi_order_date_prefix(ref_dt=None):
+    """スマレジCSV注文番号の日付プレフィックス（西暦下1桁＋MMDD：例 2026/12/02 -> '61202', 2027/01/01 -> '70101'）"""
+    dt = ref_dt or _now_jst_safe()
+    return f"{dt.year % 10}{dt.strftime('%m%d')}"
+
+
+def _load_smaregi_seq_map(prefer_drive=False):
+    """日別800番台採番カウンタJSON（{prefix: last_used_seq}）を読み込む"""
+    merged = {}
+    local_data = _load_newest_json_from_paths(
+        [
+            SAVED_SMAREGI_SEQ_FILE,
+            LOCAL_SMAREGI_SEQ_FILE,
+            os.path.join(GDRIVE_SYNC_DIR, SMAREGI_ORDER_SEQ_FILENAME),
+        ],
+        expected_type=dict,
+    )
+    if isinstance(local_data, dict):
+        for k, v in local_data.items():
+            if str(k).isdigit() and len(str(k)) == 5:
+                try:
+                    merged[str(k)] = max(merged.get(str(k), 0), int(v))
+                except Exception:
+                    pass
+
+    if prefer_drive:
+        remote_data = _fetch_latest_json_from_gdrive(SMAREGI_ORDER_SEQ_FILENAME, dict)
+        if isinstance(remote_data, dict):
+            for k, v in remote_data.items():
+                if str(k).isdigit() and len(str(k)) == 5:
+                    try:
+                        merged[str(k)] = max(merged.get(str(k), 0), int(v))
+                    except Exception:
+                        pass
+            _mirror_json_to_sync_cache(merged, SMAREGI_ORDER_SEQ_FILENAME)
+    return merged
+
+
+def _save_smaregi_seq_map(seq_map):
+    """日別800番台採番カウンタを直近30日分に整理して保存・Googleドライブ同期する"""
+    clean_map = {}
+    for k, v in (seq_map or {}).items():
+        ks = str(k).strip()
+        if ks.isdigit() and len(ks) == 5:
+            try:
+                clean_map[ks] = int(v)
+            except Exception:
+                pass
+    # 肥大化防止（直近30キーのみ保持）
+    if len(clean_map) > 30:
+        for old_k in list(clean_map.keys())[:-30]:
+            clean_map.pop(old_k, None)
+
+    target_f = SAVED_SMAREGI_SEQ_FILE if os.path.exists(os.path.dirname(SAVED_SMAREGI_SEQ_FILE)) else LOCAL_SMAREGI_SEQ_FILE
+    try:
+        _atomic_write_json(target_f, clean_map, keep_backups=0)
+        _mirror_json_to_sync_cache(clean_map, SMAREGI_ORDER_SEQ_FILENAME)
+        upload_file_to_gdrive(target_f, SMAREGI_ORDER_SEQ_FILENAME)
+    except Exception:
+        try:
+            _atomic_write_json(LOCAL_SMAREGI_SEQ_FILE, clean_map, keep_backups=0)
+            _mirror_json_to_sync_cache(clean_map, SMAREGI_ORDER_SEQ_FILENAME)
+            upload_file_to_gdrive(LOCAL_SMAREGI_SEQ_FILE, SMAREGI_ORDER_SEQ_FILENAME)
+        except Exception:
+            pass
+    return clean_map
+
+
+def _consume_smaregi_order_id(order_id_str):
+    """スマレジCSV出力ボタンを押した際に、その注文番号を使用済みとして記録し次回を+1する"""
+    s = str(order_id_str or "").strip()
+    if len(s) < 8 or not s.isdigit():
+        return
+    prefix = s[:5]
+    seq_num = int(s[5:])
+    if seq_num < 800:
+        return
+
+    sess_used = dict(st.session_state.get("_local_used_smaregi_seq", {}) or {})
+    sess_used[prefix] = max(int(sess_used.get(prefix, 0)), seq_num)
+    st.session_state["_local_used_smaregi_seq"] = sess_used
+
+    cur_map = _load_smaregi_seq_map(prefer_drive=True)
+    cur_map[prefix] = max(int(cur_map.get(prefix, 0)), seq_num)
+    _save_smaregi_seq_map(cur_map)
+
+
+def get_next_smaregi_order_id(ref_dt=None, check_drive=True):
+    """スマレジCSV用注文番号を生成する（形式: 西暦下1桁 + MMDD + 800から連番 例: 61202800 -> 61202801 / 翌日 61203800 / 2027年 70101800）"""
+    prefix = _smaregi_order_date_prefix(ref_dt=ref_dt)
+    max_used = 799  # 800から開始
+
+    # 1) 同一セッション内で直前に出力した番号
+    sess_used = st.session_state.get("_local_used_smaregi_seq", {}) or {}
+    try:
+        max_used = max(max_used, int(sess_used.get(prefix, 799)))
+    except Exception:
+        pass
+
+    # 2) 永続カウンタJSON（クラウド環境は20秒間隔でDrive最新も自動照合し他PCとの重複を防止）
+    need_drive = False
+    if check_drive and (not os.path.exists(BASE_SHARE)):
+        now_t = time.time()
+        last_chk = float(st.session_state.get("_smaregi_seq_drive_chk_ts", 0.0))
+        if (now_t - last_chk) >= 20.0:
+            st.session_state["_smaregi_seq_drive_chk_ts"] = now_t
+            need_drive = True
+    seq_map = _load_smaregi_seq_map(prefer_drive=need_drive)
+    try:
+        max_used = max(max_used, int(seq_map.get(prefix, 799)))
+    except Exception:
+        pass
+
+    # 3) B2B受注キャッシュ内に同日800番台のEC注文番号が既に取り込まれていれば自動で追い越す
     b2b_cache_p = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
     if os.path.exists(b2b_cache_p):
         try:
             with open(b2b_cache_p, "r", encoding="utf-8") as f:
                 c_map = json.load(f).get("orders_map", {})
-            for k in c_map.keys():
-                if str(k).isdigit():
-                    max_id = max(max_id, int(k))
+            for od in c_map.values():
+                if not isinstance(od, dict):
+                    continue
+                ec_id = str(od.get("ec_order_id", "") or "").strip()
+                if ec_id.startswith(prefix) and len(ec_id) >= 8 and ec_id[5:].isdigit():
+                    seq_v = int(ec_id[5:])
+                    if seq_v >= 800:
+                        max_used = max(max_used, seq_v)
         except Exception:
             pass
 
-    try:
-        tok = _get_b2b_token_anywhere()
-        if tok:
-            import urllib.request, urllib.parse
-            today_s = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y-%m-%d")
-            from_s = (datetime.utcnow() + timedelta(hours=9) - timedelta(days=2)).strftime("%Y-%m-%d")
-            q_p = urllib.parse.urlencode({
-                "order_date_from": f"{from_s} 00:00:00",
-                "order_date_to": f"{today_s} 23:59:59",
-                "fields": "serial_order_id",
-                "limit": 50,
-                "offset": 0
-            })
-            req = urllib.request.Request(
-                f"https://smilekidsb2b.com/api/v1/orders.php?{q_p}",
-                headers={"Authorization": f"Bearer {tok}"}, method="GET"
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                d = json.loads(resp.read().decode("utf-8", errors="replace"))
-            for od in d.get("orders", []):
-                oid_s = str(od.get("serial_order_id", "")).strip()
-                if oid_s.isdigit():
-                    max_id = max(max_id, int(oid_s))
-    except Exception:
-        pass
-
-    return str(max_id + 1) if max_id > 0 else (datetime.utcnow() + timedelta(hours=9)).strftime("%Y%m%d%H%M")
+    next_seq = max(800, max_used + 1)
+    return f"{prefix}{next_seq}"
 
 def register_order_directly_to_smaregi_api(csv_bytes_cp932):
     """生成した正規フォーマットの受注データをスマレジEC・B2B APIへ直接POST登録する"""
@@ -1841,15 +1937,15 @@ def register_order_directly_to_smaregi_api(csv_bytes_cp932):
             last_err = str(e)
     return False, f"スマレジAPIの仕様上、受注APIは検索（GET）のみ許可されているかエラーが返されました（応答: {last_err}）。隣の『🛒 CSV出力 (注文番号:{ec_oid})』ボタンから取り込んでください（AR列の注文番号は {ec_oid} で自動採番済みです）。"
 
-def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map):
+def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map, override_ec_order_id=None):
     rows = []
     pay_map = {"銀行振込": 3, "代金引換": 2, "現行通り": 3, "掛け払い（月末締め翌月末払い）": 3}
     pay_id = pay_map.get(est_data.get("payment", ""), 3)
     now_dt_str = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
     ship_dt_str = (datetime.utcnow() + timedelta(hours=9)).strftime("%Y/%m/%d")
     deliv_dt_str = (datetime.utcnow() + timedelta(hours=9, days=1)).strftime("%Y/%m/%d")
-    # ★スマレジの最新受注ID＋1（例: 102265）を自動で取得してAR列（EC注文番号）にセット！
-    auto_next_ec_oid = str(est_data.get("auto_ec_order_id", "")).strip() or get_next_smaregi_order_id()
+    # ★スマレジCSV注文番号（西暦下1桁＋MMDD＋800番台連番：例 61202800）をAR列（EC注文番号）にセット
+    auto_next_ec_oid = str(override_ec_order_id or "").strip() or get_next_smaregi_order_id()
 
     # 会社名から customer_master_df（注文者会社名シート）を検索（㈱や（株）やスペースの違いも吸収して照合）
     comp_raw = str(est_data.get("cust_comp", "") or "").strip()
@@ -4710,10 +4806,11 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             """
 
             next_smaregi_id = get_next_smaregi_order_id()
-            current_estimate_obj["auto_ec_order_id"] = next_smaregi_id
-            csv_bytes_ready = create_smaregi_order_csv_bytes(current_estimate_obj, raw_prod_title_map, jan_std_price_dict)
+            csv_bytes_ready = create_smaregi_order_csv_bytes(
+                current_estimate_obj, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=next_smaregi_id
+            )
 
-            st.caption(f"🔢 **スマレジ自動連番連動中**：現在スマレジの最新受注IDから自動算出した次の注文番号 **`{next_smaregi_id}`** をAR列（EC注文番号）に自動セットしています（A列の受注IDとピタッと一致します）。")
+            st.caption(f"🔢 **スマレジ注文番号（AR列）自動採番中**：今回の出力番号 **`{next_smaregi_id}`**（ルール：`西暦下1桁`＋`月日`＋`800番台連番`／CSV出力のたびに 800 ➔ 801 ➔ 802… と自動で＋1カウントアップし、翌日は 800 からリセットされます）")
 
             file_prefix = q_cust_comp.replace(' ', '_') if q_cust_comp else "御見積書"
             btn_c1, btn_c2, btn_c3 = st.columns([1.4, 1.4, 1.8])
@@ -4725,7 +4822,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                 st.download_button(
                     label="📥 御見積書（Excel・角印付き）",
                     data=generate_quote_excel_exact_style(calc_df),
-                    file_name=f"御見積書_{file_prefix}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    file_name=f"御見積書_{file_prefix}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True, key=f"dl_excel_{s_key}"
                 )
@@ -4733,8 +4830,11 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                 st.download_button(
                     label=f"🛒 注文確定：スマレジCSV出力 (注文番号:{next_smaregi_id})",
                     data=csv_bytes_ready,
-                    file_name=f"order_{next_smaregi_id}_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-                    mime="text/csv", type="primary", use_container_width=True, key=f"dl_csv_{s_key}"
+                    file_name=f"order_{next_smaregi_id}_{_now_jst_safe().strftime('%Y%m%d_%H%M')}.csv",
+                    mime="text/csv", type="primary", use_container_width=True,
+                    key=f"dl_csv_{s_key}_{next_smaregi_id}",
+                    on_click=_consume_smaregi_order_id,
+                    args=(next_smaregi_id,)
                 )
             st.write("")
             st.markdown("##### 👁️ PDFプレビュー表示＆ワンクリックPDF保存")
@@ -4745,6 +4845,8 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         if not staff_Filter_list:
             st.info(f"担当「{est_staff}」の保存された見積もりはありません。")
         else:
+            saved_next_smaregi_id = get_next_smaregi_order_id()
+            st.caption(f"🔢 **つぎのスマレジCSV注文番号（AR列）：** **`{saved_next_smaregi_id}`**（出力するたびに 800 ➔ 801 ➔ 802… と自動で＋1カウントアップします）")
             search_est_kw = st.text_input("🔍 見積番号・会社名・商品名で絞り込み", placeholder="例: アーネスト, ナスコム, ABA-105...")
             for idx_q, est in enumerate(st.session_state.saved_estimates):
                 if est_staff != "（すべて表示）" and est.get("staff", "") != est_staff and (est_staff not in str(est.get("hitokoto", ""))):
@@ -4782,10 +4884,15 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                 b_col1, b_col_lot_mode, b_col_lot_dl, b_col2, b_col3 = st.columns([1.8, 0.9, 1.9, 1.3, 0.8])
                 with b_col1:
                     st.download_button(
-                        label="🛒 注文確定：スマレジ用CSV出力",
-                        data=create_smaregi_order_csv_bytes(est, raw_prod_title_map, jan_std_price_dict),
-                        file_name=f"order_{est.get('q_no')}_{datetime.now().strftime('%Y%m%d')}.csv",
-                        mime="text/csv", use_container_width=True, key=f"dl_saved_csv_{idx_q}_{est.get('q_no')}"
+                        label=f"🛒 注文確定：スマレジCSV出力 ({saved_next_smaregi_id})",
+                        data=create_smaregi_order_csv_bytes(
+                            est, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=saved_next_smaregi_id
+                        ),
+                        file_name=f"order_{saved_next_smaregi_id}_{_now_jst_safe().strftime('%Y%m%d_%H%M')}.csv",
+                        mime="text/csv", use_container_width=True,
+                        key=f"dl_saved_csv_{idx_q}_{est.get('q_no')}_{saved_next_smaregi_id}",
+                        on_click=_consume_smaregi_order_id,
+                        args=(saved_next_smaregi_id,)
                     )
                 with b_col_lot_mode:
                     sel_est_ctrl = st.selectbox(
