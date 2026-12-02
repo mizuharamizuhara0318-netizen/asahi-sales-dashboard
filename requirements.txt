@@ -11,3 +11,4 @@ requests>=2.32.0
 pymupdf
 python-calamine
 xlrd
+python-pptx
