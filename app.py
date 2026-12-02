@@ -663,91 +663,129 @@ def sync_all_from_gdrive(force=False):
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
                     
-        # ③ 「アマゾン売上」フォルダ配下（2022年〜2026年・広告済み等のサブフォルダ含む）のCSVを同期
-        current_drive_ad_names = {
-            it.get("name", "") for it in items
-            if it.get("name", "").lower().endswith(".csv") and _is_amazon_ad_csv_name(it.get("name", ""))
-        }
-        scanned_ad_folders = False
-        amz_root_item = next(
-            (it for it in items if it.get("name") == "アマゾン売上" and it.get("mimeType") == "application/vnd.google-apps.folder"),
-            None
-        )
-        if amz_root_item:
-            scanned_ad_folders = True
-            def _sync_amz_folder_recursive(parent_fid, folder_label=""):
-                q_sub = f"'{parent_fid}' in parents and trashed = false"
-                sub_items = service.files().list(
-                    q=q_sub,
-                    fields="files(id, name, mimeType, modifiedTime)",
+        # ③ 「アマゾン売上」「アマゾン広告」フォルダ配下（広告済み等のサブフォルダ・ショートカット含む）を全ページ漏れなく同期
+        def _list_drive_children_all(parent_fid):
+            out_all = []
+            page_tok = None
+            while True:
+                kwargs_q = dict(
+                    q=f"'{parent_fid}' in parents and trashed = false",
+                    fields="nextPageToken, files(id, name, mimeType, modifiedTime, shortcutDetails)",
                     pageSize=300,
                     supportsAllDrives=True,
-                    includeItemsFromAllDrives=True
-                ).execute().get("files", [])
-                for sub_it in sub_items:
-                    s_mtype = sub_it.get("mimeType", "")
-                    s_name = sub_it.get("name", "")
-                    s_fid = sub_it["id"]
-                    s_mtime = sub_it.get("modifiedTime", "")
-                    if s_mtype == "application/vnd.google-apps.folder":
-                        _sync_amz_folder_recursive(s_fid, s_name)
-                    elif s_name.lower().endswith(".csv"):
-                        prefix = f"{folder_label}_" if (folder_label and folder_label not in s_name) else ""
-                        is_ad_csv = _is_amazon_ad_csv_name(s_name) or ("広告" in str(folder_label))
-                        if is_ad_csv:
-                            save_amz_name = f"amz_ad_{prefix}{s_name}"
-                            current_drive_ad_names.add(save_amz_name)
-                        else:
-                            save_amz_name = f"amz_{prefix}{s_name}"
-                        t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
-                        if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
-                            _download_single(s_fid, t_amz_path, copy_to_base=False, is_gsheet=False)
-                            local_meta[s_fid] = s_mtime
-                            downloaded_files.append(save_amz_name)
+                    includeItemsFromAllDrives=True,
+                )
+                if page_tok:
+                    kwargs_q["pageToken"] = page_tok
+                r_p = service.files().list(**kwargs_q).execute()
+                out_all.extend(r_p.get("files", []))
+                page_tok = r_p.get("nextPageToken")
+                if not page_tok:
+                    break
+            return out_all
 
-            _sync_amz_folder_recursive(amz_root_item["id"])
+        def _find_direct_subfolder_ids(parent_fid, folder_name):
+            esc_fn = folder_name.replace("'", "\'")
+            q_f = (
+                f"'{parent_fid}' in parents and name = '{esc_fn}' and trashed = false "
+                f"and (mimeType = 'application/vnd.google-apps.folder' or mimeType = 'application/vnd.google-apps.shortcut')"
+            )
+            f_res = service.files().list(
+                q=q_f,
+                fields="files(id, name, mimeType, shortcutDetails)",
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True
+            ).execute().get("files", [])
+            out_ids = []
+            for fi in f_res:
+                if fi.get("mimeType") == "application/vnd.google-apps.shortcut":
+                    tid = (fi.get("shortcutDetails") or {}).get("targetId")
+                    if tid:
+                        out_ids.append(tid)
+                else:
+                    out_ids.append(fi["id"])
+            return out_ids
 
-        # ③-b 「アマゾン広告」フォルダが独立して存在する場合も同期（サブフォルダ含む）
-        amz_ad_root_item = next(
-            (it for it in items if it.get("name") == "アマゾン広告" and it.get("mimeType") == "application/vnd.google-apps.folder"),
-            None
-        )
-        if amz_ad_root_item:
-            scanned_ad_folders = True
-            def _sync_ad_only_recursive(parent_fid, folder_label=""):
-                q_ad_sub = f"'{parent_fid}' in parents and trashed = false"
-                ad_sub_items = service.files().list(
-                    q=q_ad_sub,
-                    fields="files(id, name, mimeType, modifiedTime)",
-                    pageSize=200,
-                    supportsAllDrives=True,
-                    includeItemsFromAllDrives=True
-                ).execute().get("files", [])
-                for a_it in ad_sub_items:
-                    if a_it.get("mimeType") == "application/vnd.google-apps.folder":
-                        _sync_ad_only_recursive(a_it["id"], a_it.get("name", ""))
+        current_drive_ad_names = {
+            it.get("name", "") for it in items
+            if it.get("name", "").lower().endswith((".csv", ".xlsx")) and _is_amazon_ad_csv_name(it.get("name", ""))
+        }
+        synced_ad_diag = []
+        scanned_ad_folders = False
+
+        def _sync_amz_folder_recursive(parent_fid, folder_label="", force_ad_mode=False, depth=0):
+            if depth > 5:
+                return
+            sub_items = _list_drive_children_all(parent_fid)
+            for sub_it in sub_items:
+                s_mtype = sub_it.get("mimeType", "")
+                s_name = sub_it.get("name", "")
+                s_fid = sub_it["id"]
+                s_mtime = sub_it.get("modifiedTime", "")
+
+                if s_mtype == "application/vnd.google-apps.shortcut":
+                    sc_i = sub_it.get("shortcutDetails") or {}
+                    t_id = sc_i.get("targetId")
+                    if t_id:
+                        s_fid = t_id
+                        s_mtype = sc_i.get("targetMimeType", s_mtype)
+                        try:
+                            tm = service.files().get(
+                                fileId=s_fid, fields="name, mimeType, modifiedTime", supportsAllDrives=True
+                            ).execute()
+                            s_mtime = tm.get("modifiedTime", s_mtime)
+                            s_mtype = tm.get("mimeType", s_mtype)
+                        except Exception:
+                            pass
+
+                if s_mtype == "application/vnd.google-apps.folder":
+                    next_ad_mode = force_ad_mode or ("広告" in s_name)
+                    _sync_amz_folder_recursive(s_fid, s_name, force_ad_mode=next_ad_mode, depth=depth + 1)
+                    continue
+
+                is_gsheet_sub = (s_mtype == "application/vnd.google-apps.spreadsheet")
+                is_ad_file = force_ad_mode or _is_amazon_ad_csv_name(s_name) or ("広告" in str(folder_label))
+                if not s_name.lower().endswith(".csv"):
+                    if is_ad_file and (s_name.lower().endswith(".xlsx") or is_gsheet_sub):
+                        if is_gsheet_sub and not s_name.lower().endswith(".xlsx"):
+                            s_name = s_name + ".xlsx"
+                    else:
                         continue
-                    a_name = a_it.get("name", "")
-                    if a_name.lower().endswith(".csv"):
-                        prefix = f"{folder_label}_" if (folder_label and folder_label not in a_name) else ""
-                        save_ad_name = a_name if a_name.startswith("amz_ad_") else f"amz_ad_{prefix}{a_name}"
-                        current_drive_ad_names.add(save_ad_name)
-                        t_ad_p = os.path.join(GDRIVE_SYNC_DIR, save_ad_name)
-                        if force or not os.path.exists(t_ad_p) or local_meta.get(a_it["id"]) != a_it.get("modifiedTime", ""):
-                            _download_single(a_it["id"], t_ad_p, copy_to_base=False, is_gsheet=False)
-                            local_meta[a_it["id"]] = a_it.get("modifiedTime", "")
-                            downloaded_files.append(save_ad_name)
-            _sync_ad_only_recursive(amz_ad_root_item["id"])
+
+                prefix = f"{folder_label}_" if (folder_label and folder_label not in s_name) else ""
+                if is_ad_file:
+                    save_amz_name = s_name if s_name.startswith("amz_ad_") else f"amz_ad_{prefix}{s_name}"
+                    current_drive_ad_names.add(save_amz_name)
+                    synced_ad_diag.append(f"{folder_label or '直下'}/{s_name} -> {save_amz_name}")
+                else:
+                    save_amz_name = f"amz_{prefix}{s_name}"
+
+                t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
+                if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
+                    _download_single(s_fid, t_amz_path, copy_to_base=False, is_gsheet=is_gsheet_sub)
+                    local_meta[s_fid] = s_mtime
+                    downloaded_files.append(save_amz_name)
+
+        for amz_fid in _find_direct_subfolder_ids(folder_id, "アマゾン売上"):
+            scanned_ad_folders = True
+            _sync_amz_folder_recursive(amz_fid, folder_label="", force_ad_mode=False)
+
+        for amz_ad_fid in _find_direct_subfolder_ids(folder_id, "アマゾン広告"):
+            scanned_ad_folders = True
+            _sync_amz_folder_recursive(amz_ad_fid, folder_label="", force_ad_mode=True)
 
         # ドライブ上でリネーム・『広告済み』へ移動された古い広告CSVキャッシュを掃除
         if scanned_ad_folders:
-            for old_ad_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*.csv")):
+            for old_ad_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*")):
+                if not os.path.isfile(old_ad_f):
+                    continue
                 old_ad_bn = os.path.basename(old_ad_f)
-                if _is_amazon_ad_csv_name(old_ad_bn) and old_ad_bn not in current_drive_ad_names:
+                if old_ad_bn.lower().endswith((".csv", ".xlsx")) and _is_amazon_ad_csv_name(old_ad_bn) and old_ad_bn not in current_drive_ad_names:
                     try:
                         os.remove(old_ad_f)
                     except Exception:
                         pass
+        st.session_state["_gdrive_ad_diag"] = synced_ad_diag
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(local_meta, f, ensure_ascii=False, indent=2)
 
@@ -9517,24 +9555,35 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
 # ========================================================
 # ★ 📢 Amazon広告ROAS・損益分岐分析（ベンダー＆セラー統合・原価マスタ突合版）
 # ========================================================
-def _parse_ad_ym_from_filename(fname, file_mtime=None, ref_dt=None):
-    """広告CSVファイル名（例: 11月ベンダー広告.csv / 2026年12月セラー広告.csv）から YYYY年MM月 と明示フラグを返す"""
-    ref = ref_dt or _now_jst_safe()
-    s = str(fname or "")
-    bn = os.path.basename(s)
-    is_archived = ("広告済み" in s)
+def _normalize_ad_fname_digits(text):
+    """全角数字・全角スペース等を半角へ正規化する（例: １１月 -> 11月）"""
+    trans = str.maketrans(
+        "０１２３４５６７８９　－ー＿／",
+        "0123456789 --_/"
+    )
+    return str(text or "").translate(trans)
 
-    # 1) 西暦＋月が明示されている場合（例: 2026年11月, 2026-11, 2026_11）
-    m_full = re.search(r'(20\d{2})[年/\-_ ]*(1[0-2]|0?[1-9])月?', bn)
+
+def _parse_ad_ym_from_filename(fname, file_mtime=None, ref_dt=None):
+    """広告CSVファイル名（例: 11月ベンダー広告.csv / １１月セラー広告.csv / 2026年12月...）から YYYY年MM月 と明示フラグを返す"""
+    ref = ref_dt or _now_jst_safe()
+    s_raw = str(fname or "")
+    s = _normalize_ad_fname_digits(s_raw)
+    bn = os.path.basename(s)
+    is_archived = ("広告済" in s)
+
+    # 1) 西暦＋月が明示されている場合（例: 2026年11月, 2026-11, 2026_11, 202611）
+    m_full = re.search(r'(20\d{2})[年/\-_ ]*(1[0-2]|0?[1-9])(?:月|(?!\d))', bn)
     if m_full:
         return f"{int(m_full.group(1))}年{int(m_full.group(2)):02d}月", True
 
-    # 2) 月のみ明示されている場合（例: 11月ベンダー広告.csv, 12月セラー広告.csv）
-    m_mon = re.search(r'(?<!\d)(1[0-2]|0?[1-9])月', bn)
+    # 2) 月が明示されている場合（例: 11月ベンダー広告.csv, １２月セラー広告.csv, 11ベンダー広告.csv, 広告済み_11月...）
+    m_mon = re.search(r'(?<!\d)(1[0-2]|0?[1-9])\s*月', bn)
+    if not m_mon:
+        m_mon = re.search(r'(?:^|[_\-/ ])(1[0-2]|0?[1-9])[_\- ]*(?:ベンダー|セラー|vendor|seller)', bn, re.IGNORECASE)
     if m_mon:
         mon = int(m_mon.group(1))
         file_dt = (datetime.utcfromtimestamp(file_mtime) + timedelta(hours=9)) if (file_mtime and file_mtime > 0) else ref
-        # 候補年から「現在から過去11ヶ月〜翌月(+1)」に収まる年を選ぶ（12月時点の1月はアーカイブ／更新日で前年か翌年かを判別）
         ref_abs = ref.year * 12 + ref.month
         cands = []
         for y in (ref.year - 1, ref.year, ref.year + 1):
@@ -9544,7 +9593,6 @@ def _parse_ad_ym_from_filename(fname, file_mtime=None, ref_dt=None):
         if len(cands) == 1:
             return f"{cands[0][0]}年{mon:02d}月", True
         elif len(cands) >= 2:
-            # 例: 2026年12月時点で「1月」ファイルがある場合、広告済み or 30日以上前に更新なら 2026年01月、直近更新の現行なら 2027年01月
             if is_archived or (ref - file_dt).days > 30:
                 chosen_y = min(c[0] for c in cands)
             else:
@@ -9552,7 +9600,7 @@ def _parse_ad_ym_from_filename(fname, file_mtime=None, ref_dt=None):
             return f"{chosen_y}年{mon:02d}月", True
         return f"{ref.year}年{mon:02d}月", True
 
-    # 3) 月名がない旧ファイル名（ベンダー広告.csv 等）は更新日時の月を採用
+    # 3) 月名がない旧ファイル名（ベンダー広告.csv 等）は更新日時の月を仮採用（explicit=False）
     file_dt = (datetime.utcfromtimestamp(file_mtime) + timedelta(hours=9)) if (file_mtime and file_mtime > 0) else ref
     return f"{file_dt.year}年{file_dt.month:02d}月", False
 
@@ -9564,68 +9612,115 @@ def _ym_to_abs_month(ym_str):
     return int(m.group(1)) * 12 + int(m.group(2))
 
 
-def _discover_monthly_amazon_ad_csvs(keep_months=12):
-    """進行中フォルダ・広告済みフォルダ・Googleドライブ同期キャッシュから直近1年分の月別広告CSVを自動検出する"""
-    search_dirs = [
-        (os.path.join(BASE_SHARE, "アマゾン売上", "広告済み"), True),
-        (os.path.join(BASE_SHARE, "アマゾン売上"), False),
-        (os.path.join(BASE_SHARE, "アマゾン広告", "広告済み"), True),
-        (os.path.join(BASE_SHARE, "アマゾン広告"), False),
-        (BASE_SHARE, False),
-        (GDRIVE_SYNC_DIR, False),
-        (BASE_DIR, False),
-    ]
-    # monthly_map[ym] = {"ベンダー": rec, "セラー": rec, "archived": bool}
-    monthly_map = {}
+def _discover_monthly_amazon_ad_csvs(keep_months=12, return_diag=False):
+    """進行中フォルダ・広告済みフォルダ（再帰検索）・Googleドライブ同期キャッシュから直近1年分の月別広告CSVを自動検出する"""
+    found_files = []  # list of (fp, dir_archived, src_priority)
+    seen_realpaths = set()
 
-    for d_path, dir_archived in search_dirs:
-        if not d_path or not os.path.exists(d_path):
+    def _add_candidate(fp, dir_arch, prio):
+        if not os.path.isfile(fp):
+            return
+        rp = os.path.abspath(fp)
+        if rp in seen_realpaths:
+            return
+        seen_realpaths.add(rp)
+        found_files.append((fp, dir_arch, prio))
+
+    # 1) ローカル共有フォルダ（G:\マイドライブ\売上ダッシュボード\アマゾン売上・アマゾン広告配下は再帰走査）
+    for root_ad_dir, base_prio in [
+        (os.path.join(BASE_SHARE, "アマゾン売上"), 3),
+        (os.path.join(BASE_SHARE, "アマゾン広告"), 3),
+    ]:
+        if root_ad_dir and os.path.exists(root_ad_dir):
+            try:
+                for cur_r, _, files_in_r in os.walk(root_ad_dir):
+                    dir_is_arch = ("広告済" in cur_r)
+                    for fn in files_in_r:
+                        if not fn.lower().endswith((".csv", ".xlsx")):
+                            continue
+                        fp = os.path.join(cur_r, fn)
+                        if _is_amazon_ad_csv_name(fp) or dir_is_arch:
+                            _add_candidate(fp, dir_is_arch, base_prio)
+            except Exception:
+                pass
+
+    # 2) BASE_SHARE直下・GDRIVE_SYNC_DIR・BASE_DIR
+    for flat_dir, prio in [
+        (BASE_SHARE, 2),
+        (GDRIVE_SYNC_DIR, 2),
+        (BASE_DIR, 1),
+    ]:
+        if not flat_dir or not os.path.exists(flat_dir):
             continue
         try:
-            for fn in os.listdir(d_path):
-                if not fn.lower().endswith(".csv"):
+            for fn in os.listdir(flat_dir):
+                if not fn.lower().endswith((".csv", ".xlsx")):
                     continue
-                fp = os.path.join(d_path, fn)
-                if not os.path.isfile(fp):
-                    continue
-                if not (_is_amazon_ad_csv_name(fp) or dir_archived):
-                    continue
-
-                fn_low = fn.lower()
-                if "ベンダー" in fn or "vendor" in fn_low:
-                    ch = "ベンダー"
-                elif "セラー" in fn or "seller" in fn_low:
-                    ch = "セラー"
-                else:
-                    continue
-
-                mt = os.path.getmtime(fp)
-                is_arch = dir_archived or ("広告済み" in fn) or ("広告済み" in fp)
-                ym, has_explicit = _parse_ad_ym_from_filename(fp, file_mtime=mt)
-
-                entry = monthly_map.setdefault(ym, {"ベンダー": None, "セラー": None, "archived": False})
-                if is_arch:
-                    entry["archived"] = True
-
-                cand = {
-                    "path": fp,
-                    "mtime": mt,
-                    "name": fn,
-                    "archived": is_arch,
-                    "explicit": has_explicit,
-                }
-                cur = entry[ch]
-                if cur is None:
-                    entry[ch] = cand
-                else:
-                    # 1) 月名明示ファイル（11月ベンダー広告.csv 等）を旧名（ベンダー広告.csv）より優先
-                    # 2) 同条件なら更新日時が新しい方を優先
-                    if (cand["explicit"] and not cur["explicit"]) or (
-                        cand["explicit"] == cur["explicit"] and cand["mtime"] > cur["mtime"]
-                    ):
-                        entry[ch] = cand
+                fp = os.path.join(flat_dir, fn)
+                if _is_amazon_ad_csv_name(fp):
+                    _add_candidate(fp, ("広告済" in fn), prio)
         except Exception:
             continue
+
+    raw_recs = []
+    for fp, dir_arch, prio in found_files:
+        fn = os.path.basename(fp)
+        fn_low = fn.lower()
+        if "ベンダー" in fn or "vendor" in fn_low:
+            ch = "ベンダー"
+        elif "セラー" in fn or "seller" in fn_low:
+            ch = "セラー"
+        else:
+            continue
+        mt = os.path.getmtime(fp)
+        is_arch = dir_arch or ("広告済" in fn) or ("広告済" in fp)
+        ym, has_explicit = _parse_ad_ym_from_filename(fp, file_mtime=mt)
+        raw_recs.append({
+            "path": fp,
+            "mtime": mt,
+            "name": fn,
+            "folder": os.path.basename(os.path.dirname(fp)),
+            "ch": ch,
+            "ym": ym,
+            "archived": is_arch,
+            "explicit": has_explicit,
+            "prio": prio,
+        })
+
+    # ★重要：月名付きファイル（例: 11月ベンダー広告.csv / 12月ベンダー広告.csv）が1件でもあるチャネルでは、
+    # 旧ファイル名（月名なしの ベンダー広告.csv / amz_ad_ベンダー広告.csv）が更新日時で「12月」に誤混入するのを完全防止する
+    has_explicit_ch = {r["ch"] for r in raw_recs if r["explicit"]}
+
+    monthly_map = {}
+    diag_rows = []
+
+    for cand in raw_recs:
+        ch = cand["ch"]
+        ym = cand["ym"]
+        if (not cand["explicit"]) and (ch in has_explicit_ch):
+            diag_rows.append({
+                "状態": "⏭️ 除外(月名なし旧ファイル)",
+                "判定月度": ym,
+                "チャネル": ch,
+                "区分": "📦 広告済み" if cand["archived"] else "🔥 進行中",
+                "ファイル名": cand["name"],
+                "フォルダ": cand["folder"],
+            })
+            continue
+
+        entry = monthly_map.setdefault(ym, {"ベンダー": None, "セラー": None, "archived": False})
+        if cand["archived"]:
+            entry["archived"] = True
+
+        cur = entry[ch]
+        if cur is None:
+            entry[ch] = cand
+        else:
+            # 1) 月名明示優先 2) ローカル共有フォルダ(prio=3)優先 3) 更新日時が新しい方優先
+            cand_rank = (1 if cand["explicit"] else 0, cand["prio"], cand["mtime"])
+            cur_rank = (1 if cur["explicit"] else 0, cur["prio"], cur["mtime"])
+            if cand_rank > cur_rank:
+                entry[ch] = cand
 
     # 1年（直近12ヶ月）を超える古い月は自動除外
     if monthly_map and keep_months and keep_months > 0:
@@ -9638,9 +9733,36 @@ def _discover_monthly_amazon_ad_csvs(keep_months=12):
             if (_ym_to_abs_month(ym) is None) or (_ym_to_abs_month(ym) >= min_keep_abs)
         }
 
-    # 最新月が先頭になる降順で返す
     ordered_yms = sorted(monthly_map.keys(), reverse=True)
-    return {ym: monthly_map[ym] for ym in ordered_yms}
+    ordered_map = {ym: monthly_map[ym] for ym in ordered_yms}
+
+    if return_diag:
+        adopted_paths = set()
+        for ym_k, info_k in ordered_map.items():
+            for ch_k in ("ベンダー", "セラー"):
+                rc = info_k.get(ch_k)
+                if rc:
+                    adopted_paths.add(rc["path"])
+                    diag_rows.append({
+                        "状態": "✅ 採用中",
+                        "判定月度": ym_k,
+                        "チャネル": ch_k,
+                        "区分": "📦 広告済み" if rc["archived"] else "🔥 進行中",
+                        "ファイル名": rc["name"],
+                        "フォルダ": rc["folder"],
+                    })
+        for cand in raw_recs:
+            if cand["path"] not in adopted_paths and not ((not cand["explicit"]) and (cand["ch"] in has_explicit_ch)):
+                diag_rows.append({
+                    "状態": "⚪ 重複/対象外",
+                    "判定月度": cand["ym"],
+                    "チャネル": cand["ch"],
+                    "区分": "📦 広告済み" if cand["archived"] else "🔥 進行中",
+                    "ファイル名": cand["name"],
+                    "フォルダ": cand["folder"],
+                })
+        return ordered_map, diag_rows
+    return ordered_map
 
 
 def _find_amazon_ad_csvs():
@@ -9692,18 +9814,24 @@ def _lookup_sku_in_map(sku, target_map):
     return None, False
 
 
-@st.cache_data(show_spinner=False, max_entries=2)
+@st.cache_data(show_spinner=False, max_entries=24)
 def _load_amazon_ad_csv_cached(file_path, file_mtime, channel_label):
     if not file_path or not os.path.exists(file_path):
         return pd.DataFrame()
     raw_df = None
-    for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+    if str(file_path).lower().endswith((".xlsx", ".xls")):
         try:
-            raw_df = pd.read_csv(file_path, encoding=enc, encoding_errors="replace", low_memory=False)
-            if raw_df is not None and not raw_df.empty:
-                break
+            raw_df = pd.read_excel(file_path)
         except Exception:
-            continue
+            raw_df = None
+    else:
+        for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+            try:
+                raw_df = pd.read_csv(file_path, encoding=enc, encoding_errors="replace", low_memory=False)
+                if raw_df is not None and not raw_df.empty:
+                    break
+            except Exception:
+                continue
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
 
@@ -9728,7 +9856,7 @@ def _load_amazon_ad_csv_cached(file_path, file_mtime, channel_label):
     out_rows = []
     for _, r in raw_df.iterrows():
         cname = str(r.get(c_name, "") or "").strip()
-        if not cname or cname.lower() == "nan":
+        if not cname or cname.lower() in ("nan", "total", "合計"):
             continue
         spend = clean_num(r.get(c_spend, 0)) if c_spend else 0.0
         sales = clean_num(r.get(c_sales, 0)) if c_sales else 0.0
@@ -10535,7 +10663,7 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
     st.markdown("#### 📢 Amazon広告ROAS・損益分岐分析（月別自動切替・直近1年保持・ROAS変動NEWS）")
     st.caption("※`アマゾン売上`（進行中）と `アマゾン売上\\広告済み`（確定済）の `11月ベンダー広告.csv`・`12月セラー広告.csv` 等を月別に自動検出し（直近1年分を保持・売上DBへは誤取込しません）、日々の変化・前月比較のNEWS速報と改善アドバイスを自動表示します。")
 
-    monthly_ad_map = _discover_monthly_amazon_ad_csvs(keep_months=AMAZON_AD_RETENTION_MONTHS)
+    monthly_ad_map, ad_file_diag_rows = _discover_monthly_amazon_ad_csvs(keep_months=AMAZON_AD_RETENTION_MONTHS, return_diag=True)
     avail_ad_yms = list(monthly_ad_map.keys())
 
     # 月選択バー ＋ 比較モード切替 ＋ CSV更新パネル
@@ -10570,15 +10698,28 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
     sel_ym_idx = avail_ad_yms.index(sel_ad_ym) if sel_ad_ym in avail_ad_yms else -1
     prev_month_ym = avail_ad_yms[sel_ym_idx + 1] if (0 <= sel_ym_idx < len(avail_ad_yms) - 1) else None
 
+    df_ad_v = _load_amazon_ad_csv_cached(v_ad_path, v_ad_mt, "ベンダー") if v_ad_path else pd.DataFrame()
+    df_ad_s = _load_amazon_ad_csv_cached(s_ad_path, s_ad_mt, "セラー") if s_ad_path else pd.DataFrame()
+
     with top_m2:
         _v_dt_s = (datetime.utcfromtimestamp(v_ad_mt) + timedelta(hours=9)).strftime("%m/%d %H:%M") if v_ad_path else "未検出"
         _s_dt_s = (datetime.utcfromtimestamp(s_ad_mt) + timedelta(hours=9)).strftime("%m/%d %H:%M") if s_ad_path else "未検出"
         _v_bn = os.path.basename(v_ad_path) if v_ad_path else "なし"
         _s_bn = os.path.basename(s_ad_path) if s_ad_path else "なし"
+        _v_stat = (
+            f"費¥{int(df_ad_v['広告費用'].sum()):,} / 売¥{int(df_ad_v['広告売上'].sum()):,} / 購入{int(df_ad_v['購入数'].sum()):,} / ROAS {(df_ad_v['広告売上'].sum()/max(1, df_ad_v['広告費用'].sum())):.2f}"
+            if not df_ad_v.empty else "読込なし"
+        )
+        _s_stat = (
+            f"費¥{int(df_ad_s['広告費用'].sum()):,} / 売¥{int(df_ad_s['広告売上'].sum()):,} / 購入{int(df_ad_s['購入数'].sum()):,} / ROAS {(df_ad_s['広告売上'].sum()/max(1, df_ad_s['広告費用'].sum())):.2f}"
+            if not df_ad_s.empty else "読込なし"
+        )
         st.markdown(
-            f"<div style='border:1px solid #cbd5e1; border-radius:6px; padding:7px 11px; background:#f8fafc; font-size:12px; margin-top:2px;'>"
+            f"<div style='border:1px solid #cbd5e1; border-radius:6px; padding:6px 10px; background:#f8fafc; font-size:11.5px; line-height:1.5; margin-top:2px;'>"
             f"🏢 <b>ベンダー:</b> {_v_bn} <span style='color:#64748b;'>({_v_dt_s})</span><br>"
-            f"🛒 <b>セラー:</b> {_s_bn} <span style='color:#64748b;'>({_s_dt_s})</span>"
+            f"<span style='color:#1e40af; font-weight:700;'>　└ CSV単独計: {_v_stat}</span><br>"
+            f"🛒 <b>セラー:</b> {_s_bn} <span style='color:#64748b;'>({_s_dt_s})</span><br>"
+            f"<span style='color:#0f766e; font-weight:700;'>　└ CSV単独計: {_s_stat}</span>"
             f"</div>",
             unsafe_allow_html=True
         )
@@ -10611,8 +10752,14 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
                 st.cache_data.clear()
                 st.rerun()
 
-    df_ad_v = _load_amazon_ad_csv_cached(v_ad_path, v_ad_mt, "ベンダー") if v_ad_path else pd.DataFrame()
-    df_ad_s = _load_amazon_ad_csv_cached(s_ad_path, s_ad_mt, "セラー") if s_ad_path else pd.DataFrame()
+    with st.expander(f"🔍 読込済み広告CSVファイル一覧・検算診断（検出 {len(ad_file_diag_rows)} ファイル / 対象月 {len(avail_ad_yms)} ヶ月）", expanded=False):
+        st.caption("※他月のデータが混ざることはありません（選択中の対象月＝1ファイルずつ単独読込）。Amazon管理画面の数値と違う場合は、下の『採用中』ファイル名と『CSV単独計』を確認し、Amazonコンソールで日付を正しく選んでダウンロードしたか照合してください。")
+        if ad_file_diag_rows:
+            render_universal_table(pd.DataFrame(ad_file_diag_rows), max_h=240)
+        _gd_ad_log = st.session_state.get("_gdrive_ad_diag", [])
+        if _gd_ad_log:
+            st.caption("☁️ 直近ドライブ同期で検出した広告ファイル: " + " ｜ ".join(_gd_ad_log[:12]))
+
     raw_ads_df = pd.concat([d for d in [df_ad_v, df_ad_s] if not d.empty], ignore_index=True) if (not df_ad_v.empty or not df_ad_s.empty) else pd.DataFrame()
 
     if raw_ads_df.empty:
@@ -10810,7 +10957,7 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
         with fc1:
             sel_ad_ch = st.selectbox("チャネル", ["（すべて）", "ベンダー", "セラー"], key="ad_f_ch")
         with fc2:
-            sel_ad_state = st.selectbox("配信状態", ["有効のみ", "（すべて）", "一時停止・終了"], index=0, key="ad_f_state")
+            sel_ad_state = st.selectbox("配信状態", ["（すべて）", "有効のみ", "一時停止・終了"], index=0, key="ad_f_state")
         with fc3:
             verdict_opts = ["（すべて）", "🚨 赤字のみ(売上0円＋ROAS不足)", "🚨 赤字(売上0円・要停止)", "🚨 赤字(ROAS不足)", "⚠️ ギリギリ黒字(要注意)", "🌟 増額チャンス", "✅ 黒字(良好)"]
             sel_ad_verdict = st.selectbox("赤字・黒字判定", verdict_opts, key="ad_f_verdict")
