@@ -178,6 +178,13 @@ def clean_cust_name(val):
         else: return "アマゾンセラー"
     return norm
 
+def _exclude_smilekids_cust(df_in):
+    """自社拠点（スマイルキッズ株式会社：横浜営業所・大阪等）を会議実績から除外する"""
+    if df_in is None or df_in.empty or "得意先名" not in df_in.columns:
+        return df_in
+    mask_sk = df_in["得意先名"].fillna("").astype(str).str.contains(r"スマイルキッズ|ｽﾏｲﾙｷｯｽﾞ", regex=True, na=False)
+    return df_in[~mask_sk]
+
 def clean_num(val):
     if pd.isna(val): return 0.0
     s = re.sub(r'[^\d.-]', '', str(val))
@@ -4095,6 +4102,103 @@ with st.sidebar:
                         pass
                     st.rerun()
 
+    st.markdown("---")
+    _sb_auto_close_on = st.toggle(
+        "⏱️ 10秒でサイドバーを自動収納",
+        value=True,
+        key="sb_auto_close_10s_toggle",
+        help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「≫」からいつでも再表示できます）。"
+    )
+
+# サイドバー10秒自動収納コントローラ（操作中・ホバー移動中はカウントリセット、10秒無操作で自然に閉じる）
+components.html(f"""<script>
+(function() {{
+  try {{
+    var pWin = window.parent;
+    var pDoc = pWin.document;
+    var ENABLED = {"true" if _sb_auto_close_on else "false"};
+    var DELAY_MS = 10000;
+
+    if (!pWin.__asahiSbAutoClose) {{
+      pWin.__asahiSbAutoClose = {{
+        enabled: ENABLED,
+        lastActive: Date.now(),
+        wasExpanded: false,
+        boundSidebar: null,
+        timerId: null
+      }};
+    }}
+    var state = pWin.__asahiSbAutoClose;
+    state.enabled = ENABLED;
+    state.lastActive = Date.now();
+
+    function findSidebar() {{
+      return pDoc.querySelector('section[data-testid="stSidebar"]');
+    }}
+
+    function isExpanded(sb) {{
+      if (!sb) return false;
+      var attr = sb.getAttribute('aria-expanded');
+      if (attr === 'false') return false;
+      var rect = sb.getBoundingClientRect();
+      return rect && rect.width > 80;
+    }}
+
+    function findCollapseBtn(sb) {{
+      if (!sb) return null;
+      var sels = [
+        '[data-testid="stSidebarCollapseButton"] button',
+        'button[data-testid="stSidebarCollapseButton"]',
+        '[data-testid="stSidebarHeader"] button',
+        'button[aria-label*="Collapse"]',
+        'button[aria-label*="Close"]',
+        'button[title*="Collapse"]',
+        'button[kind="header"]',
+        'button[kind="headerNoPadding"]'
+      ];
+      for (var i = 0; i < sels.length; i++) {{
+        var btn = sb.querySelector(sels[i]);
+        if (btn && btn.offsetParent !== null) return btn;
+      }}
+      var docBtn = pDoc.querySelector('[data-testid="stSidebarCollapseButton"] button, button[data-testid="stSidebarCollapseButton"]');
+      if (docBtn && docBtn.offsetParent !== null) return docBtn;
+      return null;
+    }}
+
+    function bindEvents(sb) {{
+      if (!sb || state.boundSidebar === sb) return;
+      state.boundSidebar = sb;
+      var touchFn = function() {{ state.lastActive = Date.now(); }};
+      ['mousemove', 'mousedown', 'click', 'keydown', 'wheel', 'touchstart'].forEach(function(ev) {{
+        sb.addEventListener(ev, touchFn, {{ passive: true }});
+      }});
+    }}
+
+    if (state.timerId) {{
+      pWin.clearInterval(state.timerId);
+    }}
+    state.timerId = pWin.setInterval(function() {{
+      var sb = findSidebar();
+      if (!sb) return;
+      bindEvents(sb);
+      var expNow = isExpanded(sb);
+      if (expNow && !state.wasExpanded) {{
+        state.lastActive = Date.now();
+      }}
+      state.wasExpanded = expNow;
+      if (!state.enabled || !expNow) return;
+      if (Date.now() - state.lastActive >= DELAY_MS) {{
+        var btn = findCollapseBtn(sb);
+        if (btn) {{
+          state.wasExpanded = false;
+          btn.click();
+        }}
+      }}
+    }}, 500);
+  }} catch (e) {{}}
+}})();
+</script>""", height=0, width=0)
+
 view_type = st.session_state["active_view_mode"]
 _active_cat_name = next((c for c, ms in VIEW_CATEGORIES.items() if view_type in ms), "📊 売上分析")
 
@@ -6140,9 +6244,10 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     m_bl_start_str = f"{m_s_y:04d}-{m_s_m:02d}-01"
     m_bl_end_str = (pd.Timestamp(year=m_e_y, month=m_e_m, day=1) + pd.offsets.MonthEnd(1)).strftime("%Y-%m-%d")
 
-    # 期間データ抽出（全社ベース）
-    m_cur_all = df[(df["年月"] >= m_s_ym) & (df["年月"] <= m_e_ym)]
-    m_ly_all = df[(df["年月"] >= m_ly_s_ym) & (df["年月"] <= m_ly_e_ym)]
+    # 期間データ抽出（全社ベース・スマイルキッズ株式会社の各営業所は実績対象外）
+    m_df_clean = _exclude_smilekids_cust(df)
+    m_cur_all = m_df_clean[(m_df_clean["年月"] >= m_s_ym) & (m_df_clean["年月"] <= m_e_ym)]
+    m_ly_all = m_df_clean[(m_df_clean["年月"] >= m_ly_s_ym) & (m_df_clean["年月"] <= m_ly_e_ym)]
 
     # --- A. 担当者ワンクリック切替バー ---
     _base_staff_order = ["小泉", "水原", "西山", "松平", "鈴木", "穴山", "川村", "田中", "原"]
@@ -6262,20 +6367,26 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     # --- B. 上部サマリーKPI帯（常時固定表示） ---
     kpi_sales = int(m_cur_df["金額"].sum()) if not m_cur_df.empty else 0
     kpi_prof = int(m_cur_df["粗利額"].sum()) if not m_cur_df.empty else 0
-    kpi_ly = int(m_ly_df["金額"].sum()) if not m_ly_df.empty else 0
     kpi_cust_cnt = int(m_cur_df["得意先名"].nunique()) if not m_cur_df.empty else 0
     if cur_m_staff == "（すべて）":
+        kpi_ly = int(m_ly_all["金額"].sum()) if not m_ly_all.empty else 0
         kpi_tgt = int(sum(_m_calc_period_tgt(s) for s in staff_target_master.keys()))
         kpi_ann_tgt = int(sum(_m_calc_ann_tgt(s) for s in staff_target_master.keys()))
         kpi_bl = int(m_st_agg["未出荷注文残"].sum()) if not m_st_agg.empty else int(sum(m_b2b_by_staff.values()))
     else:
+        # 担当者が変わっていても、現在その担当が持つ得意先の前年実績を合算（当期売上ゼロ時のみ前年担当ベースにフォールバック）
+        _cur_st_custs = set(m_cur_df["得意先名"].dropna().unique()) if not m_cur_df.empty else set()
+        if _cur_st_custs and not m_ly_all.empty:
+            kpi_ly = int(m_ly_all[m_ly_all["得意先名"].isin(_cur_st_custs)]["金額"].sum())
+        else:
+            kpi_ly = int(m_ly_df["金額"].sum()) if not m_ly_df.empty else 0
         kpi_tgt = _m_calc_period_tgt(cur_m_staff)
         kpi_ann_tgt = _m_calc_ann_tgt(cur_m_staff)
         kpi_bl = _m_staff_bl(cur_m_staff)
 
-    # 当期累計実績（通期進捗率用）
+    # 当期累計実績（通期進捗率用・スマイルキッズ除外済）
     _ytd_start_ym = f"{fiscal_year}年07月"
-    _ytd_scope = df[(df["年月"] >= _ytd_start_ym) & (df["年月"] <= latest_ym)]
+    _ytd_scope = m_df_clean[(m_df_clean["年月"] >= _ytd_start_ym) & (m_df_clean["年月"] <= latest_ym)]
     if cur_m_staff != "（すべて）":
         _ytd_scope = _ytd_scope[_ytd_scope["担当者"] == cur_m_staff]
     _ytd_sales = int(_ytd_scope["金額"].sum()) if not _ytd_scope.empty else 0
@@ -6356,19 +6467,20 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     mt_ly_term_e = f"{mt_y - 1}年{mt_m:02d}月"
     mt_prev_fy_next_ym = f"{mt_next_y - 1}年{mt_next_m:02d}月"
 
-    m_df_scope = df if cur_m_staff == "（すべて）" else df[df["担当者"] == cur_m_staff]
+    # 当月の上位得意先抽出は選択担当で絞りつつ、前年実績・前期累計・今期累計は「担当変更があっても得意先の全売上を拾う」ため全担当ベース（スマイルキッズ除外済）で照合
+    m_df_scope = m_df_clean if cur_m_staff == "（すべて）" else m_df_clean[m_df_clean["担当者"] == cur_m_staff]
     m_single_cur = m_df_scope[m_df_scope["年月"] == m_tgt_ym]
-    m_single_ly = m_df_scope[m_df_scope["年月"] == mt_ly_ym]
-    m_single_next = m_df_scope[m_df_scope["年月"] == mt_next_ym]
-    m_single_prev_fy_next = m_df_scope[m_df_scope["年月"] == mt_prev_fy_next_ym]
-    m_ytd_cur = m_df_scope[(m_df_scope["年月"] >= mt_term_s) & (m_df_scope["年月"] <= m_tgt_ym)]
-    m_ytd_ly = m_df_scope[(m_df_scope["年月"] >= mt_ly_term_s) & (m_df_scope["年月"] <= mt_ly_term_e)]
+    m_single_ly_all = m_df_clean[m_df_clean["年月"] == mt_ly_ym]
+    m_single_next_all = m_df_clean[m_df_clean["年月"] == mt_next_ym]
+    m_single_prev_fy_next_all = m_df_clean[m_df_clean["年月"] == mt_prev_fy_next_ym]
+    m_ytd_cur_all = m_df_clean[(m_df_clean["年月"] >= mt_term_s) & (m_df_clean["年月"] <= m_tgt_ym)]
+    m_ytd_ly_all = m_df_clean[(m_df_clean["年月"] >= mt_ly_term_s) & (m_df_clean["年月"] <= mt_ly_term_e)]
 
     def _build_mtg_top_cust_df(top_n=20):
         c_s = m_single_cur.groupby("得意先名")["金額"].sum() if not m_single_cur.empty else pd.Series()
-        l_s = m_single_ly.groupby("得意先名")["金額"].sum() if not m_single_ly.empty else pd.Series()
-        yc_s = m_ytd_cur.groupby("得意先名")["金額"].sum() if not m_ytd_cur.empty else pd.Series()
-        yl_s = m_ytd_ly.groupby("得意先名")["金額"].sum() if not m_ytd_ly.empty else pd.Series()
+        l_s = m_single_ly_all.groupby("得意先名")["金額"].sum() if not m_single_ly_all.empty else pd.Series()
+        yc_s = m_ytd_cur_all.groupby("得意先名")["金額"].sum() if not m_ytd_cur_all.empty else pd.Series()
+        yl_s = m_ytd_ly_all.groupby("得意先名")["金額"].sum() if not m_ytd_ly_all.empty else pd.Series()
         t_list = c_s.nlargest(top_n).index.tolist() if not c_s.empty else []
         rows_tc = []
         t1 = t2 = t3 = t4 = 0
@@ -6391,9 +6503,14 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         }])
         return pd.concat([pd.DataFrame(rows_tc), tot_tc], ignore_index=True)
 
-    # 変動トピック用（アップ/ダウン、新商品、在庫アラート）
+    # 変動トピック用（担当変更があっても得意先の真の前年実績で増減を算出）
     _c_cur_t = m_cur_df.groupby("得意先名").agg(担当者=("担当者", "last"), 当年売上=("金額", "sum")).reset_index() if not m_cur_df.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年売上"])
-    _c_ly_t = m_ly_df.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not m_ly_df.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
+    if cur_m_staff == "（すべて）":
+        _c_ly_t = m_ly_all.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not m_ly_all.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
+    else:
+        _topic_cust_pool = set(_c_cur_t["得意先名"].dropna().unique()) | (set(m_ly_df["得意先名"].dropna().unique()) if not m_ly_df.empty else set())
+        _ly_pool_df = m_ly_all[m_ly_all["得意先名"].isin(_topic_cust_pool)] if (_topic_cust_pool and not m_ly_all.empty) else pd.DataFrame()
+        _c_ly_t = _ly_pool_df.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not _ly_pool_df.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
     _c_diff_t = pd.merge(_c_cur_t, _c_ly_t, on="得意先名", how="outer").fillna(0)
     if not _c_diff_t.empty:
         _c_diff_t["担当者"] = _c_diff_t.apply(lambda r: str(r["担当者"]).strip() if str(r["担当者"]).strip() not in ("", "0", "0.0") else cached_cust_to_staff_map.get(str(r["得意先名"]), ""), axis=1)
@@ -6441,7 +6558,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         saved_m_d = saved_all_m.get(m_tgt_ym, {})
         return [
             build_meeting_comparison_card_data(
-                cust, cid_map.get(cust, ""), m_single_cur, m_single_ly, m_single_next, m_single_prev_fy_next,
+                cust, cid_map.get(cust, ""), m_single_cur, m_single_ly_all, m_single_next_all, m_single_prev_fy_next_all,
                 mt_y, mt_m, mt_next_y, mt_next_m, mt_fy, saved_m_d
             )
             for cust in top_c_l
@@ -7405,11 +7522,12 @@ elif view_type == '📊 営業会議用：上位社 売上比較シート':
     f_year = tgt_y if tgt_m >= 7 else tgt_y - 1
     prev_fy_ym = f"{next_y - 1}年{next_m:02d}月"
 
-    df_scope = df if sel_staff_m == "（すべて）" else df[df["担当者"] == sel_staff_m]
+    df_clean_m = _exclude_smilekids_cust(df)
+    df_scope = df_clean_m if sel_staff_m == "（すべて）" else df_clean_m[df_clean_m["担当者"] == sel_staff_m]
     cur_m_df = df_scope[df_scope["年月"] == target_meeting_ym] if not df_scope.empty else pd.DataFrame()
-    ly_m_df = df_scope[df_scope["年月"] == ly_ym] if not df_scope.empty else pd.DataFrame()
-    next_m_df = df_scope[df_scope["年月"] == next_ym] if not df_scope.empty else pd.DataFrame()
-    prev_fy_df = df_scope[df_scope["年月"] == prev_fy_ym] if not df_scope.empty else pd.DataFrame()
+    ly_m_df = df_clean_m[df_clean_m["年月"] == ly_ym] if not df_clean_m.empty else pd.DataFrame()
+    next_m_df = df_clean_m[df_clean_m["年月"] == next_ym] if not df_clean_m.empty else pd.DataFrame()
+    prev_fy_df = df_clean_m[df_clean_m["年月"] == prev_fy_ym] if not df_clean_m.empty else pd.DataFrame()
 
     cust_id_lookup = {}
     if not customer_master_df.empty:
@@ -7530,11 +7648,12 @@ elif view_type == '📑 営業会議用：上位客先別売上実績':
     f_year = tgt_y if tgt_m >= 7 else tgt_y - 1
     term_start_ym, ly_term_start_ym, ly_term_end_ym = f"{f_year}年07月", f"{f_year - 1}年07月", f"{tgt_y - 1}年{tgt_m:02d}月"
 
-    df_scope = df if sel_staff_tc == "（すべて）" else df[df["担当者"] == sel_staff_tc]
+    df_clean_tc = _exclude_smilekids_cust(df)
+    df_scope = df_clean_tc if sel_staff_tc == "（すべて）" else df_clean_tc[df_clean_tc["担当者"] == sel_staff_tc]
     cur_m_df = df_scope[df_scope["年月"] == target_meeting_ym] if not df_scope.empty else pd.DataFrame()
-    ly_m_df = df_scope[df_scope["年月"] == ly_ym] if not df_scope.empty else pd.DataFrame()
-    cur_ytd_df = df_scope[(df_scope["年月"] >= term_start_ym) & (df_scope["年月"] <= target_meeting_ym)] if not df_scope.empty else pd.DataFrame()
-    ly_ytd_df = df_scope[(df_scope["年月"] >= ly_term_start_ym) & (df_scope["年月"] <= ly_term_end_ym)] if not df_scope.empty else pd.DataFrame()
+    ly_m_df = df_clean_tc[df_clean_tc["年月"] == ly_ym] if not df_clean_tc.empty else pd.DataFrame()
+    cur_ytd_df = df_clean_tc[(df_clean_tc["年月"] >= term_start_ym) & (df_clean_tc["年月"] <= target_meeting_ym)] if not df_clean_tc.empty else pd.DataFrame()
+    ly_ytd_df = df_clean_tc[(df_clean_tc["年月"] >= ly_term_start_ym) & (df_clean_tc["年月"] <= ly_term_end_ym)] if not df_clean_tc.empty else pd.DataFrame()
 
     cur_cust_sales = cur_m_df.groupby("得意先名")["金額"].sum() if not cur_m_df.empty else pd.Series()
     ly_cust_sales = ly_m_df.groupby("得意先名")["金額"].sum() if not ly_m_df.empty else pd.Series()
