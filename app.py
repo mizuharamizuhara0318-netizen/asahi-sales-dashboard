@@ -2360,11 +2360,12 @@ def _read_amazon_seller_csv(f, explicit_name=None, override_ym=None):
                 if len(d.columns) >= 19: amt_series = (d.iloc[:, 18].apply(clean_num) / 1.10).round().astype(int)
                 elif len(d.columns) >= 2: amt_series = (d.iloc[:, 1].apply(clean_num) / 1.10).round().astype(int)
                 else: continue
+            norm_src_name = re.sub(r'^amz_', '', os.path.basename(fname))
             res = pd.DataFrame({
                 "商品コード": sku_series, "元商品名": sku_series, "商品名": sku_series,
                 "得意先名": "アマゾンセラー", "担当者": "水原", "数量": qty_series, "金額": amt_series,
                 "日付_dt": dt_last, "日付": dt_last.strftime('%Y/%m/%d'), "年月": target_ym,
-                "_source_file": os.path.basename(fname)
+                "_source_file": norm_src_name
             })
             res = res[res["商品コード"].astype(str).str.strip().ne("") & ~res["商品コード"].astype(str).isin(["nan", "None"])].copy()
             res["単価"] = (res["金額"] / res["数量"].replace(0, 1)).round().astype(int)
@@ -2469,6 +2470,68 @@ def _get_data_files_signature():
                         pass
     return "|".join(sig)
 
+def _dedupe_amazon_seller_monthly(df_in):
+    """
+    同一「年月」に複数のアマゾンセラー売上CSV（例: 手動DLの12月.csv と SP-API出力の2026年12月_アマゾンセラー売上.csv、
+    または amz_ プレフィックス有無の違い）が混在して二重計上されるのを自動検出し、最新・最優先の1ファイル分のみ残す。
+    """
+    if df_in is None or df_in.empty or "得意先名" not in df_in.columns or "年月" not in df_in.columns:
+        return df_in, False
+    mask_amz = df_in["得意先名"].astype(str).eq("アマゾンセラー")
+    if not mask_amz.any():
+        return df_in, False
+
+    amz_part = df_in[mask_amz].copy()
+    other_part = df_in[~mask_amz].copy()
+    changed = False
+    kept_groups = []
+
+    for ym, grp in amz_part.groupby("年月", sort=False):
+        if "_source_file" in grp.columns:
+            src_series = grp["_source_file"].fillna("").astype(str).str.strip()
+            uniq_srcs = [s for s in src_series.unique() if s]
+        else:
+            src_series = pd.Series([""] * len(grp), index=grp.index)
+            uniq_srcs = []
+
+        # 複数ソースファイルが同一月に混在している場合は最優先の1ファイルだけを残す
+        if len(uniq_srcs) > 1:
+            changed = True
+            best_src = None
+            best_score = None
+            for sf in uniq_srcs:
+                sub_g = grp[src_series == sf]
+                norm_sf = re.sub(r'^amz_', '', sf)
+                is_sp_api = 1 if ("アマゾンセラー売上" in norm_sf) else 0
+                tot_qty = int(sub_g["数量"].apply(clean_num).sum()) if "数量" in sub_g.columns else len(sub_g)
+                tot_amt = int(sub_g["金額"].apply(clean_num).sum()) if "金額" in sub_g.columns else 0
+                score = (is_sp_api, tot_qty, tot_amt, len(sub_g), norm_sf)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_src = sf
+            grp = grp[src_series == best_src].copy()
+            src_series = grp["_source_file"].fillna("").astype(str).str.strip()
+
+        # _source_file の先頭 amz_ を正規化
+        if "_source_file" in grp.columns:
+            normed = src_series.map(lambda s: re.sub(r'^amz_', '', s))
+            if not normed.equals(src_series):
+                grp["_source_file"] = normed
+                changed = True
+
+        # 同一(年月, 商品コード)に重複行がある場合は最新/最大行のみ残す
+        if "商品コード" in grp.columns and grp["商品コード"].duplicated().any():
+            changed = True
+            grp = grp.sort_values(by=["数量", "金額"], ascending=[False, False]).drop_duplicates(subset=["商品コード"], keep="first")
+
+        kept_groups.append(grp)
+
+    if not changed:
+        return df_in, False
+    cleaned_amz = pd.concat(kept_groups, ignore_index=True) if kept_groups else amz_part.iloc[0:0]
+    return pd.concat([other_part, cleaned_amz], ignore_index=True), True
+
+
 @st.cache_data(show_spinner=False, max_entries=1)
 def load_and_prep_data(file_sig=""):
     import gc
@@ -2498,9 +2561,14 @@ def load_and_prep_data(file_sig=""):
         base_pq = loaded_pqs[0]
         other_pq = loaded_pqs[1]
         if "_source_file" in base_pq.columns and "_source_file" in other_pq.columns and "日付" in base_pq.columns and "日付" in other_pq.columns:
-            base_keys = set(zip(base_pq["日付"].astype(str), base_pq["_source_file"].astype(str)))
-            other_keys = list(zip(other_pq["日付"].astype(str), other_pq["_source_file"].astype(str)))
-            mask_missing = [k not in base_keys for k in other_keys]
+            base_amz_yms = set(base_pq.loc[base_pq["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str)) if ("得意先名" in base_pq.columns and "年月" in base_pq.columns) else set()
+            base_keys = set(zip(base_pq["日付"].astype(str), base_pq["_source_file"].astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
+            other_keys = list(zip(other_pq["日付"].astype(str), other_pq["_source_file"].astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
+            other_is_dup_amz = (
+                (other_pq["得意先名"].astype(str) == "アマゾンセラー") & (other_pq["年月"].astype(str).isin(base_amz_yms))
+                if ("得意先名" in other_pq.columns and "年月" in other_pq.columns) else pd.Series([False] * len(other_pq), index=other_pq.index)
+            )
+            mask_missing = [(k not in base_keys) and (not is_da) for k, is_da in zip(other_keys, other_is_dup_amz.tolist())]
             missing_part = other_pq[mask_missing]
             cached_df = pd.concat([base_pq, missing_part], ignore_index=True) if not missing_part.empty else base_pq
         else:
@@ -2541,7 +2609,7 @@ def load_and_prep_data(file_sig=""):
         bname = os.path.basename(f)
         if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname or _is_amazon_ad_csv_name(f):
             continue
-        if AMZ_DAILY_STORE_DIR in os.path.abspath(f) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bname):
+        if AMZ_DAILY_STORE_DIR in os.path.abspath(f) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bname) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', norm_key):
             continue
 
         is_amz_monthly = bname.startswith("amz_") or ("アマゾン売上" in os.path.abspath(f))
@@ -2585,10 +2653,23 @@ def load_and_prep_data(file_sig=""):
                 new_yayoi_df = _parse_raw_df_to_standard(pd.concat(valid_res, ignore_index=True))
 
         if amz_files:
-            amz_res = [_read_amazon_seller_csv(af) for af in amz_files]
-            valid_amz = [ad for ad in amz_res if ad is not None and not ad.empty]
-            if valid_amz:
-                new_amz_df = pd.concat(valid_amz, ignore_index=True)
+            amz_best_by_ym = {}
+            for af in amz_files:
+                ad = _read_amazon_seller_csv(af)
+                if ad is None or ad.empty:
+                    continue
+                ym_k = str(ad["年月"].iloc[0])
+                norm_bn = re.sub(r'^amz_', '', os.path.basename(af))
+                is_sp = 1 if ("アマゾンセラー売上" in norm_bn) else 0
+                try:
+                    af_mt = os.path.getmtime(af)
+                except Exception:
+                    af_mt = 0.0
+                cand_score = (is_sp, af_mt, int(ad["数量"].sum()))
+                if ym_k not in amz_best_by_ym or cand_score > amz_best_by_ym[ym_k][0]:
+                    amz_best_by_ym[ym_k] = (cand_score, ad)
+            if amz_best_by_ym:
+                new_amz_df = pd.concat([v[1] for v in amz_best_by_ym.values()], ignore_index=True)
 
     # もし同じ（日付, _source_file）のデータが既にあれば重複しないように入れ替える（昨年の同名ファイルは絶対に消さない！）
     if not cached_df.empty and not new_yayoi_df.empty:
@@ -2603,8 +2684,10 @@ def load_and_prep_data(file_sig=""):
     all_parts = [d for d in [cached_df, new_yayoi_df, new_amz_df] if d is not None and not d.empty]
     df = pd.concat(all_parts, ignore_index=True) if all_parts else pd.DataFrame()
 
+    _purged_dup_amz_rows = False
     if not df.empty:
-        has_new_csvs = (not new_yayoi_df.empty) or (not new_amz_df.empty) or _purged_ad_rows
+        df, _purged_dup_amz_rows = _dedupe_amazon_seller_monthly(df)
+        has_new_csvs = (not new_yayoi_df.empty) or (not new_amz_df.empty) or _purged_ad_rows or _purged_dup_amz_rows
         required_cols_ok = all(c in df.columns for c in ("日付_dt", "単価原価", "原価合計", "粗利額"))
         cost_updated_after_pq = bool(cost_mtime and pq_mtime and (cost_mtime > pq_mtime + 1))
 
@@ -13930,7 +14013,8 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
     st.markdown("#### 🚚 Amazon FBA出荷実績（SP-API 自動取得）")
     st.caption(
         "※ `sync_amazon_sp_local.py` が `G:\\マイドライブ\\売上ダッシュボード\\アマゾン出荷` に自動保存する "
-        "`YYYY年MM月_FBA出荷明細.csv` と `YYYY年MM月_FBA出荷集計_SKU別.csv` を自動検出し、SKU別集計・明細検索・日別/倉庫別推移を表示します。"
+        "`YYYY年MM月_FBA出荷明細.csv` と `YYYY年MM月_FBA出荷集計_SKU別.csv` を自動検出します。"
+        "なお、本画面は **FBA出荷完了ベース（税込）** のため、注文ベース（未出荷含む・税抜換算）の『得意先別ランキング』とは出荷タイミングと税区分が異なります。"
     )
 
     # SKUマスタ・社内商品名辞書の取得
@@ -14049,7 +14133,7 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
         f"<b>対象:</b> {sel_fba_ym} &nbsp;|&nbsp; "
         f"<b>出荷数量合計:</b> <span style='color:#1d4ed8; font-size:16px; font-weight:800;'>{kpi_qty:,} 個</span> &nbsp;|&nbsp; "
         f"<b>出荷明細:</b> {kpi_lines:,} 件（ユニーク注文: {kpi_orders:,} 件 / 平均 {avg_per_order:.2f} 個） &nbsp;|&nbsp; "
-        f"<b>商品金額合計:</b> <span style='color:#0f766e; font-size:15px; font-weight:800;'>¥{kpi_amt:,}</span> &nbsp;|&nbsp; "
+        f"<b>商品金額合計(税込):</b> <span style='color:#0f766e; font-size:15px; font-weight:800;'>¥{kpi_amt:,}</span> <span style='color:#475569; font-size:12px;'>(税抜目安 ¥{int(round(kpi_amt / 1.10)):,})</span> &nbsp;|&nbsp; "
         f"<b>稼働SKU:</b> {kpi_skus:,} SKU &nbsp;|&nbsp; "
         f"<span style='color:#475569; font-size:12px;'>最終更新: {upd_lbl}</span>"
         f"</div>",
