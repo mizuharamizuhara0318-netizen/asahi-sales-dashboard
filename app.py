@@ -2505,7 +2505,7 @@ def _dedupe_amazon_seller_monthly(df_in):
                 is_sp_api = 1 if ("アマゾンセラー売上" in norm_sf) else 0
                 tot_qty = int(sub_g["数量"].apply(clean_num).sum()) if "数量" in sub_g.columns else len(sub_g)
                 tot_amt = int(sub_g["金額"].apply(clean_num).sum()) if "金額" in sub_g.columns else 0
-                score = (is_sp_api, tot_qty, tot_amt, len(sub_g), norm_sf)
+                score = (tot_qty, tot_amt, len(sub_g), is_sp_api, norm_sf)
                 if best_score is None or score > best_score:
                     best_score = score
                     best_src = sf
@@ -2600,8 +2600,15 @@ def load_and_prep_data(file_sig=""):
     for f in raw_candidates:
         bname = os.path.basename(f)
         norm_key = re.sub(r'^amz_', '', bname)
-        if norm_key not in unique_by_name or GDRIVE_SYNC_DIR in os.path.abspath(f):
+        if norm_key not in unique_by_name:
             unique_by_name[norm_key] = f
+        else:
+            try:
+                if os.path.getmtime(f) > os.path.getmtime(unique_by_name[norm_key]):
+                    unique_by_name[norm_key] = f
+            except Exception:
+                if GDRIVE_SYNC_DIR in os.path.abspath(f):
+                    unique_by_name[norm_key] = f
 
     csv_candidates = []
     for norm_key in sorted(unique_by_name.keys()):
@@ -2623,8 +2630,17 @@ def load_and_prep_data(file_sig=""):
             if (expected_dt_str, bname) not in existing_date_sources:
                 csv_candidates.append(f)
         elif is_amz_monthly:
-            # 未取込の月、またはキャッシュ保存後にCSVが上書き更新された場合は必ず取り込む
-            if (bname not in existing_sources and norm_key not in existing_sources) or (os.path.getmtime(f) > pq_mtime):
+            # アマゾン月次CSVは軽量のため、未取込・更新済・直近2ヶ月分は毎回最新を読み直して差分反映する
+            _now_j = _now_jst_safe()
+            _cur_ym_s = _now_j.strftime("%Y年%m月")
+            _prev_ym_s = (_now_j.replace(day=1) - timedelta(days=1)).strftime("%Y年%m月")
+            _fy_i, _fm_i = _parse_ym_from_filename_or_override(f)
+            _cand_ym_s = f"{_fy_i}年{_fm_i:02d}月"
+            if (
+                (bname not in existing_sources and norm_key not in existing_sources)
+                or (os.path.getmtime(f) > pq_mtime)
+                or (_cand_ym_s in (_cur_ym_s, _prev_ym_s))
+            ):
                 csv_candidates.append(f)
         else:
             if bname not in existing_sources:
@@ -2665,7 +2681,7 @@ def load_and_prep_data(file_sig=""):
                     af_mt = os.path.getmtime(af)
                 except Exception:
                     af_mt = 0.0
-                cand_score = (is_sp, af_mt, int(ad["数量"].sum()))
+                cand_score = (int(ad["数量"].sum()), int(ad["金額"].sum()), af_mt, is_sp)
                 if ym_k not in amz_best_by_ym or cand_score > amz_best_by_ym[ym_k][0]:
                     amz_best_by_ym[ym_k] = (cand_score, ad)
             if amz_best_by_ym:
@@ -2677,9 +2693,26 @@ def load_and_prep_data(file_sig=""):
         old_keys = list(zip(cached_df["日付"].astype(str), cached_df["_source_file"].astype(str)))
         cached_df = cached_df[[k not in new_keys for k in old_keys]].copy()
 
-    if not cached_df.empty and not new_amz_df.empty:
-        amz_yms = set(new_amz_df["年月"].dropna().unique())
-        cached_df = cached_df[~((cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"].isin(amz_yms)))].copy()
+    _amz_actually_changed = False
+    if not new_amz_df.empty:
+        if cached_df.empty:
+            _amz_actually_changed = True
+        else:
+            amz_yms = set(new_amz_df["年月"].dropna().unique())
+            old_amz_sub = cached_df[(cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"].isin(amz_yms))]
+            old_sig = (
+                len(old_amz_sub),
+                int(old_amz_sub["数量"].apply(clean_num).sum()) if not old_amz_sub.empty else 0,
+                int(old_amz_sub["金額"].apply(clean_num).sum()) if not old_amz_sub.empty else 0,
+            )
+            new_sig = (
+                len(new_amz_df),
+                int(new_amz_df["数量"].apply(clean_num).sum()),
+                int(new_amz_df["金額"].apply(clean_num).sum()),
+            )
+            if old_sig != new_sig:
+                _amz_actually_changed = True
+            cached_df = cached_df[~((cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"].isin(amz_yms)))].copy()
 
     all_parts = [d for d in [cached_df, new_yayoi_df, new_amz_df] if d is not None and not d.empty]
     df = pd.concat(all_parts, ignore_index=True) if all_parts else pd.DataFrame()
@@ -2687,7 +2720,7 @@ def load_and_prep_data(file_sig=""):
     _purged_dup_amz_rows = False
     if not df.empty:
         df, _purged_dup_amz_rows = _dedupe_amazon_seller_monthly(df)
-        has_new_csvs = (not new_yayoi_df.empty) or (not new_amz_df.empty) or _purged_ad_rows or _purged_dup_amz_rows
+        has_new_csvs = (not new_yayoi_df.empty) or _amz_actually_changed or _purged_ad_rows or _purged_dup_amz_rows
         required_cols_ok = all(c in df.columns for c in ("日付_dt", "単価原価", "原価合計", "粗利額"))
         cost_updated_after_pq = bool(cost_mtime and pq_mtime and (cost_mtime > pq_mtime + 1))
 
@@ -6227,7 +6260,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     )
     return first_seen, c2n, p_list, u_custs
 
-_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ']
+_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '🚚 Amazon FBA出荷実績（SP-API）']
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_lookup_cache(
         len(df), str(max_date), len(jan_title_dict or {})
@@ -6277,7 +6310,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ']:
+if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '🚚 Amazon FBA出荷実績（SP-API）']:
     filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
@@ -6301,7 +6334,7 @@ else:
         ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析']:
+if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '🚚 Amazon FBA出荷実績（SP-API）']:
     if sel_cust != "（すべて）":
         filtered = filtered[filtered["得意先名"] == sel_cust]
         if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == sel_cust]
