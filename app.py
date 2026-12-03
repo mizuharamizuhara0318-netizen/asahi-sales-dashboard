@@ -14315,7 +14315,7 @@ def discover_amz_fee_files():
             if not os.path.isfile(fp):
                 continue
             bn = os.path.basename(fp)
-            if "Amazon手数料" not in bn and "アマゾン手数料" not in bn:
+            if "Amazon手数料集計" not in bn and "アマゾン手数料集計" not in bn:
                 continue
             ym = _parse_fba_ym_from_filename(bn)
             if not ym:
@@ -14327,6 +14327,34 @@ def discover_amz_fee_files():
             if ym not in best_by_ym or mt > best_by_ym[ym][1]:
                 best_by_ym[ym] = (fp, mt)
     return {ym: fp for ym, (fp, _) in best_by_ym.items()}
+
+
+def discover_amz_fee_estimate_file():
+    """
+    SP-API Product Fees API + FBA月次保管料レポートが出力する
+    Amazon手数料見積_SKU別.csv を検出する。
+    """
+    scan_dirs = [
+        os.path.join(BASE_SHARE, "アマゾン出荷"),
+        AMZ_SHIP_CACHE_DIR,
+    ]
+    best_fp, best_mt = None, 0.0
+    for d in scan_dirs:
+        if not os.path.exists(d):
+            continue
+        for fp in glob.glob(os.path.join(d, "*.csv")):
+            if not os.path.isfile(fp):
+                continue
+            bn = os.path.basename(fp)
+            if "Amazon手数料見積" not in bn and "アマゾン手数料見積" not in bn:
+                continue
+            try:
+                mt = os.path.getmtime(fp)
+            except Exception:
+                mt = 0.0
+            if mt > best_mt:
+                best_fp, best_mt = fp, mt
+    return best_fp, best_mt
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
@@ -14350,13 +14378,38 @@ def load_amz_fee_summary_map(path, mtime_key=0.0):
     return out
 
 
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_amz_fee_estimate_map(path, mtime_key=0.0):
+    if not path or not os.path.exists(path):
+        return {}
+    d = _read_csv_flexible_fba(path)
+    out = {}
+    if d.empty or "SKU" not in d.columns:
+        return out
+    for _, r in d.iterrows():
+        sk = str(r.get("SKU", "")).strip()
+        if not sk:
+            continue
+        out[sk] = {
+            "asin": str(r.get("ASIN", "") or "").strip(),
+            "est_price": int(round(clean_num(r.get("見積売価_税込", 0)))),
+            "ref_est": int(round(clean_num(r.get("販売手数料_見積", 0)))),
+            "ful_est": int(round(clean_num(r.get("出荷手数料_見積", 0)))),
+            "other_est": int(round(clean_num(r.get("その他手数料_見積", 0)))),
+            "sto_est": int(round(clean_num(r.get("倉庫手数料_1個目安", 0)))),
+            "sto_month": str(r.get("保管料対象月", "") or "").strip(),
+            "fetched_at": str(r.get("取得日時", "") or "").strip(),
+        }
+    return out
+
+
 def compute_sku_fee_and_profit(
     sku, qty, sales_inc, sales_basis,
     excel_fee_map, cost_master_map, sp_fee_map,
-    fee_source_mode, default_cfg
+    fee_source_mode, default_cfg, sp_est_map=None
 ):
     """
-    1SKU分の 販売手数料・出荷手数料・ポイント・倉庫手数料・商品原価・粗利・粗利率・根拠 を算出する。
+    1SKU分の 販売手数料・出荷手数料・ポイント・倉庫手数料・商品原価・粗利・両利益率・根拠 を算出する。
     """
     qty_i = max(0, int(qty))
     sales_inc_f = float(sales_inc)
@@ -14369,6 +14422,7 @@ def compute_sku_fee_and_profit(
 
     ex_rec = (excel_fee_map or {}).get(sku, {})
     sp_rec = (sp_fee_map or {}).get(sku, {})
+    est_rec = (sp_est_map or {}).get(sku, {})
 
     # 1) 商品原価（order_r 原価マスタ優先 → アマゾン利益計算.xlsx）
     unit_cost = float((cost_master_map or {}).get(sku, 0.0) or 0.0)
@@ -14376,27 +14430,51 @@ def compute_sku_fee_and_profit(
         unit_cost = float(ex_rec["cost_yen"])
     prod_cost = int(round(unit_cost * qty_i))
 
-    # 2) 各手数料の算出（SP-API実績 / アマゾン利益計算.xlsx / 既定値）
-    use_sp = (fee_source_mode == "auto") and bool(sp_rec) and (int(sp_rec.get("qty", 0)) > 0)
-    use_excel = (fee_source_mode in ("auto", "excel")) and bool(ex_rec)
+    def _fallback_pts():
+        if ex_rec.get("pts_yen") is not None:
+            return int(round(float(ex_rec["pts_yen"]) * qty_i))
+        if ex_rec.get("pts_rate") is not None:
+            return int(round(sales_inc_f * float(ex_rec["pts_rate"])))
+        return int(round(sales_inc_f * def_pts_rate))
 
-    if use_sp:
+    def _fallback_sto():
+        if est_rec.get("sto_est") is not None and int(est_rec.get("sto_est", 0)) > 0:
+            return int(round(float(est_rec["sto_est"]) * qty_i))
+        if ex_rec.get("sto_yen") is not None and float(ex_rec.get("sto_yen", 0)) > 0:
+            return int(round(float(ex_rec["sto_yen"]) * qty_i))
+        return int(round(def_sto_unit * qty_i))
+
+    # 2) 各手数料の算出（SP-API実績 / SP-API見積 / アマゾン利益計算.xlsx / 既定値）
+    use_sp_fin = (fee_source_mode == "auto") and bool(sp_rec) and (int(sp_rec.get("qty", 0)) > 0)
+    use_sp_est = (fee_source_mode in ("auto", "sp_est")) and bool(est_rec) and (
+        int(est_rec.get("ref_est", 0)) > 0 or int(est_rec.get("ful_est", 0)) > 0
+    )
+    use_excel = (fee_source_mode in ("auto", "sp_est", "excel")) and bool(ex_rec)
+
+    if use_sp_fin:
         sp_qty = max(1, int(sp_rec.get("qty", 1)))
-        # 注文数量とFinances計上数量に差がある場合（未出荷分等）は1個あたり実績単価で按分スケール
         scale = (qty_i / sp_qty) if (qty_i > 0 and sp_qty != qty_i) else 1.0
         ref_fee = int(round(float(sp_rec.get("ref", 0)) * scale))
         ful_fee = int(round(float(sp_rec.get("ful", 0)) * scale))
         pts_fee = int(round(float(sp_rec.get("pts", 0)) * scale))
         sto_fee = int(round(float(sp_rec.get("sto", 0)) * scale))
-        # SP-API実績に倉庫手数料がまだ未計上（月途中）の場合はExcelまたは既定値で補完
         if sto_fee == 0:
-            if ex_rec.get("sto_yen") is not None and ex_rec["sto_yen"] > 0:
-                sto_fee = int(round(float(ex_rec["sto_yen"]) * qty_i))
-            else:
-                sto_fee = int(round(def_sto_unit * qty_i))
-        src_lbl = "SP実績" if abs(scale - 1.0) < 0.01 else "SP実績(按分)"
+            sto_fee = _fallback_sto()
+        src_lbl = "SP-API実績(Finances)"
+    elif use_sp_est:
+        est_p = float(est_rec.get("est_price", 0) or 0)
+        # 売価が取得時と大きく変わった場合は販売手数料のみ売価比で補正
+        if est_p > 0 and sales_inc_f > 0 and qty_i > 0:
+            unit_now = sales_inc_f / qty_i
+            ref_unit = float(est_rec.get("ref_est", 0)) * (unit_now / est_p)
+        else:
+            ref_unit = float(est_rec.get("ref_est", 0))
+        ref_fee = int(round(ref_unit * qty_i))
+        ful_fee = int(round(float(est_rec.get("ful_est", 0)) * qty_i))
+        pts_fee = _fallback_pts()
+        sto_fee = _fallback_sto()
+        src_lbl = "SP-API見積(Fees API)"
     elif use_excel:
-        # 販売手数料
         if ex_rec.get("ref_yen") is not None:
             ref_fee = int(round(float(ex_rec["ref_yen"]) * qty_i))
         elif ex_rec.get("ref_rate") is not None:
@@ -14404,21 +14482,13 @@ def compute_sku_fee_and_profit(
         else:
             ref_fee = int(round(sales_inc_f * def_ref_rate))
 
-        # 出荷手数料
         if ex_rec.get("ful_yen") is not None:
             ful_fee = int(round(float(ex_rec["ful_yen"]) * qty_i))
         else:
             ful_fee = int(round(def_ful_unit * qty_i))
 
-        # ポイント
-        if ex_rec.get("pts_yen") is not None:
-            pts_fee = int(round(float(ex_rec["pts_yen"]) * qty_i))
-        elif ex_rec.get("pts_rate") is not None:
-            pts_fee = int(round(sales_inc_f * float(ex_rec["pts_rate"])))
-        else:
-            pts_fee = int(round(sales_inc_f * def_pts_rate))
+        pts_fee = _fallback_pts()
 
-        # 倉庫手数料
         if ex_rec.get("sto_yen") is not None:
             sto_fee = int(round(float(ex_rec["sto_yen"]) * qty_i))
         else:
@@ -14436,7 +14506,8 @@ def compute_sku_fee_and_profit(
         src_lbl = "既定値試算"
 
     gross_profit = int(round(sales_basis_f)) - ref_fee - ful_fee - pts_fee - sto_fee - prod_cost
-    margin_str = f"{(gross_profit / sales_basis_f * 100.0):.1f}%" if sales_basis_f > 0 else "-"
+    margin_sales_val = (gross_profit / sales_basis_f * 100.0) if sales_basis_f > 0 else None
+    margin_cost_val = (gross_profit / prod_cost * 100.0) if prod_cost > 0 else None
     return {
         "販売手数料": ref_fee,
         "出荷手数料": ful_fee,
@@ -14444,8 +14515,133 @@ def compute_sku_fee_and_profit(
         "倉庫手数料": sto_fee,
         "商品原価": prod_cost,
         "粗利": gross_profit,
-        "粗利率": margin_str,
+        "粗利率": f"{margin_sales_val:.1f}%" if margin_sales_val is not None else "-",
+        "粗利率_num": margin_sales_val,
+        "原価利益率": f"{margin_cost_val:.1f}%" if margin_cost_val is not None else "-",
+        "原価利益率_num": margin_cost_val,
         "手数料根拠": src_lbl,
+    }
+
+
+def compute_sku_unit_comparison(
+    sku, unit_price_inc,
+    excel_fee_map, cost_master_map, sp_fee_map, sp_est_map,
+    fee_source_mode, default_cfg,
+    diff_thresh_yen=50, diff_thresh_pct=3.0
+):
+    """
+    1個売れたときの「今回採用（SP-API等）」と「Excel基準（アマゾン利益計算.xlsx）」を
+    項目別に比較し、差額・ズレ判定・両利益率（販売ベース／原価ベース）を返す。
+    """
+    unit_p = int(round(float(unit_price_inc or 0)))
+    adopted = compute_sku_fee_and_profit(
+        sku, 1, unit_p, unit_p,
+        excel_fee_map, cost_master_map, sp_fee_map,
+        fee_source_mode, default_cfg, sp_est_map=sp_est_map,
+    )
+
+    ex_rec = (excel_fee_map or {}).get(sku)
+    has_excel = bool(ex_rec)
+
+    ex_vals = None
+    diffs = {}
+    alert_items = []
+
+    if has_excel:
+        # Excelに記載されている各項目を1個あたり金額に換算（未記載項目はNone）
+        if ex_rec.get("ref_yen") is not None:
+            ex_ref = int(round(float(ex_rec["ref_yen"])))
+        elif ex_rec.get("ref_rate") is not None:
+            ex_ref = int(round(unit_p * float(ex_rec["ref_rate"])))
+        else:
+            ex_ref = None
+
+        ex_ful = int(round(float(ex_rec["ful_yen"]))) if ex_rec.get("ful_yen") is not None else None
+
+        if ex_rec.get("pts_yen") is not None:
+            ex_pts = int(round(float(ex_rec["pts_yen"])))
+        elif ex_rec.get("pts_rate") is not None:
+            ex_pts = int(round(unit_p * float(ex_rec["pts_rate"])))
+        else:
+            ex_pts = None
+
+        ex_sto = int(round(float(ex_rec["sto_yen"]))) if ex_rec.get("sto_yen") is not None else None
+        ex_cost = int(round(float(ex_rec["cost_yen"]))) if (ex_rec.get("cost_yen") is not None and float(ex_rec["cost_yen"]) > 0) else None
+
+        # Excel上の控除・粗利（未記載項目は今回採用値で補完して公平比較）
+        eff_ref = ex_ref if ex_ref is not None else adopted["販売手数料"]
+        eff_ful = ex_ful if ex_ful is not None else adopted["出荷手数料"]
+        eff_pts = ex_pts if ex_pts is not None else adopted["ポイント"]
+        eff_sto = ex_sto if ex_sto is not None else adopted["倉庫手数料"]
+        eff_cost = ex_cost if ex_cost is not None else adopted["商品原価"]
+        ex_deduct = eff_ref + eff_ful + eff_pts + eff_sto + eff_cost
+        ex_prof = unit_p - ex_deduct
+        ex_ms = (ex_prof / unit_p * 100.0) if unit_p > 0 else None
+        ex_mc = (ex_prof / eff_cost * 100.0) if eff_cost > 0 else None
+
+        ex_vals = {
+            "販売手数料": ex_ref,
+            "出荷手数料": ex_ful,
+            "ポイント": ex_pts,
+            "倉庫手数料": ex_sto,
+            "商品原価": ex_cost,
+            "控除合計": ex_deduct,
+            "粗利": ex_prof,
+            "粗利率": f"{ex_ms:.1f}%" if ex_ms is not None else "-",
+            "粗利率_num": ex_ms,
+            "原価利益率": f"{ex_mc:.1f}%" if ex_mc is not None else "-",
+            "原価利益率_num": ex_mc,
+            "sell_price_excel": int(round(float(ex_rec["sell_price"]))) if ex_rec.get("sell_price") else None,
+        }
+
+        for k in ("販売手数料", "出荷手数料", "ポイント", "倉庫手数料", "商品原価"):
+            if ex_vals[k] is not None:
+                d_v = int(adopted[k]) - int(ex_vals[k])
+                diffs[k] = d_v
+                if abs(d_v) >= int(diff_thresh_yen):
+                    alert_items.append(f"{k} {d_v:+,}円")
+            else:
+                diffs[k] = None
+
+        adopted_deduct = (
+            adopted["販売手数料"] + adopted["出荷手数料"] + adopted["ポイント"]
+            + adopted["倉庫手数料"] + adopted["商品原価"]
+        )
+        diffs["控除合計"] = adopted_deduct - ex_deduct
+        diffs["粗利"] = int(adopted["粗利"]) - int(ex_prof)
+        if adopted["粗利率_num"] is not None and ex_ms is not None:
+            diffs["粗利率_pt"] = round(adopted["粗利率_num"] - ex_ms, 1)
+        else:
+            diffs["粗利率_pt"] = None
+        if adopted["原価利益率_num"] is not None and ex_mc is not None:
+            diffs["原価利益率_pt"] = round(adopted["原価利益率_num"] - ex_mc, 1)
+        else:
+            diffs["原価利益率_pt"] = None
+
+        if abs(diffs["粗利"]) >= max(int(diff_thresh_yen), 100) and not any("粗利" in a for a in alert_items):
+            alert_items.append(f"1個粗利 {diffs['粗利']:+,}円")
+        if diffs["粗利率_pt"] is not None and abs(diffs["粗利率_pt"]) >= float(diff_thresh_pct):
+            alert_items.append(f"販売粗利率 {diffs['粗利率_pt']:+.1f}pt")
+
+    cost_missing = (int(adopted["商品原価"]) <= 0)
+    if cost_missing:
+        status = "🚨 原価未登録"
+    elif not has_excel:
+        status = "📝 Excel未登録"
+    elif alert_items:
+        status = "⚠️ Excelとズレあり"
+    else:
+        status = "✅ Excelと一致"
+
+    return {
+        "unit_price": unit_p,
+        "adopted": adopted,
+        "excel": ex_vals,
+        "diffs": diffs,
+        "has_excel": has_excel,
+        "cost_missing": cost_missing,
+        "alert_items": alert_items,
+        "status": status,
     }
 
 
@@ -14517,66 +14713,221 @@ def enrich_amz_order_summary_table(sum_df, sku_name_map=None, code_to_name=None)
 
 def _render_sku_unit_profit_panel(
     sku, internal_name, unit_price_inc,
-    excel_fee_map, cost_master_map, sp_fee_map,
-    fee_source_mode, default_cfg
+    excel_fee_map, cost_master_map, sp_fee_map, sp_est_map,
+    fee_source_mode, default_cfg,
+    diff_thresh_yen=50, diff_thresh_pct=3.0, freshness_caption=""
 ):
-    """右側の空きスペースに、選択SKUが1個売れたときの手数料内訳・粗利・粗利率を表示する"""
+    """右側の空きスペースに、選択SKUが1個売れたときの手数料内訳・両利益率・Excelとの差額比較を表示する"""
     if not sku:
-        st.info("左の表で **「🔍 SKU」** をクリックすると、1個売れたときの手数料内訳・粗利・粗利率を表示します。")
+        st.info("左の表で **「🔍 SKU」** をクリックすると、1個売れたときの手数料内訳・両利益率・Excelとの差額を表示します。")
         return
 
-    unit_p = int(round(float(unit_price_inc or 0)))
-    unit_calc = compute_sku_fee_and_profit(
-        sku, 1, unit_p, unit_p,
-        excel_fee_map, cost_master_map, sp_fee_map,
+    cmp = compute_sku_unit_comparison(
+        sku, unit_price_inc,
+        excel_fee_map, cost_master_map, sp_fee_map, sp_est_map,
         fee_source_mode, default_cfg,
+        diff_thresh_yen=diff_thresh_yen, diff_thresh_pct=diff_thresh_pct,
     )
-    ref_f = int(unit_calc["販売手数料"])
-    ful_f = int(unit_calc["出荷手数料"])
-    pts_f = int(unit_calc["ポイント"])
-    sto_f = int(unit_calc["倉庫手数料"])
-    cost_f = int(unit_calc["商品原価"])
+    ad = cmp["adopted"]
+    ex = cmp["excel"]
+    diffs = cmp["diffs"]
+    unit_p = cmp["unit_price"]
+
+    ref_f = int(ad["販売手数料"])
+    ful_f = int(ad["出荷手数料"])
+    pts_f = int(ad["ポイント"])
+    sto_f = int(ad["倉庫手数料"])
+    cost_f = int(ad["商品原価"])
     tot_deduct = ref_f + ful_f + pts_f + sto_f + cost_f
-    unit_prof = int(unit_calc["粗利"])
-    unit_margin = unit_calc["粗利率"]
+    unit_prof = int(ad["粗利"])
+    margin_sales = ad["粗利率"]
+    margin_cost = ad["原価利益率"]
+
     p_col = "#15803d" if unit_prof >= 0 else "#dc2626"
     p_bg = "#f0fdf4" if unit_prof >= 0 else "#fef2f2"
     p_bd = "#86efac" if unit_prof >= 0 else "#fca5a5"
 
+    st_lbl = cmp["status"]
+    if "🚨" in st_lbl:
+        st_bg, st_fg = "#fee2e2", "#991b1b"
+    elif "⚠️" in st_lbl:
+        st_bg, st_fg = "#fef3c7", "#92400e"
+    elif "📝" in st_lbl:
+        st_bg, st_fg = "#e0f2fe", "#075985"
+    else:
+        st_bg, st_fg = "#dcfce7", "#166534"
+
     st.markdown(
-        f"<div class='side-panel-header'>💰 1個あたりの粗利シミュレーション</div>",
+        "<div class='side-panel-header'>💰 1個あたりの粗利＆Excelズレ比較</div>",
         unsafe_allow_html=True,
     )
     st.markdown(
-        f"<div style='border:1px solid #cbd5e1; border-radius:6px; padding:10px 12px; background:#ffffff; margin-bottom:10px;'>"
-        f"<div style='font-size:12px; color:#64748b;'>選択SKU</div>"
-        f"<div style='font-size:15px; font-weight:800; color:#1e3a8a;'>{sku}</div>"
-        f"<div style='font-size:13px; color:#0f172a; margin-top:2px;'>{internal_name}</div>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        f"<div style='border:1px solid {p_bd}; border-left:5px solid {p_col}; border-radius:6px; padding:12px 14px; background:{p_bg}; margin-bottom:10px;'>"
-        f"<div style='font-size:12px; color:#475569; font-weight:700;'>1個売れたときの粗利 / 粗利率（税込売価ベース）</div>"
-        f"<div style='display:flex; justify-content:space-between; align-items:baseline; margin-top:4px;'>"
-        f"<span style='font-size:24px; font-weight:800; color:{p_col};'>¥{unit_prof:,}</span>"
-        f"<span style='font-size:18px; font-weight:800; color:{p_col};'>粗利率 {unit_margin}</span>"
+        f"<div style='border:1px solid #cbd5e1; border-radius:6px; padding:9px 12px; background:#ffffff; margin-bottom:8px;'>"
+        f"<div style='display:flex; justify-content:space-between; align-items:center; gap:6px;'>"
+        f"<span style='font-size:15px; font-weight:800; color:#1e3a8a;'>{sku}</span>"
+        f"<span style='background:{st_bg}; color:{st_fg}; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;'>{st_lbl}</span>"
         f"</div>"
+        f"<div style='font-size:12.5px; color:#0f172a; margin-top:3px;'>{internal_name}</div>"
         f"</div>",
         unsafe_allow_html=True,
     )
 
-    breakdown_df = pd.DataFrame([
-        {"項目": "販売価格（税込・平均単価）", "1個あたり金額": f"¥{unit_p:,}"},
-        {"項目": "販売手数料", "1個あたり金額": f"-¥{ref_f:,}"},
-        {"項目": "出荷手数料", "1個あたり金額": f"-¥{ful_f:,}"},
-        {"項目": "ポイント", "1個あたり金額": f"-¥{pts_f:,}"},
-        {"項目": "倉庫手数料", "1個あたり金額": f"-¥{sto_f:,}"},
-        {"項目": "商品原価", "1個あたり金額": f"-¥{cost_f:,}"},
-        {"項目": "控除合計（手数料＋原価）", "1個あたり金額": f"-¥{tot_deduct:,}"},
-        {"項目": "1個あたり粗利", "1個あたり金額": f"¥{unit_prof:,}（{unit_margin}）"},
-    ])
-    st.dataframe(breakdown_df, use_container_width=True, hide_index=True)
+    ex_sub_html = ""
+    if ex is not None:
+        d_prof = diffs.get("粗利")
+        d_prof_s = f"{d_prof:+,}円" if d_prof is not None else "-"
+        ex_sub_html = (
+            f"<div style='font-size:11.5px; color:#475569; margin-top:6px; padding-top:5px; border-top:1px dashed {p_bd};'>"
+            f"Excel基準：粗利 <b>¥{int(ex['粗利']):,}</b>（販売 <b>{ex['粗利率']}</b> ／ 商品 <b>{ex['原価利益率']}</b>）｜差額 <b>{d_prof_s}</b>"
+            f"</div>"
+        )
+
+    st.markdown(
+        f"<div style='border:1px solid {p_bd}; border-left:5px solid {p_col}; border-radius:6px; padding:10px 13px; background:{p_bg}; margin-bottom:8px;'>"
+        f"<div style='font-size:11.5px; color:#475569; font-weight:700;'>1個売れたときの粗利 ＆ 2種類の利益率（税込売価ベース）</div>"
+        f"<div style='display:flex; justify-content:space-between; align-items:baseline; margin-top:4px; flex-wrap:wrap; gap:6px;'>"
+        f"<span style='font-size:23px; font-weight:800; color:{p_col};'>¥{unit_prof:,}</span>"
+        f"<span style='font-size:13px; font-weight:700; color:#0f172a;'>"
+        f"販売ベース <b style='color:{p_col}; font-size:15px;'>{margin_sales}</b> &nbsp;/&nbsp; "
+        f"商品ベース(原価) <b style='color:#1d4ed8; font-size:15px;'>{margin_cost}</b>"
+        f"</span>"
+        f"</div>"
+        f"{ex_sub_html}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    # ズレ・未登録アラート表示
+    if cmp["cost_missing"]:
+        st.error("🚨 **商品原価が未登録（0円）** です。`order_r（マスター）.xlsx` または `アマゾン利益計算.xlsx` に原価を登録してください。")
+    if not cmp["has_excel"]:
+        st.info("📝 `アマゾン利益計算.xlsx` に未登録のSKUです（SP-API / 既定値で計算中）。")
+    elif cmp["alert_items"]:
+        st.warning("⚠️ **Excel（アマゾン利益計算.xlsx）とのズレを検知：** " + " ／ ".join(cmp["alert_items"]))
+
+    def _fmt_neg_yen(v):
+        return f"-¥{int(v):,}" if v is not None else "未登録"
+
+    def _fmt_diff_yen(d):
+        if d is None:
+            return "-"
+        if d == 0:
+            return "±¥0"
+        return f"{d:+,}円"
+
+    def _fmt_diff_pt(d):
+        if d is None:
+            return "-"
+        if abs(d) < 0.05:
+            return "±0.0pt"
+        return f"{d:+.1f}pt"
+
+    ex_sell_s = f"¥{ex['sell_price_excel']:,}" if (ex and ex.get("sell_price_excel")) else ("未登録" if not ex else "-")
+    d_sell_s = (
+        _fmt_diff_yen(unit_p - ex["sell_price_excel"])
+        if (ex and ex.get("sell_price_excel")) else "-"
+    )
+
+    breakdown_rows = [
+        {"項目": "販売価格（税込）", "今回採用": f"¥{unit_p:,}", "Excel基準": ex_sell_s, "差額": d_sell_s},
+        {"項目": "販売手数料", "今回採用": f"-¥{ref_f:,}", "Excel基準": _fmt_neg_yen(ex["販売手数料"]) if ex else "未登録", "差額": _fmt_diff_yen(diffs.get("販売手数料"))},
+        {"項目": "出荷手数料", "今回採用": f"-¥{ful_f:,}", "Excel基準": _fmt_neg_yen(ex["出荷手数料"]) if ex else "未登録", "差額": _fmt_diff_yen(diffs.get("出荷手数料"))},
+        {"項目": "ポイント", "今回採用": f"-¥{pts_f:,}", "Excel基準": _fmt_neg_yen(ex["ポイント"]) if ex else "未登録", "差額": _fmt_diff_yen(diffs.get("ポイント"))},
+        {"項目": "倉庫手数料", "今回採用": f"-¥{sto_f:,}", "Excel基準": _fmt_neg_yen(ex["倉庫手数料"]) if ex else "未登録", "差額": _fmt_diff_yen(diffs.get("倉庫手数料"))},
+        {"項目": "商品原価", "今回採用": f"-¥{cost_f:,}", "Excel基準": _fmt_neg_yen(ex["商品原価"]) if ex else "未登録", "差額": _fmt_diff_yen(diffs.get("商品原価"))},
+        {"項目": "控除合計（手数料＋原価）", "今回採用": f"-¥{tot_deduct:,}", "Excel基準": _fmt_neg_yen(ex["控除合計"]) if ex else "未登録", "差額": _fmt_diff_yen(diffs.get("控除合計"))},
+        {"項目": "1個あたり粗利", "今回採用": f"¥{unit_prof:,}", "Excel基準": (f"¥{int(ex['粗利']):,}" if ex else "未登録"), "差額": _fmt_diff_yen(diffs.get("粗利"))},
+        {"項目": "販売ベース粗利率(÷売価)", "今回採用": margin_sales, "Excel基準": (ex["粗利率"] if ex else "-"), "差額": _fmt_diff_pt(diffs.get("粗利率_pt"))},
+        {"項目": "商品ベース利益率(÷原価)", "今回採用": margin_cost, "Excel基準": (ex["原価利益率"] if ex else "-"), "差額": _fmt_diff_pt(diffs.get("原価利益率_pt"))},
+    ]
+    st.dataframe(pd.DataFrame(breakdown_rows), use_container_width=True, hide_index=True)
+
+    cap_parts = [f"採用データ: **{ad['手数料根拠']}**"]
+    if freshness_caption:
+        cap_parts.append(freshness_caption)
+    st.caption(" ｜ ".join(cap_parts))
+
+
+def _render_amz_discrepancy_expander(
+    sum_df, excel_fee_map, cost_master_map, sp_fee_map, sp_est_map,
+    fee_source_mode, default_cfg, diff_thresh_yen, diff_thresh_pct, key_prefix
+):
+    """
+    当月の全稼働SKUを対象に「Excelとのズレ」「Excel未登録」「原価0円」を一括チェックする折りたたみパネル。
+    メイン表をシンプルに保ったまま、要確認SKUだけを一覧＆Excel出力できる。
+    """
+    if sum_df is None or sum_df.empty:
+        return
+
+    rows = []
+    cnt_diff = cnt_unreg = cnt_nocost = 0
+    for _, r in sum_df.iterrows():
+        sk = str(r.get("SKU", "")).strip()
+        if not sk:
+            continue
+        up = int(r.get("平均単価(税込)", 0) or 0)
+        cmp = compute_sku_unit_comparison(
+            sk, up, excel_fee_map, cost_master_map, sp_fee_map, sp_est_map,
+            fee_source_mode, default_cfg,
+            diff_thresh_yen=diff_thresh_yen, diff_thresh_pct=diff_thresh_pct,
+        )
+        if cmp["status"] == "✅ Excelと一致":
+            continue
+        if "🚨" in cmp["status"]:
+            cnt_nocost += 1
+        elif "📝" in cmp["status"]:
+            cnt_unreg += 1
+        elif "⚠️" in cmp["status"]:
+            cnt_diff += 1
+
+        ad = cmp["adopted"]
+        ex = cmp["excel"]
+        diffs = cmp["diffs"]
+        rows.append({
+            "判定": cmp["status"],
+            "SKU": sk,
+            "社内商品名": str(r.get("社内商品名", "")),
+            "平均単価(税込)": up,
+            "今回1個粗利": int(ad["粗利"]),
+            "Excel1個粗利": (int(ex["粗利"]) if ex else None),
+            "粗利差額": diffs.get("粗利"),
+            "販売ベース率": ad["粗利率"],
+            "商品ベース率": ad["原価利益率"],
+            "ズレ項目メモ": " / ".join(cmp["alert_items"]) if cmp["alert_items"] else ("原価0円" if cmp["cost_missing"] else "Excel未登録"),
+        })
+
+    tot_alerts = len(rows)
+    title_lbl = (
+        f"🔍 Excelとのズレ・未登録SKU 一括チェック"
+        f"（ズレ: {cnt_diff}件 ／ Excel未登録: {cnt_unreg}件 ／ 原価0円: {cnt_nocost}件）"
+        if tot_alerts > 0 else
+        "✅ Excelとのズレ・未登録SKU 一括チェック（全SKU問題なし）"
+    )
+    with st.expander(title_lbl, expanded=False):
+        if not rows:
+            st.success("現在表示中の全SKUで、原価未登録・Excel未登録・しきい値以上のズレはありません。")
+            return
+        chk_df = pd.DataFrame(rows)
+        c_f1, c_f2 = st.columns([3.0, 1.3])
+        with c_f1:
+            flt = st.radio(
+                "表示フィルタ",
+                ["すべて", "⚠️ Excelとズレあり", "📝 Excel未登録", "🚨 原価未登録"],
+                horizontal=True,
+                key=f"{key_prefix}_disc_flt",
+            )
+        if flt != "すべて":
+            chk_df = chk_df[chk_df["判定"] == flt].reset_index(drop=True)
+        with c_f2:
+            st.download_button(
+                "📥 ズレ一覧をExcel保存",
+                data=generate_excel_bytes(chk_df, "Amazon手数料Excelズレ一覧"),
+                file_name=f"Amazon手数料_Excelズレ一覧_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key=f"{key_prefix}_dl_disc_xlsx",
+            )
+        render_universal_table(chk_df, max_h=340)
 
 
 if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
@@ -14593,7 +14944,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     )
     is_order_basis = basis_mode.startswith("🛒")
 
-    # SKUマスタ・原価マスタ・アマゾン利益計算.xlsx・SP-API手数料CSV の読込
+    # SKUマスタ・原価マスタ・アマゾン利益計算.xlsx・SP-API手数料CSV（Finances実績＆Fees見積）の読込
     try:
         _, _fba_sku_name_map, _, _ = load_amazon_sku_and_profit_masters()
     except Exception:
@@ -14602,6 +14953,8 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     _prof_xlsx_path, _prof_xlsx_mt = find_file_multidir("*アマゾン利益計算*.xls*")
     _excel_fee_map, _excel_fee_cols = load_amazon_fee_master_from_excel(_prof_xlsx_path, _prof_xlsx_mt)
     _sp_fee_files_by_ym = discover_amz_fee_files()
+    _sp_est_path, _sp_est_mt = discover_amz_fee_estimate_file()
+    _sp_est_map = load_amz_fee_estimate_map(_sp_est_path, _sp_est_mt) if _sp_est_path else {}
 
     _fba_code_to_name = (
         df.dropna(subset=["商品コード", "商品名"])
@@ -14615,28 +14968,54 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         if str(_k_j).strip() not in _fba_code_to_name:
             _fba_code_to_name[str(_k_j).strip()] = str(_v_j).strip()
 
-    with st.expander("⚙️ SKUクリック時の手数料・原価 計算設定（未登録SKUの既定値）", expanded=False):
-        set_c1, set_c2, set_c3, set_c4, set_c5 = st.columns([1.8, 0.9, 0.9, 0.9, 0.9])
+    def _fmt_mt_short(mt):
+        if not mt or mt <= 0:
+            return "未検出"
+        return (datetime.utcfromtimestamp(mt) + timedelta(hours=9)).strftime("%m/%d %H:%M")
+
+    with st.expander("⚙️ SKUクリック時の手数料・原価・ズレ検知設定", expanded=False):
+        set_c1, set_c2, set_c3, set_c4, set_c5 = st.columns([2.0, 0.85, 0.85, 0.85, 0.85])
         with set_c1:
             fee_src_lbl = st.selectbox(
                 "手数料の参照優先順",
                 [
-                    "自動（SP-API実績 → 利益計算Excel → 既定値）",
+                    "自動（SP実績 → SP見積 → 利益計算Excel → 既定値）",
+                    "SP-API見積優先（Fees API）",
                     "利益計算Excel優先（未登録は既定値）",
                     "既定値のみで一括試算",
                 ],
                 index=0,
                 key="amz_sp_fee_src_sel",
             )
-            fee_source_mode = "auto" if fee_src_lbl.startswith("自動") else ("excel" if fee_src_lbl.startswith("利益計算") else "default")
+            if fee_src_lbl.startswith("自動"):
+                fee_source_mode = "auto"
+            elif fee_src_lbl.startswith("SP-API見積"):
+                fee_source_mode = "sp_est"
+            elif fee_src_lbl.startswith("利益計算"):
+                fee_source_mode = "excel"
+            else:
+                fee_source_mode = "default"
         with set_c2:
             def_ref_pct = st.number_input("既定 販売手数料(%)", min_value=0.0, max_value=45.0, value=10.0, step=0.5, key="amz_sp_def_ref_pct")
         with set_c3:
-            def_ful_yen = st.number_input("既定 出荷手数料(円/個)", min_value=0, max_value=5000, value=434, step=10, key="amz_sp_def_ful_yen")
+            def_ful_yen = st.number_input("既定 出荷手数料(円)", min_value=0, max_value=5000, value=434, step=10, key="amz_sp_def_ful_yen")
         with set_c4:
             def_pts_pct = st.number_input("既定 ポイント(%)", min_value=0.0, max_value=30.0, value=1.0, step=0.5, key="amz_sp_def_pts_pct")
         with set_c5:
-            def_sto_yen = st.number_input("既定 倉庫手数料(円/個)", min_value=0, max_value=1000, value=15, step=5, key="amz_sp_def_sto_yen")
+            def_sto_yen = st.number_input("既定 倉庫料(円)", min_value=0, max_value=1000, value=15, step=5, key="amz_sp_def_sto_yen")
+
+        th_c1, th_c2, th_c3 = st.columns([1.0, 1.0, 3.4])
+        with th_c1:
+            diff_thresh_yen = st.number_input("ズレ警告しきい値(円)", min_value=1, max_value=5000, value=50, step=10, key="amz_sp_diff_yen")
+        with th_c2:
+            diff_thresh_pct = st.number_input("ズレ警告 利益率差(pt)", min_value=0.5, max_value=50.0, value=3.0, step=0.5, key="amz_sp_diff_pct")
+        with th_c3:
+            st.write("")
+            st.caption(
+                f"📁 読込状況：利益計算Excel **{len(_excel_fee_map):,}SKU**（更新 {_fmt_mt_short(_prof_xlsx_mt)}）｜ "
+                f"SP見積CSV **{len(_sp_est_map):,}SKU**（更新 {_fmt_mt_short(_sp_est_mt)}）｜ "
+                f"SP実績CSV **{len(_sp_fee_files_by_ym)}ヶ月分**"
+            )
 
     default_fee_cfg = {
         "ref_rate": def_ref_pct / 100.0,
@@ -14647,18 +15026,22 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
 
     def _load_sp_fee_map_for_yms(yms_list):
         merged = {}
+        latest_f_mt = 0.0
         for _ym_f in yms_list:
             fp_f = _sp_fee_files_by_ym.get(_ym_f)
             if not fp_f or not os.path.exists(fp_f):
                 continue
-            part = load_amz_fee_summary_map(fp_f, os.path.getmtime(fp_f))
+            mt_f = os.path.getmtime(fp_f)
+            if mt_f > latest_f_mt:
+                latest_f_mt = mt_f
+            part = load_amz_fee_summary_map(fp_f, mt_f)
             for sk, rv in part.items():
                 if sk not in merged:
                     merged[sk] = dict(rv)
                 else:
                     for k_m in ("qty", "ref", "ful", "pts", "sto", "other"):
                         merged[sk][k_m] = int(merged[sk].get(k_m, 0)) + int(rv.get(k_m, 0))
-        return merged
+        return merged, latest_f_mt
 
     # ==========================================================================
     # ★ モードA: 🛒 注文ベース（デフォルト・税込統一）
@@ -14666,7 +15049,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     if is_order_basis:
         st.caption(
             "※ **注文ベース（税込表記）**：Amazonセラーセントラルと同じ税込金額・注文ベースでリアルタイム集計しています。"
-            "表内の **「🔍 SKU」** をクリックすると、右側スペースに **1個売れたときの手数料内訳・粗利・粗利率** が表示されます。"
+            "表内の **「🔍 SKU」** をクリックすると、右側スペースに **1個売れたときの手数料内訳・販売/商品ベース両利益率・Excelとの差額** が表示されます。"
         )
         ord_monthly_map = discover_amz_order_files()
         sorted_ord_yms = sorted(ord_monthly_map.keys(), reverse=True)
@@ -14682,9 +15065,9 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 st.cache_data.clear()
                 st.rerun()
         with top_c3:
-            with st.expander("📥 注文CSVを手動アップロード（任意）", expanded=False):
+            with st.expander("📥 注文・手数料CSVを手動アップロード（任意）", expanded=False):
                 up_ord_files = st.file_uploader(
-                    "Amazon注文明細 / SKU別注文集計 / 手数料集計 CSVを選択（複数可）",
+                    "Amazon注文明細 / SKU別注文集計 / 手数料実績・見積 CSVを選択（複数可）",
                     type=["csv"],
                     accept_multiple_files=True,
                     key="amz_ord_manual_uploader",
@@ -14713,7 +15096,12 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         used_fallback_only = False
         latest_mt = 0.0
         target_yms_load = sorted_ord_yms if sel_ord_ym == "（全月合算）" else [sel_ord_ym]
-        sp_fee_map = _load_sp_fee_map_for_yms(target_yms_load)
+        sp_fee_map, sp_fee_mt = _load_sp_fee_map_for_yms(target_yms_load)
+        freshness_cap = (
+            f"Excel更新: {_fmt_mt_short(_prof_xlsx_mt)} / "
+            f"SP実績: {_fmt_mt_short(sp_fee_mt)} / "
+            f"SP見積: {_fmt_mt_short(_sp_est_mt)}"
+        )
 
         for _ym in target_yms_load:
             rec = ord_monthly_map.get(_ym, {})
@@ -14820,7 +15208,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             "📈 日別・ステータス別・地域別 推移",
         ])
 
-        # ---------- Order Tab 1: SKU別 注文集計（左：表 / 右：1個あたり手数料＆粗利） ----------
+        # ---------- Order Tab 1: SKU別 注文集計（左：表 / 右：1個あたり手数料＆両利益率＆Excel比較） ----------
         with tab_ord_sku:
             if sum_view_df.empty:
                 st.info("この月のSKU別注文データはまだありません（注文0件）。")
@@ -14882,7 +15270,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                         key="dl_amz_ord_sku_xlsx",
                     )
 
-                col_tbl, col_side = st.columns([3.0, 1.7]) if not is_mobile_view else (st.container(), st.container())
+                col_tbl, col_side = st.columns([2.85, 1.85]) if not is_mobile_view else (st.container(), st.container())
                 with col_tbl:
                     clicked_ord_sku = render_clickable_product_table(filt_sum, comp_key="amz_ord_sku_clickable_tbl", max_h=560)
                     if clicked_ord_sku and isinstance(clicked_ord_sku, dict) and clicked_ord_sku.get("sku"):
@@ -14901,13 +15289,26 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                             sel_sku,
                             str(sel_row["社内商品名"]),
                             int(sel_row["平均単価(税込)"]),
-                            _excel_fee_map, cost_master_dict, sp_fee_map,
+                            _excel_fee_map, cost_master_dict, sp_fee_map, _sp_est_map,
                             fee_source_mode, default_fee_cfg,
+                            diff_thresh_yen=diff_thresh_yen,
+                            diff_thresh_pct=diff_thresh_pct,
+                            freshness_caption=freshness_cap,
                         )
                     else:
                         _render_sku_unit_profit_panel(
-                            "", "", 0, _excel_fee_map, cost_master_dict, sp_fee_map, fee_source_mode, default_fee_cfg
+                            "", "", 0, _excel_fee_map, cost_master_dict, sp_fee_map, _sp_est_map,
+                            fee_source_mode, default_fee_cfg,
+                            diff_thresh_yen=diff_thresh_yen,
+                            diff_thresh_pct=diff_thresh_pct,
+                            freshness_caption=freshness_cap,
                         )
+
+                _render_amz_discrepancy_expander(
+                    filt_sum, _excel_fee_map, cost_master_dict, sp_fee_map, _sp_est_map,
+                    fee_source_mode, default_fee_cfg, diff_thresh_yen, diff_thresh_pct,
+                    key_prefix="amz_ord",
+                )
 
         # ---------- Order Tab 2: 注文明細 検索 ----------
         with tab_ord_detail:
@@ -15098,11 +15499,11 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         st.stop()
 
     # ==========================================================================
-    # ★ モードB: 🚚 FBA出荷完了ベース（税込統一・SKUクリックで1個粗利）
+    # ★ モードB: 🚚 FBA出荷完了ベース（税込統一・SKUクリックで1個粗利＆Excel比較）
     # ==========================================================================
     st.caption(
         "※ **FBA出荷完了ベース（税込表記）**：Amazon倉庫から実際に発送完了した時点の明細（倉庫FC・配送業者・追跡番号）を表示します。"
-        "表内の **「🔍 SKU」** をクリックすると、右側スペースに **1個売れたときの手数料内訳・粗利・粗利率** が表示されます。"
+        "表内の **「🔍 SKU」** をクリックすると、右側スペースに **1個売れたときの手数料内訳・販売/商品ベース両利益率・Excelとの差額** が表示されます。"
     )
     fba_monthly_map = discover_fba_shipment_files()
     sorted_fba_yms = sorted(fba_monthly_map.keys(), reverse=True)
@@ -15118,9 +15519,9 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             st.cache_data.clear()
             st.rerun()
     with top_c3:
-        with st.expander("📥 FBA出荷CSVを手動アップロード（任意）", expanded=False):
+        with st.expander("📥 FBA出荷・手数料CSVを手動アップロード（任意）", expanded=False):
             up_fba_files = st.file_uploader(
-                "FBA出荷明細 / SKU別集計 / 手数料集計 CSVを選択（複数可）",
+                "FBA出荷明細 / SKU別集計 / 手数料実績・見積 CSVを選択（複数可）",
                 type=["csv"],
                 accept_multiple_files=True,
                 key="fba_ship_manual_uploader",
@@ -15148,7 +15549,12 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     summary_dfs = []
     latest_mt = 0.0
     target_yms_load = sorted_fba_yms if sel_fba_ym == "（全月合算）" else [sel_fba_ym]
-    sp_fee_map_fba = _load_sp_fee_map_for_yms(target_yms_load)
+    sp_fee_map_fba, sp_fee_mt_fba = _load_sp_fee_map_for_yms(target_yms_load)
+    freshness_cap_fba = (
+        f"Excel更新: {_fmt_mt_short(_prof_xlsx_mt)} / "
+        f"SP実績: {_fmt_mt_short(sp_fee_mt_fba)} / "
+        f"SP見積: {_fmt_mt_short(_sp_est_mt)}"
+    )
 
     for _ym in target_yms_load:
         rec = fba_monthly_map.get(_ym, {})
@@ -15217,7 +15623,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         "📈 日別・倉庫別・配送業者別 推移",
     ])
 
-    # ---------- Tab 1: SKU別 出荷集計（左：表 / 右：1個あたり手数料＆粗利） ----------
+    # ---------- Tab 1: SKU別 出荷集計（左：表 / 右：1個あたり手数料＆両利益率＆Excel比較） ----------
     with tab_fba_sku:
         if sum_view_df.empty:
             st.info("この月のSKU別集計データはまだありません（出荷0件）。")
@@ -15279,7 +15685,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                     key="dl_fba_sku_xlsx",
                 )
 
-            col_tbl_f, col_side_f = st.columns([3.0, 1.7]) if not is_mobile_view else (st.container(), st.container())
+            col_tbl_f, col_side_f = st.columns([2.85, 1.85]) if not is_mobile_view else (st.container(), st.container())
             with col_tbl_f:
                 clicked_fba_sku = render_clickable_product_table(filt_sum, comp_key="amz_fba_sku_clickable_tbl", max_h=560)
                 if clicked_fba_sku and isinstance(clicked_fba_sku, dict) and clicked_fba_sku.get("sku"):
@@ -15298,13 +15704,26 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                         sel_fba_sku,
                         str(sel_row_f["社内商品名"]),
                         int(sel_row_f["平均単価(税込)"]),
-                        _excel_fee_map, cost_master_dict, sp_fee_map_fba,
+                        _excel_fee_map, cost_master_dict, sp_fee_map_fba, _sp_est_map,
                         fee_source_mode, default_fee_cfg,
+                        diff_thresh_yen=diff_thresh_yen,
+                        diff_thresh_pct=diff_thresh_pct,
+                        freshness_caption=freshness_cap_fba,
                     )
                 else:
                     _render_sku_unit_profit_panel(
-                        "", "", 0, _excel_fee_map, cost_master_dict, sp_fee_map_fba, fee_source_mode, default_fee_cfg
+                        "", "", 0, _excel_fee_map, cost_master_dict, sp_fee_map_fba, _sp_est_map,
+                        fee_source_mode, default_fee_cfg,
+                        diff_thresh_yen=diff_thresh_yen,
+                        diff_thresh_pct=diff_thresh_pct,
+                        freshness_caption=freshness_cap_fba,
                     )
+
+            _render_amz_discrepancy_expander(
+                filt_sum, _excel_fee_map, cost_master_dict, sp_fee_map_fba, _sp_est_map,
+                fee_source_mode, default_fee_cfg, diff_thresh_yen, diff_thresh_pct,
+                key_prefix="amz_fba",
+            )
 
     # ---------- Tab 2: FBA出荷明細 検索 ----------
     with tab_fba_detail:
