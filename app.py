@@ -5003,9 +5003,10 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "")
 
-            if c == "商品コード":
+            if c in ("商品コード", "SKU"):
                 safe_s = val_str.replace('"', '&quot;')
-                cells.append(f"<td style='text-align:left;' title='クリックして在庫・確保情報を表示'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span></td>")
+                _tip = "クリックして1個あたりの手数料・粗利を表示" if c == "SKU" else "クリックして在庫・確保情報を表示"
+                cells.append(f"<td style='text-align:left;' title='{_tip}'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span></td>")
             else:
                 cells.append(f"<td style='text-align:{align}; {w_style} {style_extra}'>{val_str}</td>")
         body_rows.append(f"<tr>{''.join(cells)}</tr>")
@@ -14448,11 +14449,7 @@ def compute_sku_fee_and_profit(
     }
 
 
-def enrich_fba_summary_table(
-    sum_df, sku_name_map=None, code_to_name=None,
-    excel_fee_map=None, cost_master_map=None, sp_fee_map=None,
-    tax_basis="inc", fee_source_mode="auto", default_cfg=None
-):
+def enrich_fba_summary_table(sum_df, sku_name_map=None, code_to_name=None):
     if sum_df is None or sum_df.empty:
         return pd.DataFrame()
     out = sum_df.copy()
@@ -14468,44 +14465,24 @@ def enrich_fba_summary_table(
         return str(row.get("商品名", "")).strip()
 
     out["社内商品名"] = out.apply(_resolve_internal_name, axis=1)
-    out["売上(税抜目安)"] = (out["商品金額合計"] / 1.10).round().astype(int)
     tot_qty = int(out["出荷数量合計"].sum())
     out["構成比"] = out["出荷数量合計"].apply(
         lambda q: f"{(q / tot_qty * 100.0):.1f}%" if tot_qty > 0 else "0.0%"
     )
-    out["平均単価"] = out.apply(
-        lambda r: int(round(r["商品金額合計"] / r["出荷数量合計"])) if int(r["出荷数量合計"]) > 0 else 0,
+    out["商品金額合計(税込)"] = out["商品金額合計"].astype(int)
+    out["平均単価(税込)"] = out.apply(
+        lambda r: int(round(r["商品金額合計(税込)"] / r["出荷数量合計"])) if int(r["出荷数量合計"]) > 0 else 0,
         axis=1,
     )
-
-    fee_rows = []
-    for _, r in out.iterrows():
-        s_inc = int(r["商品金額合計"])
-        s_basis = s_inc if tax_basis == "inc" else int(r["売上(税抜目安)"])
-        fee_rows.append(
-            compute_sku_fee_and_profit(
-                str(r["SKU"]).strip(), int(r["出荷数量合計"]), s_inc, s_basis,
-                excel_fee_map, cost_master_map, sp_fee_map, fee_source_mode, default_cfg or {}
-            )
-        )
-    fee_df = pd.DataFrame(fee_rows, index=out.index)
-    for fc in fee_df.columns:
-        out[fc] = fee_df[fc]
-
     out.insert(0, "順位", range(1, len(out) + 1))
     cols = [
         "順位", "SKU", "社内商品名", "出荷件数", "出荷数量合計", "構成比",
-        "商品金額合計", "販売手数料", "出荷手数料", "ポイント", "倉庫手数料", "商品原価",
-        "粗利", "粗利率", "手数料根拠", "平均単価", "商品税額合計", "配送料合計", "商品名",
+        "商品金額合計(税込)", "平均単価(税込)", "配送料合計",
     ]
     return out[[c for c in cols if c in out.columns]]
 
 
-def enrich_amz_order_summary_table(
-    sum_df, sku_name_map=None, code_to_name=None,
-    excel_fee_map=None, cost_master_map=None, sp_fee_map=None,
-    tax_basis="inc", fee_source_mode="auto", default_cfg=None
-):
+def enrich_amz_order_summary_table(sum_df, sku_name_map=None, code_to_name=None):
     if sum_df is None or sum_df.empty:
         return pd.DataFrame()
     out = sum_df.copy()
@@ -14525,87 +14502,96 @@ def enrich_amz_order_summary_table(
     out["構成比"] = out["注文数量合計"].apply(
         lambda q: f"{(q / tot_qty * 100.0):.1f}%" if tot_qty > 0 else "0.0%"
     )
-    out["平均単価(税抜)"] = out.apply(
-        lambda r: int(round(r["商品金額合計(税抜)"] / r["注文数量合計"])) if int(r["注文数量合計"]) > 0 else 0,
+    out["売上合計(税込)"] = out["商品金額合計(税込)"].astype(int)
+    out["平均単価(税込)"] = out.apply(
+        lambda r: int(round(r["売上合計(税込)"] / r["注文数量合計"])) if int(r["注文数量合計"]) > 0 else 0,
         axis=1,
     )
-
-    fee_rows = []
-    for _, r in out.iterrows():
-        s_inc = int(r["商品金額合計(税込)"])
-        s_basis = s_inc if tax_basis == "inc" else int(r["商品金額合計(税抜)"])
-        fee_rows.append(
-            compute_sku_fee_and_profit(
-                str(r["SKU"]).strip(), int(r["注文数量合計"]), s_inc, s_basis,
-                excel_fee_map, cost_master_map, sp_fee_map, fee_source_mode, default_cfg or {}
-            )
-        )
-    fee_df = pd.DataFrame(fee_rows, index=out.index)
-    for fc in fee_df.columns:
-        out[fc] = fee_df[fc]
-
     out.insert(0, "順位", range(1, len(out) + 1))
     cols = [
         "順位", "SKU", "社内商品名", "注文明細件数", "注文数量合計", "構成比",
-        "商品金額合計(税込)", "商品金額合計(税抜)",
-        "販売手数料", "出荷手数料", "ポイント", "倉庫手数料", "商品原価",
-        "粗利", "粗利率", "手数料根拠", "平均単価(税抜)", "B2B数量合計", "商品名",
+        "売上合計(税込)", "平均単価(税込)", "B2B数量合計",
     ]
     return out[[c for c in cols if c in out.columns]]
 
 
-def _render_amz_profit_summary_card(sum_view_df, sales_basis_total, basis_label, acct_storage_fee=0):
-    if sum_view_df is None or sum_view_df.empty:
+def _render_sku_unit_profit_panel(
+    sku, internal_name, unit_price_inc,
+    excel_fee_map, cost_master_map, sp_fee_map,
+    fee_source_mode, default_cfg
+):
+    """右側の空きスペースに、選択SKUが1個売れたときの手数料内訳・粗利・粗利率を表示する"""
+    if not sku:
+        st.info("左の表で **「🔍 SKU」** をクリックすると、1個売れたときの手数料内訳・粗利・粗利率を表示します。")
         return
-    tot_ref = int(sum_view_df["販売手数料"].sum())
-    tot_ful = int(sum_view_df["出荷手数料"].sum())
-    tot_pts = int(sum_view_df["ポイント"].sum())
-    tot_sto = int(sum_view_df["倉庫手数料"].sum()) + int(acct_storage_fee)
-    tot_cost = int(sum_view_df["商品原価"].sum())
-    tot_prof = int(sales_basis_total) - tot_ref - tot_ful - tot_pts - tot_sto - tot_cost
-    prof_rate = (tot_prof / sales_basis_total * 100.0) if sales_basis_total > 0 else 0.0
-    p_col = "#15803d" if tot_prof >= 0 else "#dc2626"
-    acct_note = f" (うち口座全体保管料 ¥{int(acct_storage_fee):,})" if acct_storage_fee > 0 else ""
+
+    unit_p = int(round(float(unit_price_inc or 0)))
+    unit_calc = compute_sku_fee_and_profit(
+        sku, 1, unit_p, unit_p,
+        excel_fee_map, cost_master_map, sp_fee_map,
+        fee_source_mode, default_cfg,
+    )
+    ref_f = int(unit_calc["販売手数料"])
+    ful_f = int(unit_calc["出荷手数料"])
+    pts_f = int(unit_calc["ポイント"])
+    sto_f = int(unit_calc["倉庫手数料"])
+    cost_f = int(unit_calc["商品原価"])
+    tot_deduct = ref_f + ful_f + pts_f + sto_f + cost_f
+    unit_prof = int(unit_calc["粗利"])
+    unit_margin = unit_calc["粗利率"]
+    p_col = "#15803d" if unit_prof >= 0 else "#dc2626"
+    p_bg = "#f0fdf4" if unit_prof >= 0 else "#fef2f2"
+    p_bd = "#86efac" if unit_prof >= 0 else "#fca5a5"
 
     st.markdown(
-        f"<div class='total-card' style='border-left-color:{p_col}; background:#f8fafc;'>"
-        f"<b>💰 損益サマリー（{basis_label}）</b> &nbsp;|&nbsp; "
-        f"販売手数料: <b>-¥{tot_ref:,}</b> &nbsp;|&nbsp; "
-        f"出荷手数料: <b>-¥{tot_ful:,}</b> &nbsp;|&nbsp; "
-        f"ポイント: <b>-¥{tot_pts:,}</b> &nbsp;|&nbsp; "
-        f"倉庫手数料: <b>-¥{tot_sto:,}</b>{acct_note} &nbsp;|&nbsp; "
-        f"商品原価: <b>-¥{tot_cost:,}</b> &nbsp;➔&nbsp; "
-        f"<b>粗利:</b> <span style='color:{p_col}; font-size:17px; font-weight:800;'>¥{tot_prof:,}</span> "
-        f"（<b>粗利率: <span style='color:{p_col}; font-size:15px;'>{prof_rate:.1f}%</span></b>）"
+        f"<div class='side-panel-header'>💰 1個あたりの粗利シミュレーション</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f"<div style='border:1px solid #cbd5e1; border-radius:6px; padding:10px 12px; background:#ffffff; margin-bottom:10px;'>"
+        f"<div style='font-size:12px; color:#64748b;'>選択SKU</div>"
+        f"<div style='font-size:15px; font-weight:800; color:#1e3a8a;'>{sku}</div>"
+        f"<div style='font-size:13px; color:#0f172a; margin-top:2px;'>{internal_name}</div>"
         f"</div>",
         unsafe_allow_html=True,
     )
+    st.markdown(
+        f"<div style='border:1px solid {p_bd}; border-left:5px solid {p_col}; border-radius:6px; padding:12px 14px; background:{p_bg}; margin-bottom:10px;'>"
+        f"<div style='font-size:12px; color:#475569; font-weight:700;'>1個売れたときの粗利 / 粗利率（税込売価ベース）</div>"
+        f"<div style='display:flex; justify-content:space-between; align-items:baseline; margin-top:4px;'>"
+        f"<span style='font-size:24px; font-weight:800; color:{p_col};'>¥{unit_prof:,}</span>"
+        f"<span style='font-size:18px; font-weight:800; color:{p_col};'>粗利率 {unit_margin}</span>"
+        f"</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    breakdown_df = pd.DataFrame([
+        {"項目": "販売価格（税込・平均単価）", "1個あたり金額": f"¥{unit_p:,}"},
+        {"項目": "販売手数料", "1個あたり金額": f"-¥{ref_f:,}"},
+        {"項目": "出荷手数料", "1個あたり金額": f"-¥{ful_f:,}"},
+        {"項目": "ポイント", "1個あたり金額": f"-¥{pts_f:,}"},
+        {"項目": "倉庫手数料", "1個あたり金額": f"-¥{sto_f:,}"},
+        {"項目": "商品原価", "1個あたり金額": f"-¥{cost_f:,}"},
+        {"項目": "控除合計（手数料＋原価）", "1個あたり金額": f"-¥{tot_deduct:,}"},
+        {"項目": "1個あたり粗利", "1個あたり金額": f"¥{unit_prof:,}（{unit_margin}）"},
+    ])
+    st.dataframe(breakdown_df, use_container_width=True, hide_index=True)
 
 
 if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     _sync_fba_shipments_from_gdrive_light(force=False)
 
-    st.markdown("#### 📦 Amazon注文・FBA出荷実績（SP-API 自動取得・粗利分析）")
+    st.markdown("#### 📦 Amazon注文・FBA出荷実績（SP-API 自動取得）")
 
-    basis_col1, basis_col2 = st.columns([2.2, 2.0])
-    with basis_col1:
-        basis_mode = st.radio(
-            "📊 集計基準を切り替え",
-            ["🛒 注文ベース（リアルタイム・基本）", "🚚 FBA出荷完了ベース（倉庫・追跡番号）"],
-            horizontal=True,
-            index=0,
-            key="amz_sp_basis_mode_radio",
-        )
-    with basis_col2:
-        tax_basis_lbl = st.radio(
-            "💴 粗利計算の売上基準",
-            ["税込売上ベース（Amazon標準）", "税抜売上ベース（弥生基準）"],
-            horizontal=True,
-            index=0,
-            key="amz_sp_tax_basis_radio",
-        )
+    basis_mode = st.radio(
+        "📊 集計基準を切り替え",
+        ["🛒 注文ベース（リアルタイム・基本）", "🚚 FBA出荷完了ベース（倉庫・追跡番号）"],
+        horizontal=True,
+        index=0,
+        key="amz_sp_basis_mode_radio",
+    )
     is_order_basis = basis_mode.startswith("🛒")
-    tax_basis_code = "inc" if tax_basis_lbl.startswith("税込") else "ex"
 
     # SKUマスタ・原価マスタ・アマゾン利益計算.xlsx・SP-API手数料CSV の読込
     try:
@@ -14629,7 +14615,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         if str(_k_j).strip() not in _fba_code_to_name:
             _fba_code_to_name[str(_k_j).strip()] = str(_v_j).strip()
 
-    with st.expander("⚙️ 手数料・原価の計算設定（アマゾン利益計算.xlsx / SP-API実績 / 未登録SKUの既定値）", expanded=False):
+    with st.expander("⚙️ SKUクリック時の手数料・原価 計算設定（未登録SKUの既定値）", expanded=False):
         set_c1, set_c2, set_c3, set_c4, set_c5 = st.columns([1.8, 0.9, 0.9, 0.9, 0.9])
         with set_c1:
             fee_src_lbl = st.selectbox(
@@ -14651,21 +14637,6 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             def_pts_pct = st.number_input("既定 ポイント(%)", min_value=0.0, max_value=30.0, value=1.0, step=0.5, key="amz_sp_def_pts_pct")
         with set_c5:
             def_sto_yen = st.number_input("既定 倉庫手数料(円/個)", min_value=0, max_value=1000, value=15, step=5, key="amz_sp_def_sto_yen")
-
-        _ex_cols_found = [
-            f"{k}:{v}" for k, v in [
-                ("販売", _excel_fee_cols.get("ref") or _excel_fee_cols.get("ref_rate")),
-                ("出荷", _excel_fee_cols.get("ful")),
-                ("ポイント", _excel_fee_cols.get("pts") or _excel_fee_cols.get("pts_rate")),
-                ("倉庫", _excel_fee_cols.get("sto")),
-                ("原価", _excel_fee_cols.get("cost")),
-            ] if v
-        ]
-        st.caption(
-            f"📁 **商品原価マスタ:** {len(cost_master_dict):,} SKU ／ "
-            f"📊 **アマゾン利益計算.xlsx:** {len(_excel_fee_map):,} SKU（検出列: {', '.join(_ex_cols_found) if _ex_cols_found else 'なし・既定値で計算'}） ／ "
-            f"☁️ **SP-API手数料実績CSV:** {len(_sp_fee_files_by_ym)} ヶ月分"
-        )
 
     default_fee_cfg = {
         "ref_rate": def_ref_pct / 100.0,
@@ -14690,12 +14661,12 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         return merged
 
     # ==========================================================================
-    # ★ モードA: 🛒 注文ベース（デフォルト）
+    # ★ モードA: 🛒 注文ベース（デフォルト・税込統一）
     # ==========================================================================
     if is_order_basis:
         st.caption(
-            "※ **注文ベース（基本）**：注文が入った時点でリアルタイム計上され、税抜売上額・数量は『得意先別ランキング（アマゾンセラー）』と一致します。"
-            "各SKUの販売手数料・出荷手数料・ポイント・倉庫手数料・商品原価を差し引いた **粗利・粗利率** を自動計算しています。"
+            "※ **注文ベース（税込表記）**：Amazonセラーセントラルと同じ税込金額・注文ベースでリアルタイム集計しています。"
+            "表内の **「🔍 SKU」** をクリックすると、右側スペースに **1個売れたときの手数料内訳・粗利・粗利率** が表示されます。"
         )
         ord_monthly_map = discover_amz_order_files()
         sorted_ord_yms = sorted(ord_monthly_map.keys(), reverse=True)
@@ -14743,7 +14714,6 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         latest_mt = 0.0
         target_yms_load = sorted_ord_yms if sel_ord_ym == "（全月合算）" else [sel_ord_ym]
         sp_fee_map = _load_sp_fee_map_for_yms(target_yms_load)
-        acct_sto_fee = int((sp_fee_map.get("_ACCOUNT_STORAGE_") or {}).get("sto", 0))
 
         for _ym in target_yms_load:
             rec = ord_monthly_map.get(_ym, {})
@@ -14798,25 +14768,18 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         else:
             ord_summary_raw = pd.DataFrame()
 
-        sum_view_df = enrich_amz_order_summary_table(
-            ord_summary_raw, _fba_sku_name_map, _fba_code_to_name,
-            excel_fee_map=_excel_fee_map, cost_master_map=cost_master_dict, sp_fee_map=sp_fee_map,
-            tax_basis=tax_basis_code, fee_source_mode=fee_source_mode, default_cfg=default_fee_cfg,
-        )
+        sum_view_df = enrich_amz_order_summary_table(ord_summary_raw, _fba_sku_name_map, _fba_code_to_name)
 
-        # KPIサマリー
         if not ord_summary_raw.empty:
             kpi_qty = int(ord_summary_raw["注文数量合計"].sum())
-            kpi_ex = int(ord_summary_raw["商品金額合計(税抜)"].sum())
             kpi_inc = int(ord_summary_raw["商品金額合計(税込)"].sum())
             kpi_skus = int(ord_summary_raw["SKU"].nunique())
         elif not ord_detail_df.empty:
             kpi_qty = int(ord_detail_df["注文数量"].sum())
             kpi_inc = int(ord_detail_df["商品金額(税込)"].sum())
-            kpi_ex = int(round(kpi_inc / 1.10))
             kpi_skus = int(ord_detail_df["SKU"].nunique())
         else:
-            kpi_qty = kpi_ex = kpi_inc = kpi_skus = 0
+            kpi_qty = kpi_inc = kpi_skus = 0
 
         if not ord_detail_df.empty:
             kpi_lines = len(ord_detail_df)
@@ -14838,16 +14801,12 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             f"<b>対象:</b> {sel_ord_ym}（🛒 注文ベース） &nbsp;|&nbsp; "
             f"<b>注文数量合計:</b> <span style='color:#1d4ed8; font-size:16px; font-weight:800;'>{kpi_qty:,} 個</span> &nbsp;|&nbsp; "
             f"<b>注文明細:</b> {kpi_lines:,} 件（ユニーク注文: {kpi_orders:,} 件 / 平均 {avg_per_order:.2f} 個） &nbsp;|&nbsp; "
-            f"<b>売上合計(税抜):</b> <span style='color:#d93025; font-size:16px; font-weight:800;'>¥{kpi_ex:,}</span> "
-            f"<span style='color:#0f766e; font-size:13px; font-weight:700;'>(税込 ¥{kpi_inc:,})</span> &nbsp;|&nbsp; "
+            f"<b>売上合計(税込):</b> <span style='color:#d93025; font-size:16px; font-weight:800;'>¥{kpi_inc:,}</span> &nbsp;|&nbsp; "
             f"<b>稼働SKU:</b> {kpi_skus:,} SKU &nbsp;|&nbsp; "
             f"<span style='color:#475569; font-size:12px;'>最終更新: {upd_lbl}</span>"
             f"</div>",
             unsafe_allow_html=True,
         )
-
-        _basis_tot_ord = kpi_inc if tax_basis_code == "inc" else kpi_ex
-        _render_amz_profit_summary_card(sum_view_df, _basis_tot_ord, tax_basis_lbl, acct_storage_fee=acct_sto_fee)
 
         if used_fallback_only and ord_detail_df.empty:
             st.info(
@@ -14856,12 +14815,12 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             )
 
         tab_ord_sku, tab_ord_detail, tab_ord_trend = st.tabs([
-            "📦 SKU別 注文・粗利集計",
+            "📦 SKU別 注文集計",
             "📋 注文明細 検索",
             "📈 日別・ステータス別・地域別 推移",
         ])
 
-        # ---------- Order Tab 1: SKU別 注文・粗利集計 ----------
+        # ---------- Order Tab 1: SKU別 注文集計（左：表 / 右：1個あたり手数料＆粗利） ----------
         with tab_ord_sku:
             if sum_view_df.empty:
                 st.info("この月のSKU別注文データはまだありません（注文0件）。")
@@ -14869,7 +14828,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 sc1, sc2, sc3 = st.columns([2.2, 1.4, 1.2])
                 with sc1:
                     sku_kw = st.text_input(
-                        "🔎 SKU・商品名で絞り込み",
+                        "🔎 SKU・社内商品名で絞り込み",
                         value="",
                         placeholder="例: AHM-201 / ADP-220 / ハンドメガホン",
                         key="amz_ord_sku_kw_input",
@@ -14877,13 +14836,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 with sc2:
                     sku_sort_opt = st.selectbox(
                         "並び順",
-                        [
-                            "粗利（多い順）",
-                            "粗利（少ない順・赤字確認）",
-                            "商品金額合計(税込)（多い順）",
-                            "注文数量合計（多い順）",
-                            "SKU（昇順）",
-                        ],
+                        ["売上合計(税込)（多い順）", "注文数量合計（多い順）", "注文明細件数（多い順）", "SKU（昇順）"],
                         index=0,
                         key="amz_ord_sku_sort_sel",
                     )
@@ -14897,47 +14850,64 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                     mask_s = (
                         filt_sum["SKU"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                         | filt_sum["社内商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
-                        | filt_sum["商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     )
                     filt_sum = filt_sum[mask_s].copy()
 
-                if sku_sort_opt == "粗利（多い順）":
-                    filt_sum = filt_sum.sort_values(["粗利", "商品金額合計(税込)"], ascending=[False, False])
-                elif sku_sort_opt == "粗利（少ない順・赤字確認）":
-                    filt_sum = filt_sum.sort_values(["粗利", "商品金額合計(税込)"], ascending=[True, False])
-                elif sku_sort_opt == "商品金額合計(税込)（多い順）":
-                    filt_sum = filt_sum.sort_values(["商品金額合計(税込)", "注文数量合計"], ascending=[False, False])
+                if sku_sort_opt == "売上合計(税込)（多い順）":
+                    filt_sum = filt_sum.sort_values(["売上合計(税込)", "注文数量合計"], ascending=[False, False])
                 elif sku_sort_opt == "注文数量合計（多い順）":
-                    filt_sum = filt_sum.sort_values(["注文数量合計", "商品金額合計(税込)"], ascending=[False, False])
+                    filt_sum = filt_sum.sort_values(["注文数量合計", "売上合計(税込)"], ascending=[False, False])
+                elif sku_sort_opt == "注文明細件数（多い順）":
+                    filt_sum = filt_sum.sort_values(["注文明細件数", "注文数量合計"], ascending=[False, False])
                 else:
                     filt_sum = filt_sum.sort_values("SKU", ascending=True)
 
                 filt_sum = filt_sum.reset_index(drop=True)
                 filt_sum["順位"] = range(1, len(filt_sum) + 1)
 
-                _f_basis = int(filt_sum["商品金額合計(税込)"].sum()) if tax_basis_code == "inc" else int(filt_sum["商品金額合計(税抜)"].sum())
-                _f_prof = int(filt_sum["粗利"].sum())
-                _f_rate = (_f_prof / _f_basis * 100.0) if _f_basis > 0 else 0.0
-
                 dl_c1, dl_c2 = st.columns([3.5, 1.3])
                 with dl_c1:
                     st.caption(
                         f"表示中: **{len(filt_sum):,} SKU** ／ "
-                        f"数量計: **{int(filt_sum['注文数量合計'].sum()):,} 個** ／ "
-                        f"売上計: **¥{_f_basis:,}** ／ "
-                        f"粗利計: **¥{_f_prof:,}（{_f_rate:.1f}%）**"
+                        f"注文数量計: **{int(filt_sum['注文数量合計'].sum()):,} 個** ／ "
+                        f"売上計(税込): **¥{int(filt_sum['売上合計(税込)'].sum()):,}**"
                     )
                 with dl_c2:
                     st.download_button(
-                        "📥 SKU別粗利集計をExcel保存",
-                        data=generate_excel_bytes(filt_sum, f"Amazon注文粗利_{sel_ord_ym}"),
-                        file_name=f"Amazon注文粗利集計_SKU別_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        "📥 SKU別注文集計をExcel保存",
+                        data=generate_excel_bytes(filt_sum, f"Amazon注文SKU別_{sel_ord_ym}"),
+                        file_name=f"Amazon注文集計_SKU別_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True,
                         key="dl_amz_ord_sku_xlsx",
                     )
 
-                render_universal_table(filt_sum, max_h=560)
+                col_tbl, col_side = st.columns([3.0, 1.7]) if not is_mobile_view else (st.container(), st.container())
+                with col_tbl:
+                    clicked_ord_sku = render_clickable_product_table(filt_sum, comp_key="amz_ord_sku_clickable_tbl", max_h=560)
+                    if clicked_ord_sku and isinstance(clicked_ord_sku, dict) and clicked_ord_sku.get("sku"):
+                        if clicked_ord_sku.get("ts") != st.session_state.get("_last_amz_ord_sku_ts", 0):
+                            st.session_state["_last_amz_ord_sku_ts"] = clicked_ord_sku.get("ts")
+                            st.session_state["amz_ord_selected_sku"] = str(clicked_ord_sku["sku"]).strip()
+
+                sel_sku = st.session_state.get("amz_ord_selected_sku", "")
+                if (not sel_sku) or (sel_sku not in filt_sum["SKU"].values):
+                    sel_sku = str(filt_sum["SKU"].iloc[0]) if not filt_sum.empty else ""
+
+                with col_side:
+                    if sel_sku and not filt_sum.empty:
+                        sel_row = filt_sum[filt_sum["SKU"] == sel_sku].iloc[0]
+                        _render_sku_unit_profit_panel(
+                            sel_sku,
+                            str(sel_row["社内商品名"]),
+                            int(sel_row["平均単価(税込)"]),
+                            _excel_fee_map, cost_master_dict, sp_fee_map,
+                            fee_source_mode, default_fee_cfg,
+                        )
+                    else:
+                        _render_sku_unit_profit_panel(
+                            "", "", 0, _excel_fee_map, cost_master_dict, sp_fee_map, fee_source_mode, default_fee_cfg
+                        )
 
         # ---------- Order Tab 2: 注文明細 検索 ----------
         with tab_ord_detail:
@@ -14960,7 +14930,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 fc1, fc2, fc3, fc4, fc5 = st.columns([2.2, 1.1, 1.0, 0.9, 0.9])
                 with fc1:
                     det_kw = st.text_input(
-                        "🔎 横断検索（注文番号・SKU・ASIN・商品名・都道府県）",
+                        "🔎 横断検索（注文番号・SKU・ASIN・社内商品名・都道府県）",
                         value="",
                         placeholder="例: 250- / AHM-201 / 大阪府",
                         key="amz_ord_det_kw_input",
@@ -14982,7 +14952,6 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                         filt_det["Amazon注文番号"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                         | filt_det["SKU"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                         | filt_det["ASIN"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
-                        | filt_det["商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                         | filt_det["社内商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                         | filt_det["都道府県"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     )
@@ -14999,8 +14968,8 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
 
                 disp_cols = [
                     "注文日時(JST)", "Amazon注文番号", "注文ステータス", "SKU", "社内商品名",
-                    "注文数量", "商品金額(税抜)", "商品金額(税込)", "金額種別",
-                    "配送経路", "B2B注文", "都道府県", "配送レベル", "商品名",
+                    "注文数量", "商品金額(税込)", "金額種別",
+                    "配送経路", "B2B注文", "都道府県", "配送レベル",
                 ]
                 filt_det_disp = filt_det[[c for c in disp_cols if c in filt_det.columns]].reset_index(drop=True)
 
@@ -15009,7 +14978,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                     st.caption(
                         f"該当明細: **{len(filt_det_disp):,} 件** ／ "
                         f"注文数量計: **{int(filt_det_disp['注文数量'].sum()):,} 個** ／ "
-                        f"税抜計: **¥{int(filt_det_disp['商品金額(税抜)'].sum()):,}**（税込 ¥{int(filt_det_disp['商品金額(税込)'].sum()):,}）"
+                        f"売上計(税込): **¥{int(filt_det_disp['商品金額(税込)'].sum()):,}**"
                     )
                 with dc2:
                     max_rows_lbl = st.selectbox(
@@ -15055,52 +15024,30 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             if ord_detail_df.empty:
                 st.info("日別・ステータス別の集計には注文明細CSV（`YYYY年MM月_Amazon注文明細.csv`）が必要です。最新版 `sync_amazon_sp_local.py` を1回実行してください。")
             else:
-                # 日別にSKUごとの手数料・原価を積上げて日別粗利を算出
-                d_valid = ord_detail_df[ord_detail_df["注文日"].astype(str).str.strip().ne("")].copy()
-                daily_rows = []
-                for day_k, d_grp in d_valid.groupby("注文日", sort=True):
-                    day_inc = int(d_grp["商品金額(税込)"].sum())
-                    day_ex = int(round(day_inc / 1.10))
-                    day_basis = day_inc if tax_basis_code == "inc" else day_ex
-                    d_ref = d_ful = d_pts = d_sto = d_cost = 0
-                    for sk_d, s_grp in d_grp.groupby("SKU"):
-                        sq = int(s_grp["注文数量"].sum())
-                        si = int(s_grp["商品金額(税込)"].sum())
-                        sb = si if tax_basis_code == "inc" else int(round(si / 1.10))
-                        fp = compute_sku_fee_and_profit(
-                            str(sk_d).strip(), sq, si, sb,
-                            _excel_fee_map, cost_master_dict, sp_fee_map, fee_source_mode, default_fee_cfg
-                        )
-                        d_ref += fp["販売手数料"]
-                        d_ful += fp["出荷手数料"]
-                        d_pts += fp["ポイント"]
-                        d_sto += fp["倉庫手数料"]
-                        d_cost += fp["商品原価"]
-                    d_prof = day_basis - d_ref - d_ful - d_pts - d_sto - d_cost
-                    daily_rows.append({
-                        "注文日": day_k,
-                        "注文数": int(d_grp["Amazon注文番号"].nunique()),
-                        "注文数量": int(d_grp["注文数量"].sum()),
-                        "売上合計(税込)": day_inc,
-                        "売上合計(税抜)": day_ex,
-                        "手数料計": d_ref + d_ful + d_pts + d_sto,
-                        "商品原価": d_cost,
-                        "粗利": d_prof,
-                        "粗利率": f"{(d_prof / day_basis * 100.0):.1f}%" if day_basis > 0 else "-",
-                    })
-                daily_agg = pd.DataFrame(daily_rows)
+                daily_agg = (
+                    ord_detail_df[ord_detail_df["注文日"].astype(str).str.strip().ne("")]
+                    .groupby("注文日", as_index=False)
+                    .agg(
+                        注文数=("Amazon注文番号", "nunique"),
+                        明細件数=("Amazon注文番号", "count"),
+                        注文数量=("注文数量", "sum"),
+                        **{"売上合計(税込)": ("商品金額(税込)", "sum")},
+                    )
+                    .sort_values("注文日", ascending=True)
+                    .reset_index(drop=True)
+                )
                 if not daily_agg.empty:
                     st.markdown("##### 📅 日別 Amazon注文数量推移（リアルタイム）")
                     st.bar_chart(daily_agg.set_index("注文日")[["注文数量"]], height=260, use_container_width=True)
 
                     td1, td2 = st.columns([3.5, 1.3])
                     with td1:
-                        st.caption(f"集計日数: **{len(daily_agg)} 日** ／ 1日平均注文数: **{daily_agg['注文数量'].mean():.1f} 個** ／ 1日平均粗利: **¥{int(round(daily_agg['粗利'].mean())):,}**")
+                        st.caption(f"集計日数: **{len(daily_agg)} 日** ／ 1日平均注文数: **{daily_agg['注文数量'].mean():.1f} 個**")
                     with td2:
                         st.download_button(
-                            "📥 日別注文・粗利をExcel保存",
+                            "📥 日別注文推移をExcel保存",
                             data=generate_excel_bytes(daily_agg.iloc[::-1].reset_index(drop=True), f"Amazon注文日別_{sel_ord_ym}"),
-                            file_name=f"Amazon注文日別粗利_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                            file_name=f"Amazon注文日別推移_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             use_container_width=True,
                             key="dl_amz_ord_daily_xlsx",
@@ -15121,14 +15068,13 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                         .agg(
                             明細件数=("Amazon注文番号", "count"),
                             注文数量合計=("注文数量", "sum"),
-                            **{"商品金額合計(税込)": ("商品金額(税込)", "sum")},
+                            **{"売上合計(税込)": ("商品金額(税込)", "sum")},
                         )
                         .sort_values("注文数量合計", ascending=False)
                         .reset_index(drop=True)
                     )
                     st_agg["構成比"] = st_agg["注文数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
-                    st_agg["商品金額合計(税抜)"] = (st_agg["商品金額合計(税込)"] / 1.10).round().astype(int)
-                    render_universal_table(st_agg[["注文ステータス", "明細件数", "注文数量合計", "構成比", "商品金額合計(税抜)", "商品金額合計(税込)"]], max_h=320)
+                    render_universal_table(st_agg[["注文ステータス", "明細件数", "注文数量合計", "構成比", "売上合計(税込)"]], max_h=320)
 
                 with tc2:
                     st.markdown("##### 🗾 都道府県別 注文ランキング（上位20）")
@@ -15140,23 +15086,23 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                         .agg(
                             明細件数=("Amazon注文番号", "count"),
                             注文数量合計=("注文数量", "sum"),
-                            **{"商品金額合計(税込)": ("商品金額(税込)", "sum")},
+                            **{"売上合計(税込)": ("商品金額(税込)", "sum")},
                         )
                         .sort_values("注文数量合計", ascending=False)
                         .head(20)
                         .reset_index(drop=True)
                     )
                     pref_agg["構成比"] = pref_agg["注文数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
-                    render_universal_table(pref_agg[["都道府県", "明細件数", "注文数量合計", "構成比", "商品金額合計(税込)"]], max_h=320)
+                    render_universal_table(pref_agg[["都道府県", "明細件数", "注文数量合計", "構成比", "売上合計(税込)"]], max_h=320)
 
         st.stop()
 
     # ==========================================================================
-    # ★ モードB: 🚚 FBA出荷完了ベース（倉庫・追跡番号確認・粗利分析）
+    # ★ モードB: 🚚 FBA出荷完了ベース（税込統一・SKUクリックで1個粗利）
     # ==========================================================================
     st.caption(
-        "※ **FBA出荷完了ベース**：Amazon倉庫から実際に発送完了した時点の明細（倉庫FC・配送業者・追跡番号）と、"
-        "販売手数料・出荷手数料・ポイント・倉庫手数料・商品原価を引いた **粗利・粗利率** を表示します。"
+        "※ **FBA出荷完了ベース（税込表記）**：Amazon倉庫から実際に発送完了した時点の明細（倉庫FC・配送業者・追跡番号）を表示します。"
+        "表内の **「🔍 SKU」** をクリックすると、右側スペースに **1個売れたときの手数料内訳・粗利・粗利率** が表示されます。"
     )
     fba_monthly_map = discover_fba_shipment_files()
     sorted_fba_yms = sorted(fba_monthly_map.keys(), reverse=True)
@@ -15203,7 +15149,6 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     latest_mt = 0.0
     target_yms_load = sorted_fba_yms if sel_fba_ym == "（全月合算）" else [sel_fba_ym]
     sp_fee_map_fba = _load_sp_fee_map_for_yms(target_yms_load)
-    acct_sto_fee_fba = int((sp_fee_map_fba.get("_ACCOUNT_STORAGE_") or {}).get("sto", 0))
 
     for _ym in target_yms_load:
         rec = fba_monthly_map.get(_ym, {})
@@ -15231,11 +15176,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     else:
         fba_summary_raw = pd.DataFrame()
 
-    sum_view_df = enrich_fba_summary_table(
-        fba_summary_raw, _fba_sku_name_map, _fba_code_to_name,
-        excel_fee_map=_excel_fee_map, cost_master_map=cost_master_dict, sp_fee_map=sp_fee_map_fba,
-        tax_basis=tax_basis_code, fee_source_mode=fee_source_mode, default_cfg=default_fee_cfg,
-    )
+    sum_view_df = enrich_fba_summary_table(fba_summary_raw, _fba_sku_name_map, _fba_code_to_name)
 
     if not fba_detail_df.empty:
         kpi_qty = int(fba_detail_df["出荷数量"].sum())
@@ -15252,7 +15193,6 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     else:
         kpi_qty = kpi_lines = kpi_orders = kpi_amt = kpi_skus = 0
 
-    kpi_amt_ex = int(round(kpi_amt / 1.10))
     upd_lbl = (
         (datetime.utcfromtimestamp(latest_mt) + timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
         if latest_mt > 0 else "-"
@@ -15264,24 +15204,20 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         f"<b>対象:</b> {sel_fba_ym}（🚚 FBA出荷ベース） &nbsp;|&nbsp; "
         f"<b>出荷数量合計:</b> <span style='color:#1d4ed8; font-size:16px; font-weight:800;'>{kpi_qty:,} 個</span> &nbsp;|&nbsp; "
         f"<b>出荷明細:</b> {kpi_lines:,} 件（ユニーク注文: {kpi_orders:,} 件 / 平均 {avg_per_order:.2f} 個） &nbsp;|&nbsp; "
-        f"<b>商品金額合計(税込):</b> <span style='color:#0f766e; font-size:15px; font-weight:800;'>¥{kpi_amt:,}</span> "
-        f"<span style='color:#475569; font-size:12px;'>(税抜目安 ¥{kpi_amt_ex:,})</span> &nbsp;|&nbsp; "
+        f"<b>商品金額合計(税込):</b> <span style='color:#d93025; font-size:16px; font-weight:800;'>¥{kpi_amt:,}</span> &nbsp;|&nbsp; "
         f"<b>稼働SKU:</b> {kpi_skus:,} SKU &nbsp;|&nbsp; "
         f"<span style='color:#475569; font-size:12px;'>最終更新: {upd_lbl}</span>"
         f"</div>",
         unsafe_allow_html=True,
     )
 
-    _basis_tot_fba = kpi_amt if tax_basis_code == "inc" else kpi_amt_ex
-    _render_amz_profit_summary_card(sum_view_df, _basis_tot_fba, tax_basis_lbl, acct_storage_fee=acct_sto_fee_fba)
-
     tab_fba_sku, tab_fba_detail, tab_fba_trend = st.tabs([
-        "📦 SKU別 出荷・粗利集計",
+        "📦 SKU別 出荷集計",
         "📋 FBA出荷明細 検索",
         "📈 日別・倉庫別・配送業者別 推移",
     ])
 
-    # ---------- Tab 1: SKU別 出荷・粗利集計 ----------
+    # ---------- Tab 1: SKU別 出荷集計（左：表 / 右：1個あたり手数料＆粗利） ----------
     with tab_fba_sku:
         if sum_view_df.empty:
             st.info("この月のSKU別集計データはまだありません（出荷0件）。")
@@ -15289,7 +15225,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             sc1, sc2, sc3 = st.columns([2.2, 1.4, 1.2])
             with sc1:
                 sku_kw = st.text_input(
-                    "🔎 SKU・商品名で絞り込み",
+                    "🔎 SKU・社内商品名で絞り込み",
                     value="",
                     placeholder="例: ABO-08 / 防災トイレ / 電池チェッカー",
                     key="fba_sku_kw_input",
@@ -15297,13 +15233,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             with sc2:
                 sku_sort_opt = st.selectbox(
                     "並び順",
-                    [
-                        "粗利（多い順）",
-                        "粗利（少ない順・赤字確認）",
-                        "出荷数量合計（多い順）",
-                        "商品金額合計（多い順）",
-                        "SKU（昇順）",
-                    ],
+                    ["商品金額合計(税込)（多い順）", "出荷数量合計（多い順）", "出荷件数（多い順）", "SKU（昇順）"],
                     index=0,
                     key="fba_sku_sort_sel",
                 )
@@ -15317,48 +15247,64 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 mask_s = (
                     filt_sum["SKU"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     | filt_sum["社内商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
-                    | filt_sum["商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                 )
                 filt_sum = filt_sum[mask_s].copy()
 
-            if sku_sort_opt == "粗利（多い順）":
-                filt_sum = filt_sum.sort_values(["粗利", "商品金額合計"], ascending=[False, False])
-            elif sku_sort_opt == "粗利（少ない順・赤字確認）":
-                filt_sum = filt_sum.sort_values(["粗利", "商品金額合計"], ascending=[True, False])
+            if sku_sort_opt == "商品金額合計(税込)（多い順）":
+                filt_sum = filt_sum.sort_values(["商品金額合計(税込)", "出荷数量合計"], ascending=[False, False])
             elif sku_sort_opt == "出荷数量合計（多い順）":
-                filt_sum = filt_sum.sort_values(["出荷数量合計", "商品金額合計"], ascending=[False, False])
-            elif sku_sort_opt == "商品金額合計（多い順）":
-                filt_sum = filt_sum.sort_values(["商品金額合計", "出荷数量合計"], ascending=[False, False])
+                filt_sum = filt_sum.sort_values(["出荷数量合計", "商品金額合計(税込)"], ascending=[False, False])
+            elif sku_sort_opt == "出荷件数（多い順）":
+                filt_sum = filt_sum.sort_values(["出荷件数", "出荷数量合計"], ascending=[False, False])
             else:
                 filt_sum = filt_sum.sort_values("SKU", ascending=True)
 
             filt_sum = filt_sum.reset_index(drop=True)
             filt_sum["順位"] = range(1, len(filt_sum) + 1)
 
-            _fb_sales = int(filt_sum["商品金額合計"].sum())
-            _fb_basis = _fb_sales if tax_basis_code == "inc" else int(round(_fb_sales / 1.10))
-            _fb_prof = int(filt_sum["粗利"].sum())
-            _fb_rate = (_fb_prof / _fb_basis * 100.0) if _fb_basis > 0 else 0.0
-
             dl_c1, dl_c2 = st.columns([3.5, 1.3])
             with dl_c1:
                 st.caption(
                     f"表示中: **{len(filt_sum):,} SKU** ／ "
                     f"出荷数量計: **{int(filt_sum['出荷数量合計'].sum()):,} 個** ／ "
-                    f"商品金額計: **¥{_fb_sales:,}** ／ "
-                    f"粗利計: **¥{_fb_prof:,}（{_fb_rate:.1f}%）**"
+                    f"商品金額計(税込): **¥{int(filt_sum['商品金額合計(税込)'].sum()):,}**"
                 )
             with dl_c2:
                 st.download_button(
-                    "📥 SKU別粗利集計をExcel保存",
-                    data=generate_excel_bytes(filt_sum, f"FBA出荷粗利_{sel_fba_ym}"),
-                    file_name=f"FBA出荷粗利集計_SKU別_{sel_fba_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    "📥 SKU別出荷集計をExcel保存",
+                    data=generate_excel_bytes(filt_sum, f"FBA出荷SKU別_{sel_fba_ym}"),
+                    file_name=f"FBA出荷集計_SKU別_{sel_fba_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                     key="dl_fba_sku_xlsx",
                 )
 
-            render_universal_table(filt_sum, max_h=560)
+            col_tbl_f, col_side_f = st.columns([3.0, 1.7]) if not is_mobile_view else (st.container(), st.container())
+            with col_tbl_f:
+                clicked_fba_sku = render_clickable_product_table(filt_sum, comp_key="amz_fba_sku_clickable_tbl", max_h=560)
+                if clicked_fba_sku and isinstance(clicked_fba_sku, dict) and clicked_fba_sku.get("sku"):
+                    if clicked_fba_sku.get("ts") != st.session_state.get("_last_amz_fba_sku_ts", 0):
+                        st.session_state["_last_amz_fba_sku_ts"] = clicked_fba_sku.get("ts")
+                        st.session_state["amz_fba_selected_sku"] = str(clicked_fba_sku["sku"]).strip()
+
+            sel_fba_sku = st.session_state.get("amz_fba_selected_sku", "")
+            if (not sel_fba_sku) or (sel_fba_sku not in filt_sum["SKU"].values):
+                sel_fba_sku = str(filt_sum["SKU"].iloc[0]) if not filt_sum.empty else ""
+
+            with col_side_f:
+                if sel_fba_sku and not filt_sum.empty:
+                    sel_row_f = filt_sum[filt_sum["SKU"] == sel_fba_sku].iloc[0]
+                    _render_sku_unit_profit_panel(
+                        sel_fba_sku,
+                        str(sel_row_f["社内商品名"]),
+                        int(sel_row_f["平均単価(税込)"]),
+                        _excel_fee_map, cost_master_dict, sp_fee_map_fba,
+                        fee_source_mode, default_fee_cfg,
+                    )
+                else:
+                    _render_sku_unit_profit_panel(
+                        "", "", 0, _excel_fee_map, cost_master_dict, sp_fee_map_fba, fee_source_mode, default_fee_cfg
+                    )
 
     # ---------- Tab 2: FBA出荷明細 検索 ----------
     with tab_fba_detail:
@@ -15377,7 +15323,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             fc1, fc2, fc3, fc4 = st.columns([2.2, 1.2, 1.1, 1.1])
             with fc1:
                 det_kw = st.text_input(
-                    "🔎 横断検索（注文番号・SKU・商品名・追跡番号・出荷ID）",
+                    "🔎 横断検索（注文番号・SKU・社内商品名・追跡番号・出荷ID）",
                     value="",
                     placeholder="例: 250- / ABO-08 / 追跡番号",
                     key="fba_det_kw_input",
@@ -15399,7 +15345,6 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 mask_d = (
                     filt_det["Amazon注文番号"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     | filt_det["SKU"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
-                    | filt_det["商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     | filt_det["社内商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     | filt_det["追跡番号"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
                     | filt_det["出荷ID"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
@@ -15415,17 +15360,19 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
 
             disp_cols = [
                 "出荷日時(JST)", "Amazon注文番号", "SKU", "社内商品名", "出荷数量",
-                "商品金額", "商品税額", "配送料", "フルフィルメントセンター",
-                "配送業者", "追跡番号", "お届け予定日", "出荷ID", "商品名",
+                "商品金額", "配送料", "フルフィルメントセンター",
+                "配送業者", "追跡番号", "お届け予定日", "出荷ID",
             ]
-            filt_det_disp = filt_det[[c for c in disp_cols if c in filt_det.columns]].reset_index(drop=True)
+            filt_det_disp = filt_det[[c for c in disp_cols if c in filt_det.columns]].rename(
+                columns={"商品金額": "商品金額(税込)"}
+            ).reset_index(drop=True)
 
             dc1, dc2, dc3, dc4 = st.columns([2.2, 1.0, 1.0, 1.0])
             with dc1:
                 st.caption(
                     f"該当明細: **{len(filt_det_disp):,} 件** ／ "
                     f"出荷数量計: **{int(filt_det_disp['出荷数量'].sum()):,} 個** ／ "
-                    f"商品金額計: **¥{int(filt_det_disp['商品金額'].sum()):,}**"
+                    f"商品金額計(税込): **¥{int(filt_det_disp['商品金額(税込)'].sum()):,}**"
                 )
             with dc2:
                 max_rows_lbl = st.selectbox(
@@ -15471,50 +15418,30 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         if fba_detail_df.empty:
             st.info("日別・倉庫別の集計にはFBA出荷明細CSVが必要です。")
         else:
-            d_valid_f = fba_detail_df[fba_detail_df["出荷日"].astype(str).str.strip().ne("")].copy()
-            daily_f_rows = []
-            for day_k, d_grp in d_valid_f.groupby("出荷日", sort=True):
-                day_inc = int(d_grp["商品金額"].sum())
-                day_ex = int(round(day_inc / 1.10))
-                day_basis = day_inc if tax_basis_code == "inc" else day_ex
-                d_ref = d_ful = d_pts = d_sto = d_cost = 0
-                for sk_d, s_grp in d_grp.groupby("SKU"):
-                    sq = int(s_grp["出荷数量"].sum())
-                    si = int(s_grp["商品金額"].sum())
-                    sb = si if tax_basis_code == "inc" else int(round(si / 1.10))
-                    fp = compute_sku_fee_and_profit(
-                        str(sk_d).strip(), sq, si, sb,
-                        _excel_fee_map, cost_master_dict, sp_fee_map_fba, fee_source_mode, default_fee_cfg
-                    )
-                    d_ref += fp["販売手数料"]
-                    d_ful += fp["出荷手数料"]
-                    d_pts += fp["ポイント"]
-                    d_sto += fp["倉庫手数料"]
-                    d_cost += fp["商品原価"]
-                d_prof = day_basis - d_ref - d_ful - d_pts - d_sto - d_cost
-                daily_f_rows.append({
-                    "出荷日": day_k,
-                    "注文数": int(d_grp["Amazon注文番号"].nunique()),
-                    "出荷数量": int(d_grp["出荷数量"].sum()),
-                    "商品金額": day_inc,
-                    "手数料計": d_ref + d_ful + d_pts + d_sto,
-                    "商品原価": d_cost,
-                    "粗利": d_prof,
-                    "粗利率": f"{(d_prof / day_basis * 100.0):.1f}%" if day_basis > 0 else "-",
-                })
-            daily_agg = pd.DataFrame(daily_f_rows)
+            daily_agg = (
+                fba_detail_df[fba_detail_df["出荷日"].astype(str).str.strip().ne("")]
+                .groupby("出荷日", as_index=False)
+                .agg(
+                    注文数=("Amazon注文番号", "nunique"),
+                    明細件数=("Amazon注文番号", "count"),
+                    出荷数量=("出荷数量", "sum"),
+                    **{"商品金額合計(税込)": ("商品金額", "sum")},
+                )
+                .sort_values("出荷日", ascending=True)
+                .reset_index(drop=True)
+            )
             if not daily_agg.empty:
                 st.markdown("##### 📅 日別 FBA出荷数量推移")
                 st.bar_chart(daily_agg.set_index("出荷日")[["出荷数量"]], height=260, use_container_width=True)
 
                 td1, td2 = st.columns([3.5, 1.3])
                 with td1:
-                    st.caption(f"集計日数: **{len(daily_agg)} 日** ／ 1日平均出荷数: **{daily_agg['出荷数量'].mean():.1f} 個** ／ 1日平均粗利: **¥{int(round(daily_agg['粗利'].mean())):,}**")
+                    st.caption(f"集計日数: **{len(daily_agg)} 日** ／ 1日平均出荷数: **{daily_agg['出荷数量'].mean():.1f} 個**")
                 with td2:
                     st.download_button(
-                        "📥 日別出荷・粗利をExcel保存",
-                        data=generate_excel_bytes(daily_agg.iloc[::-1].reset_index(drop=True), f"FBA日別粗利_{sel_fba_ym}"),
-                        file_name=f"FBA日別粗利推移_{sel_fba_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        "📥 日別推移をExcel保存",
+                        data=generate_excel_bytes(daily_agg.iloc[::-1].reset_index(drop=True), f"FBA日別推移_{sel_fba_ym}"),
+                        file_name=f"FBA日別推移_{sel_fba_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True,
                         key="dl_fba_daily_xlsx",
@@ -15535,13 +15462,13 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                     .agg(
                         出荷件数=("Amazon注文番号", "count"),
                         出荷数量合計=("出荷数量", "sum"),
-                        商品金額合計=("商品金額", "sum"),
+                        **{"商品金額合計(税込)": ("商品金額", "sum")},
                     )
                     .sort_values("出荷数量合計", ascending=False)
                     .reset_index(drop=True)
                 )
                 fc_agg["構成比"] = fc_agg["出荷数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
-                render_universal_table(fc_agg[["フルフィルメントセンター", "出荷件数", "出荷数量合計", "構成比", "商品金額合計"]], max_h=360)
+                render_universal_table(fc_agg[["フルフィルメントセンター", "出荷件数", "出荷数量合計", "構成比", "商品金額合計(税込)"]], max_h=360)
 
             with tc2:
                 st.markdown("##### 🚛 配送業者別")
@@ -15553,12 +15480,12 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                     .agg(
                         出荷件数=("Amazon注文番号", "count"),
                         出荷数量合計=("出荷数量", "sum"),
-                        商品金額合計=("商品金額", "sum"),
+                        **{"商品金額合計(税込)": ("商品金額", "sum")},
                     )
                     .sort_values("出荷数量合計", ascending=False)
                     .reset_index(drop=True)
                 )
                 car_agg["構成比"] = car_agg["出荷数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
-                render_universal_table(car_agg[["配送業者", "出荷件数", "出荷数量合計", "構成比", "商品金額合計"]], max_h=360)
+                render_universal_table(car_agg[["配送業者", "出荷件数", "出荷数量合計", "構成比", "商品金額合計(税込)"]], max_h=360)
 
     st.stop()
