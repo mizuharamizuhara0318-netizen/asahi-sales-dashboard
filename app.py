@@ -491,26 +491,27 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
         else:
             pills.append(f'<span class="h-pill h-err">🚨 弥生売上最新: {y_date.strftime("%m/%d")} ({y_days}日前)</span>')
 
-    # 5. Amazon FBA出荷CSV更新日（sync_amazon_sp_local.py連動）
+    # 5. Amazon注文・FBA出荷CSV更新日（sync_amazon_sp_local.py連動）
     fba_mt = 0.0
     for _fba_d in [os.path.join(BASE_SHARE, "アマゾン出荷"), AMZ_SHIP_CACHE_DIR]:
         if os.path.exists(_fba_d):
-            for _fp in glob.glob(os.path.join(_fba_d, "*FBA出荷*.csv")):
-                try:
-                    _mt = os.path.getmtime(_fp)
-                    if _mt > fba_mt:
-                        fba_mt = _mt
-                except Exception:
-                    pass
+            for _pat in ("*Amazon注文*.csv", "*FBA出荷*.csv"):
+                for _fp in glob.glob(os.path.join(_fba_d, _pat)):
+                    try:
+                        _mt = os.path.getmtime(_fp)
+                        if _mt > fba_mt:
+                            fba_mt = _mt
+                    except Exception:
+                        pass
     if fba_mt > 0:
         fba_dt = datetime.utcfromtimestamp(fba_mt) + timedelta(hours=9)
         fba_days = (now_jst.date() - fba_dt.date()).days
         if fba_days <= 0:
-            pills.append(f'<span class="h-pill h-ok">🚚 FBA出荷: 今日 {fba_dt.strftime("%H:%M")}更新</span>')
+            pills.append(f'<span class="h-pill h-ok">📦 Amazon注文/FBA: 今日 {fba_dt.strftime("%H:%M")}更新</span>')
         elif fba_days <= 2:
-            pills.append(f'<span class="h-pill h-info">🚚 FBA出荷: {fba_dt.strftime("%m/%d")} ({fba_days}日前)</span>')
+            pills.append(f'<span class="h-pill h-info">📦 Amazon注文/FBA: {fba_dt.strftime("%m/%d")} ({fba_days}日前)</span>')
         else:
-            pills.append(f'<span class="h-pill h-warn">⚠️ FBA出荷: {fba_dt.strftime("%m/%d")} ({fba_days}日前)</span>')
+            pills.append(f'<span class="h-pill h-warn">⚠️ Amazon注文/FBA: {fba_dt.strftime("%m/%d")} ({fba_days}日前)</span>')
 
     if active_staff:
         pills.append(f'<span class="h-pill h-info">👤 ブックマーク担当: {active_staff}</span>')
@@ -2750,11 +2751,11 @@ def render_universal_table(df_data, max_h=600):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return
-    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)", "出荷日", "出荷日時(JST)", "Amazon注文番号", "出荷ID", "出荷明細ID", "お届け予定日", "通貨", "配送チャネル"}
+    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)", "出荷日", "出荷日時(JST)", "Amazon注文番号", "出荷ID", "出荷明細ID", "お届け予定日", "通貨", "配送チャネル", "注文日", "注文日時(JST)", "注文ステータス", "明細ステータス", "ASIN", "金額種別", "B2B注文", "配送経路", "配送レベル", "販売チャネル"}
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
         "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
-        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号"
+        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県"
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -4210,7 +4211,7 @@ VIEW_CATEGORIES = {
         '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
         '🏭 在庫・確保数＆発注検討アラート',
         '🛒 アマゾン日別注文数＆利益計算出力',
-        '🚚 Amazon FBA出荷実績（SP-API）',
+        '📦 Amazon注文・FBA出荷実績（SP-API）',
         '📢 Amazon広告ROAS・損益分岐分析',
         '🔍 Amazon売れ筋リサーチ',
     ],
@@ -4229,6 +4230,10 @@ VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
 _qp_view_raw = st.query_params.get("view", "")
 _qp_view = _qp_view_raw[0] if isinstance(_qp_view_raw, list) else str(_qp_view_raw)
+if _qp_view == '🚚 Amazon FBA出荷実績（SP-API）':
+    _qp_view = '📦 Amazon注文・FBA出荷実績（SP-API）'
+if st.session_state.get("active_view_mode") == '🚚 Amazon FBA出荷実績（SP-API）':
+    st.session_state["active_view_mode"] = '📦 Amazon注文・FBA出荷実績（SP-API）'
 if "active_view_mode" not in st.session_state or st.session_state["active_view_mode"] not in VIEW_MODES:
     st.session_state["active_view_mode"] = _qp_view if _qp_view in VIEW_MODES else '🏢 得意先別ランキング'
 
@@ -4424,7 +4429,7 @@ elif view_type == '🏭 在庫・確保数＆発注検討アラート':
 elif view_type == '🛒 アマゾン日別注文数＆利益計算出力':
     ensure_cost_master()
     ensure_jan_master()
-elif view_type == '🚚 Amazon FBA出荷実績（SP-API）':
+elif view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     ensure_jan_master()
 elif view_type == '👤 担当者別 売上＆目標達成分析':
     ensure_target_master()
@@ -4482,7 +4487,7 @@ else:
             st.write("")
             st.info(f"📦 ロジザード登録: **{len(logi_inv_map):,} 品番** | 🔒 弥生確保: **{len(yayoi_kakuho_map):,} 品番** | 📋 発注検討表: **{len(hacchu_master_map):,} 品番**")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '🚚 Amazon FBA出荷実績（SP-API）']:
+        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']:
             st.write("")
             quick_choice = '当月'
         else:
@@ -6260,7 +6265,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     )
     return first_seen, c2n, p_list, u_custs
 
-_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '🚚 Amazon FBA出荷実績（SP-API）']
+_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_lookup_cache(
         len(df), str(max_date), len(jan_title_dict or {})
@@ -6310,7 +6315,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '🚚 Amazon FBA出荷実績（SP-API）']:
+if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']:
     filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
@@ -6334,7 +6339,7 @@ else:
         ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '🚚 Amazon FBA出荷実績（SP-API）']:
+if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）']:
     if sel_cust != "（すべて）":
         filtered = filtered[filtered["得意先名"] == sel_cust]
         if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == sel_cust]
@@ -13935,6 +13940,84 @@ def discover_fba_shipment_files():
     return monthly_map
 
 
+def discover_amz_order_files():
+    """
+    注文ベースCSV（YYYY年MM月_Amazon注文明細.csv / YYYY年MM月_Amazon注文集計_SKU別.csv）を検出し、
+    まだ注文ベースCSVが未出力の月については月次セラー売上CSV（YYYY年MM月_アマゾンセラー売上.csv）を
+    フォールバック集計ソースとして自動検出する。
+    """
+    scan_dirs = [
+        os.path.join(BASE_SHARE, "アマゾン出荷"),
+        AMZ_SHIP_CACHE_DIR,
+    ]
+    best_by_name = {}
+    for d in scan_dirs:
+        if not os.path.exists(d):
+            continue
+        for fp in glob.glob(os.path.join(d, "*.csv")):
+            if not os.path.isfile(fp):
+                continue
+            bn = os.path.basename(fp)
+            if "Amazon注文" not in bn and "アマゾン注文" not in bn:
+                continue
+            try:
+                mt = os.path.getmtime(fp)
+            except Exception:
+                mt = 0.0
+            if bn not in best_by_name or mt > best_by_name[bn][1]:
+                best_by_name[bn] = (fp, mt)
+
+    monthly_map = {}
+    for bn, (fp, mt) in best_by_name.items():
+        ym = _parse_fba_ym_from_filename(bn) or "不明月"
+        rec = monthly_map.setdefault(ym, {"detail": None, "summary": None, "sales_fallback": None, "mtime": 0.0})
+        if "明細" in bn:
+            rec["detail"] = fp
+        elif "集計" in bn or "SKU" in bn.upper():
+            rec["summary"] = fp
+        else:
+            if not rec["detail"]:
+                rec["detail"] = fp
+        if mt > rec["mtime"]:
+            rec["mtime"] = mt
+
+    # フォールバック：アマゾン売上フォルダ／同期キャッシュにある月次セラー売上CSVも検出
+    sales_scan_dirs = [
+        os.path.join(BASE_SHARE, "アマゾン売上"),
+        GDRIVE_SYNC_DIR,
+        BASE_DIR,
+    ]
+    for sd in sales_scan_dirs:
+        if not os.path.exists(sd):
+            continue
+        for fp in glob.glob(os.path.join(sd, "*.csv")):
+            if not os.path.isfile(fp):
+                continue
+            bn = os.path.basename(fp)
+            if _is_amazon_ad_csv_name(fp) or "FBA出荷" in bn or "Amazon注文" in bn:
+                continue
+            norm_bn = re.sub(r"^amz_", "", bn)
+            if re.match(r"^\d{1,2}[-_]\d{1,2}\.csv$", norm_bn):
+                continue
+            if "アマゾンセラー売上" not in norm_bn:
+                continue
+            ym = _parse_fba_ym_from_filename(norm_bn)
+            if not ym:
+                continue
+            try:
+                mt = os.path.getmtime(fp)
+            except Exception:
+                mt = 0.0
+            rec = monthly_map.setdefault(ym, {"detail": None, "summary": None, "sales_fallback": None, "mtime": 0.0})
+            prev_fb = rec.get("sales_fallback")
+            if not prev_fb or mt > (os.path.getmtime(prev_fb) if os.path.exists(prev_fb) else 0.0):
+                rec["sales_fallback"] = fp
+            if (not rec["detail"]) and (not rec["summary"]) and mt > rec["mtime"]:
+                rec["mtime"] = mt
+
+    return monthly_map
+
+
 def _read_csv_flexible_fba(path):
     if not path or not os.path.exists(path):
         return pd.DataFrame()
@@ -13989,6 +14072,65 @@ def load_fba_summary_df(path, mtime_key=0.0):
     return d
 
 
+@st.cache_data(show_spinner=False, max_entries=16)
+def load_amz_order_detail_df(path, mtime_key=0.0):
+    d = _read_csv_flexible_fba(path)
+    if d.empty:
+        return pd.DataFrame()
+    for col in ("注文数量", "商品金額(税込)", "商品金額(税抜)", "商品税額", "配送料"):
+        if col in d.columns:
+            d[col] = d[col].apply(lambda x: int(round(clean_num(x))))
+        else:
+            d[col] = 0
+    if "商品金額(税抜)" not in d.columns or (d["商品金額(税抜)"].sum() == 0 and d["商品金額(税込)"].sum() > 0):
+        d["商品金額(税抜)"] = (d["商品金額(税込)"] / 1.10).round().astype(int)
+    for col in (
+        "注文日時(JST)", "注文日", "Amazon注文番号", "注文ステータス", "明細ステータス",
+        "SKU", "ASIN", "商品名", "通貨", "金額種別", "B2B注文", "配送経路",
+        "配送レベル", "都道府県", "販売チャネル"
+    ):
+        if col not in d.columns:
+            d[col] = ""
+        else:
+            d[col] = d[col].astype(str).str.strip()
+    return d
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def load_amz_order_summary_df(path, mtime_key=0.0):
+    d = _read_csv_flexible_fba(path)
+    if d.empty:
+        return pd.DataFrame()
+    # 月次セラー売上CSV（フォールバック）形式の自動変換にも対応
+    if "注文数量合計" not in d.columns and "注文された商品点数" in d.columns:
+        out = pd.DataFrame()
+        out["SKU"] = d["SKU"].astype(str).str.strip() if "SKU" in d.columns else d.iloc[:, 0].astype(str).str.strip()
+        out["ASIN"] = d["（子）ASIN"].astype(str).str.strip() if "（子）ASIN" in d.columns else ""
+        out["商品名"] = d["タイトル"].astype(str).str.strip() if "タイトル" in d.columns else out["SKU"]
+        out["注文明細件数"] = d["注文品目総数"].apply(lambda x: int(round(clean_num(x)))) if "注文品目総数" in d.columns else 0
+        out["注文数量合計"] = d["注文された商品点数"].apply(lambda x: int(round(clean_num(x))))
+        out["商品金額合計(税込)"] = d["注文商品の売上額"].apply(lambda x: int(round(clean_num(x)))) if "注文商品の売上額" in d.columns else 0
+        out["商品金額合計(税抜)"] = (out["商品金額合計(税込)"] / 1.10).round().astype(int)
+        out["商品税額合計"] = (out["商品金額合計(税込)"] - out["商品金額合計(税抜)"]).clip(lower=0)
+        out["配送料合計"] = 0
+        out["B2B数量合計"] = d["注文された商品点数 - B2B"].apply(lambda x: int(round(clean_num(x)))) if "注文された商品点数 - B2B" in d.columns else 0
+        return out[out["SKU"].ne("") & ~out["SKU"].isin(["nan", "None"])].reset_index(drop=True)
+
+    for col in ("注文明細件数", "注文数量合計", "商品金額合計(税込)", "商品金額合計(税抜)", "商品税額合計", "配送料合計", "B2B数量合計"):
+        if col in d.columns:
+            d[col] = d[col].apply(lambda x: int(round(clean_num(x))))
+        else:
+            d[col] = 0
+    if d["商品金額合計(税抜)"].sum() == 0 and d["商品金額合計(税込)"].sum() > 0:
+        d["商品金額合計(税抜)"] = (d["商品金額合計(税込)"] / 1.10).round().astype(int)
+    for col in ("SKU", "ASIN", "商品名"):
+        if col not in d.columns:
+            d[col] = ""
+        else:
+            d[col] = d[col].astype(str).str.strip()
+    return d
+
+
 def build_fba_sku_summary_from_detail(detail_df):
     if detail_df is None or detail_df.empty:
         return pd.DataFrame(columns=["SKU", "商品名", "出荷件数", "出荷数量合計", "商品金額合計", "商品税額合計", "配送料合計"])
@@ -14006,6 +14148,34 @@ def build_fba_sku_summary_from_detail(detail_df):
         .reset_index(drop=True)
     )
     return g
+
+
+def build_amz_order_summary_from_detail(detail_df):
+    if detail_df is None or detail_df.empty:
+        return pd.DataFrame(
+            columns=["SKU", "ASIN", "商品名", "注文明細件数", "注文数量合計", "商品金額合計(税込)", "商品金額合計(税抜)", "商品税額合計", "配送料合計", "B2B数量合計"]
+        )
+    w = detail_df.copy()
+    w["_b2b_qty"] = w.apply(lambda r: int(r["注文数量"]) if str(r.get("B2B注文", "")).upper() == "B2B" else 0, axis=1)
+    g = (
+        w.groupby("SKU", as_index=False)
+        .agg(
+            ASIN=("ASIN", lambda s: next((str(x).strip() for x in s if str(x).strip()), "")),
+            商品名=("商品名", lambda s: next((str(x).strip() for x in s if str(x).strip()), "")),
+            注文明細件数=("Amazon注文番号", "count"),
+            注文数量合計=("注文数量", "sum"),
+            **{
+                "商品金額合計(税込)": ("商品金額(税込)", "sum"),
+                "商品税額合計": ("商品税額", "sum"),
+                "配送料合計": ("配送料", "sum"),
+                "B2B数量合計": ("_b2b_qty", "sum"),
+            }
+        )
+        .sort_values(["注文数量合計", "商品金額合計(税込)"], ascending=[False, False])
+        .reset_index(drop=True)
+    )
+    g["商品金額合計(税抜)"] = (g["商品金額合計(税込)"] / 1.10).round().astype(int)
+    return g[["SKU", "ASIN", "商品名", "注文明細件数", "注文数量合計", "商品金額合計(税込)", "商品金額合計(税抜)", "商品税額合計", "配送料合計", "B2B数量合計"]]
 
 
 def enrich_fba_summary_table(sum_df, sku_name_map=None, code_to_name=None):
@@ -14040,15 +14210,62 @@ def enrich_fba_summary_table(sum_df, sku_name_map=None, code_to_name=None):
     return out[[c for c in cols if c in out.columns]]
 
 
-if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
+def enrich_amz_order_summary_table(sum_df, sku_name_map=None, code_to_name=None):
+    if sum_df is None or sum_df.empty:
+        return pd.DataFrame()
+    out = sum_df.copy()
+    sku_map = sku_name_map or {}
+    c_map = code_to_name or {}
+
+    def _resolve_internal_name(row):
+        sk = str(row.get("SKU", "")).strip()
+        if sk in sku_map and str(sku_map[sk]).strip():
+            return str(sku_map[sk]).strip()
+        if sk in c_map and str(c_map[sk]).strip():
+            return str(c_map[sk]).strip()
+        return str(row.get("商品名", "")).strip()
+
+    out["社内商品名"] = out.apply(_resolve_internal_name, axis=1)
+    tot_qty = int(out["注文数量合計"].sum())
+    out["構成比"] = out["注文数量合計"].apply(
+        lambda q: f"{(q / tot_qty * 100.0):.1f}%" if tot_qty > 0 else "0.0%"
+    )
+    out["平均単価(税抜)"] = out.apply(
+        lambda r: int(round(r["商品金額合計(税抜)"] / r["注文数量合計"])) if int(r["注文数量合計"]) > 0 else 0,
+        axis=1,
+    )
+    out.insert(0, "順位", range(1, len(out) + 1))
+    cols = [
+        "順位", "SKU", "社内商品名", "注文明細件数", "注文数量合計", "構成比",
+        "商品金額合計(税抜)", "平均単価(税抜)", "商品金額合計(税込)", "B2B数量合計", "商品名",
+    ]
+    return out[[c for c in cols if c in out.columns]]
+
+
+if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     _sync_fba_shipments_from_gdrive_light(force=False)
 
-    st.markdown("#### 🚚 Amazon FBA出荷実績（SP-API 自動取得）")
-    st.caption(
-        "※ `sync_amazon_sp_local.py` が `G:\\マイドライブ\\売上ダッシュボード\\アマゾン出荷` に自動保存する "
-        "`YYYY年MM月_FBA出荷明細.csv` と `YYYY年MM月_FBA出荷集計_SKU別.csv` を自動検出します。"
-        "なお、本画面は **FBA出荷完了ベース（税込）** のため、注文ベース（未出荷含む・税抜換算）の『得意先別ランキング』とは出荷タイミングと税区分が異なります。"
+    st.markdown("#### 📦 Amazon注文・FBA出荷実績（SP-API 自動取得）")
+
+    basis_mode = st.radio(
+        "📊 集計基準を切り替え",
+        ["🛒 注文ベース（リアルタイム・基本）", "🚚 FBA出荷完了ベース（倉庫・追跡番号）"],
+        horizontal=True,
+        index=0,
+        key="amz_sp_basis_mode_radio",
     )
+    is_order_basis = basis_mode.startswith("🛒")
+
+    if is_order_basis:
+        st.caption(
+            "※ **注文ベース（基本）**：注文が入った時点でリアルタイム計上され、**税抜売上額・数量は『得意先別ランキング（アマゾンセラー）』と一致**します。"
+            "税込売上額も併記しているため、セラーセントラル『売上ダッシュボード』との突合にもそのまま使えます。"
+        )
+    else:
+        st.caption(
+            "※ **FBA出荷完了ベース**：Amazon倉庫から実際に発送完了した時点の明細（倉庫FC・配送業者・追跡番号）を表示します。"
+            "未出荷の注文は含まれないため、注文ベースより数量が少なくなります。"
+        )
 
     # SKUマスタ・社内商品名辞書の取得
     try:
@@ -14067,6 +14284,428 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
         if str(_k_j).strip() not in _fba_code_to_name:
             _fba_code_to_name[str(_k_j).strip()] = str(_v_j).strip()
 
+    # ==========================================================================
+    # ★ モードA: 🛒 注文ベース（デフォルト）
+    # ==========================================================================
+    if is_order_basis:
+        ord_monthly_map = discover_amz_order_files()
+        sorted_ord_yms = sorted(ord_monthly_map.keys(), reverse=True)
+
+        top_c1, top_c2, top_c3 = st.columns([1.6, 1.0, 1.8])
+        with top_c1:
+            ym_options = (sorted_ord_yms + ["（全月合算）"]) if len(sorted_ord_yms) >= 2 else (sorted_ord_yms or ["（データなし）"])
+            sel_ord_ym = st.selectbox("📅 対象月を選択", ym_options, index=0, key="amz_ord_ym_sel")
+        with top_c2:
+            st.write("")
+            if st.button("🔄 最新CSVを再読込", use_container_width=True, key="amz_ord_reload_btn"):
+                _sync_fba_shipments_from_gdrive_light(force=True)
+                st.cache_data.clear()
+                st.rerun()
+        with top_c3:
+            with st.expander("📥 注文CSVを手動アップロード（任意）", expanded=False):
+                up_ord_files = st.file_uploader(
+                    "Amazon注文明細 / SKU別注文集計 CSVを選択（複数可）",
+                    type=["csv"],
+                    accept_multiple_files=True,
+                    key="amz_ord_manual_uploader",
+                )
+                if up_ord_files:
+                    os.makedirs(AMZ_SHIP_CACHE_DIR, exist_ok=True)
+                    for _uf in up_ord_files:
+                        _dst = os.path.join(AMZ_SHIP_CACHE_DIR, _uf.name)
+                        with open(_dst, "wb") as _fo:
+                            _fo.write(_uf.getbuffer())
+                    st.cache_data.clear()
+                    st.success(f"✅ {len(up_ord_files)} 件の注文CSVを読み込みました。")
+                    time.sleep(0.3)
+                    st.rerun()
+
+        if not sorted_ord_yms:
+            st.info(
+                "まだAmazon注文CSVが見つかりません。\n\n"
+                "1. PCで最新の `sync_amazon_sp_local.py` を実行して `G:\\マイドライブ\\売上ダッシュボード\\アマゾン出荷` へCSVを出力してください。\n"
+                "2. クラウド版から閲覧している場合は、Googleドライブへの同期反映後に上の **「🔄 最新CSVを再読込」** を押してください。"
+            )
+            st.stop()
+
+        ord_detail_dfs = []
+        ord_summary_dfs = []
+        used_fallback_only = False
+        latest_mt = 0.0
+        target_yms_load = sorted_ord_yms if sel_ord_ym == "（全月合算）" else [sel_ord_ym]
+
+        for _ym in target_yms_load:
+            rec = ord_monthly_map.get(_ym, {})
+            if rec.get("mtime", 0.0) > latest_mt:
+                latest_mt = rec["mtime"]
+            has_ord_csv = False
+            if rec.get("detail"):
+                _d_part = load_amz_order_detail_df(rec["detail"], os.path.getmtime(rec["detail"]))
+                if not _d_part.empty:
+                    _d_part = _d_part.copy()
+                    _d_part["対象月"] = _ym
+                    ord_detail_dfs.append(_d_part)
+                    has_ord_csv = True
+            if rec.get("summary") and sel_ord_ym != "（全月合算）":
+                _s_part = load_amz_order_summary_df(rec["summary"], os.path.getmtime(rec["summary"]))
+                if not _s_part.empty:
+                    ord_summary_dfs.append(_s_part)
+                    has_ord_csv = True
+            if (not has_ord_csv) and rec.get("sales_fallback"):
+                _fb_part = load_amz_order_summary_df(rec["sales_fallback"], os.path.getmtime(rec["sales_fallback"]))
+                if not _fb_part.empty:
+                    ord_summary_dfs.append(_fb_part)
+                    used_fallback_only = True
+
+        ord_detail_df = pd.concat(ord_detail_dfs, ignore_index=True) if ord_detail_dfs else pd.DataFrame()
+        if not ord_detail_df.empty:
+            ord_detail_df = ord_detail_df.sort_values(["注文日時(JST)", "Amazon注文番号"], ascending=[False, False]).reset_index(drop=True)
+
+        if ord_summary_dfs:
+            ord_summary_raw = pd.concat(ord_summary_dfs, ignore_index=True)
+            if sel_ord_ym == "（全月合算）" and not ord_summary_raw.empty:
+                ord_summary_raw = (
+                    ord_summary_raw.groupby("SKU", as_index=False)
+                    .agg(
+                        ASIN=("ASIN", lambda s: next((str(x).strip() for x in s if str(x).strip()), "")),
+                        商品名=("商品名", lambda s: next((str(x).strip() for x in s if str(x).strip()), "")),
+                        注文明細件数=("注文明細件数", "sum"),
+                        注文数量合計=("注文数量合計", "sum"),
+                        **{
+                            "商品金額合計(税込)": ("商品金額合計(税込)", "sum"),
+                            "商品金額合計(税抜)": ("商品金額合計(税抜)", "sum"),
+                            "商品税額合計": ("商品税額合計", "sum"),
+                            "配送料合計": ("配送料合計", "sum"),
+                            "B2B数量合計": ("B2B数量合計", "sum"),
+                        }
+                    )
+                    .sort_values(["注文数量合計", "商品金額合計(税込)"], ascending=[False, False])
+                    .reset_index(drop=True)
+                )
+        elif not ord_detail_df.empty:
+            ord_summary_raw = build_amz_order_summary_from_detail(ord_detail_df)
+        else:
+            ord_summary_raw = pd.DataFrame()
+
+        # KPIサマリー
+        if not ord_summary_raw.empty:
+            kpi_qty = int(ord_summary_raw["注文数量合計"].sum())
+            kpi_ex = int(ord_summary_raw["商品金額合計(税抜)"].sum())
+            kpi_inc = int(ord_summary_raw["商品金額合計(税込)"].sum())
+            kpi_skus = int(ord_summary_raw["SKU"].nunique())
+        elif not ord_detail_df.empty:
+            kpi_qty = int(ord_detail_df["注文数量"].sum())
+            kpi_inc = int(ord_detail_df["商品金額(税込)"].sum())
+            kpi_ex = int(round(kpi_inc / 1.10))
+            kpi_skus = int(ord_detail_df["SKU"].nunique())
+        else:
+            kpi_qty = kpi_ex = kpi_inc = kpi_skus = 0
+
+        if not ord_detail_df.empty:
+            kpi_lines = len(ord_detail_df)
+            kpi_orders = int(ord_detail_df["Amazon注文番号"].nunique())
+        elif not ord_summary_raw.empty:
+            kpi_lines = int(ord_summary_raw["注文明細件数"].sum())
+            kpi_orders = kpi_lines
+        else:
+            kpi_lines = kpi_orders = 0
+
+        upd_lbl = (
+            (datetime.utcfromtimestamp(latest_mt) + timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
+            if latest_mt > 0 else "-"
+        )
+        avg_per_order = (kpi_qty / kpi_orders) if kpi_orders > 0 else 0.0
+
+        st.markdown(
+            f"<div class='total-card'>"
+            f"<b>対象:</b> {sel_ord_ym}（🛒 注文ベース） &nbsp;|&nbsp; "
+            f"<b>注文数量合計:</b> <span style='color:#1d4ed8; font-size:16px; font-weight:800;'>{kpi_qty:,} 個</span> &nbsp;|&nbsp; "
+            f"<b>注文明細:</b> {kpi_lines:,} 件（ユニーク注文: {kpi_orders:,} 件 / 平均 {avg_per_order:.2f} 個） &nbsp;|&nbsp; "
+            f"<b>売上合計(税抜):</b> <span style='color:#d93025; font-size:16px; font-weight:800;'>¥{kpi_ex:,}</span> "
+            f"<span style='color:#0f766e; font-size:13px; font-weight:700;'>(税込 ¥{kpi_inc:,})</span> &nbsp;|&nbsp; "
+            f"<b>稼働SKU:</b> {kpi_skus:,} SKU &nbsp;|&nbsp; "
+            f"<span style='color:#475569; font-size:12px;'>最終更新: {upd_lbl}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+        if used_fallback_only and ord_detail_df.empty:
+            st.info(
+                "💡 現在は月次セラー売上CSVからSKU別集計を表示中です。PCで最新版 `sync_amazon_sp_local.py` を1回実行すると、"
+                "「📋 注文明細 検索」と「📈 日別・ステータス別・地域別 推移」も自動で表示されるようになります。"
+            )
+
+        tab_ord_sku, tab_ord_detail, tab_ord_trend = st.tabs([
+            "📦 SKU別 注文集計",
+            "📋 注文明細 検索",
+            "📈 日別・ステータス別・地域別 推移",
+        ])
+
+        # ---------- Order Tab 1: SKU別 注文集計 ----------
+        with tab_ord_sku:
+            if ord_summary_raw.empty:
+                st.info("この月のSKU別注文データはまだありません（注文0件）。")
+            else:
+                sum_view_df = enrich_amz_order_summary_table(ord_summary_raw, _fba_sku_name_map, _fba_code_to_name)
+
+                sc1, sc2, sc3 = st.columns([2.2, 1.4, 1.2])
+                with sc1:
+                    sku_kw = st.text_input(
+                        "🔎 SKU・商品名で絞り込み",
+                        value="",
+                        placeholder="例: AHM-201 / ADP-220 / ハンドメガホン",
+                        key="amz_ord_sku_kw_input",
+                    ).strip()
+                with sc2:
+                    sku_sort_opt = st.selectbox(
+                        "並び順",
+                        ["商品金額合計(税抜)（多い順）", "注文数量合計（多い順）", "注文明細件数（多い順）", "SKU（昇順）"],
+                        index=0,
+                        key="amz_ord_sku_sort_sel",
+                    )
+                with sc3:
+                    st.write("")
+                    st.write("")
+
+                filt_sum = sum_view_df.copy()
+                if sku_kw:
+                    kw_l = sku_kw.lower()
+                    mask_s = (
+                        filt_sum["SKU"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_sum["社内商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_sum["商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                    )
+                    filt_sum = filt_sum[mask_s].copy()
+
+                if sku_sort_opt == "商品金額合計(税抜)（多い順）":
+                    filt_sum = filt_sum.sort_values(["商品金額合計(税抜)", "注文数量合計"], ascending=[False, False])
+                elif sku_sort_opt == "注文数量合計（多い順）":
+                    filt_sum = filt_sum.sort_values(["注文数量合計", "商品金額合計(税抜)"], ascending=[False, False])
+                elif sku_sort_opt == "注文明細件数（多い順）":
+                    filt_sum = filt_sum.sort_values(["注文明細件数", "注文数量合計"], ascending=[False, False])
+                else:
+                    filt_sum = filt_sum.sort_values("SKU", ascending=True)
+
+                filt_sum = filt_sum.reset_index(drop=True)
+                filt_sum["順位"] = range(1, len(filt_sum) + 1)
+
+                dl_c1, dl_c2 = st.columns([3.5, 1.3])
+                with dl_c1:
+                    st.caption(
+                        f"表示中: **{len(filt_sum):,} SKU** ／ "
+                        f"注文数量計: **{int(filt_sum['注文数量合計'].sum()):,} 個** ／ "
+                        f"税抜売上計: **¥{int(filt_sum['商品金額合計(税抜)'].sum()):,}**（税込 ¥{int(filt_sum['商品金額合計(税込)'].sum()):,}）"
+                    )
+                with dl_c2:
+                    st.download_button(
+                        "📥 SKU別注文集計をExcel保存",
+                        data=generate_excel_bytes(filt_sum, f"Amazon注文SKU別_{sel_ord_ym}"),
+                        file_name=f"Amazon注文集計_SKU別_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_amz_ord_sku_xlsx",
+                    )
+
+                render_universal_table(filt_sum, max_h=560)
+
+        # ---------- Order Tab 2: 注文明細 検索 ----------
+        with tab_ord_detail:
+            if ord_detail_df.empty:
+                st.info(
+                    "この月の注文明細CSV（`YYYY年MM月_Amazon注文明細.csv`）はまだ生成されていません。\n\n"
+                    "PCで最新版 `sync_amazon_sp_local.py` に差し替えて `python sync_amazon_sp_local.py --mode sales` を実行してください。"
+                )
+            else:
+                det_work = ord_detail_df.copy()
+                det_work["社内商品名"] = det_work["SKU"].apply(
+                    lambda sk: _fba_sku_name_map.get(sk) or _fba_code_to_name.get(sk) or ""
+                )
+
+                valid_dates = sorted([d for d in det_work["注文日"].unique() if re.match(r"^\d{4}-\d{2}-\d{2}$", str(d))])
+                st_opts = ["（すべて）"] + sorted([x for x in det_work["注文ステータス"].unique() if x])
+                fc_opts = ["（すべて）"] + sorted([x for x in det_work["配送経路"].unique() if x])
+                b2b_opts = ["（すべて）"] + sorted([x for x in det_work["B2B注文"].unique() if x])
+
+                fc1, fc2, fc3, fc4, fc5 = st.columns([2.2, 1.1, 1.0, 0.9, 0.9])
+                with fc1:
+                    det_kw = st.text_input(
+                        "🔎 横断検索（注文番号・SKU・ASIN・商品名・都道府県）",
+                        value="",
+                        placeholder="例: 250- / AHM-201 / 大阪府",
+                        key="amz_ord_det_kw_input",
+                    ).strip()
+                with fc2:
+                    date_opts = ["（全期間）"] + valid_dates[::-1]
+                    sel_det_day = st.selectbox("注文日", date_opts, index=0, key="amz_ord_det_day_sel")
+                with fc3:
+                    sel_ord_st = st.selectbox("注文ステータス", st_opts, index=0, key="amz_ord_det_st_sel")
+                with fc4:
+                    sel_ord_fc = st.selectbox("配送経路", fc_opts, index=0, key="amz_ord_det_fc_sel")
+                with fc5:
+                    sel_ord_b2b = st.selectbox("区分", b2b_opts, index=0, key="amz_ord_det_b2b_sel")
+
+                filt_det = det_work.copy()
+                if det_kw:
+                    kw_l = det_kw.lower()
+                    mask_d = (
+                        filt_det["Amazon注文番号"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_det["SKU"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_det["ASIN"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_det["商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_det["社内商品名"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                        | filt_det["都道府県"].astype(str).str.lower().str.contains(kw_l, regex=False, na=False)
+                    )
+                    filt_det = filt_det[mask_d].copy()
+
+                if sel_det_day != "（全期間）":
+                    filt_det = filt_det[filt_det["注文日"] == sel_det_day].copy()
+                if sel_ord_st != "（すべて）":
+                    filt_det = filt_det[filt_det["注文ステータス"] == sel_ord_st].copy()
+                if sel_ord_fc != "（すべて）":
+                    filt_det = filt_det[filt_det["配送経路"] == sel_ord_fc].copy()
+                if sel_ord_b2b != "（すべて）":
+                    filt_det = filt_det[filt_det["B2B注文"] == sel_ord_b2b].copy()
+
+                disp_cols = [
+                    "注文日時(JST)", "Amazon注文番号", "注文ステータス", "SKU", "社内商品名",
+                    "注文数量", "商品金額(税抜)", "商品金額(税込)", "金額種別",
+                    "配送経路", "B2B注文", "都道府県", "配送レベル", "商品名",
+                ]
+                filt_det_disp = filt_det[[c for c in disp_cols if c in filt_det.columns]].reset_index(drop=True)
+
+                dc1, dc2, dc3, dc4 = st.columns([2.2, 1.0, 1.0, 1.0])
+                with dc1:
+                    st.caption(
+                        f"該当明細: **{len(filt_det_disp):,} 件** ／ "
+                        f"注文数量計: **{int(filt_det_disp['注文数量'].sum()):,} 個** ／ "
+                        f"税抜計: **¥{int(filt_det_disp['商品金額(税抜)'].sum()):,}**（税込 ¥{int(filt_det_disp['商品金額(税込)'].sum()):,}）"
+                    )
+                with dc2:
+                    max_rows_lbl = st.selectbox(
+                        "表示件数上限",
+                        ["最新300件", "最新1,000件", "全件表示"],
+                        index=0,
+                        label_visibility="collapsed",
+                        key="amz_ord_det_limit_sel",
+                    )
+                with dc3:
+                    st.download_button(
+                        "📥 注文明細をExcel保存",
+                        data=generate_excel_bytes(filt_det_disp, f"Amazon注文明細_{sel_ord_ym}"),
+                        file_name=f"Amazon注文明細_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_amz_ord_det_xlsx",
+                    )
+                with dc4:
+                    st.download_button(
+                        "📥 注文明細をCSV保存",
+                        data=filt_det_disp.to_csv(index=False).encode("utf-8-sig"),
+                        file_name=f"Amazon注文明細_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="dl_amz_ord_det_csv",
+                    )
+
+                if max_rows_lbl == "最新300件":
+                    show_det_df = filt_det_disp.head(300)
+                elif max_rows_lbl == "最新1,000件":
+                    show_det_df = filt_det_disp.head(1000)
+                else:
+                    show_det_df = filt_det_disp
+
+                if len(filt_det_disp) > len(show_det_df):
+                    st.caption(f"※高速表示のため先頭 {len(show_det_df):,} 件を表示中（Excel/CSV保存には全 {len(filt_det_disp):,} 件が出力されます）。")
+
+                render_universal_table(show_det_df, max_h=560)
+
+        # ---------- Order Tab 3: 日別・ステータス別・地域別 推移 ----------
+        with tab_ord_trend:
+            if ord_detail_df.empty:
+                st.info("日別・ステータス別の集計には注文明細CSV（`YYYY年MM月_Amazon注文明細.csv`）が必要です。最新版 `sync_amazon_sp_local.py` を1回実行してください。")
+            else:
+                daily_agg = (
+                    ord_detail_df[ord_detail_df["注文日"].astype(str).str.strip().ne("")]
+                    .groupby("注文日", as_index=False)
+                    .agg(
+                        注文数=("Amazon注文番号", "nunique"),
+                        明細件数=("Amazon注文番号", "count"),
+                        注文数量=("注文数量", "sum"),
+                        **{
+                            "売上合計(税込)": ("商品金額(税込)", "sum"),
+                        }
+                    )
+                    .sort_values("注文日", ascending=True)
+                    .reset_index(drop=True)
+                )
+                if not daily_agg.empty:
+                    daily_agg["売上合計(税抜)"] = (daily_agg["売上合計(税込)"] / 1.10).round().astype(int)
+                    daily_agg = daily_agg[["注文日", "注文数", "明細件数", "注文数量", "売上合計(税抜)", "売上合計(税込)"]]
+
+                    st.markdown("##### 📅 日別 Amazon注文数量推移（リアルタイム）")
+                    st.bar_chart(daily_agg.set_index("注文日")[["注文数量"]], height=260, use_container_width=True)
+
+                    td1, td2 = st.columns([3.5, 1.3])
+                    with td1:
+                        st.caption(f"集計日数: **{len(daily_agg)} 日** ／ 1日平均注文数: **{daily_agg['注文数量'].mean():.1f} 個**")
+                    with td2:
+                        st.download_button(
+                            "📥 日別注文推移をExcel保存",
+                            data=generate_excel_bytes(daily_agg.iloc[::-1].reset_index(drop=True), f"Amazon注文日別_{sel_ord_ym}"),
+                            file_name=f"Amazon注文日別推移_{sel_ord_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key="dl_amz_ord_daily_xlsx",
+                        )
+                    render_universal_table(daily_agg.iloc[::-1].reset_index(drop=True), max_h=340)
+
+                st.markdown("---")
+                tc1, tc2 = st.columns(2)
+                tot_q_tr = max(1, int(ord_detail_df["注文数量"].sum()))
+
+                with tc1:
+                    st.markdown("##### 📌 注文ステータス別（出荷済 / 保留 / 未出荷）")
+                    st_agg = (
+                        ord_detail_df.assign(
+                            注文ステータス=ord_detail_df["注文ステータス"].replace("", "（不明）")
+                        )
+                        .groupby("注文ステータス", as_index=False)
+                        .agg(
+                            明細件数=("Amazon注文番号", "count"),
+                            注文数量合計=("注文数量", "sum"),
+                            **{"商品金額合計(税込)": ("商品金額(税込)", "sum")},
+                        )
+                        .sort_values("注文数量合計", ascending=False)
+                        .reset_index(drop=True)
+                    )
+                    st_agg["構成比"] = st_agg["注文数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
+                    st_agg["商品金額合計(税抜)"] = (st_agg["商品金額合計(税込)"] / 1.10).round().astype(int)
+                    render_universal_table(st_agg[["注文ステータス", "明細件数", "注文数量合計", "構成比", "商品金額合計(税抜)", "商品金額合計(税込)"]], max_h=320)
+
+                with tc2:
+                    st.markdown("##### 🗾 都道府県別 注文ランキング（上位20）")
+                    pref_agg = (
+                        ord_detail_df.assign(
+                            都道府県=ord_detail_df["都道府県"].replace("", "（未確定・保留中）")
+                        )
+                        .groupby("都道府県", as_index=False)
+                        .agg(
+                            明細件数=("Amazon注文番号", "count"),
+                            注文数量合計=("注文数量", "sum"),
+                            **{"商品金額合計(税込)": ("商品金額(税込)", "sum")},
+                        )
+                        .sort_values("注文数量合計", ascending=False)
+                        .head(20)
+                        .reset_index(drop=True)
+                    )
+                    pref_agg["構成比"] = pref_agg["注文数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
+                    render_universal_table(pref_agg[["都道府県", "明細件数", "注文数量合計", "構成比", "商品金額合計(税込)"]], max_h=320)
+
+        st.stop()
+
+    # ==========================================================================
+    # ★ モードB: 🚚 FBA出荷完了ベース（倉庫・追跡番号確認）
+    # ==========================================================================
     fba_monthly_map = discover_fba_shipment_files()
     sorted_fba_yms = sorted(fba_monthly_map.keys(), reverse=True)
 
@@ -14102,7 +14741,7 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
     if not sorted_fba_yms:
         st.info(
             "まだFBA出荷CSVが見つかりません。\n\n"
-            "1. PCで `python sync_amazon_sp_local.py` を実行して `G:\\マイドライブ\\売上ダッシュボード\\アマゾン出荷` へCSVを出力してください。\n"
+            "1. PCで `python sync_amazon_sp_local.py --mode shipments` を実行して `G:\\マイドライブ\\売上ダッシュボード\\アマゾン出荷` へCSVを出力してください。\n"
             "2. クラウド版から閲覧している場合は、Googleドライブへの同期反映後に上の **「🔄 最新CSVを再読込」** を押してください。"
         )
         st.stop()
@@ -14163,7 +14802,7 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
 
     st.markdown(
         f"<div class='total-card'>"
-        f"<b>対象:</b> {sel_fba_ym} &nbsp;|&nbsp; "
+        f"<b>対象:</b> {sel_fba_ym}（🚚 FBA出荷ベース） &nbsp;|&nbsp; "
         f"<b>出荷数量合計:</b> <span style='color:#1d4ed8; font-size:16px; font-weight:800;'>{kpi_qty:,} 個</span> &nbsp;|&nbsp; "
         f"<b>出荷明細:</b> {kpi_lines:,} 件（ユニーク注文: {kpi_orders:,} 件 / 平均 {avg_per_order:.2f} 個） &nbsp;|&nbsp; "
         f"<b>商品金額合計(税込):</b> <span style='color:#0f766e; font-size:15px; font-weight:800;'>¥{kpi_amt:,}</span> <span style='color:#475569; font-size:12px;'>(税抜目安 ¥{int(round(kpi_amt / 1.10)):,})</span> &nbsp;|&nbsp; "
@@ -14252,7 +14891,6 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
             st.info("この月のFBA出荷明細CSVが見つからないか、出荷件数が0件です。")
         else:
             det_work = fba_detail_df.copy()
-            # 社内商品名列を追加
             det_work["社内商品名"] = det_work["SKU"].apply(
                 lambda sk: _fba_sku_name_map.get(sk) or _fba_code_to_name.get(sk) or ""
             )
@@ -14358,7 +14996,6 @@ if view_type == '🚚 Amazon FBA出荷実績（SP-API）':
         if fba_detail_df.empty:
             st.info("日別・倉庫別の集計にはFBA出荷明細CSVが必要です。")
         else:
-            # 1. 日別集計
             daily_agg = (
                 fba_detail_df[fba_detail_df["出荷日"].astype(str).str.strip().ne("")]
                 .groupby("出荷日", as_index=False)
