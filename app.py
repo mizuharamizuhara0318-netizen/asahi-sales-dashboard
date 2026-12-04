@@ -571,12 +571,77 @@ def get_gdrive_service_and_folder():
     except Exception:
         return None, None
 
-def sync_all_from_gdrive(force=False):
+DEFAULT_AUTO_SYNC_INTERVAL_MIN = 10
+AUTO_SYNC_STATE_FILE = os.path.join(GDRIVE_SYNC_DIR, "_auto_sync_state.json")
+
+def _load_auto_sync_state():
+    state = {"last_sync_ts": 0.0, "interval_min": DEFAULT_AUTO_SYNC_INTERVAL_MIN, "last_sync_jst": "", "last_diag": ""}
+    if os.path.exists(AUTO_SYNC_STATE_FILE):
+        try:
+            with open(AUTO_SYNC_STATE_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        except Exception:
+            pass
+    try:
+        state["interval_min"] = int(state.get("interval_min", DEFAULT_AUTO_SYNC_INTERVAL_MIN))
+    except Exception:
+        state["interval_min"] = DEFAULT_AUTO_SYNC_INTERVAL_MIN
+    try:
+        state["last_sync_ts"] = float(state.get("last_sync_ts", 0.0))
+    except Exception:
+        state["last_sync_ts"] = 0.0
+    return state
+
+def _save_auto_sync_state(state_dict):
+    try:
+        _atomic_write_json(AUTO_SYNC_STATE_FILE, state_dict, keep_backups=0)
+    except Exception:
+        pass
+
+def sync_all_from_gdrive(force=False, ignore_interval=False):
     sync_meta_file = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
-    if not force and os.path.exists(sync_meta_file):
-        st.session_state["_last_gdrive_sync_ts"] = time.time()
-        st.session_state.setdefault("_gdrive_diag", "⚡ 高速起動モード（最新ファイルを読み込む時は右上の同期ボタンを押してください）")
+    auto_state = _load_auto_sync_state()
+    interval_min = int(auto_state.get("interval_min", DEFAULT_AUTO_SYNC_INTERVAL_MIN))
+    now_ts = time.time()
+
+    # 手動同期直後のリラン時は、直前の同期結果メッセージをそのまま1回表示する
+    just_msg = st.session_state.pop("_just_gdrive_sync_msg", None)
+    if just_msg and not force and not ignore_interval:
+        st.session_state["_last_gdrive_sync_ts"] = float(auto_state.get("last_sync_ts", now_ts))
+        st.session_state["_gdrive_diag"] = just_msg
         return True
+
+    # 社内PC（Gドライブ直結環境）ではローカルファイルが最新のため自動API同期を省略
+    if not force and not ignore_interval and os.path.exists(BASE_SHARE):
+        st.session_state["_last_gdrive_sync_ts"] = now_ts
+        st.session_state["_gdrive_diag"] = "💻 ローカルGドライブ直結モード（PC側Googleドライブと常時連動）"
+        return True
+
+    if not force and not ignore_interval and os.path.exists(sync_meta_file):
+        last_ts = float(auto_state.get("last_sync_ts", 0.0))
+        if last_ts <= 0.0:
+            try:
+                last_ts = os.path.getmtime(sync_meta_file)
+            except Exception:
+                last_ts = 0.0
+        last_jst = str(auto_state.get("last_sync_jst", "") or "")
+        if not last_jst and last_ts > 0.0:
+            last_jst = (datetime.utcfromtimestamp(last_ts) + timedelta(hours=9)).strftime("%H:%M:%S")
+
+        if interval_min <= 0:
+            st.session_state["_last_gdrive_sync_ts"] = last_ts or now_ts
+            st.session_state["_gdrive_diag"] = f"⚡ 高速起動モード（自動同期OFF／前回同期: {last_jst or '未記録'}｜右上の同期ボタンで更新）"
+            return True
+
+        elapsed = now_ts - last_ts
+        interval_sec = interval_min * 60
+        if last_ts > 0.0 and elapsed < interval_sec:
+            rem_min = max(1, int(math.ceil((interval_sec - elapsed) / 60.0)))
+            st.session_state["_last_gdrive_sync_ts"] = last_ts
+            st.session_state["_gdrive_diag"] = f"⚡ 自動同期待機中（前回同期: {last_jst} JST ｜ 次回自動確認まで約{rem_min}分 ｜ 間隔:{interval_min}分）"
+            return True
 
     service, folder_id = get_gdrive_service_and_folder()
     if not service or not folder_id:
@@ -629,10 +694,14 @@ def sync_all_from_gdrive(force=False):
 
         # ローカルに残っている古い yayoi_*.csv のうち、今ドライブ直下に無い（『済』に移動された）ものを掃除
         current_drive_names = {it.get("name", "") for it in items}
+        removed_files = []
         for old_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "yayoi_*.csv")):
             if os.path.basename(old_f) not in current_drive_names:
-                try: os.remove(old_f)
-                except Exception: pass
+                try:
+                    os.remove(old_f)
+                    removed_files.append(os.path.basename(old_f))
+                except Exception:
+                    pass
 
         downloaded_files = []
 
@@ -969,20 +1038,31 @@ def sync_all_from_gdrive(force=False):
                         os.remove(old_ff)
                     except Exception:
                         pass
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(local_meta, f, ensure_ascii=False, indent=2)
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(local_meta, f, ensure_ascii=False, indent=2)
 
-        st.session_state["_gdrive_diag"] = (
-            f"☁️ 同期OK（{datetime.now().strftime('%H:%M:%S')}）｜"
+        now_jst_str = _now_jst_safe().strftime("%H:%M:%S")
+        mode_lbl = "全件再同期OK" if force else ("手動差分同期OK" if ignore_interval else "自動差分同期OK")
+        diag_str = (
+            f"☁️ {mode_lbl}（{now_jst_str} JST）｜"
             f"マスターExcel: {master_detected_name} ｜ "
             f"直下の売上CSV: {sorted(drive_csv_names)} ｜ "
             f"今回DL: {downloaded_files if downloaded_files else '変更なし'}"
         )
+        st.session_state["_gdrive_diag"] = diag_str
         st.session_state["_last_gdrive_sync_ts"] = time.time()
-        if downloaded_files:
+        auto_state["last_sync_ts"] = time.time()
+        auto_state["last_sync_jst"] = now_jst_str
+        auto_state["last_diag"] = diag_str
+        _save_auto_sync_state(auto_state)
+        if downloaded_files or removed_files:
             st.cache_data.clear()
         return True
     except Exception as e:
+        # 一時的な通信エラー時は2分間クールダウンして画面操作が毎回止まらないようにする
+        if interval_min > 0:
+            auto_state["last_sync_ts"] = time.time() - max(0, (interval_min * 60) - 120)
+            _save_auto_sync_state(auto_state)
         st.session_state["_gdrive_diag"] = f"❌ ドライブ同期エラー: {str(e)}"
         return False
 
@@ -4027,10 +4107,36 @@ if not _is_mtg_proj_clean:
         is_mobile_view = st.toggle("📱 スマホ最適化表示", value=False, key="mobile_opt_toggle")
     with col_upload:
         with st.expander("📥 データ追加・在庫更新・バックアップ", expanded=False):
-            if st.button("☁️ Googleドライブの最新ファイルを今すぐ同期", use_container_width=True):
-                sync_all_from_gdrive(force=True)
-                st.cache_data.clear()
+            _auto_st_ui = _load_auto_sync_state()
+            _int_opts = [5, 10, 15, 30, 60, 0]
+            _cur_int = _auto_st_ui.get("interval_min", DEFAULT_AUTO_SYNC_INTERVAL_MIN)
+            if _cur_int not in _int_opts:
+                _cur_int = DEFAULT_AUTO_SYNC_INTERVAL_MIN
+            _sel_int = st.selectbox(
+                "⏱️ Googleドライブ自動差分同期の間隔",
+                _int_opts,
+                index=_int_opts.index(_cur_int),
+                format_func=lambda m: f"{m}分ごとに自動で最新CSVを確認" if m > 0 else "手動のみ（自動同期OFF）",
+                key="gdrive_auto_sync_interval_sel",
+            )
+            if _sel_int != _cur_int:
+                _auto_st_ui["interval_min"] = int(_sel_int)
+                _save_auto_sync_state(_auto_st_ui)
                 st.rerun()
+
+            _sync_b1, _sync_b2 = st.columns([1.6, 1.0])
+            with _sync_b1:
+                if st.button("☁️ 今すぐ最新ファイルを差分同期（高速）", type="primary", use_container_width=True):
+                    sync_all_from_gdrive(force=False, ignore_interval=True)
+                    st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
+                    st.cache_data.clear()
+                    st.rerun()
+            with _sync_b2:
+                if st.button("🔁 全件再DL", use_container_width=True, help="キャッシュを無視して全ファイルを強制再ダウンロードします"):
+                    sync_all_from_gdrive(force=True, ignore_interval=True)
+                    st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
+                    st.cache_data.clear()
+                    st.rerun()
 
             if st.button("🔄 全弥生CSVのM列(担当コード)から担当者を再読込・修復", use_container_width=True):
                 with st.spinner("Googleドライブ（『済』フォルダ含む）とローカルの弥生CSVからM列の担当コードを再読込しています..."):
