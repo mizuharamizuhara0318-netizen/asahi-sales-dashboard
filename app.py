@@ -577,6 +577,7 @@ def clear_all_app_caches():
         "load_inventory_and_order_data",
         "_parse_b2b_orders_json_cached",
         "load_sellersprite_competitor_files",
+        "_get_meeting_clean_df_cached",
     ):
         _fn_obj = globals().get(_fn_name)
         if _fn_obj is not None and hasattr(_fn_obj, "clear"):
@@ -584,6 +585,59 @@ def clear_all_app_caches():
                 _fn_obj.clear()
             except Exception:
                 pass
+    gc.collect()
+
+def clear_caches_for_changed_files(changed_files):
+    """更新されたファイル種別に応じて必要最小限のキャッシュだけをクリア（会議中の全キャッシュ消失を防止）"""
+    if not changed_files:
+        return
+    need_full = False
+    need_inv = False
+    need_b2b = False
+    need_fba = False
+    for fn in changed_files:
+        s = str(fn or "").lower()
+        bn = os.path.basename(s)
+        if "b2b_orders_cache.json" in bn or "b2b_oauth_token.json" in bn:
+            need_b2b = True
+        elif bn.startswith(("saved_", "meeting_", "smaregi_order_seq")):
+            continue
+        elif "ロジザード" in fn or "在庫確保" in fn or "発注検討" in fn:
+            need_inv = True
+        elif s.startswith("アマゾン出荷/") or "fba出荷" in s or "amazon注文" in s or "手数料" in s:
+            need_fba = True
+        else:
+            need_full = True
+            break
+
+    if need_full:
+        clear_all_app_caches()
+        return
+
+    if need_b2b:
+        for _fn_name in ("_parse_b2b_orders_json_cached", "_calc_b2b_unship_raw_all_global", "_calc_b2b_unship_raw_all_cached", "_build_b2b_tables_cached"):
+            _fn_obj = globals().get(_fn_name)
+            if _fn_obj is not None and hasattr(_fn_obj, "clear"):
+                try:
+                    _fn_obj.clear()
+                except Exception:
+                    pass
+    if need_inv:
+        for _fn_name in ("load_inventory_and_order_data", "_build_meeting_inventory_alert_cached", "find_file_multidir"):
+            _fn_obj = globals().get(_fn_name)
+            if _fn_obj is not None and hasattr(_fn_obj, "clear"):
+                try:
+                    _fn_obj.clear()
+                except Exception:
+                    pass
+    if need_fba:
+        for _fn_name in ("load_fba_detail_df", "load_fba_summary_df", "load_amz_order_detail_df", "load_amz_order_summary_df", "load_amz_fee_summary_map", "load_amz_fee_estimate_map"):
+            _fn_obj = globals().get(_fn_name)
+            if _fn_obj is not None and hasattr(_fn_obj, "clear"):
+                try:
+                    _fn_obj.clear()
+                except Exception:
+                    pass
     gc.collect()
 
 def get_gdrive_service_and_folder(timeout_sec=25):
@@ -740,6 +794,20 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
     if not force and not ignore_interval and os.path.exists(BASE_SHARE):
         st.session_state["_last_gdrive_sync_ts"] = now_ts
         st.session_state["_gdrive_diag"] = "💻 ローカルGドライブ直結モード（PC側Googleドライブと常時連動）"
+        return True
+
+    # 営業会議ダッシュボードで「会議中ロック」ON時は自動API同期を一時停止し、会議中のフリーズ・再読込を防ぐ
+    if (
+        (not force)
+        and (not ignore_interval)
+        and os.path.exists(sync_meta_file)
+        and _early_active_v == '🏛️ 営業会議ダッシュボード（統合版）'
+        and st.session_state.get("mtg_freeze_sync", True)
+    ):
+        last_ts = float(auto_state.get("last_sync_ts", 0.0)) or now_ts
+        last_jst = str(auto_state.get("last_sync_jst", "") or "")
+        st.session_state["_last_gdrive_sync_ts"] = last_ts
+        st.session_state["_gdrive_diag"] = f"🔒 会議中ロック動作中（自動同期停止・高速安定モード／最終同期: {last_jst or '済'}）"
         return True
 
     if not force and not ignore_interval and os.path.exists(sync_meta_file):
@@ -993,7 +1061,10 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         auto_state["last_diag"] = diag_str
         _save_auto_sync_state(auto_state)
         if downloaded_files or removed_files:
-            clear_all_app_caches()
+            if force:
+                clear_all_app_caches()
+            else:
+                clear_caches_for_changed_files(list(downloaded_files) + list(removed_files))
         return True
     except Exception as e:
         if interval_min > 0:
@@ -3155,7 +3226,7 @@ except Exception:
     pass
 _clickable_cust_table_func = components.declare_component("clickable_cust_table_v3", path=_CLICKABLE_TABLE_DIR)
 
-def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_rank_clickable_tbl_v3"):
+def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_rank_clickable_tbl_v3", max_h=580):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return None
@@ -3163,7 +3234,8 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
     left_cols = {"得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯"}
 
     col_width_map = {
-        "順位": "44px", "得意先名": "220px", "担当者": "64px", "販売金額": "105px",
+        "順位": "44px", "得意先名": "210px", "担当者": "60px", "販売金額": "105px",
+        "当年売上": "96px", "前年売上": "96px", "増減額": "104px", "前年比": "64px",
         "粗利額": "100px", "粗利率": "68px", "原価合計": "100px", "数量": "74px", "取扱品目数": "74px", "構成比": "68px"
     }
 
@@ -3187,7 +3259,8 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
             if _is_fin_num and c not in center_cols:
                 val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-")))
-            style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ""
+            is_pos_diff = (c in ["増減", "増減額"] and _is_fin_num and val > 0)
+            style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if is_pos_diff else "")
 
             if c == "得意先名":
                 safe_c = val_str.replace('"', '&quot;')
@@ -3196,9 +3269,138 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
                 cells.append(f"<td style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px}; {style_extra}'>{val_str}</td>")
         body_rows.append(f"<tr{row_cls}>{''.join(cells)}</tr>")
 
-    full_html = f"<div class='tbl-wrap'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
-    calc_h = min(600, 75 + len(df_data) * 35)
+    full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
+    calc_h = min(max_h + 20, 75 + len(df_data) * 35)
     return _clickable_cust_table_func(table_html=full_html, height=calc_h, key=comp_key)
+
+@st.dialog("📊 得意先別・商品ごとの前年比 変動内訳", width="large")
+def show_customer_yoy_product_diff_dialog(cust_name, cur_sub_df, ly_sub_df, period_text, ly_period_text, mode="down"):
+    st.markdown(f"#### 🏢 対象得意先：**{cust_name}**")
+    st.caption(f"📅 当年：`{period_text}`  vs  前年：`{ly_period_text}`")
+
+    cur_p = (
+        cur_sub_df.groupby("商品コード", as_index=False).agg(
+            商品名=("商品名", "last"),
+            当年数量=("数量", "sum"),
+            当年売上=("金額", "sum"),
+            当年粗利=("粗利額", "sum"),
+        )
+        if (cur_sub_df is not None and not cur_sub_df.empty)
+        else pd.DataFrame(columns=["商品コード", "商品名", "当年数量", "当年売上", "当年粗利"])
+    )
+    ly_p = (
+        ly_sub_df.groupby("商品コード", as_index=False).agg(
+            商品名_前年=("商品名", "last"),
+            前年数量=("数量", "sum"),
+            前年売上=("金額", "sum"),
+        )
+        if (ly_sub_df is not None and not ly_sub_df.empty)
+        else pd.DataFrame(columns=["商品コード", "商品名_前年", "前年数量", "前年売上"])
+    )
+
+    merged = pd.merge(cur_p, ly_p, on="商品コード", how="outer")
+    if merged.empty:
+        st.info("該当する商品データがありません。")
+        return
+
+    merged["商品名"] = merged["商品名"].fillna("").astype(str).str.strip()
+    merged["商品名_前年"] = merged["商品名_前年"].fillna("").astype(str).str.strip()
+    merged["商品名"] = merged.apply(lambda r: r["商品名"] if r["商品名"] else (r["商品名_前年"] or str(r["商品コード"])), axis=1)
+    for nc in ("当年数量", "前年数量", "当年売上", "前年売上", "当年粗利"):
+        merged[nc] = merged[nc].fillna(0).round().astype(int)
+    merged["数量増減"] = merged["当年数量"] - merged["前年数量"]
+    merged["増減額"] = merged["当年売上"] - merged["前年売上"]
+    merged["前年比"] = merged.apply(
+        lambda r: f"{(r['当年売上'] / r['前年売上'] * 100):.0f}%" if r["前年売上"] > 0 else ("新規" if r["当年売上"] > 0 else "-"),
+        axis=1,
+    )
+
+    def _classify_prod_diff(r):
+        cy, ly, d = int(r["当年売上"]), int(r["前年売上"]), int(r["増減額"])
+        if ly > 0 and cy == 0:
+            return "🔴 取引消滅"
+        if ly == 0 and cy > 0:
+            return "✨ 新規導入"
+        if d < 0:
+            return "📉 減少"
+        if d > 0:
+            return "📈 増加"
+        return "➡️ 横ばい"
+
+    merged["判定"] = merged.apply(_classify_prod_diff, axis=1)
+
+    tot_cur = int(merged["当年売上"].sum())
+    tot_ly = int(merged["前年売上"].sum())
+    tot_diff = tot_cur - tot_ly
+    tot_yoy = f"{(tot_cur / tot_ly * 100):.1f}%" if tot_ly > 0 else ("新規" if tot_cur > 0 else "-")
+    down_only = merged[merged["増減額"] < 0]
+    gone_cnt = int((merged["判定"] == "🔴 取引消滅").sum())
+    up_only = merged[merged["増減額"] > 0]
+    diff_color = "#dc2626" if tot_diff < 0 else "#15803d"
+
+    st.markdown(
+        f"<div class='total-card' style='border-left-color:{diff_color}; margin-bottom:10px;'>"
+        f"<b>当年売上:</b> ¥{tot_cur:,} &nbsp;|&nbsp; "
+        f"<b>前年売上:</b> ¥{tot_ly:,} &nbsp;|&nbsp; "
+        f"<b>増減額:</b> <span style='color:{diff_color}; font-size:16px; font-weight:bold;'>{tot_diff:+,}円</span>（前年比 <b>{tot_yoy}</b>）<br>"
+        f"<span style='font-size:12px;'>"
+        f"📉 減少商品: <b style='color:#dc2626;'>{len(down_only):,}品目 ({int(down_only['増減額'].sum()):+,}円)</b>"
+        f"（うち取引消滅: <b>{gone_cnt:,}品目</b>） &nbsp;｜&nbsp; "
+        f"📈 増加・新規商品: <b style='color:#15803d;'>{len(up_only):,}品目 ({int(up_only['増減額'].sum()):+,}円)</b>"
+        f"</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    fc1, fc2, fc3 = st.columns([2.1, 1.9, 1.1])
+    with fc1:
+        flt_opt = st.radio(
+            "絞り込み",
+            ["すべて", "📉 減少のみ", "🔴 取引消滅のみ", "📈 増加・新規のみ"],
+            index=1 if mode == "down" and len(down_only) > 0 else (3 if mode == "up" and len(up_only) > 0 else 0),
+            horizontal=True,
+            key=f"yoy_dlg_flt_{cust_name}_{mode}",
+        )
+    with fc2:
+        sort_opt = st.radio(
+            "並び順",
+            ["📉 減少額が大きい順", "📈 増加額が大きい順", "💰 当年売上順"],
+            index=0 if mode == "down" else 1,
+            horizontal=True,
+            key=f"yoy_dlg_sort_{cust_name}_{mode}",
+        )
+
+    view_df = merged.copy()
+    if flt_opt == "📉 減少のみ":
+        view_df = view_df[view_df["増減額"] < 0]
+    elif flt_opt == "🔴 取引消滅のみ":
+        view_df = view_df[view_df["判定"] == "🔴 取引消滅"]
+    elif flt_opt == "📈 増加・新規のみ":
+        view_df = view_df[view_df["増減額"] > 0]
+
+    if sort_opt == "📉 減少額が大きい順":
+        view_df = view_df.sort_values(["増減額", "前年売上"], ascending=[True, False])
+    elif sort_opt == "📈 増加額が大きい順":
+        view_df = view_df.sort_values(["増減額", "当年売上"], ascending=[False, False])
+    else:
+        view_df = view_df.sort_values(["当年売上", "前年売上"], ascending=[False, False])
+
+    view_df = view_df.reset_index(drop=True)
+    view_df.insert(0, "順位", range(1, len(view_df) + 1))
+    show_cols = ["順位", "判定", "商品コード", "商品名", "当年数量", "前年数量", "数量増減", "当年売上", "前年売上", "増減額", "前年比"]
+    out_df = view_df[show_cols]
+
+    with fc3:
+        st.write("")
+        st.download_button(
+            "📥 Excel保存",
+            data=generate_excel_bytes(out_df, f"{cust_name}_商品別変動"),
+            file_name=f"得意先別商品変動_{cust_name}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key=f"yoy_dlg_dl_{cust_name}_{mode}",
+        )
+
+    render_universal_table(out_df, max_h=460)
 
 def build_customer_all_products_df(sub_df):
     if sub_df is None or sub_df.empty:
@@ -4777,9 +4979,6 @@ elif view_type == '📢 Amazon広告ROAS・損益分岐分析':
     ensure_jan_master()
 elif view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     ensure_target_master()
-    ensure_customer_master()
-    ensure_inventory_masters()
-    ensure_jan_master()
 
 try:
     if _qp_view != view_type:
@@ -6930,20 +7129,165 @@ if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）',
 # ========================================================
 # ★ 🏛️ 営業会議ダッシュボード（統合版：A担当者切替・B常時KPI・C変動トピック・Dパワポ出力・F投影モード）
 # ========================================================
-if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
-    m_first_seen, m_code_to_name, _, _ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
+@st.cache_resource(show_spinner=False, max_entries=1)
+def _get_meeting_clean_df_cached(df_len, data_sig):
+    """営業会議用：スマイルキッズ（自社拠点）除外済みDataFrameを初回1回だけ作成・共有"""
+    return _exclude_smilekids_cust(df)
 
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=900)
+def _compute_meeting_core_cached(df_len, data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, cur_m_staff, fiscal_year, latest_ym):
+    """営業会議KPI・担当者別基本集計をキャッシュし、タブ切替やPOP開閉のたびに27万行を再計算しない"""
+    m_df_clean = _get_meeting_clean_df_cached(df_len, data_sig)
+    m_cur_all = m_df_clean[(m_df_clean["年月"] >= m_s_ym) & (m_df_clean["年月"] <= m_e_ym)]
+    m_ly_all = m_df_clean[(m_df_clean["年月"] >= m_ly_s_ym) & (m_df_clean["年月"] <= m_ly_e_ym)]
+    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else m_cur_all[m_cur_all["担当者"] == cur_m_staff]
+    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else m_ly_all[m_ly_all["担当者"] == cur_m_staff]
+
+    if not m_cur_df.empty:
+        m_st_base = m_cur_df.groupby("担当者").agg(
+            販売金額=("金額", "sum"), 数量=("数量", "sum"), 原価合計=("原価合計", "sum"),
+            粗利額=("粗利額", "sum"), 担当得意先数=("得意先名", "nunique"), 取扱品目数=("商品コード", "nunique"),
+        ).reset_index()
+        m_st_base = m_st_base[m_st_base["担当者"].astype(str).str.strip() != ""]
+        if not m_ly_df.empty:
+            _ly_st_m = m_ly_df.groupby("担当者").agg(前年売上額=("金額", "sum")).reset_index()
+            m_st_base = pd.merge(m_st_base, _ly_st_m, on="担当者", how="left").fillna(0)
+        else:
+            m_st_base["前年売上額"] = 0
+        m_st_base["前年売上額"] = m_st_base["前年売上額"].astype(int)
+    else:
+        m_st_base = pd.DataFrame()
+
+    kpi_sales = int(m_cur_df["金額"].sum()) if not m_cur_df.empty else 0
+    kpi_prof = int(m_cur_df["粗利額"].sum()) if not m_cur_df.empty else 0
+    kpi_cust_cnt = int(m_cur_df["得意先名"].nunique()) if not m_cur_df.empty else 0
+    if cur_m_staff == "（すべて）":
+        kpi_ly = int(m_ly_all["金額"].sum()) if not m_ly_all.empty else 0
+    else:
+        _cur_st_custs = set(m_cur_df["得意先名"].dropna().unique()) if not m_cur_df.empty else set()
+        if _cur_st_custs and not m_ly_all.empty:
+            kpi_ly = int(m_ly_all[m_ly_all["得意先名"].isin(_cur_st_custs)]["金額"].sum())
+        else:
+            kpi_ly = int(m_ly_df["金額"].sum()) if not m_ly_df.empty else 0
+
+    _ytd_start_ym = f"{fiscal_year}年07月"
+    _ytd_scope = m_df_clean[(m_df_clean["年月"] >= _ytd_start_ym) & (m_df_clean["年月"] <= latest_ym)]
+    if cur_m_staff != "（すべて）":
+        _ytd_scope = _ytd_scope[_ytd_scope["担当者"] == cur_m_staff]
+    _ytd_sales = int(_ytd_scope["金額"].sum()) if not _ytd_scope.empty else 0
+
+    return m_st_base, kpi_sales, kpi_prof, kpi_cust_cnt, kpi_ly, _ytd_sales
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=900)
+def _compute_meeting_topics_cached(df_len, data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, cur_m_staff, one_year_ago_iso, max_date_str, jan_len):
+    """Tab⑤ 変動・注目トピック（大幅ダウン/大幅アップ得意先・新商品TOP10）をキャッシュ計算"""
+    m_df_clean = _get_meeting_clean_df_cached(df_len, data_sig)
+    m_cur_all = m_df_clean[(m_df_clean["年月"] >= m_s_ym) & (m_df_clean["年月"] <= m_e_ym)]
+    m_ly_all = m_df_clean[(m_df_clean["年月"] >= m_ly_s_ym) & (m_df_clean["年月"] <= m_ly_e_ym)]
+    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else m_cur_all[m_cur_all["担当者"] == cur_m_staff]
+    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else m_ly_all[m_ly_all["担当者"] == cur_m_staff]
+
+    _c_cur_t = m_cur_df.groupby("得意先名").agg(担当者=("担当者", "last"), 当年売上=("金額", "sum")).reset_index() if not m_cur_df.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年売上"])
+    if cur_m_staff == "（すべて）":
+        _c_ly_t = m_ly_all.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not m_ly_all.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
+    else:
+        _topic_cust_pool = set(_c_cur_t["得意先名"].dropna().unique()) | (set(m_ly_df["得意先名"].dropna().unique()) if not m_ly_df.empty else set())
+        _ly_pool_df = m_ly_all[m_ly_all["得意先名"].isin(_topic_cust_pool)] if (_topic_cust_pool and not m_ly_all.empty) else pd.DataFrame()
+        _c_ly_t = _ly_pool_df.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not _ly_pool_df.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
+
+    _c_diff_t = pd.merge(_c_cur_t, _c_ly_t, on="得意先名", how="outer").fillna(0)
+    if not _c_diff_t.empty:
+        _c_diff_t["担当者"] = _c_diff_t.apply(lambda r: str(r["担当者"]).strip() if str(r["担当者"]).strip() not in ("", "0", "0.0") else cached_cust_to_staff_map.get(str(r["得意先名"]), ""), axis=1)
+        _c_diff_t["当年売上"] = _c_diff_t["当年売上"].astype(int)
+        _c_diff_t["前年売上"] = _c_diff_t["前年売上"].astype(int)
+        _c_diff_t["増減額"] = _c_diff_t["当年売上"] - _c_diff_t["前年売上"]
+        _c_diff_t["前年比"] = _c_diff_t.apply(lambda r: f"{(r['当年売上']/r['前年売上']*100):.0f}%" if r["前年売上"] > 0 else ("新規" if r["当年売上"] > 0 else "-"), axis=1)
+        m_up_cust_df = _c_diff_t[_c_diff_t["増減額"] > 0].sort_values("増減額", ascending=False).head(10).reset_index(drop=True)
+        m_down_cust_df = _c_diff_t[_c_diff_t["増減額"] < 0].sort_values("増減額", ascending=True).head(10).reset_index(drop=True)
+    else:
+        m_up_cust_df, m_down_cust_df = pd.DataFrame(), pd.DataFrame()
+
+    m_first_seen, _, _, _ = _build_sales_lookup_cache(df_len, max_date_str, jan_len)
+    one_yr_ts = pd.Timestamp(one_year_ago_iso)
+    _true_new_skus_m = {sk for sk, fdt in m_first_seen.items() if pd.notna(fdt) and fdt >= one_yr_ts}
+    _np_sub_m = m_cur_df[m_cur_df["商品コード"].isin(_true_new_skus_m)] if not m_cur_df.empty else pd.DataFrame()
+    if not _np_sub_m.empty:
+        m_new_prod_df = _np_sub_m.groupby(["商品コード", "商品名"]).agg(
+            販売金額=("金額", "sum"), 数量=("数量", "sum"), 粗利額=("粗利額", "sum"), 導入社数=("得意先名", "nunique")
+        ).reset_index().sort_values("販売金額", ascending=False).head(10).reset_index(drop=True)
+        m_new_prod_df["初回売上日"] = m_new_prod_df["商品コード"].map(lambda c: m_first_seen.get(c).strftime("%Y/%m/%d") if pd.notna(m_first_seen.get(c)) else "-")
+        m_new_prod_df["粗利率"] = m_new_prod_df.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+        m_new_prod_df.insert(0, "順位", range(1, len(m_new_prod_df) + 1))
+        m_new_prod_df = m_new_prod_df[["順位", "商品コード", "商品名", "初回売上日", "導入社数", "数量", "販売金額", "粗利額", "粗利率"]]
+    else:
+        m_new_prod_df = pd.DataFrame()
+
+    return m_up_cust_df, m_down_cust_df, m_new_prod_df
+
+
+@st.cache_data(show_spinner=False, max_entries=2, ttl=900)
+def _build_meeting_inventory_alert_cached(inv_sig, name_len, df_len, max_date_str, jan_len):
+    """在庫不足・要発注アラート集計表をキャッシュ（毎回3,000SKUループしない）"""
+    _, m_code_to_name_c, _, _ = _build_sales_lookup_cache(df_len, max_date_str, jan_len)
+    return _build_meeting_inventory_alert_summary(
+        logi_inv_map, yayoi_kakuho_map, hacchu_master_map, m_code_to_name_c
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=900)
+def _build_mtg_top_cust_cached(df_len, data_sig, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_term_s, mt_ly_term_e, cur_m_staff, top_n=20):
+    """Tab② 上位客先別売上実績をキャッシュ"""
+    m_df_clean = _get_meeting_clean_df_cached(df_len, data_sig)
+    m_single_cur = m_df_clean[m_df_clean["年月"] == m_tgt_ym]
+    if cur_m_staff != "（すべて）":
+        m_single_cur = m_single_cur[m_single_cur["担当者"] == cur_m_staff]
+    m_single_ly_all = m_df_clean[m_df_clean["年月"] == mt_ly_ym]
+    m_ytd_cur_all = m_df_clean[(m_df_clean["年月"] >= mt_term_s) & (m_df_clean["年月"] <= m_tgt_ym)]
+    m_ytd_ly_all = m_df_clean[(m_df_clean["年月"] >= mt_ly_term_s) & (m_df_clean["年月"] <= mt_ly_term_e)]
+
+    c_s = m_single_cur.groupby("得意先名")["金額"].sum() if not m_single_cur.empty else pd.Series()
+    l_s = m_single_ly_all.groupby("得意先名")["金額"].sum() if not m_single_ly_all.empty else pd.Series()
+    yc_s = m_ytd_cur_all.groupby("得意先名")["金額"].sum() if not m_ytd_cur_all.empty else pd.Series()
+    yl_s = m_ytd_ly_all.groupby("得意先名")["金額"].sum() if not m_ytd_ly_all.empty else pd.Series()
+    t_list = c_s.nlargest(top_n).index.tolist() if not c_s.empty else []
+    rows_tc = []
+    t1 = t2 = t3 = t4 = 0
+    for rk_i, cn in enumerate(t_list, 1):
+        v1, v2, v3, v4 = int(c_s.get(cn, 0)), int(l_s.get(cn, 0)), int(yc_s.get(cn, 0)), int(yl_s.get(cn, 0))
+        t1 += v1; t2 += v2; t3 += v3; t4 += v4
+        rows_tc.append({
+            "順位": str(rk_i), "客先名": cn, "売上実績": v1, "前年実績": v2,
+            "前年比": f"{(v1/v2*100):.0f}%" if v2 != 0 else "-", "増減": v1 - v2,
+            "今期累計実績": v3, "前期累計実績": v4,
+            "累計前年比": f"{(v3/v4*100):.0f}%" if v4 != 0 else "-",
+        })
+    if not rows_tc:
+        return pd.DataFrame()
+    tot_tc = pd.DataFrame([{
+        "順位": "", "客先名": "合計", "売上実績": t1, "前年実績": t2,
+        "前年比": f"{(t1/t2*100):.0f}%" if t2 != 0 else "-", "増減": t1 - t2,
+        "今期累計実績": t3, "前期累計実績": t4,
+        "累計前年比": f"{(t3/t4*100):.0f}%" if t4 != 0 else "-",
+    }])
+    return pd.concat([pd.DataFrame(rows_tc), tot_tc], ignore_index=True)
+
+
+if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     if "mtg_sel_staff" not in st.session_state:
         st.session_state["mtg_sel_staff"] = "（すべて）"
     if "mtg_sub_tab" not in st.session_state:
         st.session_state["mtg_sub_tab"] = "staff"
     if "mtg_clean_proj_mode" not in st.session_state:
         st.session_state["mtg_clean_proj_mode"] = False
+    if "mtg_freeze_sync" not in st.session_state:
+        st.session_state["mtg_freeze_sync"] = True
     if "m_hub_ed_ver" not in st.session_state:
         st.session_state["m_hub_ed_ver"] = 0
 
-    # --- 最上部：タイトル ＋ F. 投影スッキリ表示トグル ＋ D. PowerPoint一括出力プレースホルダ ---
-    hdr_c1, hdr_c2, hdr_c3 = st.columns([2.8, 1.3, 1.5])
+    # --- 最上部：タイトル ＋ 会議中ロック ＋ 投影スッキリ表示 ＋ PowerPoint一括出力 ---
+    hdr_c1, hdr_c2, hdr_c3, hdr_c4 = st.columns([2.35, 1.15, 1.15, 1.35])
     with hdr_c1:
         st.markdown(
             "<div class='mtg-proj-hdr'>"
@@ -6953,12 +7297,19 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
             unsafe_allow_html=True,
         )
     with hdr_c2:
+        st.toggle(
+            "🔒 会議中ロック",
+            value=bool(st.session_state.get("mtg_freeze_sync", True)),
+            key="mtg_freeze_sync",
+            help="ONの間はGoogleドライブ自動同期を一時停止し、長時間の会議でも途中で重くなったりキャッシュが消えるのを防ぎます。",
+        )
+    with hdr_c3:
         _prev_proj = bool(st.session_state.get("mtg_clean_proj_mode", False))
-        _new_proj = st.toggle("🖥️ 投影スッキリ表示", value=_prev_proj, key="mtg_clean_proj_toggle_ui")
+        _new_proj = st.toggle("🖥️ 投影スッキリ", value=_prev_proj, key="mtg_clean_proj_toggle_ui")
         if _new_proj != _prev_proj:
             st.session_state["mtg_clean_proj_mode"] = _new_proj
             st.rerun()
-    with hdr_c3:
+    with hdr_c4:
         pptx_btn_slot = st.empty()
 
     # --- 共通期間コントロールバー ---
@@ -7002,17 +7353,13 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     m_e_y, m_e_m = int(m_e_ym[:4]), int(m_e_ym[5:7])
     m_ly_s_ym = f"{m_s_y - 1}年{m_s_m:02d}月"
     m_ly_e_ym = f"{m_e_y - 1}年{m_e_m:02d}月"
+    m_ly_period_text = f"{m_ly_s_ym}" if m_ly_s_ym == m_ly_e_ym else f"{m_ly_s_ym} 〜 {m_ly_e_ym}"
     m_active_months = [int(ym[5:7]) for ym in valid_ym if m_s_ym <= ym <= m_e_ym]
     if not m_active_months:
         m_active_months = [m_e_m]
 
     m_bl_start_str = f"{m_s_y:04d}-{m_s_m:02d}-01"
     m_bl_end_str = (pd.Timestamp(year=m_e_y, month=m_e_m, day=1) + pd.offsets.MonthEnd(1)).strftime("%Y-%m-%d")
-
-    # 期間データ抽出（全社ベース・スマイルキッズ株式会社の各営業所は実績対象外）
-    m_df_clean = _exclude_smilekids_cust(df)
-    m_cur_all = m_df_clean[(m_df_clean["年月"] >= m_s_ym) & (m_df_clean["年月"] <= m_e_ym)]
-    m_ly_all = m_df_clean[(m_df_clean["年月"] >= m_ly_s_ym) & (m_df_clean["年月"] <= m_ly_e_ym)]
 
     # --- A. 担当者ワンクリック切替バー ---
     _base_staff_order = ["小泉", "水原", "西山", "松平", "鈴木", "穴山", "川村", "田中", "原"]
@@ -7036,9 +7383,10 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     cur_m_staff = st.session_state.get("mtg_sel_staff", "（すべて）")
     cur_staff_disp = "全社" if cur_m_staff == "（すべて）" else f"{cur_m_staff} 担当"
 
-    # 担当者適用後データ
-    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else m_cur_all[m_cur_all["担当者"] == cur_m_staff]
-    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else m_ly_all[m_ly_all["担当者"] == cur_m_staff]
+    # ★高速キャッシュ：KPI＆担当者別ベース集計を即座に取得（27万行フルスキャンなし）
+    m_st_base, kpi_sales, kpi_prof, kpi_cust_cnt, kpi_ly, _ytd_sales = _compute_meeting_core_cached(
+        len(df), _data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, cur_m_staff, fiscal_year, latest_ym
+    )
 
     # B2B未出荷残（対象期間内のみ厳密抽出）＋ 任意で弥生在庫確保残
     m_b2b_by_staff, m_b2b_ord_df, m_b2b_det_df, m_b2b_ex_df, m_is_past_closed, m_bl_note = _get_b2b_unship_for_period(
@@ -7048,6 +7396,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     m_yayoi_kk_by_staff = {}
     m_yayoi_kk_rows = []
     if mtg_inc_kakuho and not m_is_past_closed:
+        ensure_inventory_masters()
         ensure_member_price_master()
         if not yayoi_kakuho_df.empty:
             _sku_avg_p = df[df["数量"] > 0].groupby("商品コード")["単価"].last().to_dict() if not df.empty else {}
@@ -7097,18 +7446,9 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
             v += int(m_yayoi_kk_by_staff.get(ns, 0))
         return v
 
-    # --- ① 担当者別 集計表（全社/個人で共通利用＋PPTX用） ---
-    if not m_cur_df.empty:
-        m_st_agg = m_cur_df.groupby("担当者").agg(
-            販売金額=("金額", "sum"), 数量=("数量", "sum"), 原価合計=("原価合計", "sum"),
-            粗利額=("粗利額", "sum"), 担当得意先数=("得意先名", "nunique"), 取扱品目数=("商品コード", "nunique"),
-        ).reset_index()
-        m_st_agg = m_st_agg[m_st_agg["担当者"].astype(str).str.strip() != ""]
-        if not m_ly_df.empty:
-            _ly_st_m = m_ly_df.groupby("担当者").agg(前年売上額=("金額", "sum")).reset_index()
-            m_st_agg = pd.merge(m_st_agg, _ly_st_m, on="担当者", how="left").fillna(0)
-        else:
-            m_st_agg["前年売上額"] = 0
+    # --- ① 担当者別 集計表（軽量10行のみの演算） ---
+    if not m_st_base.empty:
+        m_st_agg = m_st_base.copy()
         m_st_agg["未出荷注文残"] = m_st_agg["担当者"].map(_m_staff_bl)
         m_st_agg["着地見込額(残含)"] = m_st_agg["販売金額"] + m_st_agg["未出荷注文残"]
         m_st_agg["期間目標額"] = m_st_agg["担当者"].map(_m_calc_period_tgt)
@@ -7118,7 +7458,6 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         m_st_agg["見込目標差額"] = m_st_agg["着地見込額(残含)"] - m_st_agg["期間目標額"]
         m_st_agg["通期目標額"] = m_st_agg["担当者"].map(_m_calc_ann_tgt)
         m_st_agg["通期進捗率"] = m_st_agg.apply(lambda r: f"{(r['販売金額']/r['通期目標額']*100):.1f}%" if r["通期目標額"] > 0 else "-", axis=1)
-        m_st_agg["前年売上額"] = m_st_agg["前年売上額"].astype(int)
         m_st_agg["増減額"] = m_st_agg["販売金額"] - m_st_agg["前年売上額"]
         m_st_agg["前年比"] = m_st_agg.apply(lambda r: f"{(r['販売金額']/r['前年売上額']*100):.1f}%" if r["前年売上額"] > 0 else "-", axis=1)
         m_st_agg["粗利率"] = m_st_agg.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
@@ -7130,31 +7469,14 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         m_st_agg = pd.DataFrame()
 
     # --- B. 上部サマリーKPI帯（常時固定表示） ---
-    kpi_sales = int(m_cur_df["金額"].sum()) if not m_cur_df.empty else 0
-    kpi_prof = int(m_cur_df["粗利額"].sum()) if not m_cur_df.empty else 0
-    kpi_cust_cnt = int(m_cur_df["得意先名"].nunique()) if not m_cur_df.empty else 0
     if cur_m_staff == "（すべて）":
-        kpi_ly = int(m_ly_all["金額"].sum()) if not m_ly_all.empty else 0
         kpi_tgt = int(sum(_m_calc_period_tgt(s) for s in staff_target_master.keys()))
         kpi_ann_tgt = int(sum(_m_calc_ann_tgt(s) for s in staff_target_master.keys()))
         kpi_bl = int(m_st_agg["未出荷注文残"].sum()) if not m_st_agg.empty else int(sum(m_b2b_by_staff.values()))
     else:
-        # 担当者が変わっていても、現在その担当が持つ得意先の前年実績を合算（当期売上ゼロ時のみ前年担当ベースにフォールバック）
-        _cur_st_custs = set(m_cur_df["得意先名"].dropna().unique()) if not m_cur_df.empty else set()
-        if _cur_st_custs and not m_ly_all.empty:
-            kpi_ly = int(m_ly_all[m_ly_all["得意先名"].isin(_cur_st_custs)]["金額"].sum())
-        else:
-            kpi_ly = int(m_ly_df["金額"].sum()) if not m_ly_df.empty else 0
         kpi_tgt = _m_calc_period_tgt(cur_m_staff)
         kpi_ann_tgt = _m_calc_ann_tgt(cur_m_staff)
         kpi_bl = _m_staff_bl(cur_m_staff)
-
-    # 当期累計実績（通期進捗率用・スマイルキッズ除外済）
-    _ytd_start_ym = f"{fiscal_year}年07月"
-    _ytd_scope = m_df_clean[(m_df_clean["年月"] >= _ytd_start_ym) & (m_df_clean["年月"] <= latest_ym)]
-    if cur_m_staff != "（すべて）":
-        _ytd_scope = _ytd_scope[_ytd_scope["担当者"] == cur_m_staff]
-    _ytd_sales = int(_ytd_scope["金額"].sum()) if not _ytd_scope.empty else 0
 
     kpi_fc = kpi_sales + kpi_bl
     kpi_ach_s = f"{(kpi_sales / kpi_tgt * 100):.1f}%" if kpi_tgt > 0 else "-"
@@ -7219,7 +7541,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                     st.rerun()
     active_mtg_tab = st.session_state.get("mtg_sub_tab", "staff")
 
-    # --- 共通データ事前構築（上位客先・変動トピック・比較シート・PPTXで共用） ---
+    # 基準月パラメータ（軽量文字列計算のみ）
     m_tgt_ym = sel_manual_ym
     mt_y, mt_m = int(m_tgt_ym[:4]), int(m_tgt_ym[5:7])
     mt_ly_ym = f"{mt_y - 1}年{mt_m:02d}月"
@@ -7232,81 +7554,16 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     mt_ly_term_e = f"{mt_y - 1}年{mt_m:02d}月"
     mt_prev_fy_next_ym = f"{mt_next_y - 1}年{mt_next_m:02d}月"
 
-    # 当月の上位得意先抽出は選択担当で絞りつつ、前年実績・前期累計・今期累計は「担当変更があっても得意先の全売上を拾う」ため全担当ベース（スマイルキッズ除外済）で照合
-    m_df_scope = m_df_clean if cur_m_staff == "（すべて）" else m_df_clean[m_df_clean["担当者"] == cur_m_staff]
-    m_single_cur = m_df_scope[m_df_scope["年月"] == m_tgt_ym]
-    m_single_ly_all = m_df_clean[m_df_clean["年月"] == mt_ly_ym]
-    m_single_next_all = m_df_clean[m_df_clean["年月"] == mt_next_ym]
-    m_single_prev_fy_next_all = m_df_clean[m_df_clean["年月"] == mt_prev_fy_next_ym]
-    m_ytd_cur_all = m_df_clean[(m_df_clean["年月"] >= mt_term_s) & (m_df_clean["年月"] <= m_tgt_ym)]
-    m_ytd_ly_all = m_df_clean[(m_df_clean["年月"] >= mt_ly_term_s) & (m_df_clean["年月"] <= mt_ly_term_e)]
-
-    def _build_mtg_top_cust_df(top_n=20):
-        c_s = m_single_cur.groupby("得意先名")["金額"].sum() if not m_single_cur.empty else pd.Series()
-        l_s = m_single_ly_all.groupby("得意先名")["金額"].sum() if not m_single_ly_all.empty else pd.Series()
-        yc_s = m_ytd_cur_all.groupby("得意先名")["金額"].sum() if not m_ytd_cur_all.empty else pd.Series()
-        yl_s = m_ytd_ly_all.groupby("得意先名")["金額"].sum() if not m_ytd_ly_all.empty else pd.Series()
-        t_list = c_s.nlargest(top_n).index.tolist() if not c_s.empty else []
-        rows_tc = []
-        t1 = t2 = t3 = t4 = 0
-        for rk_i, cn in enumerate(t_list, 1):
-            v1, v2, v3, v4 = int(c_s.get(cn, 0)), int(l_s.get(cn, 0)), int(yc_s.get(cn, 0)), int(yl_s.get(cn, 0))
-            t1 += v1; t2 += v2; t3 += v3; t4 += v4
-            rows_tc.append({
-                "順位": str(rk_i), "客先名": cn, "売上実績": v1, "前年実績": v2,
-                "前年比": f"{(v1/v2*100):.0f}%" if v2 != 0 else "-", "増減": v1 - v2,
-                "今期累計実績": v3, "前期累計実績": v4,
-                "累計前年比": f"{(v3/v4*100):.0f}%" if v4 != 0 else "-",
-            })
-        if not rows_tc:
-            return pd.DataFrame()
-        tot_tc = pd.DataFrame([{
-            "順位": "", "客先名": "合計", "売上実績": t1, "前年実績": t2,
-            "前年比": f"{(t1/t2*100):.0f}%" if t2 != 0 else "-", "増減": t1 - t2,
-            "今期累計実績": t3, "前期累計実績": t4,
-            "累計前年比": f"{(t3/t4*100):.0f}%" if t4 != 0 else "-",
-        }])
-        return pd.concat([pd.DataFrame(rows_tc), tot_tc], ignore_index=True)
-
-    # 変動トピック用（担当変更があっても得意先の真の前年実績で増減を算出）
-    _c_cur_t = m_cur_df.groupby("得意先名").agg(担当者=("担当者", "last"), 当年売上=("金額", "sum")).reset_index() if not m_cur_df.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年売上"])
-    if cur_m_staff == "（すべて）":
-        _c_ly_t = m_ly_all.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not m_ly_all.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
-    else:
-        _topic_cust_pool = set(_c_cur_t["得意先名"].dropna().unique()) | (set(m_ly_df["得意先名"].dropna().unique()) if not m_ly_df.empty else set())
-        _ly_pool_df = m_ly_all[m_ly_all["得意先名"].isin(_topic_cust_pool)] if (_topic_cust_pool and not m_ly_all.empty) else pd.DataFrame()
-        _c_ly_t = _ly_pool_df.groupby("得意先名").agg(前年売上=("金額", "sum")).reset_index() if not _ly_pool_df.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
-    _c_diff_t = pd.merge(_c_cur_t, _c_ly_t, on="得意先名", how="outer").fillna(0)
-    if not _c_diff_t.empty:
-        _c_diff_t["担当者"] = _c_diff_t.apply(lambda r: str(r["担当者"]).strip() if str(r["担当者"]).strip() not in ("", "0", "0.0") else cached_cust_to_staff_map.get(str(r["得意先名"]), ""), axis=1)
-        _c_diff_t["当年売上"] = _c_diff_t["当年売上"].astype(int)
-        _c_diff_t["前年売上"] = _c_diff_t["前年売上"].astype(int)
-        _c_diff_t["増減額"] = _c_diff_t["当年売上"] - _c_diff_t["前年売上"]
-        _c_diff_t["前年比"] = _c_diff_t.apply(lambda r: f"{(r['当年売上']/r['前年売上']*100):.0f}%" if r["前年売上"] > 0 else ("新規" if r["当年売上"] > 0 else "-"), axis=1)
-        m_up_cust_df = _c_diff_t[_c_diff_t["増減額"] > 0].sort_values("増減額", ascending=False).head(10).reset_index(drop=True)
-        m_down_cust_df = _c_diff_t[_c_diff_t["増減額"] < 0].sort_values("増減額", ascending=True).head(10).reset_index(drop=True)
-    else:
-        m_up_cust_df, m_down_cust_df = pd.DataFrame(), pd.DataFrame()
-
-    _true_new_skus_m = {sk for sk, fdt in m_first_seen.items() if pd.notna(fdt) and fdt >= one_year_ago_date}
-    _np_sub_m = m_cur_df[m_cur_df["商品コード"].isin(_true_new_skus_m)] if not m_cur_df.empty else pd.DataFrame()
-    if not _np_sub_m.empty:
-        m_new_prod_df = _np_sub_m.groupby(["商品コード", "商品名"]).agg(
-            販売金額=("金額", "sum"), 数量=("数量", "sum"), 粗利額=("粗利額", "sum"), 導入社数=("得意先名", "nunique")
-        ).reset_index().sort_values("販売金額", ascending=False).head(10).reset_index(drop=True)
-        m_new_prod_df["初回売上日"] = m_new_prod_df["商品コード"].map(lambda c: m_first_seen.get(c).strftime("%Y/%m/%d") if pd.notna(m_first_seen.get(c)) else "-")
-        m_new_prod_df["粗利率"] = m_new_prod_df.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
-        m_new_prod_df.insert(0, "順位", range(1, len(m_new_prod_df) + 1))
-        m_new_prod_df = m_new_prod_df[["順位", "商品コード", "商品名", "初回売上日", "導入社数", "数量", "販売金額", "粗利額", "粗利率"]]
-    else:
-        m_new_prod_df = pd.DataFrame()
-
-    m_inv_alert_df, m_shortage_cnt, m_reorder_cnt = _build_meeting_inventory_alert_summary(
-        logi_inv_map, yayoi_kakuho_map, hacchu_master_map, m_code_to_name
-    )
-
-    # 比較カード構築ヘルパ
     def _build_mtg_cards(n_cards=4):
+        ensure_customer_master()
+        m_df_clean_l = _get_meeting_clean_df_cached(len(df), _data_sig)
+        m_s_cur = m_df_clean_l[m_df_clean_l["年月"] == m_tgt_ym]
+        if cur_m_staff != "（すべて）":
+            m_s_cur = m_s_cur[m_s_cur["担当者"] == cur_m_staff]
+        m_s_ly = m_df_clean_l[m_df_clean_l["年月"] == mt_ly_ym]
+        m_s_nx = m_df_clean_l[m_df_clean_l["年月"] == mt_next_ym]
+        m_s_pfx = m_df_clean_l[m_df_clean_l["年月"] == mt_prev_fy_next_ym]
+
         cid_map = {}
         if not customer_master_df.empty:
             cn_c = "加盟店名" if "加盟店名" in customer_master_df.columns else customer_master_df.columns[0]
@@ -7317,13 +7574,13 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                     ci_v = str(r_c[ci_c]).replace(".0", "").strip()
                     if cn_v and ci_v != "nan":
                         cid_map[cn_v] = ci_v
-        c_s_cur = m_single_cur.groupby("得意先名")["金額"].sum() if not m_single_cur.empty else pd.Series()
+        c_s_cur = m_s_cur.groupby("得意先名")["金額"].sum() if not m_s_cur.empty else pd.Series()
         top_c_l = c_s_cur.nlargest(n_cards).index.tolist() if not c_s_cur.empty else []
         saved_all_m = load_saved_meeting_sheet_data()
         saved_m_d = saved_all_m.get(m_tgt_ym, {})
         return [
             build_meeting_comparison_card_data(
-                cust, cid_map.get(cust, ""), m_single_cur, m_single_ly_all, m_single_next_all, m_single_prev_fy_next_all,
+                cust, cid_map.get(cust, ""), m_s_cur, m_s_ly, m_s_nx, m_s_pfx,
                 mt_y, mt_m, mt_next_y, mt_next_m, mt_fy, saved_m_d
             )
             for cust in top_c_l
@@ -7334,7 +7591,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         st.session_state.pop("_mtg_pptx_bytes", None)
         st.session_state["_mtg_pptx_sig"] = _cur_pptx_sig
 
-    # --- D. 右上の PowerPoint (.pptx) 一括出力ボタンをセット ---
+    # --- D. 右上の PowerPoint (.pptx) 一括出力ボタン（クリック時のみ必要データを生成） ---
     with pptx_btn_slot:
         _pptx_ready = False
         try:
@@ -7344,8 +7601,21 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
             _pptx_ready = False
 
         if _pptx_ready:
-            if st.button("📊 PowerPoint資料を生成 (.pptx)", type="primary", use_container_width=True, key="mtg_build_pptx_btn"):
+            if st.button("📊 PowerPoint資料生成", type="primary", use_container_width=True, key="mtg_build_pptx_btn"):
                 with st.spinner("営業会議PowerPoint資料を作成しています..."):
+                    ensure_jan_master()
+                    ensure_inventory_masters()
+                    _p_up, _p_dn, _p_np = _compute_meeting_topics_cached(
+                        len(df), _data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym,
+                        cur_m_staff, one_year_ago_date.strftime("%Y-%m-%d"), str(max_date), len(jan_title_dict or {})
+                    )
+                    _inv_sig_p = f"{ao_info[1]}|{ng_info[1]}|{kk_info[1]}|{hc_info[1]}"
+                    _p_inv_df, _p_sh_cnt, _p_re_cnt = _build_meeting_inventory_alert_cached(
+                        _inv_sig_p, len(jan_title_dict or {}), len(df), str(max_date), len(jan_title_dict or {})
+                    )
+                    _p_tc_df = _build_mtg_top_cust_cached(
+                        len(df), _data_sig, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_term_s, mt_ly_term_e, cur_m_staff, top_n=15
+                    )
                     _ppt_kpi = {
                         "sales": kpi_sales, "target": kpi_tgt, "ach_str": kpi_ach_s,
                         "backlog": kpi_bl, "forecast": kpi_fc, "fc_ach_str": kpi_fc_ach_s,
@@ -7359,19 +7629,19 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                         staff_label=cur_staff_disp,
                         kpi_dict=_ppt_kpi,
                         staff_df=m_st_agg,
-                        top_cust_df=_build_mtg_top_cust_df(top_n=15),
-                        up_cust_df=m_up_cust_df,
-                        down_cust_df=m_down_cust_df,
-                        new_prod_df=m_new_prod_df,
-                        inv_alert_df=m_inv_alert_df,
-                        shortage_cnt=m_shortage_cnt,
-                        reorder_cnt=m_reorder_cnt,
+                        top_cust_df=_p_tc_df,
+                        up_cust_df=_p_up,
+                        down_cust_df=_p_dn,
+                        new_prod_df=_p_np,
+                        inv_alert_df=_p_inv_df,
+                        shortage_cnt=_p_sh_cnt,
+                        reorder_cnt=_p_re_cnt,
                         cards_data=_build_mtg_cards(n_cards=4),
                     )
                     st.session_state["_mtg_pptx_bytes"] = _ppt_bytes
                     st.session_state["_mtg_pptx_fname"] = f"営業会議資料_{m_tgt_ym}_{cur_staff_disp.replace(' ', '')}_{_now_jst_safe().strftime('%Y%m%d')}.pptx"
         else:
-            st.warning("⚠️ `python-pptx` 未導入（requirements.txt に追加してください）")
+            st.warning("⚠️ `python-pptx` 未導入")
 
     if st.session_state.get("_mtg_pptx_bytes"):
         dl_p1, dl_p2 = st.columns([3.5, 1.5])
@@ -7411,7 +7681,6 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                         kakuho_items_df=m_yayoi_kk_df, inc_kakuho=mtg_inc_kakuho, period_note=m_bl_note,
                     )
 
-            # 担当者別モードで特定担当を選択中、または未出荷注文がある場合は下にコンパクトな未出荷明細を展開可能
             _sub_bl_o = m_b2b_ord_df if cur_m_staff == "（すべて）" else (m_b2b_ord_df[m_b2b_ord_df["担当者"] == normalize_target_staff_name(cur_m_staff)] if not m_b2b_ord_df.empty else pd.DataFrame())
             if not _sub_bl_o.empty:
                 with st.expander(f"⏳ 対象期間の未出荷注文内訳（{cur_staff_disp}：{len(_sub_bl_o)}件 / ¥{int(_sub_bl_o['未出荷金額'].sum()):,}）", expanded=(cur_m_staff != "（すべて）")):
@@ -7428,7 +7697,9 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
             st.markdown(f"#### 📑 {mt_m}月度 上位客先別売上実績（{m_tgt_ym} ／ {cur_staff_disp}）")
         with tc_c2:
             mtg_tc_n = st.selectbox("表示上位数", [10, 20, 30, 50, 100], index=1, key="mtg_hub_tc_n", label_visibility="collapsed")
-        m_tc_df = _build_mtg_top_cust_df(top_n=mtg_tc_n)
+        m_tc_df = _build_mtg_top_cust_cached(
+            len(df), _data_sig, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_term_s, mt_ly_term_e, cur_m_staff, top_n=mtg_tc_n
+        )
         with tc_c3:
             if not m_tc_df.empty:
                 st.download_button(
@@ -7498,14 +7769,18 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
 
     # ==================== TAB ④: 得意先別ランキング（右パネル商品内訳付） ====================
     elif active_mtg_tab == "custrank":
-        if not m_cur_df.empty:
+        m_df_clean_cr = _get_meeting_clean_df_cached(len(df), _data_sig)
+        m_cur_df_cr = m_df_clean_cr[(m_df_clean_cr["年月"] >= m_s_ym) & (m_df_clean_cr["年月"] <= m_e_ym)]
+        if cur_m_staff != "（すべて）":
+            m_cur_df_cr = m_cur_df_cr[m_cur_df_cr["担当者"] == cur_m_staff]
+        if not m_cur_df_cr.empty:
             cr_f1, cr_f2, cr_f3 = st.columns([2.2, 1.0, 1.2])
             with cr_f1:
                 cr_kw = st.text_input("🔍 得意先名で絞り込み", placeholder="会社名の一部を入力...", key="mtg_cr_kw", label_visibility="collapsed")
             with cr_f2:
                 cr_lim = st.selectbox("表示件数", [50, 100, 200, "全件"], index=0, key="mtg_cr_lim", label_visibility="collapsed")
 
-            m_cr_scope = m_cur_df
+            m_cr_scope = m_cur_df_cr
             if cr_kw.strip():
                 _kwc = re.sub(r'[\s\u3000\xa0]+', '', cr_kw.strip())
                 m_cr_scope = m_cr_scope[m_cr_scope["得意先名"].map(lambda x: _kwc in re.sub(r'[\s\u3000\xa0]+', '', str(x)))]
@@ -7557,7 +7832,8 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                         if clk_sp and isinstance(clk_sp, dict) and clk_sp.get("sku"):
                             if clk_sp.get("ts", 0) != st.session_state.get("_mtg_last_sp_clk_ts", 0):
                                 st.session_state["_mtg_last_sp_clk_ts"] = clk_sp.get("ts", 0)
-                                show_product_inventory_dialog(clk_sp["sku"], m_code_to_name.get(clk_sp["sku"], clk_sp["sku"]))
+                                _, _c2n_cr, _, _ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
+                                show_product_inventory_dialog(clk_sp["sku"], _c2n_cr.get(clk_sp["sku"], clk_sp["sku"]))
                     else:
                         st.info("該当データがありません。")
             else:
@@ -7565,8 +7841,23 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         else:
             st.info(f"{m_period_text}（{cur_staff_disp}）の売上データはありません。")
 
-    # ==================== TAB ⑤: 変動・注目トピック（C） ====================
+    # ==================== TAB ⑤: 変動・注目トピック（オンデマンドキャッシュ＋クリック内訳POP） ====================
     else:
+        ensure_jan_master()
+        ensure_inventory_masters()
+        _, m_code_to_name, _, _ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
+        m_up_cust_df, m_down_cust_df, m_new_prod_df = _compute_meeting_topics_cached(
+            len(df), _data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym,
+            cur_m_staff, one_year_ago_date.strftime("%Y-%m-%d"), str(max_date), len(jan_title_dict or {})
+        )
+        _inv_sig_t = f"{ao_info[1]}|{ng_info[1]}|{kk_info[1]}|{hc_info[1]}"
+        m_inv_alert_df, m_shortage_cnt, m_reorder_cnt = _build_meeting_inventory_alert_cached(
+            _inv_sig_t, len(jan_title_dict or {}), len(df), str(max_date), len(jan_title_dict or {})
+        )
+
+        st.caption("💡 **「🔍 得意先名」** をクリックすると、その得意先の **商品別 前年比増減内訳（どの商品が減少／消滅／伸長したか）** がポップアップ表示されます。")
+        _open_yoy_cust, _open_yoy_mode = None, "down"
+
         tp_r1_l, tp_r1_r = st.columns(2, gap="medium")
         with tp_r1_l:
             st.markdown("<div class='mtg-topic-hdr-bad'>📉 前年比 大幅ダウン得意先 TOP10（要注意）</div>", unsafe_allow_html=True)
@@ -7574,7 +7865,11 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                 d_cols = ["得意先名", "担当者", "当年売上", "前年売上", "増減額", "前年比"]
                 d_tbl = m_down_cust_df[[c for c in d_cols if c in m_down_cust_df.columns]].copy()
                 d_tbl.insert(0, "順位", range(1, len(d_tbl) + 1))
-                render_universal_table(d_tbl, max_h=340)
+                clk_dn = render_clickable_customer_table(d_tbl, selected_cust="", comp_key="mtg_hub_topics_down_tbl", max_h=360)
+                if clk_dn and isinstance(clk_dn, dict) and clk_dn.get("cust"):
+                    if clk_dn.get("ts", 0) != st.session_state.get("_mtg_last_dn_clk_ts", 0):
+                        st.session_state["_mtg_last_dn_clk_ts"] = clk_dn.get("ts", 0)
+                        _open_yoy_cust, _open_yoy_mode = clk_dn["cust"], "down"
             else:
                 st.success("前年より大幅ダウンしている得意先はありません。")
 
@@ -7584,9 +7879,28 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                 u_cols = ["得意先名", "担当者", "当年売上", "前年売上", "増減額", "前年比"]
                 u_tbl = m_up_cust_df[[c for c in u_cols if c in m_up_cust_df.columns]].copy()
                 u_tbl.insert(0, "順位", range(1, len(u_tbl) + 1))
-                render_universal_table(u_tbl, max_h=340)
+                clk_up = render_clickable_customer_table(u_tbl, selected_cust="", comp_key="mtg_hub_topics_up_tbl", max_h=360)
+                if clk_up and isinstance(clk_up, dict) and clk_up.get("cust"):
+                    if clk_up.get("ts", 0) != st.session_state.get("_mtg_last_up_clk_ts", 0):
+                        st.session_state["_mtg_last_up_clk_ts"] = clk_up.get("ts", 0)
+                        _open_yoy_cust, _open_yoy_mode = clk_up["cust"], "up"
             else:
                 st.info("該当データがありません。")
+
+        if _open_yoy_cust:
+            m_df_clean_pop = _get_meeting_clean_df_cached(len(df), _data_sig)
+            _cur_pop_all = m_df_clean_pop[(m_df_clean_pop["年月"] >= m_s_ym) & (m_df_clean_pop["年月"] <= m_e_ym)]
+            if cur_m_staff != "（すべて）":
+                _cur_pop_all = _cur_pop_all[_cur_pop_all["担当者"] == cur_m_staff]
+            _ly_pop_all = m_df_clean_pop[(m_df_clean_pop["年月"] >= m_ly_s_ym) & (m_df_clean_pop["年月"] <= m_ly_e_ym)]
+            show_customer_yoy_product_diff_dialog(
+                _open_yoy_cust,
+                _cur_pop_all[_cur_pop_all["得意先名"] == _open_yoy_cust],
+                _ly_pop_all[_ly_pop_all["得意先名"] == _open_yoy_cust],
+                m_period_text,
+                m_ly_period_text,
+                mode=_open_yoy_mode,
+            )
 
         st.write("")
         tp_r2_l, tp_r2_r = st.columns(2, gap="medium")
