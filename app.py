@@ -4676,6 +4676,10 @@ def load_amazon_sku_and_profit_masters():
 
 def parse_month_day_from_csv_name(fname, default_month=None):
     bname = os.path.basename(fname)
+    # Amazonセラーセントラル標準の BusinessReport-DD-MM-YY.csv はダウンロード日（日-月-年）であり
+    # MM-DD として誤認しないよう除外（アップロード時に明示的な対象日を指定して {M}-{D}.csv 保存する）
+    if re.match(r'^BusinessReport[-_]\d{2}[-_]\d{2}[-_]\d{2,4}\.csv$', bname, re.IGNORECASE):
+        return None, None
     m_ymd = re.search(r'20\d{2}[年/\-_](\d{1,2})[月/\-_](\d{1,2})', bname)
     if m_ymd: return int(m_ymd.group(1)), int(m_ymd.group(2))
     m_md = re.search(r'(?<!\d)(\d{1,2})[月/\-_](\d{1,2})(?!\d)', bname)
@@ -4692,7 +4696,9 @@ def read_seller_daily_business_report(f_obj):
             if d.empty: continue
             c_child = next((c for c in d.columns if "子" in str(c) and "ASIN" in str(c)), None)
             if not c_child: c_child = next((c for c in d.columns if "ASIN" in str(c)), d.columns[1] if len(d.columns) > 1 else d.columns[0])
-            c_qty = next((c for c in d.columns if "注文された商品点数" in str(c) or "注文点数" in str(c)), None)
+            c_sku = next((c for c in d.columns if str(c).strip().upper() == "SKU"), None)
+            c_qty = next((c for c in d.columns if ("注文された商品点数" in str(c) or "注文点数" in str(c)) and "B2B" not in str(c)), None)
+            if not c_qty: c_qty = next((c for c in d.columns if "注文された商品点数" in str(c) or "注文点数" in str(c)), None)
             c_sales = next((c for c in d.columns if "注文商品の売上額" in str(c) and "B2B" not in str(c)), None)
             c_sess = next((c for c in d.columns if "セッション数" in str(c) and "B2B" not in str(c)), None)
             c_pv = next((c for c in d.columns if "ページビュー" in str(c) and "B2B" not in str(c)), None)
@@ -4702,7 +4708,9 @@ def read_seller_daily_business_report(f_obj):
             rows = []
             for _, r in d.iterrows():
                 asin = str(r.get(c_child, "")).strip()
-                if not asin or asin in ["nan", "None"]: continue
+                sku_raw = str(r.get(c_sku, "")).strip() if c_sku else ""
+                if sku_raw in ["nan", "None"]: sku_raw = ""
+                if (not asin or asin in ["nan", "None"]) and not sku_raw: continue
                 qty = int(clean_num(r.get(c_qty, 0))) if c_qty else 0
                 sales = int(clean_num(r.get(c_sales, 0))) if c_sales else 0
                 sess = int(clean_num(r.get(c_sess, 0))) if c_sess else 0
@@ -4710,7 +4718,7 @@ def read_seller_daily_business_report(f_obj):
                 bb_raw = str(r.get(c_buybox, "0")).strip() if c_buybox else "0"
                 bb_val = clean_num(bb_raw) / 100.0 if "%" in bb_raw or clean_num(bb_raw) > 1.0 else clean_num(bb_raw)
                 rows.append({
-                    "asin": asin, "raw_title": str(r.get(c_title, "")).strip() if c_title else "",
+                    "asin": asin, "sku": sku_raw, "raw_title": str(r.get(c_title, "")).strip() if c_title else "",
                     "qty": qty, "sales": sales, "sess": sess, "pv": pv, "buybox": bb_val, "raw_row": r.to_dict()
                 })
             return pd.DataFrame(rows), d
@@ -4724,7 +4732,7 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
         if str(k_t).strip() not in code_to_name_local: code_to_name_local[str(k_t).strip()] = str(v_t).strip()
 
     st.markdown("#### 🛒 アマゾン日別注文数 ＆『アマゾン利益計算』シート自動作成")
-    st.caption("※セラーの日次CSV（例：`11-2.csv`）と弥生の売上データから、`注文数`（セラー）・`ベンダー注文数`（ベンダー）および日別31シート＋合計のExcelをワンクリックで作成します。")
+    st.caption("※セラーの日次CSV（例：`12-3.csv` または `BusinessReport-DD-MM-YY.csv`）と弥生の売上データから、`注文数`（セラー）・`ベンダー注文数`（ベンダー）および日別31シート＋合計のExcelをワンクリックで作成します。")
 
     col_ym_sel, col_up_daily = st.columns([1.2, 2.8])
     with col_ym_sel:
@@ -4733,31 +4741,124 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
         st.info(f"📁 `SKU.xlsx` 登録: **{len(sku_name_map):,} 品番**\n\n📊 利益計算マスタ: **読込済**")
 
     with col_up_daily:
-        up_daily_csvs = st.file_uploader(f"📥 アマゾンセラー日次CSV（例: `{tgt_m_int}-1.csv`, `{tgt_m_int}-2.csv` ...）をドラッグ＆ドロップ（複数日まとめ入れOK）", type=["csv"], accept_multiple_files=True, key="amz_daily_csv_uploader")
+        up_c1, up_c2 = st.columns([2.1, 1.0])
+        with up_c1:
+            up_daily_csvs = st.file_uploader(
+                f"📥 アマゾンセラー日次CSV（`{tgt_m_int}-3.csv` や `BusinessReport-04-12-26.csv`）をドロップ",
+                type=["csv"], accept_multiple_files=True, key="amz_daily_csv_uploader"
+            )
+        with up_c2:
+            _yest_d = (_now_jst_safe() - timedelta(days=1)).date()
+            br_target_date = st.date_input(
+                "📅 BusinessReport用の対象日",
+                value=_yest_d,
+                key="amz_daily_br_date_input",
+                help="ファイル名が BusinessReport-DD-MM-YY.csv のように対象日を含まない場合、この日付（例: 12-3.csv）として保存します。"
+            )
         if up_daily_csvs:
+            saved_names_up = []
             for u_f in up_daily_csvs:
-                save_d_p = os.path.join(AMZ_DAILY_STORE_DIR, u_f.name)
-                with open(save_d_p, "wb") as f_out: f_out.write(u_f.getbuffer())
-            st.success(f"✅ {len(up_daily_csvs)} 件の日次CSVを読み込みました！")
+                m_u, d_u = parse_month_day_from_csv_name(u_f.name, default_month=None)
+                if m_u and d_u and 1 <= m_u <= 12 and 1 <= d_u <= 31:
+                    save_fn = f"{m_u}-{d_u}.csv"
+                else:
+                    save_fn = f"{br_target_date.month}-{br_target_date.day}.csv"
+                raw_buf = u_f.getbuffer()
+                save_d_p = os.path.join(AMZ_DAILY_STORE_DIR, save_fn)
+                with open(save_d_p, "wb") as f_out:
+                    f_out.write(raw_buf)
+                # GDRIVE_SYNC_DIR や Gドライブ直結フォルダにも反映して次回も維持
+                for _sync_d in [GDRIVE_SYNC_DIR, BASE_SHARE]:
+                    if os.path.exists(_sync_d):
+                        try:
+                            with open(os.path.join(_sync_d, save_fn), "wb") as f_out2:
+                                f_out2.write(raw_buf)
+                        except Exception:
+                            pass
+                try:
+                    upload_file_to_gdrive(save_d_p, save_fn)
+                except Exception:
+                    pass
+                saved_names_up.append(f"{u_f.name} → {save_fn}")
+            st.success(f"✅ {len(saved_names_up)} 件の日次CSVを保存・反映しました: {', '.join(saved_names_up)}")
 
-    daily_csv_map, raw_daily_df_map, search_csv_paths = {}, {}, []
+    # 各日ごとに更新日時（mtime）が最も新しいCSVを採用する（アルファベット順による古いファイルの上書きを防止）
+    daily_csv_map, raw_daily_df_map, daily_csv_meta = {}, {}, {}
+    search_csv_paths = []
     for s_dir in [AMZ_DAILY_STORE_DIR, GDRIVE_SYNC_DIR, BASE_DIR, BASE_SHARE]:
-        if os.path.exists(s_dir): search_csv_paths.extend(glob.glob(os.path.join(s_dir, "*.csv")))
-    for c_path in sorted(list(set(search_csv_paths))):
+        if os.path.exists(s_dir):
+            search_csv_paths.extend(glob.glob(os.path.join(s_dir, "*.csv")))
+    unique_paths = list(set(search_csv_paths))
+    unique_paths.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0)
+    for c_path in unique_paths:
         m_num, d_num = parse_month_day_from_csv_name(c_path, default_month=None)
         if m_num == tgt_m_int and d_num and 1 <= d_num <= 31:
             parsed_d, raw_d = read_seller_daily_business_report(c_path)
-            if not parsed_d.empty: daily_csv_map[d_num], raw_daily_df_map[d_num] = parsed_d, raw_d
+            if not parsed_d.empty:
+                mt_c = os.path.getmtime(c_path) if os.path.exists(c_path) else 0.0
+                daily_csv_map[d_num] = parsed_d
+                raw_daily_df_map[d_num] = raw_d
+                daily_csv_meta[d_num] = {
+                    "src": os.path.basename(c_path),
+                    "mtime": mt_c,
+                    "qty": int(parsed_d["qty"].sum()),
+                }
+
+    # SP-API の「YYYY年MM月_Amazon注文明細.csv」が存在し、個別日次CSVより新しい（または日次CSVが無い）日は自動補完
+    _ord_detail_cands = []
+    for _od_dir in [os.path.join(BASE_SHARE, "アマゾン出荷"), AMZ_SHIP_CACHE_DIR]:
+        _od_p = os.path.join(_od_dir, f"{tgt_y_int:04d}年{tgt_m_int:02d}月_Amazon注文明細.csv")
+        if os.path.exists(_od_p):
+            _ord_detail_cands.append(_od_p)
+    if _ord_detail_cands:
+        _ord_detail_cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        _best_od_p = _ord_detail_cands[0]
+        _od_mt = os.path.getmtime(_best_od_p)
+        try:
+            _od_df = pd.read_csv(_best_od_p, encoding="utf-8-sig", low_memory=False)
+            if not _od_df.empty and "注文日" in _od_df.columns and "SKU" in _od_df.columns:
+                _od_df["_day_num"] = pd.to_datetime(_od_df["注文日"], errors="coerce").dt.day
+                for _d_val, _grp in _od_df.dropna(subset=["_day_num"]).groupby("_day_num"):
+                    _d_int = int(_d_val)
+                    if not (1 <= _d_int <= 31):
+                        continue
+                    _cur_meta = daily_csv_meta.get(_d_int)
+                    _od_qty_day = int(_grp["注文数量"].apply(clean_num).sum()) if "注文数量" in _grp.columns else 0
+                    # 日次CSVが未存在、または注文明細CSVの方が新しくかつ注文数が多い場合は自動更新
+                    if (_cur_meta is None) or (_od_mt > _cur_meta["mtime"] + 5 and _od_qty_day >= _cur_meta["qty"]):
+                        _agg_day = _grp.groupby("SKU", as_index=False).agg(
+                            asin=("ASIN", lambda s: next((str(x).strip() for x in s if str(x).strip() and str(x).strip() != "nan"), "")),
+                            raw_title=("商品名", lambda s: next((str(x).strip() for x in s if str(x).strip() and str(x).strip() != "nan"), "")),
+                            qty=("注文数量", lambda s: int(s.apply(clean_num).sum())),
+                            sales=("商品金額(税込)", lambda s: int(s.apply(clean_num).sum())),
+                        )
+                        _agg_day["sku"] = _agg_day["SKU"].astype(str).str.strip()
+                        _agg_day["sess"] = 0
+                        _agg_day["pv"] = 0
+                        _agg_day["buybox"] = 0.0
+                        _agg_day["raw_row"] = [{} for _ in range(len(_agg_day))]
+                        daily_csv_map[_d_int] = _agg_day[["asin", "sku", "raw_title", "qty", "sales", "sess", "pv", "buybox", "raw_row"]]
+                        raw_daily_df_map[_d_int] = _agg_day.rename(columns={"asin": "（子）ASIN", "sku": "SKU", "raw_title": "タイトル", "qty": "注文された商品点数", "sales": "注文商品の売上額"})[["（子）ASIN", "SKU", "タイトル", "注文された商品点数", "注文商品の売上額"]]
+                        daily_csv_meta[_d_int] = {
+                            "src": "SP-API注文明細(自動補完)",
+                            "mtime": _od_mt,
+                            "qty": _od_qty_day,
+                        }
+        except Exception:
+            pass
 
     seller_sku_days, seller_metrics = {}, {}
     for d_num, p_df in daily_csv_map.items():
         for _, r in p_df.iterrows():
-            asin = r["asin"]
-            sk, clean_nm = asin_map.get(asin, ("", ""))
+            asin = str(r.get("asin", "") or "").strip()
+            sk = str(r.get("sku", "") or "").strip()
+            mapped_sk, clean_nm = asin_map.get(asin, ("", "")) if asin else ("", "")
             if not sk:
-                m_sk = re.search(r'([A-Z]{2,4}-\d{2,5}[A-Z0-9]*)', r["raw_title"])
+                sk = mapped_sk
+            if not sk:
+                m_sk = re.search(r'([A-Z]{2,4}-\d{2,5}[A-Z0-9]*)', str(r.get("raw_title", "")))
                 sk = m_sk.group(1) if m_sk else asin
-            if not clean_nm: clean_nm = sku_name_map.get(sk, code_to_name_local.get(sk, r["raw_title"][:25]))
+            if not clean_nm: clean_nm = sku_name_map.get(sk, code_to_name_local.get(sk, str(r.get("raw_title", ""))[:25]))
             if sk not in seller_sku_days:
                 seller_sku_days[sk] = {"asin": asin, "name": clean_nm, "days": {d: 0 for d in range(1, 32)}}
                 seller_metrics[sk] = {"sales": 0, "sess": 0, "pv": 0, "bb_sum": 0.0, "bb_cnt": 0}
@@ -4853,6 +4954,13 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
         f"🏢 ベンダー『ベンダー注文数』シート（弥生連動 / 合計: {int(vendor_summary_df['合計'].sum()) if not vendor_summary_df.empty else 0:,}個）"
     ])
     with tab_s_view:
+        if daily_csv_meta:
+            _meta_parts = []
+            for _dk in sorted(daily_csv_meta.keys()):
+                _mi = daily_csv_meta[_dk]
+                _mt_s = (datetime.utcfromtimestamp(_mi["mtime"]) + timedelta(hours=9)).strftime("%m/%d %H:%M") if _mi["mtime"] > 0 else "-"
+                _meta_parts.append(f"{_dk}日: **{_mi['qty']}個**（{_mi['src']} / 更新 {_mt_s}）")
+            st.caption("📅 読込済み日次CSV状況： " + " ｜ ".join(_meta_parts))
         if not seller_summary_df.empty: render_universal_table(seller_summary_df, max_h=560)
         else: st.info(f"まだ {amz_target_ym} のセラー日次CSV（例: `{tgt_m_int}-2.csv`）がアップロードされていません。上の枠からCSVを入れてください。")
     with tab_v_view:
