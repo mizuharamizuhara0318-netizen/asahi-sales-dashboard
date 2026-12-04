@@ -102,6 +102,8 @@ GDRIVE_SYNC_DIR = os.path.join(BASE_DIR, "_gdrive_sync_cache")
 os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
 AMZ_DAILY_STORE_DIR = os.path.join(BASE_DIR, "amazon_daily_csvs")
 os.makedirs(AMZ_DAILY_STORE_DIR, exist_ok=True)
+AMZ_DAILY_SYNC_DIR = os.path.join(GDRIVE_SYNC_DIR, "amazon_daily")
+os.makedirs(AMZ_DAILY_SYNC_DIR, exist_ok=True)
 AMZ_SHIP_CACHE_DIR = os.path.join(GDRIVE_SYNC_DIR, "amazon_shipments")
 os.makedirs(AMZ_SHIP_CACHE_DIR, exist_ok=True)
 
@@ -692,14 +694,15 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         ).execute()
         items = res.get("files", [])
 
-        # ローカルに残っている古い yayoi_*.csv のうち、今ドライブ直下に無い（『済』に移動された）ものを掃除
+        # ローカルに残っている古い yayoi_*.csv / 旧直下日別 {M}-{D}.csv のうち、今ドライブ直下に無い（移動済）ものを掃除
         current_drive_names = {it.get("name", "") for it in items}
         removed_files = []
-        for old_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "yayoi_*.csv")):
-            if os.path.basename(old_f) not in current_drive_names:
+        for old_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*.csv")):
+            bn_old = os.path.basename(old_f)
+            if (bn_old.startswith("yayoi_") or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bn_old)) and bn_old not in current_drive_names:
                 try:
                     os.remove(old_f)
-                    removed_files.append(os.path.basename(old_f))
+                    removed_files.append(bn_old)
                 except Exception:
                     pass
 
@@ -837,10 +840,14 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         }
         synced_ad_diag = []
         scanned_ad_folders = False
+        scanned_daily_folders = False
+        current_drive_daily_paths = set()
 
-        def _sync_amz_folder_recursive(parent_fid, folder_label="", force_ad_mode=False, depth=0):
-            if depth > 5:
+        def _sync_amz_folder_recursive(parent_fid, folder_label="", force_ad_mode=False, in_daily_mode=False, daily_rel_parts=None, depth=0):
+            nonlocal scanned_daily_folders
+            if depth > 6:
                 return
+            rel_parts = list(daily_rel_parts or [])
             sub_items = _list_drive_children_all(parent_fid)
             for sub_it in sub_items:
                 s_mtype = sub_it.get("mimeType", "")
@@ -865,7 +872,38 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
 
                 if s_mtype == "application/vnd.google-apps.folder":
                     next_ad_mode = force_ad_mode or ("広告" in s_name)
-                    _sync_amz_folder_recursive(s_fid, s_name, force_ad_mode=next_ad_mode, depth=depth + 1)
+                    if in_daily_mode:
+                        _sync_amz_folder_recursive(
+                            s_fid, s_name, force_ad_mode=False,
+                            in_daily_mode=True, daily_rel_parts=rel_parts + [s_name], depth=depth + 1
+                        )
+                    elif (not next_ad_mode) and ("日別" in s_name):
+                        scanned_daily_folders = True
+                        _sync_amz_folder_recursive(
+                            s_fid, s_name, force_ad_mode=False,
+                            in_daily_mode=True, daily_rel_parts=[], depth=depth + 1
+                        )
+                    else:
+                        _sync_amz_folder_recursive(
+                            s_fid, s_name, force_ad_mode=next_ad_mode,
+                            in_daily_mode=False, daily_rel_parts=[], depth=depth + 1
+                        )
+                    continue
+
+                # アマゾン売上/日別/{YYYY}年/{M}月/{CSV} は専用階層キャッシュへ同期（月次売上CSVと絶対に混ざらない）
+                if in_daily_mode:
+                    if not s_name.lower().endswith(".csv"):
+                        continue
+                    safe_parts = [re.sub(r'[\\/:*?"<>|]', '_', str(p).strip()) for p in rel_parts if str(p).strip()]
+                    dst_dir = os.path.join(AMZ_DAILY_SYNC_DIR, *safe_parts) if safe_parts else AMZ_DAILY_SYNC_DIR
+                    os.makedirs(dst_dir, exist_ok=True)
+                    t_daily_path = os.path.join(dst_dir, s_name)
+                    current_drive_daily_paths.add(os.path.normpath(t_daily_path))
+                    if force or not os.path.exists(t_daily_path) or local_meta.get(s_fid) != s_mtime:
+                        _download_single(s_fid, t_daily_path, copy_to_base=False, is_gsheet=False)
+                        local_meta[s_fid] = s_mtime
+                        rel_disp = "/".join(safe_parts + [s_name]) if safe_parts else s_name
+                        downloaded_files.append(f"日別/{rel_disp}")
                     continue
 
                 is_gsheet_sub = (s_mtype == "application/vnd.google-apps.spreadsheet")
@@ -893,11 +931,20 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
 
         for amz_fid in _find_direct_subfolder_ids(folder_id, "アマゾン売上"):
             scanned_ad_folders = True
-            _sync_amz_folder_recursive(amz_fid, folder_label="", force_ad_mode=False)
+            _sync_amz_folder_recursive(amz_fid, folder_label="", force_ad_mode=False, in_daily_mode=False)
 
         for amz_ad_fid in _find_direct_subfolder_ids(folder_id, "アマゾン広告"):
             scanned_ad_folders = True
-            _sync_amz_folder_recursive(amz_ad_fid, folder_label="", force_ad_mode=True)
+            _sync_amz_folder_recursive(amz_ad_fid, folder_label="", force_ad_mode=True, in_daily_mode=False)
+
+        # ドライブの「アマゾン売上/日別」から削除・移動された古い日別キャッシュCSVを掃除
+        if scanned_daily_folders and os.path.exists(AMZ_DAILY_SYNC_DIR):
+            for old_df in glob.glob(os.path.join(AMZ_DAILY_SYNC_DIR, "**", "*.csv"), recursive=True):
+                if os.path.normpath(old_df) not in current_drive_daily_paths:
+                    try:
+                        os.remove(old_df)
+                    except Exception:
+                        pass
 
         # ドライブ上でリネーム・『広告済み』へ移動された古い広告CSVキャッシュを掃除
         if scanned_ad_folders:
@@ -1066,22 +1113,63 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         st.session_state["_gdrive_diag"] = f"❌ ドライブ同期エラー: {str(e)}"
         return False
 
-def upload_file_to_gdrive(local_path, drive_filename=None):
+def _ensure_gdrive_subfolder_path(service, root_folder_id, subfolder_parts):
+    cur_fid = root_folder_id
+    for part in (subfolder_parts or []):
+        pname = str(part or "").strip()
+        if not pname:
+            continue
+        esc_p = pname.replace("'", "\'")
+        q_f = (
+            f"'{cur_fid}' in parents and name = '{esc_p}' and trashed = false "
+            f"and (mimeType = 'application/vnd.google-apps.folder' or mimeType = 'application/vnd.google-apps.shortcut')"
+        )
+        found = service.files().list(
+            q=q_f,
+            fields="files(id, name, mimeType, shortcutDetails)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute().get("files", [])
+        if found:
+            f0 = found[0]
+            if f0.get("mimeType") == "application/vnd.google-apps.shortcut":
+                cur_fid = (f0.get("shortcutDetails") or {}).get("targetId") or f0["id"]
+            else:
+                cur_fid = f0["id"]
+        else:
+            created = service.files().create(
+                body={"name": pname, "mimeType": "application/vnd.google-apps.folder", "parents": [cur_fid]},
+                fields="id",
+                supportsAllDrives=True,
+            ).execute()
+            cur_fid = created["id"]
+    return cur_fid
+
+def upload_file_to_gdrive(local_path, drive_filename=None, subfolder_parts=None):
     service, folder_id = get_gdrive_service_and_folder()
     if not service or not folder_id or not os.path.exists(local_path):
        return False
     try:
         from googleapiclient.http import MediaFileUpload
+        target_parent_id = _ensure_gdrive_subfolder_path(service, folder_id, subfolder_parts) if subfolder_parts else folder_id
         fname = drive_filename or os.path.basename(local_path)
-        q = f"'{folder_id}' in parents and name = '{fname}' and trashed = false"
-        res = service.files().list(q=q, fields="files(id, name)").execute()
+        esc_fn = fname.replace("'", "\'")
+        q = f"'{target_parent_id}' in parents and name = '{esc_fn}' and trashed = false"
+        res = service.files().list(
+            q=q, fields="files(id, name)",
+            supportsAllDrives=True, includeItemsFromAllDrives=True
+        ).execute()
         existing = res.get("files", [])
         media = MediaFileUpload(local_path, resumable=True)
         if existing:
-            up_res = service.files().update(fileId=existing[0]["id"], media_body=media, fields="id, modifiedTime").execute()
+            up_res = service.files().update(
+                fileId=existing[0]["id"], media_body=media, fields="id, modifiedTime", supportsAllDrives=True
+            ).execute()
         else:
-            meta = {"name": fname, "parents": [folder_id]}
-            up_res = service.files().create(body=meta, media_body=media, fields="id, modifiedTime").execute()
+            meta = {"name": fname, "parents": [target_parent_id]}
+            up_res = service.files().create(
+                body=meta, media_body=media, fields="id, modifiedTime", supportsAllDrives=True
+            ).execute()
 
         meta_path = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
         if os.path.exists(meta_path) and up_res.get("id"):
@@ -2540,7 +2628,8 @@ def _get_data_files_signature():
     scan_dirs = [GDRIVE_SYNC_DIR, BASE_DIR]
     amz_local_root = os.path.join(BASE_SHARE, "アマゾン売上")
     if os.path.exists(amz_local_root):
-        for r_dir, _, _ in os.walk(amz_local_root):
+        for r_dir, dirnames, _ in os.walk(amz_local_root):
+            dirnames[:] = [dn for dn in dirnames if "日別" not in dn]
             scan_dirs.append(r_dir)
     for d in scan_dirs:
         if os.path.exists(d):
@@ -2677,7 +2766,11 @@ def load_and_prep_data(file_sig=""):
 
     amz_folder_root = os.path.join(BASE_SHARE, "アマゾン売上")
     if os.path.exists(amz_folder_root):
-        raw_candidates.extend(glob.glob(os.path.join(amz_folder_root, "**", "*.csv"), recursive=True))
+        for _ap in glob.glob(os.path.join(amz_folder_root, "**", "*.csv"), recursive=True):
+            _norm_ap = os.path.abspath(_ap).replace("\\", "/")
+            if "/日別/" in _norm_ap:
+                continue
+            raw_candidates.append(_ap)
 
     unique_by_name = {}
     for f in raw_candidates:
@@ -2699,7 +2792,14 @@ def load_and_prep_data(file_sig=""):
         bname = os.path.basename(f)
         if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname or _is_amazon_ad_csv_name(f):
             continue
-        if AMZ_DAILY_STORE_DIR in os.path.abspath(f) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bname) or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', norm_key):
+        _abs_f_norm = os.path.abspath(f).replace("\\", "/")
+        if (
+            AMZ_DAILY_STORE_DIR in os.path.abspath(f)
+            or AMZ_DAILY_SYNC_DIR in os.path.abspath(f)
+            or "/日別/" in _abs_f_norm
+            or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', bname)
+            or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', norm_key)
+        ):
             continue
 
         is_amz_monthly = bname.startswith("amz_") or ("アマゾン売上" in os.path.abspath(f))
@@ -4684,9 +4784,67 @@ def parse_month_day_from_csv_name(fname, default_month=None):
     if m_ymd: return int(m_ymd.group(1)), int(m_ymd.group(2))
     m_md = re.search(r'(?<!\d)(\d{1,2})[月/\-_](\d{1,2})(?!\d)', bname)
     if m_md: return int(m_md.group(1)), int(m_md.group(2))
-    m_d = re.search(r'^(\d{1,2})\.csv$', bname, re.IGNORECASE)
+    m_d = re.search(r'^(\d{1,2})日?\.csv$', bname, re.IGNORECASE)
     if m_d and default_month: return int(default_month), int(m_d.group(1))
     return None, None
+
+def parse_ymd_from_daily_csv_path(fpath, default_year=None, default_month=None):
+    """
+    日別CSVのフルパス（例: アマゾン売上/日別/2026年/12月/12-3.csv や 2025年/5月/5.csv）から
+    (year, month, day) を正確に抽出する。
+    """
+    norm_p = str(fpath).replace("\\", "/")
+    bname = norm_p.rsplit("/", 1)[-1]
+    dir_p = norm_p.rsplit("/", 1)[0] if "/" in norm_p else ""
+    if re.match(r'^BusinessReport[-_]\d{2}[-_]\d{2}[-_]\d{2,4}\.csv$', bname, re.IGNORECASE):
+        return None, None, None
+
+    # フォルダパスから年・月を抽出（例: .../2025年/11月/... または .../2025/11/...）
+    y_path, m_path = None, None
+    m_yp = re.search(r'(?:^|/)(20\d{2})年?(?:/|$)', dir_p)
+    if m_yp:
+        y_path = int(m_yp.group(1))
+    m_mp = re.search(r'(?:^|/)(1[0-2]|0?[1-9])月(?:/|$)', dir_p)
+    if m_mp:
+        m_path = int(m_mp.group(1))
+
+    # ファイル名から年月日を抽出
+    m_ymd = re.search(r'(20\d{2})[年/\-_](\d{1,2})[月/\-_](\d{1,2})', bname)
+    if m_ymd:
+        y_i, m_i, d_i = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        if 1 <= m_i <= 12 and 1 <= d_i <= 31:
+            return y_i, m_i, d_i
+
+    m_md = re.search(r'(?<!\d)(\d{1,2})[月/\-_](\d{1,2})日?(?!\d)', bname)
+    if m_md:
+        m_i, d_i = int(m_md.group(1)), int(m_md.group(2))
+        if 1 <= m_i <= 12 and 1 <= d_i <= 31:
+            y_res = y_path if y_path is not None else default_year
+            if y_res is None and os.path.exists(fpath):
+                try:
+                    mt_d = (datetime.utcfromtimestamp(os.path.getmtime(fpath)) + timedelta(hours=9)).date()
+                    y_res = mt_d.year
+                    if m_i == 12 and mt_d.month == 1:
+                        y_res -= 1
+                    elif m_i == 1 and mt_d.month == 12:
+                        y_res += 1
+                except Exception:
+                    y_res = _infer_fiscal_year_for_month(m_i)
+            elif y_res is None:
+                y_res = _infer_fiscal_year_for_month(m_i)
+            return y_res, m_i, d_i
+
+    m_d = re.search(r'^(\d{1,2})日?\.csv$', bname, re.IGNORECASE)
+    if m_d:
+        d_i = int(m_d.group(1))
+        m_res = m_path if m_path is not None else default_month
+        y_res = y_path if y_path is not None else default_year
+        if m_res and 1 <= m_res <= 12 and 1 <= d_i <= 31:
+            if y_res is None:
+                y_res = _infer_fiscal_year_for_month(m_res)
+            return y_res, m_res, d_i
+
+    return None, None, None
 
 def read_seller_daily_business_report(f_obj):
     for enc in ["utf-8-sig", "utf-8", "cp932", "shift_jis"]:
@@ -4731,14 +4889,33 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
     for k_t, v_t in (jan_title_dict or {}).items():
         if str(k_t).strip() not in code_to_name_local: code_to_name_local[str(k_t).strip()] = str(v_t).strip()
 
+    # 日別フォルダ（アマゾン売上/日別/{YYYY}年/{M}月/）および旧直下フォルダのCSV候補を事前スキャン
+    local_daily_root = os.path.join(BASE_SHARE, "アマゾン売上", "日別")
+    structured_daily_paths = []
+    for s_root in [AMZ_DAILY_STORE_DIR, AMZ_DAILY_SYNC_DIR, local_daily_root]:
+        if os.path.exists(s_root):
+            structured_daily_paths.extend(glob.glob(os.path.join(s_root, "**", "*.csv"), recursive=True))
+    legacy_root_paths = []
+    for leg_dir in [GDRIVE_SYNC_DIR, BASE_DIR, BASE_SHARE]:
+        if os.path.exists(leg_dir):
+            legacy_root_paths.extend(glob.glob(os.path.join(leg_dir, "*.csv")))
+
+    # 日別フォルダに実在する年月（2025年など過去実績含む）を年月プルダウン候補へ統合
+    daily_avail_yms = set(desc_valid_ym)
+    for cp in structured_daily_paths:
+        y_c, m_c, d_c = parse_ymd_from_daily_csv_path(cp)
+        if y_c and m_c and d_c:
+            daily_avail_yms.add(f"{y_c:04d}年{m_c:02d}月")
+    amz_ym_options = sorted(daily_avail_yms, reverse=True)
+
     st.markdown("#### 🛒 アマゾン日別注文数 ＆『アマゾン利益計算』シート自動作成")
-    st.caption("※セラーの日次CSV（例：`12-3.csv` または `BusinessReport-DD-MM-YY.csv`）と弥生の売上データから、`注文数`（セラー）・`ベンダー注文数`（ベンダー）および日別31シート＋合計のExcelをワンクリックで作成します。")
+    st.caption("※保存先：`アマゾン売上 > 日別 > {YYYY}年 > {M}月`（例：`2026年/12月/12-3.csv`）。2025年などの過去月フォルダへ入れたCSVも年月を選ぶだけで切り替えて確認できます。")
 
     col_ym_sel, col_up_daily = st.columns([1.2, 2.8])
     with col_ym_sel:
-        amz_target_ym = st.selectbox("📅 集計対象の年月を選択", desc_valid_ym, index=0, key="amz_daily_ym_sel")
+        amz_target_ym = st.selectbox("📅 集計対象の年月を選択", amz_ym_options, index=0, key="amz_daily_ym_sel")
         tgt_y_int, tgt_m_int = int(amz_target_ym[:4]), int(amz_target_ym[5:7])
-        st.info(f"📁 `SKU.xlsx` 登録: **{len(sku_name_map):,} 品番**\n\n📊 利益計算マスタ: **読込済**")
+        st.info(f"📁 `SKU.xlsx` 登録: **{len(sku_name_map):,} 品番**\n\n📂 参照フォルダ: `日別/{tgt_y_int}年/{tgt_m_int}月`")
 
     with col_up_daily:
         up_c1, up_c2 = st.columns([2.1, 1.0])
@@ -4753,53 +4930,74 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
                 "📅 BusinessReport用の対象日",
                 value=_yest_d,
                 key="amz_daily_br_date_input",
-                help="ファイル名が BusinessReport-DD-MM-YY.csv のように対象日を含まない場合、この日付（例: 12-3.csv）として保存します。"
+                help="ファイル名が BusinessReport-DD-MM-YY.csv のように対象日を含まない場合、この日付（例: 2026年/12月/12-3.csv）として保存します。"
             )
         if up_daily_csvs:
             saved_names_up = []
             for u_f in up_daily_csvs:
-                m_u, d_u = parse_month_day_from_csv_name(u_f.name, default_month=None)
+                m_u, d_u = parse_month_day_from_csv_name(u_f.name, default_month=tgt_m_int)
                 if m_u and d_u and 1 <= m_u <= 12 and 1 <= d_u <= 31:
-                    save_fn = f"{m_u}-{d_u}.csv"
+                    save_y, save_m, save_d = tgt_y_int, m_u, d_u
                 else:
-                    save_fn = f"{br_target_date.month}-{br_target_date.day}.csv"
+                    save_y, save_m, save_d = br_target_date.year, br_target_date.month, br_target_date.day
+                save_fn = f"{save_m}-{save_d}.csv"
+                y_folder, m_folder = f"{save_y}年", f"{save_m}月"
                 raw_buf = u_f.getbuffer()
-                save_d_p = os.path.join(AMZ_DAILY_STORE_DIR, save_fn)
+
+                # ローカルキャッシュ（AMZ_DAILY_STORE_DIR / AMZ_DAILY_SYNC_DIR）およびローカルGドライブの該当フォルダへ保存
+                save_d_p = os.path.join(AMZ_DAILY_STORE_DIR, y_folder, m_folder, save_fn)
+                os.makedirs(os.path.dirname(save_d_p), exist_ok=True)
                 with open(save_d_p, "wb") as f_out:
                     f_out.write(raw_buf)
-                # GDRIVE_SYNC_DIR や Gドライブ直結フォルダにも反映して次回も維持
-                for _sync_d in [GDRIVE_SYNC_DIR, BASE_SHARE]:
-                    if os.path.exists(_sync_d):
+                for _base_d in [AMZ_DAILY_SYNC_DIR, local_daily_root]:
+                    if _base_d == AMZ_DAILY_SYNC_DIR or os.path.exists(BASE_SHARE):
                         try:
-                            with open(os.path.join(_sync_d, save_fn), "wb") as f_out2:
+                            dst_p2 = os.path.join(_base_d, y_folder, m_folder, save_fn)
+                            os.makedirs(os.path.dirname(dst_p2), exist_ok=True)
+                            with open(dst_p2, "wb") as f_out2:
                                 f_out2.write(raw_buf)
                         except Exception:
                             pass
                 try:
-                    upload_file_to_gdrive(save_d_p, save_fn)
+                    upload_file_to_gdrive(save_d_p, save_fn, subfolder_parts=["アマゾン売上", "日別", y_folder, m_folder])
                 except Exception:
                     pass
-                saved_names_up.append(f"{u_f.name} → {save_fn}")
+                saved_names_up.append(f"{u_f.name} → 日別/{y_folder}/{m_folder}/{save_fn}")
             st.success(f"✅ {len(saved_names_up)} 件の日次CSVを保存・反映しました: {', '.join(saved_names_up)}")
+            # 直後に新保存分も再スキャンへ含める
+            structured_daily_paths = []
+            for s_root in [AMZ_DAILY_STORE_DIR, AMZ_DAILY_SYNC_DIR, local_daily_root]:
+                if os.path.exists(s_root):
+                    structured_daily_paths.extend(glob.glob(os.path.join(s_root, "**", "*.csv"), recursive=True))
 
-    # 各日ごとに更新日時（mtime）が最も新しいCSVを採用する（アルファベット順による古いファイルの上書きを防止）
+    # 年・月が完全一致する日次CSVを優先度＋更新日時順（旧直下→新階層フォルダ、同順位なら新しいmtime優先）で読み込み
     daily_csv_map, raw_daily_df_map, daily_csv_meta = {}, {}, {}
-    search_csv_paths = []
-    for s_dir in [AMZ_DAILY_STORE_DIR, GDRIVE_SYNC_DIR, BASE_DIR, BASE_SHARE]:
-        if os.path.exists(s_dir):
-            search_csv_paths.extend(glob.glob(os.path.join(s_dir, "*.csv")))
-    unique_paths = list(set(search_csv_paths))
-    unique_paths.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0)
-    for c_path in unique_paths:
-        m_num, d_num = parse_month_day_from_csv_name(c_path, default_month=None)
-        if m_num == tgt_m_int and d_num and 1 <= d_num <= 31:
+    cand_tuples = []  # (priority, mtime, path)
+    seen_norm_p = set()
+    for cp in legacy_root_paths:
+        np = os.path.normpath(cp)
+        if np in seen_norm_p:
+            continue
+        seen_norm_p.add(np)
+        cand_tuples.append((0, os.path.getmtime(cp) if os.path.exists(cp) else 0.0, cp))
+    for cp in structured_daily_paths:
+        np = os.path.normpath(cp)
+        if np in seen_norm_p:
+            continue
+        seen_norm_p.add(np)
+        cand_tuples.append((1, os.path.getmtime(cp) if os.path.exists(cp) else 0.0, cp))
+    cand_tuples.sort(key=lambda x: (x[0], x[1]))
+
+    for prio, mt_c, c_path in cand_tuples:
+        y_num, m_num, d_num = parse_ymd_from_daily_csv_path(c_path)
+        if y_num == tgt_y_int and m_num == tgt_m_int and d_num and 1 <= d_num <= 31:
             parsed_d, raw_d = read_seller_daily_business_report(c_path)
             if not parsed_d.empty:
-                mt_c = os.path.getmtime(c_path) if os.path.exists(c_path) else 0.0
                 daily_csv_map[d_num] = parsed_d
                 raw_daily_df_map[d_num] = raw_d
+                src_lbl = f"日別/{y_num}年/{m_num}月/{os.path.basename(c_path)}" if prio == 1 else f"直下/{os.path.basename(c_path)}"
                 daily_csv_meta[d_num] = {
-                    "src": os.path.basename(c_path),
+                    "src": src_lbl,
                     "mtime": mt_c,
                     "qty": int(parsed_d["qty"].sum()),
                 }
@@ -4817,7 +5015,9 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
         try:
             _od_df = pd.read_csv(_best_od_p, encoding="utf-8-sig", low_memory=False)
             if not _od_df.empty and "注文日" in _od_df.columns and "SKU" in _od_df.columns:
-                _od_df["_day_num"] = pd.to_datetime(_od_df["注文日"], errors="coerce").dt.day
+                _od_dt_s = pd.to_datetime(_od_df["注文日"], errors="coerce")
+                _od_df = _od_df[(_od_dt_s.dt.year == tgt_y_int) & (_od_dt_s.dt.month == tgt_m_int)].copy()
+                _od_df["_day_num"] = _od_dt_s.loc[_od_df.index].dt.day
                 for _d_val, _grp in _od_df.dropna(subset=["_day_num"]).groupby("_day_num"):
                     _d_int = int(_d_val)
                     if not (1 <= _d_int <= 31):
