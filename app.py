@@ -1,6 +1,8 @@
 import os
 import io
 import gc
+import hmac
+import hashlib
 import math
 import numbers
 import shutil
@@ -87,6 +89,117 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 LOCAL_MEETING_MODE = os.environ.get("ASAHI_LOCAL_MEETING_MODE", "").strip().lower() in ("1", "true", "yes")
+
+# ========================================================
+# ★ 🔐 2ロール認証ゲート（管理人：自動同期ON ／ スタッフ：自動同期OFF・手動更新）
+# ========================================================
+_AUTH_PW_SALT = "asahi-dash-auth-v1:"
+_BUILT_IN_ADMIN_PW_HASH = "eab531f6a183336eff2a84c5fa7445a635d2d05cdde2e32fd11c8b03a8e09434"
+_BUILT_IN_STAFF_PW_HASH = "18e0889dd7a931081d87a5ac2fe28c5c3097c7220e62a0123e07516dcc71ac4c"
+
+def _hash_auth_pw(raw_pw):
+    return hashlib.sha256((_AUTH_PW_SALT + str(raw_pw or "")).encode("utf-8")).hexdigest()
+
+def _get_auth_credentials():
+    def _pick(secret_key, env_key, default_val=""):
+        try:
+            v = str(st.secrets.get(secret_key, "") or "").strip()
+            if v:
+                return v
+        except Exception:
+            pass
+        ev = os.environ.get(env_key, "").strip()
+        if ev:
+            return ev
+        return default_val
+
+    admin_id = _pick("admin_id", "ASAHI_ADMIN_ID", "admin")
+    admin_pw = _pick("admin_password", "ASAHI_ADMIN_PASSWORD", "")
+    staff_id = _pick("staff_id", "ASAHI_STAFF_ID", "staff")
+    staff_pw = _pick("staff_password", "ASAHI_STAFF_PASSWORD", "")
+    return {
+        "admin_id": admin_id,
+        "admin_pw_hash": _hash_auth_pw(admin_pw) if admin_pw else _BUILT_IN_ADMIN_PW_HASH,
+        "staff_id": staff_id,
+        "staff_pw_hash": _hash_auth_pw(staff_pw) if staff_pw else _BUILT_IN_STAFF_PW_HASH,
+        "using_defaults": False,
+    }
+
+def _verify_login_credentials(input_id, input_pw, creds):
+    uid = str(input_id or "").strip().lower()
+    upw = str(input_pw or "").strip()
+    if not uid or not upw:
+        return None
+    in_hash = _hash_auth_pw(upw)
+    if uid in (str(creds["admin_id"]).strip().lower(), "管理人") and hmac.compare_digest(in_hash, str(creds["admin_pw_hash"])):
+        return "admin"
+    if uid in (str(creds["staff_id"]).strip().lower(), "スタッフ") and hmac.compare_digest(in_hash, str(creds["staff_pw_hash"])):
+        return "staff"
+    return None
+
+_AUTH_CREDS = _get_auth_credentials()
+_AUTH_USING_DEFAULT_PW = bool(_AUTH_CREDS["using_defaults"])
+
+if LOCAL_MEETING_MODE:
+    st.session_state["auth_role"] = "staff"
+elif st.session_state.get("auth_role") not in ("admin", "staff"):
+    st.markdown(
+        """
+        <style>
+            section[data-testid="stSidebar"] { display: none !important; }
+            div[data-testid="collapsedControl"] { display: none !important; }
+            .login-card-hdr {
+                background: linear-gradient(135deg, #1e3a8a, #2563eb);
+                color: #ffffff; padding: 18px 22px; border-radius: 10px 10px 0 0;
+                text-align: center; margin-top: 24px;
+            }
+            .login-card-body {
+                background: #ffffff; border: 1px solid #cbd5e1; border-top: none;
+                border-radius: 0 0 10px 10px; padding: 18px 22px 14px 22px;
+                box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+            }
+            .login-role-note {
+                background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;
+                padding: 10px 12px; font-size: 12px; color: #334155; line-height: 1.6; margin-top: 10px;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    _, _lc_mid, _ = st.columns([1.15, 1.5, 1.15])
+    with _lc_mid:
+        st.markdown(
+            "<div class='login-card-hdr'>"
+            "<div style='font-size:21px; font-weight:800;'>🔐 売上管理＆営業分析表</div>"
+            "<div style='font-size:12.5px; color:#dbeafe; margin-top:4px;'>社内専用ダッシュボード ログイン</div>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        with st.form("asahi_login_form", clear_on_submit=False):
+            _in_uid = st.text_input("ログインID", placeholder="staff（スタッフ） または admin（管理人）")
+            _in_upw = st.text_input("パスワード", type="password", placeholder="パスワードを入力")
+            _login_sub = st.form_submit_button("🔓 ログイン", type="primary", use_container_width=True)
+            if _login_sub:
+                _matched_role = _verify_login_credentials(_in_uid, _in_upw, _AUTH_CREDS)
+                if _matched_role in ("admin", "staff"):
+                    st.session_state["auth_role"] = _matched_role
+                    st.rerun()
+                else:
+                    st.error("❌ ログインIDまたはパスワードが正しくありません。")
+        st.markdown(
+            "<div class='login-role-note'>"
+            "<b>👤 スタッフログイン：</b>自動同期OFFでサクサク動作（必要な時だけ手動更新）<br>"
+            "<b>🔑 管理人ログイン：</b>Googleドライブ自動同期ON・データ管理／バックアップ対応<br>"
+            "<span style='color:#64748b;'>※Chromeのパスワード保存を使うと次回からワンクリックでログインできます。</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    st.stop()
+
+AUTH_ROLE = st.session_state.get("auth_role", "staff")
+IS_ADMIN_ROLE = (AUTH_ROLE == "admin") and (not LOCAL_MEETING_MODE)
+IS_STAFF_ROLE = not IS_ADMIN_ROLE
+
 _early_qp_v = st.query_params.get("view", "")
 _early_qp_v = _early_qp_v[0] if isinstance(_early_qp_v, list) else str(_early_qp_v or "")
 _early_active_v = st.session_state.get("active_view_mode") or _early_qp_v or (
@@ -99,7 +212,12 @@ _is_mtg_proj_clean = bool(
 if _is_mtg_proj_clean:
     st.markdown("<style>.block-container { padding-top: 1.0rem !important; }</style>", unsafe_allow_html=True)
 else:
-    _hdr_badge = " <span style='font-size:12px; background:#15803d; padding:3px 9px; border-radius:999px;'>⚡ ローカル会議モード（同期OFF）</span>" if LOCAL_MEETING_MODE else ""
+    if LOCAL_MEETING_MODE:
+        _hdr_badge = " <span style='font-size:12px; background:#15803d; padding:3px 9px; border-radius:999px;'>⚡ ローカル会議モード（同期OFF）</span>"
+    elif IS_ADMIN_ROLE:
+        _hdr_badge = " <span style='font-size:12px; background:#b45309; padding:3px 9px; border-radius:999px;'>🔑 管理人モード（自動同期ON）</span>"
+    else:
+        _hdr_badge = " <span style='font-size:12px; background:#15803d; padding:3px 9px; border-radius:999px;'>👤 スタッフモード（手動同期・高速）</span>"
     st.markdown(f'<div class="main-header"><span>売上管理＆営業分析表</span>{_hdr_badge}</div>', unsafe_allow_html=True)
 
 BASE_SHARE = os.environ.get("ASAHI_DATA_DIR", "").strip() or r"G:\マイドライブ\売上ダッシュボード"
@@ -806,6 +924,22 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         st.session_state["_gdrive_diag"] = "💻 ローカルGドライブ直結モード（PC側Googleドライブと常時連動）"
         return True
 
+    # スタッフモードは自動同期OFF（キャッシュが存在すれば即表示し、手動ボタン時のみ差分同期）
+    _has_server_cache = (
+        os.path.exists(sync_meta_file)
+        or os.path.exists(CACHE_FILE)
+        or os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet"))
+    )
+    if IS_STAFF_ROLE and (not force) and (not ignore_interval) and _has_server_cache:
+        last_ts = float(auto_state.get("last_sync_ts", 0.0)) or now_ts
+        last_jst = str(auto_state.get("last_sync_jst", "") or "")
+        st.session_state["_last_gdrive_sync_ts"] = last_ts
+        st.session_state["_gdrive_diag"] = (
+            f"⚡ スタッフモード（自動同期OFF・高速表示／最終同期: {last_jst or '済'}｜"
+            f"最新化は右上の「🔄 最新データに更新」から）"
+        )
+        return True
+
     # 営業会議ダッシュボードで「会議中ロック」ON時は自動API同期を一時停止し、会議中のフリーズ・再読込を防ぐ
     if (
         (not force)
@@ -1122,6 +1256,9 @@ def _sync_amazon_daily_month_from_gdrive(year_int, month_int, force=False):
     if os.path.exists(BASE_SHARE):
         return False
     ym_key = f"{int(year_int):04d}-{int(month_int):02d}"
+    _staff_m_dir = os.path.join(AMZ_DAILY_SYNC_DIR, f"{int(year_int)}年", f"{int(month_int)}月")
+    if IS_STAFF_ROLE and (not force) and os.path.exists(_staff_m_dir) and glob.glob(os.path.join(_staff_m_dir, "*.csv")):
+        return False
     ts_map = st.session_state.setdefault("_amz_daily_month_sync_ts", {})
     now_ts = time.time()
     if (not force) and (now_ts - float(ts_map.get(ym_key, 0.0)) < 600):
@@ -1190,6 +1327,9 @@ def _sync_price_revision_master_from_gdrive(force=False):
     """34MB超の『AAAa自動見積書原紙』Excelは価格改定シミュレーターを開いた時だけオンデマンド同期"""
     if os.path.exists(BASE_SHARE):
         return False
+    if IS_STAFF_ROLE and (not force):
+        if glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*自動見積書原紙*.xls*")) or glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*AAAa*.xls*")):
+            return False
     now_ts = time.time()
     last_ts = float(st.session_state.get("_rev_master_sync_ts", 0.0))
     if (not force) and (now_ts - last_ts < 600):
@@ -1235,6 +1375,8 @@ def _sync_price_revision_master_from_gdrive(force=False):
 def _sync_sellersprite_from_gdrive(force=False):
     """『セラースプライト』フォルダ内のExcelはリサーチ画面を開いた時だけオンデマンド同期"""
     if os.path.exists(BASE_SHARE):
+        return False
+    if IS_STAFF_ROLE and (not force) and glob.glob(os.path.join(GDRIVE_SYNC_DIR, "amazon_research", "*.xls*")):
         return False
     now_ts = time.time()
     last_ts = float(st.session_state.get("_ss_sync_ts", 0.0))
@@ -4554,200 +4696,217 @@ if not _is_mtg_proj_clean:
     with col_mob_toggle:
         is_mobile_view = st.toggle("📱 スマホ最適化表示", value=False, key="mobile_opt_toggle")
     with col_upload:
-        with st.expander("📥 データ追加・在庫更新・バックアップ", expanded=False):
-            _auto_st_ui = _load_auto_sync_state()
-            _int_opts = [5, 10, 15, 30, 60, 0]
-            _cur_int = _auto_st_ui.get("interval_min", DEFAULT_AUTO_SYNC_INTERVAL_MIN)
-            if _cur_int not in _int_opts:
-                _cur_int = DEFAULT_AUTO_SYNC_INTERVAL_MIN
-            _sel_int = st.selectbox(
-                "⏱️ Googleドライブ自動差分同期の間隔",
-                _int_opts,
-                index=_int_opts.index(_cur_int),
-                format_func=lambda m: f"{m}分ごとに自動で最新CSVを確認" if m > 0 else "手動のみ（自動同期OFF）",
-                key="gdrive_auto_sync_interval_sel",
-            )
-            if _sel_int != _cur_int:
-                _auto_st_ui["interval_min"] = int(_sel_int)
-                _save_auto_sync_state(_auto_st_ui)
+        if LOCAL_MEETING_MODE:
+            if st.button("🔄 ローカル最新データに再読込", type="primary", use_container_width=True, key="top_local_reload_btn"):
+                clear_all_app_caches()
                 st.rerun()
-
-            _sync_b1, _sync_b2 = st.columns([1.6, 1.0])
-            with _sync_b1:
-                if st.button("☁️ 今すぐ最新ファイルを差分同期（高速）", type="primary", use_container_width=True):
+            st.caption("⚡ ローカル会議モード（自動同期OFF）")
+        elif IS_STAFF_ROLE:
+            if st.button("🔄 最新データに更新（手動差分同期）", type="primary", use_container_width=True, key="staff_manual_diff_sync_btn"):
+                with st.spinner("最新ファイルを差分確認しています..."):
                     sync_all_from_gdrive(force=False, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
-                    clear_all_app_caches()
-                    st.rerun()
-            with _sync_b2:
-                if st.button("🔁 全件再DL", use_container_width=True, help="キャッシュを無視して全ファイルを強制再ダウンロードします"):
-                    sync_all_from_gdrive(force=True, ignore_interval=True)
-                    st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
-                    clear_all_app_caches()
-                    st.rerun()
-
-            if st.button("🔄 全弥生CSVのM列(担当コード)から担当者を再読込・修復", use_container_width=True):
-                with st.spinner("Googleドライブ（『済』フォルダ含む）とローカルの弥生CSVからM列の担当コードを再読込しています..."):
-                    service, folder_id = get_gdrive_service_and_folder()
-                    if service and folder_id:
-                        try:
-                            from googleapiclient.http import MediaIoBaseDownload
-                            q_y = "name contains 'yayoi_' and trashed = false"
-                            res_y = service.files().list(
-                                q=q_y, fields="files(id, name, modifiedTime)", pageSize=500,
-                                supportsAllDrives=True, includeItemsFromAllDrives=True
-                            ).execute().get("files", [])
-                            res_y.sort(key=lambda x: x.get("modifiedTime", ""), reverse=True)
-                            seen_y = set()
-                            for it in res_y:
-                                fn = it.get("name", "")
-                                if fn.lower().endswith(".csv") and fn not in seen_y:
-                                    seen_y.add(fn)
-                                    dst_p = os.path.join(GDRIVE_SYNC_DIR, fn)
-                                    if not os.path.exists(dst_p):
-                                        req = service.files().get_media(fileId=it["id"], supportsAllDrives=True)
-                                        fh = io.BytesIO()
-                                        dl = MediaIoBaseDownload(fh, req)
-                                        done = False
-                                        while not done:
-                                            _, done = dl.next_chunk()
-                                        with open(dst_p, "wb") as f_out:
-                                            f_out.write(fh.getvalue())
-                        except Exception:
-                            pass
-
-                    all_y_csvs = (
-                        glob.glob(os.path.join(GDRIVE_SYNC_DIR, "yayoi_*.csv")) +
-                        glob.glob(os.path.join(BASE_SHARE, "**", "yayoi_*.csv"), recursive=True) +
-                        glob.glob(os.path.join(BASE_DIR, "yayoi_*.csv"))
+                st.rerun()
+            st.caption("※スタッフは自動同期OFFで高速動作中（最新化したい時だけ押してください）")
+        if IS_ADMIN_ROLE:
+            with st.expander("🔑 管理人メニュー：同期・データ追加・バックアップ", expanded=False):
+                if _AUTH_USING_DEFAULT_PW:
+                    st.warning(
+                        "⚠️ 初期パスワードが有効です。Streamlit Cloud の **Secrets** に "
+                        "`admin_password` と `staff_password` を設定してください。"
                     )
-                    uniq_map = {}
-                    for p in all_y_csvs:
-                        bn = os.path.basename(p)
-                        if bn not in uniq_map:
-                            uniq_map[bn] = p
-                    raw_list = [_read_single_csv(p) for p in uniq_map.values()]
-                    valid_r = [d for d in raw_list if d is not None and not d.empty]
-                    if valid_r:
-                        re_df = _parse_raw_df_to_standard(pd.concat(valid_r, ignore_index=True))
-                        re_dates = set(re_df["日付"].dropna().unique())
-                        ensure_cost_master()
-                        ensure_jan_master()
-                        kept_df = df[~df["日付"].isin(re_dates) | (df["得意先名"] == "アマゾンセラー")].copy()
-                        fixed_df = finalize_sales_df(pd.concat([kept_df, re_df], ignore_index=True), cost_master_dict, jan_title_dict)
-                        save_parquet_and_sync(fixed_df, CACHE_FILE, "sales_cache.parquet")
+                _auto_st_ui = _load_auto_sync_state()
+                _int_opts = [5, 10, 15, 30, 60, 0]
+                _cur_int = _auto_st_ui.get("interval_min", DEFAULT_AUTO_SYNC_INTERVAL_MIN)
+                if _cur_int not in _int_opts:
+                    _cur_int = DEFAULT_AUTO_SYNC_INTERVAL_MIN
+                _sel_int = st.selectbox(
+                    "⏱️ Googleドライブ自動差分同期の間隔（管理人ログイン時）",
+                    _int_opts,
+                    index=_int_opts.index(_cur_int),
+                    format_func=lambda m: f"{m}分ごとに自動で最新CSVを確認" if m > 0 else "手動のみ（自動同期OFF）",
+                    key="gdrive_auto_sync_interval_sel",
+                )
+                if _sel_int != _cur_int:
+                    _auto_st_ui["interval_min"] = int(_sel_int)
+                    _save_auto_sync_state(_auto_st_ui)
+                    st.rerun()
+
+                _sync_b1, _sync_b2 = st.columns([1.6, 1.0])
+                with _sync_b1:
+                    if st.button("☁️ 今すぐ最新ファイルを差分同期（高速）", type="primary", use_container_width=True):
+                        sync_all_from_gdrive(force=False, ignore_interval=True)
+                        st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
+                        st.rerun()
+                with _sync_b2:
+                    if st.button("🔁 全件再DL", use_container_width=True, help="キャッシュを無視して全ファイルを強制再ダウンロードします"):
+                        sync_all_from_gdrive(force=True, ignore_interval=True)
+                        st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
                         clear_all_app_caches()
-                        st.success(f"✅ {len(valid_r)}件の弥生CSVのM列（担当コード）から担当者を正確に復元しました！")
-                        time.sleep(0.5)
                         st.rerun()
 
-            up_tab1, up_tab2, up_tab3 = st.tabs([
-                "📄 売上CSV追加",
-                "📦 在庫・確保更新",
-                "💾 バックアップ"
-            ])
+                if st.button("🔄 全弥生CSVのM列(担当コード)から担当者を再読込・修復", use_container_width=True):
+                    with st.spinner("Googleドライブ（『済』フォルダ含む）とローカルの弥生CSVからM列の担当コードを再読込しています..."):
+                        service, folder_id = get_gdrive_service_and_folder()
+                        if service and folder_id:
+                            try:
+                                from googleapiclient.http import MediaIoBaseDownload
+                                q_y = "name contains 'yayoi_' and trashed = false"
+                                res_y = service.files().list(
+                                    q=q_y, fields="files(id, name, modifiedTime)", pageSize=500,
+                                    supportsAllDrives=True, includeItemsFromAllDrives=True
+                                ).execute().get("files", [])
+                                res_y.sort(key=lambda x: x.get("modifiedTime", ""), reverse=True)
+                                seen_y = set()
+                                for it in res_y:
+                                    fn = it.get("name", "")
+                                    if fn.lower().endswith(".csv") and fn not in seen_y:
+                                        seen_y.add(fn)
+                                        dst_p = os.path.join(GDRIVE_SYNC_DIR, fn)
+                                        if not os.path.exists(dst_p):
+                                            req = service.files().get_media(fileId=it["id"], supportsAllDrives=True)
+                                            fh = io.BytesIO()
+                                            dl = MediaIoBaseDownload(fh, req)
+                                            done = False
+                                            while not done:
+                                                _, done = dl.next_chunk()
+                                            with open(dst_p, "wb") as f_out:
+                                                f_out.write(fh.getvalue())
+                            except Exception:
+                                pass
 
-            with up_tab1:
-                up_csv_type = st.radio("種類", ["弥生売上CSV", "アマゾンセラーCSV"], horizontal=True, key="up_csv_type_radio")
-                amz_ym_input = ""
-                if up_csv_type == "アマゾンセラーCSV":
-                    amz_ym_input = st.text_input("対象年月 (ファイル名に年月が無い場合に適用)", value=datetime.now().strftime("%Y年%m月"), key="amz_ym_input_box")
-
-                uploaded_files = st.file_uploader("CSVファイルを選択 (複数可)", type=["csv"], accept_multiple_files=True, key="csv_uploader_widget")
-                if uploaded_files and st.button("＋ 売上データベースに追加反映", type="primary", use_container_width=True):
-                    added_yayoi, added_amz = [], []
-                    for uf in uploaded_files:
-                        if up_csv_type == "弥生売上CSV":
-                            raw_d = _read_single_csv(uf, explicit_name=uf.name)
-                            if raw_d is not None and not raw_d.empty:
-                                added_yayoi.append(_parse_raw_df_to_standard(raw_d))
-                        else:
-                            has_m_in_name = bool(re.search(r'(20\d{2})[年/\-_]*(\d{1,2})月?', uf.name))
-                            amz_d = _read_amazon_seller_csv(uf, explicit_name=uf.name, override_ym=(None if has_m_in_name else amz_ym_input))
-                            if amz_d is not None and not amz_d.empty:
-                                added_amz.append(amz_d)
-
-                    base_df = df.copy()
-                    if added_amz:
-                        amz_concat = pd.concat(added_amz, ignore_index=True)
-                        replace_yms = set(amz_concat["年月"].dropna().unique())
-                        base_df = base_df[~((base_df["得意先名"] == "アマゾンセラー") & (base_df["年月"].isin(replace_yms)))].copy()
-                        added_yayoi.append(amz_concat)
-
-                    if added_yayoi:
-                        ensure_cost_master()
-                        ensure_jan_master()
-                        new_merged = pd.concat([base_df] + added_yayoi, ignore_index=True)
-                        name_lookup = dict(jan_title_dict or {})
-                        valid_names = new_merged[(new_merged["商品名"].notna()) & (new_merged["商品名"].astype(str) != new_merged["商品コード"].astype(str)) & (new_merged["商品名"].astype(str).str.strip() != "")]
-                        if not valid_names.empty:
-                            name_lookup.update(valid_names.drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict())
-                        new_merged = finalize_sales_df(new_merged, cost_master_dict, name_lookup)
-
-                        try:
-                            save_parquet_and_sync(new_merged, CACHE_FILE, "sales_cache.parquet")
+                        all_y_csvs = (
+                            glob.glob(os.path.join(GDRIVE_SYNC_DIR, "yayoi_*.csv")) +
+                            glob.glob(os.path.join(BASE_SHARE, "**", "yayoi_*.csv"), recursive=True) +
+                            glob.glob(os.path.join(BASE_DIR, "yayoi_*.csv"))
+                        )
+                        uniq_map = {}
+                        for p in all_y_csvs:
+                            bn = os.path.basename(p)
+                            if bn not in uniq_map:
+                                uniq_map[bn] = p
+                        raw_list = [_read_single_csv(p) for p in uniq_map.values()]
+                        valid_r = [d for d in raw_list if d is not None and not d.empty]
+                        if valid_r:
+                            re_df = _parse_raw_df_to_standard(pd.concat(valid_r, ignore_index=True))
+                            re_dates = set(re_df["日付"].dropna().unique())
+                            ensure_cost_master()
+                            ensure_jan_master()
+                            kept_df = df[~df["日付"].isin(re_dates) | (df["得意先名"] == "アマゾンセラー")].copy()
+                            fixed_df = finalize_sales_df(pd.concat([kept_df, re_df], ignore_index=True), cost_master_dict, jan_title_dict)
+                            save_parquet_and_sync(fixed_df, CACHE_FILE, "sales_cache.parquet")
                             clear_all_app_caches()
-                            st.success("データを追加・保存しました！")
+                            st.success(f"✅ {len(valid_r)}件の弥生CSVのM列（担当コード）から担当者を正確に復元しました！")
+                            time.sleep(0.5)
                             st.rerun()
-                        except Exception as e:
-                            st.error(f"保存エラー: {e}")
 
-            with up_tab2:
-                st.caption("ロジザード在庫csv（青山・名古屋）、在庫確保.xlsx、発注検討表.xlsx、order_r（マスター）.xlsxを最新に上書きします。")
-                inv_up_files = st.file_uploader("在庫・確保・マスターファイルを選択", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="inv_uploader_widget")
-                if inv_up_files and st.button("📁 データを最新に更新", type="primary", use_container_width=True):
-                    for iuf in inv_up_files:
-                        fn = iuf.name
-                        save_name = fn
-                        if "青山" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (青山).csv"
-                        elif "名古屋" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (名古屋).csv"
-                        elif "在庫確保" in fn: save_name = "在庫確保.xlsx"
-                        elif "発注検討" in fn: save_name = "発注検討表.xlsx"
-                        elif "order_r" in fn.lower() or "マスター" in fn: save_name = "order_r（マスター）.xlsx"
-                        for target_d in [GDRIVE_SYNC_DIR, BASE_DIR]:
-                            with open(os.path.join(target_d, save_name), "wb") as f_out:
-                                f_out.write(iuf.getbuffer())
-                        upload_file_to_gdrive(os.path.join(BASE_DIR, save_name), save_name)
-                    clear_all_app_caches()
-                    st.success("✅ データを更新しました！")
-                    time.sleep(0.4)
-                    st.rerun()
+                up_tab1, up_tab2, up_tab3 = st.tabs([
+                    "📄 売上CSV追加",
+                    "📦 在庫・確保更新",
+                    "💾 バックアップ"
+                ])
 
-            with up_tab3:
-                if os.path.exists(CACHE_FILE):
-                    with open(CACHE_FILE, "rb") as f_pq:
-                        st.download_button("💾 ① 売上DB (sales_cache.parquet) DL", data=f_pq.read(), file_name="sales_cache.parquet", mime="application/octet-stream", use_container_width=True)
-                quotes_now = load_saved_quotes()
-                st.download_button("💾 ② 保存済み見積 (saved_estimates.json) DL", data=json.dumps(quotes_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_estimates.json", mime="application/json", use_container_width=True)
-                meeting_now = load_saved_meeting_sheet_data()
-                st.download_button("💾 ③ 会議シート (saved_meeting_sheet.json) DL", data=json.dumps(meeting_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_meeting_sheet.json", mime="application/json", use_container_width=True)
-                _prop_raw_bak = _load_newest_json_from_paths([os.path.join(BASE_SHARE, "saved_proposals.json"), os.path.join(BASE_DIR, "saved_proposals.json"), os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")], list) or []
-                st.download_button("💾 ④ 商品提案 (saved_proposals.json) DL", data=json.dumps(_prop_raw_bak, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_proposals.json", mime="application/json", use_container_width=True)
-                _bak_cnt = len(glob.glob(os.path.join(_get_backup_dir(), "*.bak.json")))
-                st.caption(f"🛡️ 自動世代バックアップ保護中（直近3世代自動退避／現在 {_bak_cnt} ファイル保持）")
-                restore_json = st.file_uploader("📂 JSONバックアップを復元", type=["json"], key="restore_json_up")
-                if restore_json and st.button("♻️ JSONを復元反映", use_container_width=True):
-                    try:
-                        loaded_j = json.loads(restore_json.getvalue().decode("utf-8"))
-                        if isinstance(loaded_j, list):
-                            is_prop_json = ("proposal" in restore_json.name.lower()) or any(isinstance(x, dict) and "prop_id" in x for x in loaded_j[:5])
-                            if is_prop_json:
-                                _t_pf = os.path.join(BASE_SHARE, "saved_proposals.json") if os.path.exists(BASE_SHARE) else os.path.join(BASE_DIR, "saved_proposals.json")
-                                _atomic_write_json(_t_pf, loaded_j, keep_backups=3)
-                                _mirror_json_to_sync_cache(loaded_j, "saved_proposals.json")
-                                upload_file_to_gdrive(_t_pf, "saved_proposals.json")
-                                st.success(f"✅ 商品提案データ（{len(loaded_j)}件）を復元しました！")
+                with up_tab1:
+                    up_csv_type = st.radio("種類", ["弥生売上CSV", "アマゾンセラーCSV"], horizontal=True, key="up_csv_type_radio")
+                    amz_ym_input = ""
+                    if up_csv_type == "アマゾンセラーCSV":
+                        amz_ym_input = st.text_input("対象年月 (ファイル名に年月が無い場合に適用)", value=datetime.now().strftime("%Y年%m月"), key="amz_ym_input_box")
+
+                    uploaded_files = st.file_uploader("CSVファイルを選択 (複数可)", type=["csv"], accept_multiple_files=True, key="csv_uploader_widget")
+                    if uploaded_files and st.button("＋ 売上データベースに追加反映", type="primary", use_container_width=True):
+                        added_yayoi, added_amz = [], []
+                        for uf in uploaded_files:
+                            if up_csv_type == "弥生売上CSV":
+                                raw_d = _read_single_csv(uf, explicit_name=uf.name)
+                                if raw_d is not None and not raw_d.empty:
+                                    added_yayoi.append(_parse_raw_df_to_standard(raw_d))
                             else:
-                                save_quotes_list(loaded_j)
-                                st.session_state.saved_estimates = loaded_j
-                                st.success(f"✅ 保存済み見積（{len(loaded_j)}件）を復元しました！")
-                        elif isinstance(loaded_j, dict):
-                            save_meeting_sheet_data(loaded_j)
-                            st.success("✅ 営業会議シートを復元しました！")
+                                has_m_in_name = bool(re.search(r'(20\d{2})[年/\-_]*(\d{1,2})月?', uf.name))
+                                amz_d = _read_amazon_seller_csv(uf, explicit_name=uf.name, override_ym=(None if has_m_in_name else amz_ym_input))
+                                if amz_d is not None and not amz_d.empty:
+                                    added_amz.append(amz_d)
+
+                        base_df = df.copy()
+                        if added_amz:
+                            amz_concat = pd.concat(added_amz, ignore_index=True)
+                            replace_yms = set(amz_concat["年月"].dropna().unique())
+                            base_df = base_df[~((base_df["得意先名"] == "アマゾンセラー") & (base_df["年月"].isin(replace_yms)))].copy()
+                            added_yayoi.append(amz_concat)
+
+                        if added_yayoi:
+                            ensure_cost_master()
+                            ensure_jan_master()
+                            new_merged = pd.concat([base_df] + added_yayoi, ignore_index=True)
+                            name_lookup = dict(jan_title_dict or {})
+                            valid_names = new_merged[(new_merged["商品名"].notna()) & (new_merged["商品名"].astype(str) != new_merged["商品コード"].astype(str)) & (new_merged["商品名"].astype(str).str.strip() != "")]
+                            if not valid_names.empty:
+                                name_lookup.update(valid_names.drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict())
+                            new_merged = finalize_sales_df(new_merged, cost_master_dict, name_lookup)
+
+                            try:
+                                save_parquet_and_sync(new_merged, CACHE_FILE, "sales_cache.parquet")
+                                clear_all_app_caches()
+                                st.success("データを追加・保存しました！")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"保存エラー: {e}")
+
+                with up_tab2:
+                    st.caption("ロジザード在庫csv（青山・名古屋）、在庫確保.xlsx、発注検討表.xlsx、order_r（マスター）.xlsxを最新に上書きします。")
+                    inv_up_files = st.file_uploader("在庫・確保・マスターファイルを選択", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="inv_uploader_widget")
+                    if inv_up_files and st.button("📁 データを最新に更新", type="primary", use_container_width=True):
+                        for iuf in inv_up_files:
+                            fn = iuf.name
+                            save_name = fn
+                            if "青山" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (青山).csv"
+                            elif "名古屋" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (名古屋).csv"
+                            elif "在庫確保" in fn: save_name = "在庫確保.xlsx"
+                            elif "発注検討" in fn: save_name = "発注検討表.xlsx"
+                            elif "order_r" in fn.lower() or "マスター" in fn: save_name = "order_r（マスター）.xlsx"
+                            for target_d in [GDRIVE_SYNC_DIR, BASE_DIR]:
+                                with open(os.path.join(target_d, save_name), "wb") as f_out:
+                                    f_out.write(iuf.getbuffer())
+                            upload_file_to_gdrive(os.path.join(BASE_DIR, save_name), save_name)
+                        clear_all_app_caches()
+                        st.success("✅ データを更新しました！")
                         time.sleep(0.4)
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"復元エラー: {e}")
+
+                with up_tab3:
+                    if os.path.exists(CACHE_FILE):
+                        with open(CACHE_FILE, "rb") as f_pq:
+                            st.download_button("💾 ① 売上DB (sales_cache.parquet) DL", data=f_pq.read(), file_name="sales_cache.parquet", mime="application/octet-stream", use_container_width=True)
+                    quotes_now = load_saved_quotes()
+                    st.download_button("💾 ② 保存済み見積 (saved_estimates.json) DL", data=json.dumps(quotes_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_estimates.json", mime="application/json", use_container_width=True)
+                    meeting_now = load_saved_meeting_sheet_data()
+                    st.download_button("💾 ③ 会議シート (saved_meeting_sheet.json) DL", data=json.dumps(meeting_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_meeting_sheet.json", mime="application/json", use_container_width=True)
+                    _prop_raw_bak = _load_newest_json_from_paths([os.path.join(BASE_SHARE, "saved_proposals.json"), os.path.join(BASE_DIR, "saved_proposals.json"), os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")], list) or []
+                    st.download_button("💾 ④ 商品提案 (saved_proposals.json) DL", data=json.dumps(_prop_raw_bak, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_proposals.json", mime="application/json", use_container_width=True)
+                    _bak_cnt = len(glob.glob(os.path.join(_get_backup_dir(), "*.bak.json")))
+                    st.caption(f"🛡️ 自動世代バックアップ保護中（直近3世代自動退避／現在 {_bak_cnt} ファイル保持）")
+                    restore_json = st.file_uploader("📂 JSONバックアップを復元", type=["json"], key="restore_json_up")
+                    if restore_json and st.button("♻️ JSONを復元反映", use_container_width=True):
+                        try:
+                            loaded_j = json.loads(restore_json.getvalue().decode("utf-8"))
+                            if isinstance(loaded_j, list):
+                                is_prop_json = ("proposal" in restore_json.name.lower()) or any(isinstance(x, dict) and "prop_id" in x for x in loaded_j[:5])
+                                if is_prop_json:
+                                    _t_pf = os.path.join(BASE_SHARE, "saved_proposals.json") if os.path.exists(BASE_SHARE) else os.path.join(BASE_DIR, "saved_proposals.json")
+                                    _atomic_write_json(_t_pf, loaded_j, keep_backups=3)
+                                    _mirror_json_to_sync_cache(loaded_j, "saved_proposals.json")
+                                    upload_file_to_gdrive(_t_pf, "saved_proposals.json")
+                                    st.success(f"✅ 商品提案データ（{len(loaded_j)}件）を復元しました！")
+                                else:
+                                    save_quotes_list(loaded_j)
+                                    st.session_state.saved_estimates = loaded_j
+                                    st.success(f"✅ 保存済み見積（{len(loaded_j)}件）を復元しました！")
+                            elif isinstance(loaded_j, dict):
+                                save_meeting_sheet_data(loaded_j)
+                                st.success("✅ 営業会議シートを復元しました！")
+                            time.sleep(0.4)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"復元エラー: {e}")
 
 if df.empty:
     st.error("売上データが見つかりませんでした。右上の「📥 データ追加・在庫更新・バックアップ」から「☁️ Googleドライブの最新ファイルを今すぐ同期」を押すか、GitHubの `sales_cache.parquet` を確認してください。")
@@ -4804,6 +4963,17 @@ if "active_view_mode" not in st.session_state or st.session_state["active_view_m
 
 # ★ Phase 2: サイドバー（マイ担当者URLブックマーク ＋ 4カテゴリメニュー）
 with st.sidebar:
+    if not LOCAL_MEETING_MODE:
+        _sb_rc1, _sb_rc2 = st.columns([1.65, 1.0])
+        with _sb_rc1:
+            if IS_ADMIN_ROLE:
+                st.markdown("<div style='font-size:12px; font-weight:800; color:#92400e; background:#fef3c7; border:1px solid #fde68a; border-radius:6px; padding:5px 8px;'>🔑 管理人（自動同期ON）</div>", unsafe_allow_html=True)
+            else:
+                st.markdown("<div style='font-size:12px; font-weight:800; color:#065f46; background:#ecfdf5; border:1px solid #a7f3d0; border-radius:6px; padding:5px 8px;'>👤 スタッフ（手動同期）</div>", unsafe_allow_html=True)
+        with _sb_rc2:
+            if st.button("🚪 ログアウト", key="sb_logout_btn", use_container_width=True):
+                st.session_state.pop("auth_role", None)
+                st.rerun()
     st.markdown("### 🧭 ナビゲーション")
     _bm_opts = ["（指定なし）"] + _valid_staff_names
     if st.session_state.get("_bookmark_staff_sel") not in _bm_opts:
@@ -9634,7 +9804,9 @@ def _sync_b2b_cache_from_source(force_drive=False, min_check_interval=60):
             pass
         return False
 
-    # 2) Streamlit Cloud環境：一定間隔ごと（または強制時）にDrive上の最新 modifiedTime を確認して自動DL
+    # 2) Streamlit Cloud環境：スタッフモードは手動更新時（または初回未取得時）のみ同期
+    if IS_STAFF_ROLE and (not force_drive) and os.path.exists(B2B_ORDERS_CACHE_FILE):
+        return False
     now_ts = time.time()
     last_chk = float(st.session_state.get("_b2b_drive_check_ts", 0.0))
     need_chk = force_drive or (not os.path.exists(B2B_ORDERS_CACHE_FILE)) or ((now_ts - last_chk) >= min_check_interval)
@@ -12786,6 +12958,16 @@ def _sync_amazon_ad_csvs_from_gdrive(force=False, min_interval_sec=90):
     if not force and (now_ts - last_ts) < min_interval_sec:
         return False
 
+    if IS_STAFF_ROLE and (not force):
+        _has_cached_ad = any(
+            os.path.isfile(p) and _is_amazon_ad_csv_name(p)
+            for p in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*"))
+        )
+        if _has_cached_ad:
+            st.session_state["_amz_ad_autosync_ts"] = now_ts
+            st.session_state["_amz_ad_autosync_msg"] = "⚡ スタッフモード（キャッシュ表示中／最新化は右の取得ボタンから）"
+            return False
+
     # 社内PC（Gドライブ直結環境）ではローカルGドライブを直接読むため通信不要
     if os.path.exists(os.path.join(BASE_SHARE, "アマゾン売上")) or os.path.exists(os.path.join(BASE_SHARE, "アマゾン広告")):
         st.session_state["_amz_ad_autosync_ts"] = now_ts
@@ -14692,6 +14874,8 @@ def _sync_fba_shipments_from_gdrive_light(force=False):
     """Amazon FBA出荷画面専用の軽量Googleドライブ自動同期（アマゾン出荷フォルダのCSVを同期）"""
     local_ship_dir = os.path.join(BASE_SHARE, "アマゾン出荷")
     if (not force) and os.path.exists(local_ship_dir):
+        return False
+    if IS_STAFF_ROLE and (not force) and glob.glob(os.path.join(AMZ_SHIP_CACHE_DIR, "*.csv")):
         return False
 
     now_ts = time.time()
