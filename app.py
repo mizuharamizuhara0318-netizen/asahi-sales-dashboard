@@ -86,9 +86,12 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+LOCAL_MEETING_MODE = os.environ.get("ASAHI_LOCAL_MEETING_MODE", "").strip().lower() in ("1", "true", "yes")
 _early_qp_v = st.query_params.get("view", "")
 _early_qp_v = _early_qp_v[0] if isinstance(_early_qp_v, list) else str(_early_qp_v or "")
-_early_active_v = st.session_state.get("active_view_mode") or _early_qp_v
+_early_active_v = st.session_state.get("active_view_mode") or _early_qp_v or (
+    '🏛️ 営業会議ダッシュボード（統合版）' if LOCAL_MEETING_MODE else ""
+)
 _is_mtg_proj_clean = bool(
     st.session_state.get("mtg_clean_proj_mode", False)
     and _early_active_v == '🏛️ 営業会議ダッシュボード（統合版）'
@@ -96,9 +99,10 @@ _is_mtg_proj_clean = bool(
 if _is_mtg_proj_clean:
     st.markdown("<style>.block-container { padding-top: 1.0rem !important; }</style>", unsafe_allow_html=True)
 else:
-    st.markdown('<div class="main-header">売上管理＆営業分析表</div>', unsafe_allow_html=True)
+    _hdr_badge = " <span style='font-size:12px; background:#15803d; padding:3px 9px; border-radius:999px;'>⚡ ローカル会議モード（同期OFF）</span>" if LOCAL_MEETING_MODE else ""
+    st.markdown(f'<div class="main-header"><span>売上管理＆営業分析表</span>{_hdr_badge}</div>', unsafe_allow_html=True)
 
-BASE_SHARE = r"G:\マイドライブ\売上ダッシュボード"
+BASE_SHARE = os.environ.get("ASAHI_DATA_DIR", "").strip() or r"G:\マイドライブ\売上ダッシュボード"
 OTHER_DATA_DIR = os.path.join(BASE_SHARE, "その他データ")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 GDRIVE_SYNC_DIR = os.path.join(BASE_DIR, "_gdrive_sync_cache")
@@ -526,7 +530,7 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
     return f'<div class="health-bar">{"".join(pills)}</div>'
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False)
 def find_file_multidir(filename_pattern, exclude_substr=None):
     search_dirs = [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]
     best_file, best_mtime = None, 0
@@ -641,6 +645,8 @@ def clear_caches_for_changed_files(changed_files):
     gc.collect()
 
 def get_gdrive_service_and_folder(timeout_sec=25):
+    if LOCAL_MEETING_MODE:
+        return None, None
     info, folder_id = _get_gdrive_creds_info()
     if not info or not folder_id:
         return None, None
@@ -778,6 +784,10 @@ def _save_auto_sync_state(state_dict):
         pass
 
 def sync_all_from_gdrive(force=False, ignore_interval=False):
+    if LOCAL_MEETING_MODE:
+        st.session_state["_last_gdrive_sync_ts"] = time.time()
+        st.session_state["_gdrive_diag"] = "⚡ ローカル会議モード（自動同期OFF・PCメモリ直結で高速動作中）"
+        return True
     sync_meta_file = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
     auto_state = _load_auto_sync_state()
     interval_min = int(auto_state.get("interval_min", DEFAULT_AUTO_SYNC_INTERVAL_MIN))
@@ -1315,6 +1325,8 @@ def _ensure_gdrive_subfolder_path(service, root_folder_id, subfolder_parts):
     return cur_fid
 
 def upload_file_to_gdrive(local_path, drive_filename=None, subfolder_parts=None):
+    if LOCAL_MEETING_MODE:
+        return False
     service, folder_id = get_gdrive_service_and_folder()
     if not service or not folder_id or not os.path.exists(local_path):
        return False
@@ -1358,8 +1370,17 @@ def save_parquet_and_sync(target_df, local_path, drive_filename="sales_cache.par
     try:
         target_df.to_parquet(local_path, index=False)
         sync_copy = os.path.join(GDRIVE_SYNC_DIR, drive_filename)
-        target_df.to_parquet(sync_copy, index=False)
-        upload_file_to_gdrive(local_path, drive_filename)
+        if os.path.abspath(sync_copy) != os.path.abspath(local_path):
+            target_df.to_parquet(sync_copy, index=False)
+        if os.path.exists(BASE_SHARE):
+            share_pq = os.path.join(BASE_SHARE, drive_filename)
+            if os.path.abspath(share_pq) != os.path.abspath(local_path):
+                tmp_sp = f"{share_pq}.{os.getpid()}.tmp"
+                target_df.to_parquet(tmp_sp, index=False)
+                os.replace(tmp_sp, share_pq)
+            return
+        if not LOCAL_MEETING_MODE:
+            upload_file_to_gdrive(local_path, drive_filename)
     except Exception:
         pass
 
@@ -2791,10 +2812,12 @@ def finalize_sales_df(df, cost_master, code_name_dict=None):
         df["粗利額"] = df["金額"] - df["原価合計"]
     return df
 
-@st.cache_data(ttl=120, show_spinner=False, max_entries=1)
+@st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False, max_entries=1)
 def _get_data_files_signature():
     sig = []
     scan_dirs = [GDRIVE_SYNC_DIR, BASE_DIR]
+    if os.path.exists(BASE_SHARE) and os.path.abspath(BASE_SHARE) != os.path.abspath(BASE_DIR):
+        scan_dirs.append(BASE_SHARE)
     amz_local_root = os.path.join(BASE_SHARE, "アマゾン売上")
     if os.path.exists(amz_local_root):
         for r_dir, dirnames, _ in os.walk(amz_local_root):
@@ -2883,7 +2906,14 @@ def load_and_prep_data(file_sig=""):
     existing_sources = set()
     existing_date_sources = set()
     gdrive_pq = os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet")
-    cache_candidates = [gdrive_pq, CACHE_FILE]
+    share_pq = os.path.join(BASE_SHARE, "sales_cache.parquet")
+    cache_candidates = []
+    _seen_pq_p = set()
+    for _cand_pq in [share_pq, gdrive_pq, CACHE_FILE]:
+        _npq = os.path.normpath(os.path.abspath(_cand_pq))
+        if _npq not in _seen_pq_p:
+            _seen_pq_p.add(_npq)
+            cache_candidates.append(_cand_pq)
 
     loaded_pqs = []
     for cf in cache_candidates:
@@ -4769,7 +4799,8 @@ if _qp_view == '🚚 Amazon FBA出荷実績（SP-API）':
 if st.session_state.get("active_view_mode") == '🚚 Amazon FBA出荷実績（SP-API）':
     st.session_state["active_view_mode"] = '📦 Amazon注文・FBA出荷実績（SP-API）'
 if "active_view_mode" not in st.session_state or st.session_state["active_view_mode"] not in VIEW_MODES:
-    st.session_state["active_view_mode"] = _qp_view if _qp_view in VIEW_MODES else '🏢 得意先別ランキング'
+    _default_home_view = '🏛️ 営業会議ダッシュボード（統合版）' if LOCAL_MEETING_MODE else '🏢 得意先別ランキング'
+    st.session_state["active_view_mode"] = _qp_view if _qp_view in VIEW_MODES else _default_home_view
 
 # ★ Phase 2: サイドバー（マイ担当者URLブックマーク ＋ 4カテゴリメニュー）
 with st.sidebar:
@@ -7297,12 +7328,17 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
             unsafe_allow_html=True,
         )
     with hdr_c2:
-        st.toggle(
-            "🔒 会議中ロック",
-            value=bool(st.session_state.get("mtg_freeze_sync", True)),
-            key="mtg_freeze_sync",
-            help="ONの間はGoogleドライブ自動同期を一時停止し、長時間の会議でも途中で重くなったりキャッシュが消えるのを防ぎます。",
-        )
+        if LOCAL_MEETING_MODE:
+            if st.button("🔄 ローカル最新再読込", use_container_width=True, key="mtg_local_reload_btn", help="PC内（Gドライブ）の最新CSV・在庫ファイルを手動で再読込します"):
+                clear_all_app_caches()
+                st.rerun()
+        else:
+            st.toggle(
+                "🔒 会議中ロック",
+                value=bool(st.session_state.get("mtg_freeze_sync", True)),
+                key="mtg_freeze_sync",
+                help="ONの間はGoogleドライブ自動同期を一時停止し、長時間の会議でも途中で重くなったりキャッシュが消えるのを防ぎます。",
+            )
     with hdr_c3:
         _prev_proj = bool(st.session_state.get("mtg_clean_proj_mode", False))
         _new_proj = st.toggle("🖥️ 投影スッキリ", value=_prev_proj, key="mtg_clean_proj_toggle_ui")
