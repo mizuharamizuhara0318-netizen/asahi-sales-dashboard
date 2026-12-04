@@ -1,7 +1,10 @@
 import os
 import io
+import gc
 import math
 import numbers
+import shutil
+import threading
 import time
 import json
 import glob
@@ -558,7 +561,32 @@ def _get_gdrive_creds_info():
     except Exception:
         return None, None
 
-def get_gdrive_service_and_folder():
+@st.cache_resource(show_spinner=False)
+def _get_gdrive_sync_lock():
+    return threading.Lock()
+
+def clear_all_app_caches():
+    """キャッシュデータおよび省メモリ共有リソースキャッシュを安全に一括クリアする"""
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    for _fn_name in (
+        "load_and_prep_data",
+        "_load_order_r_all_sheets",
+        "load_inventory_and_order_data",
+        "_parse_b2b_orders_json_cached",
+        "load_sellersprite_competitor_files",
+    ):
+        _fn_obj = globals().get(_fn_name)
+        if _fn_obj is not None and hasattr(_fn_obj, "clear"):
+            try:
+                _fn_obj.clear()
+            except Exception:
+                pass
+    gc.collect()
+
+def get_gdrive_service_and_folder(timeout_sec=25):
     info, folder_id = _get_gdrive_creds_info()
     if not info or not folder_id:
         return None, None
@@ -568,12 +596,105 @@ def get_gdrive_service_and_folder():
         creds = service_account.Credentials.from_service_account_info(
             info, scopes=["https://www.googleapis.com/auth/drive"]
         )
-        service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        try:
+            import httplib2
+            import google_auth_httplib2
+            authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=timeout_sec))
+            service = build("drive", "v3", http=authed_http, cache_discovery=False)
+        except Exception:
+            service = build("drive", "v3", credentials=creds, cache_discovery=False)
         return service, folder_id
     except Exception:
         return None, None
 
-DEFAULT_AUTO_SYNC_INTERVAL_MIN = 10
+def _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False):
+    """メモリ消費を抑えるため一時ファイルへ直接ストリームDLし、完了後に原子置換する"""
+    from googleapiclient.http import MediaIoBaseDownload
+    parent_d = os.path.dirname(target_path)
+    if parent_d:
+        os.makedirs(parent_d, exist_ok=True)
+    if is_gsheet:
+        req = service.files().export_media(
+            fileId=fid,
+            mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    else:
+        req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+
+    tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "wb") as out_f:
+            downloader = MediaIoBaseDownload(out_f, req, chunksize=5 * 1024 * 1024)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
+
+    # 10MB未満の小ファイルのみ BASE_DIR へ複製（大型Excelは GDRIVE_SYNC_DIR から直接読むため二重保持しない）
+    if copy_to_base:
+        try:
+            if os.path.getsize(target_path) < 10 * 1024 * 1024:
+                dst_b = os.path.join(BASE_DIR, os.path.basename(target_path))
+                tmp_b = f"{dst_b}.{os.getpid()}.tmp"
+                shutil.copy2(target_path, tmp_b)
+                os.replace(tmp_b, dst_b)
+        except Exception:
+            pass
+
+def _list_drive_children_all_global(service, parent_fid):
+    out_all = []
+    page_tok = None
+    while True:
+        kwargs_q = dict(
+            q=f"'{parent_fid}' in parents and trashed = false",
+            fields="nextPageToken, files(id, name, mimeType, modifiedTime, shortcutDetails)",
+            pageSize=300,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        if page_tok:
+            kwargs_q["pageToken"] = page_tok
+        r_p = service.files().list(**kwargs_q).execute()
+        out_all.extend(r_p.get("files", []))
+        page_tok = r_p.get("nextPageToken")
+        if not page_tok:
+            break
+    return out_all
+
+def _find_direct_subfolder_ids_global(service, parent_fid, folder_name):
+    esc_fn = folder_name.replace("'", "\\'")
+    q_f = (
+        f"'{parent_fid}' in parents and name = '{esc_fn}' and trashed = false "
+        f"and (mimeType = 'application/vnd.google-apps.folder' or mimeType = 'application/vnd.google-apps.shortcut')"
+    )
+    f_res = service.files().list(
+        q=q_f,
+        fields="files(id, name, mimeType, shortcutDetails)",
+        supportsAllDrives=True,
+        includeItemsFromAllDrives=True,
+    ).execute().get("files", [])
+    out_ids = []
+    for fi in f_res:
+        if fi.get("mimeType") == "application/vnd.google-apps.shortcut":
+            tid = (fi.get("shortcutDetails") or {}).get("targetId")
+            if tid:
+                out_ids.append(tid)
+        else:
+            out_ids.append(fi["id"])
+    return out_ids
+
+def _is_heavy_price_revision_file(fname):
+    s = str(fname or "").lower()
+    return ("自動見積書原紙" in s) or s.startswith("aaaa")
+
+DEFAULT_AUTO_SYNC_INTERVAL_MIN = 15
 AUTO_SYNC_STATE_FILE = os.path.join(GDRIVE_SYNC_DIR, "_auto_sync_state.json")
 
 def _load_auto_sync_state():
@@ -645,15 +766,20 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             st.session_state["_gdrive_diag"] = f"⚡ 自動同期待機中（前回同期: {last_jst} JST ｜ 次回自動確認まで約{rem_min}分 ｜ 間隔:{interval_min}分）"
             return True
 
-    service, folder_id = get_gdrive_service_and_folder()
-    if not service or not folder_id:
-        st.session_state["_gdrive_diag"] = "❌ Googleドライブ未接続（st.secrets の設定を確認してください）"
-        return False
+    # 同時アクセス時の二重同期・メモリスパイクを排他ロックで防止
+    sync_lock = _get_gdrive_sync_lock()
+    acquired = sync_lock.acquire(blocking=(force or ignore_interval))
+    if not acquired:
+        st.session_state["_gdrive_diag"] = "⚡ 他の画面で同期処理中のためキャッシュを表示しています"
+        return True
 
     try:
-        from googleapiclient.http import MediaIoBaseDownload
-        os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
+        service, folder_id = get_gdrive_service_and_folder(timeout_sec=25)
+        if not service or not folder_id:
+            st.session_state["_gdrive_diag"] = "❌ Googleドライブ未接続（st.secrets の設定を確認してください）"
+            return False
 
+        os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
         meta_path = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
         local_meta = {}
         if os.path.exists(meta_path):
@@ -663,26 +789,6 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             except Exception:
                 local_meta = {}
 
-        def _download_single(fid, target_path, copy_to_base=False, is_gsheet=False):
-            if is_gsheet:
-                req = service.files().export_media(fileId=fid, mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            else:
-                req = service.files().get_media(fileId=fid, supportsAllDrives=True)
-            fh = io.BytesIO()
-            downloader = MediaIoBaseDownload(fh, req)
-            done = False
-            while not done:
-                _, done = downloader.next_chunk()
-            data_bytes = fh.getvalue()
-            with open(target_path, "wb") as out_f:
-                out_f.write(data_bytes)
-            if copy_to_base:
-                try:
-                    with open(os.path.join(BASE_DIR, os.path.basename(target_path)), "wb") as out_b:
-                        out_b.write(data_bytes)
-                except Exception:
-                    pass
-
         # メインフォルダ直下のファイル一覧を取得
         q = f"'{folder_id}' in parents and trashed = false"
         res = service.files().list(
@@ -690,7 +796,7 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
             pageSize=300,
             supportsAllDrives=True,
-            includeItemsFromAllDrives=True
+            includeItemsFromAllDrives=True,
         ).execute()
         items = res.get("files", [])
 
@@ -714,13 +820,13 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
                 fid, mtime = item["id"], item.get("modifiedTime", "")
                 t_path = os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet")
                 if force or not os.path.exists(t_path) or local_meta.get(fid) != mtime:
-                    _download_single(fid, t_path, copy_to_base=False)
+                    _download_gdrive_file_atomic(service, fid, t_path, copy_to_base=False)
                     local_meta[fid] = mtime
                     downloaded_files.append("sales_cache.parquet")
                 break
 
-        # ② ドライブ直下の売上CSV・マスタ類（ショートカット含む）を同期
-        ignore_prefixes = ("app", "requirements", "run_all", "silent_start", "item_class_lotmember")
+        # ② ドライブ直下の売上CSV・コアマスタ類を同期（※34MB超の価格改定原紙Excelは該当画面でオンデマンド取得）
+        ignore_prefixes = ("app", "requirements", "run_all", "silent_start", "item_class_lotmember", "sync_")
         drive_csv_names = []
         master_detected_name = "未検出"
 
@@ -733,7 +839,12 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             fid = item["id"]
             mtime = item.get("modifiedTime", "")
 
-            # ★重要：ショートカットの場合は、リンク先（本体ファイル）のIDと「本体の最新更新日時」を取得する！
+            if fname == "sales_cache.parquet":
+                continue
+            if (not force) and _is_heavy_price_revision_file(fname):
+                continue
+
+            # ショートカットの場合はリンク先（本体）のIDと最新更新日時を取得
             if mtype == "application/vnd.google-apps.shortcut":
                 sc_info = item.get("shortcutDetails", {})
                 target_id = sc_info.get("targetId")
@@ -744,15 +855,12 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
                         t_meta = service.files().get(
                             fileId=fid,
                             fields="name, mimeType, modifiedTime",
-                            supportsAllDrives=True
+                            supportsAllDrives=True,
                         ).execute()
                         mtime = t_meta.get("modifiedTime", mtime)
                         mtype = t_meta.get("mimeType", mtype)
                     except Exception:
                         pass
-
-            if fname == "sales_cache.parquet":
-                continue
 
             is_gsheet = (mtype == "application/vnd.google-apps.spreadsheet")
             if is_gsheet:
@@ -762,7 +870,6 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
                 else:
                     continue
 
-            # ショートカット名に拡張子(.xlsx)が付いていない場合も自動で補完
             if ("order_r" in fname.lower() or "マスター" in fname) and not fname.lower().endswith((".xlsx", ".xls")):
                 fname = fname + ".xlsx"
 
@@ -782,85 +889,35 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             if fname.lower().endswith(".csv") and not is_inventory_or_master:
                 drive_csv_names.append(fname)
                 if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                    _download_single(fid, target_path, copy_to_base=False, is_gsheet=False)
+                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False)
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
             else:
                 if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                    _download_single(fid, target_path, copy_to_base=True, is_gsheet=is_gsheet)
+                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet)
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
-                    
-        # ③ 「アマゾン売上」「アマゾン広告」フォルダ配下（広告済み等のサブフォルダ・ショートカット含む）を全ページ漏れなく同期
-        def _list_drive_children_all(parent_fid):
-            out_all = []
-            page_tok = None
-            while True:
-                kwargs_q = dict(
-                    q=f"'{parent_fid}' in parents and trashed = false",
-                    fields="nextPageToken, files(id, name, mimeType, modifiedTime, shortcutDetails)",
-                    pageSize=300,
-                    supportsAllDrives=True,
-                    includeItemsFromAllDrives=True,
-                )
-                if page_tok:
-                    kwargs_q["pageToken"] = page_tok
-                r_p = service.files().list(**kwargs_q).execute()
-                out_all.extend(r_p.get("files", []))
-                page_tok = r_p.get("nextPageToken")
-                if not page_tok:
-                    break
-            return out_all
 
-        def _find_direct_subfolder_ids(parent_fid, folder_name):
-            esc_fn = folder_name.replace("'", "\'")
-            q_f = (
-                f"'{parent_fid}' in parents and name = '{esc_fn}' and trashed = false "
-                f"and (mimeType = 'application/vnd.google-apps.folder' or mimeType = 'application/vnd.google-apps.shortcut')"
-            )
-            f_res = service.files().list(
-                q=q_f,
-                fields="files(id, name, mimeType, shortcutDetails)",
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True
-            ).execute().get("files", [])
-            out_ids = []
-            for fi in f_res:
-                if fi.get("mimeType") == "application/vnd.google-apps.shortcut":
-                    tid = (fi.get("shortcutDetails") or {}).get("targetId")
-                    if tid:
-                        out_ids.append(tid)
-                else:
-                    out_ids.append(fi["id"])
-            return out_ids
-
-        current_drive_ad_names = {
-            it.get("name", "") for it in items
-            if it.get("name", "").lower().endswith((".csv", ".xlsx")) and _is_amazon_ad_csv_name(it.get("name", ""))
-        }
-        synced_ad_diag = []
-        scanned_ad_folders = False
-        scanned_daily_folders = False
-        current_drive_daily_paths = set()
-
-        def _sync_amz_folder_recursive(parent_fid, folder_label="", force_ad_mode=False, in_daily_mode=False, daily_rel_parts=None, depth=0):
-            nonlocal scanned_daily_folders
-            if depth > 6:
-                return
-            rel_parts = list(daily_rel_parts or [])
-            sub_items = _list_drive_children_all(parent_fid)
+        # ③ 「アマゾン売上」直下の月次売上CSVのみ同期
+        # （※「日別（24ヶ月・数百ファイル）」「広告」「セラースプライト」は起動遅延・メモリ圧迫を防ぐため各画面でオンデマンド同期）
+        for amz_fid in _find_direct_subfolder_ids_global(service, folder_id, "アマゾン売上"):
+            sub_items = _list_drive_children_all_global(service, amz_fid)
             for sub_it in sub_items:
                 s_mtype = sub_it.get("mimeType", "")
                 s_name = sub_it.get("name", "")
                 s_fid = sub_it["id"]
                 s_mtime = sub_it.get("modifiedTime", "")
 
+                if s_mtype == "application/vnd.google-apps.folder":
+                    continue
                 if s_mtype == "application/vnd.google-apps.shortcut":
                     sc_i = sub_it.get("shortcutDetails") or {}
                     t_id = sc_i.get("targetId")
                     if t_id:
                         s_fid = t_id
                         s_mtype = sc_i.get("targetMimeType", s_mtype)
+                        if s_mtype == "application/vnd.google-apps.folder":
+                            continue
                         try:
                             tm = service.files().get(
                                 fileId=s_fid, fields="name, mimeType, modifiedTime", supportsAllDrives=True
@@ -869,224 +926,57 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
                             s_mtype = tm.get("mimeType", s_mtype)
                         except Exception:
                             pass
-
                 if s_mtype == "application/vnd.google-apps.folder":
-                    next_ad_mode = force_ad_mode or ("広告" in s_name)
-                    if in_daily_mode:
-                        _sync_amz_folder_recursive(
-                            s_fid, s_name, force_ad_mode=False,
-                            in_daily_mode=True, daily_rel_parts=rel_parts + [s_name], depth=depth + 1
-                        )
-                    elif (not next_ad_mode) and ("日別" in s_name):
-                        scanned_daily_folders = True
-                        _sync_amz_folder_recursive(
-                            s_fid, s_name, force_ad_mode=False,
-                            in_daily_mode=True, daily_rel_parts=[], depth=depth + 1
-                        )
-                    else:
-                        _sync_amz_folder_recursive(
-                            s_fid, s_name, force_ad_mode=next_ad_mode,
-                            in_daily_mode=False, daily_rel_parts=[], depth=depth + 1
-                        )
                     continue
-
-                # アマゾン売上/日別/{YYYY}年/{M}月/{CSV} は専用階層キャッシュへ同期（月次売上CSVと絶対に混ざらない）
-                if in_daily_mode:
-                    if not s_name.lower().endswith(".csv"):
-                        continue
-                    safe_parts = [re.sub(r'[\\/:*?"<>|]', '_', str(p).strip()) for p in rel_parts if str(p).strip()]
-                    dst_dir = os.path.join(AMZ_DAILY_SYNC_DIR, *safe_parts) if safe_parts else AMZ_DAILY_SYNC_DIR
-                    os.makedirs(dst_dir, exist_ok=True)
-                    t_daily_path = os.path.join(dst_dir, s_name)
-                    current_drive_daily_paths.add(os.path.normpath(t_daily_path))
-                    if force or not os.path.exists(t_daily_path) or local_meta.get(s_fid) != s_mtime:
-                        _download_single(s_fid, t_daily_path, copy_to_base=False, is_gsheet=False)
-                        local_meta[s_fid] = s_mtime
-                        rel_disp = "/".join(safe_parts + [s_name]) if safe_parts else s_name
-                        downloaded_files.append(f"日別/{rel_disp}")
+                if not s_name.lower().endswith(".csv") or _is_amazon_ad_csv_name(s_name):
                     continue
-
-                is_gsheet_sub = (s_mtype == "application/vnd.google-apps.spreadsheet")
-                is_ad_file = force_ad_mode or _is_amazon_ad_csv_name(s_name) or ("広告" in str(folder_label))
-                if not s_name.lower().endswith(".csv"):
-                    if is_ad_file and (s_name.lower().endswith(".xlsx") or is_gsheet_sub):
-                        if is_gsheet_sub and not s_name.lower().endswith(".xlsx"):
-                            s_name = s_name + ".xlsx"
-                    else:
-                        continue
-
-                prefix = f"{folder_label}_" if (folder_label and folder_label not in s_name) else ""
-                if is_ad_file:
-                    save_amz_name = s_name if s_name.startswith("amz_ad_") else f"amz_ad_{prefix}{s_name}"
-                    current_drive_ad_names.add(save_amz_name)
-                    synced_ad_diag.append(f"{folder_label or '直下'}/{s_name} -> {save_amz_name}")
-                else:
-                    save_amz_name = f"amz_{prefix}{s_name}"
-
+                save_amz_name = s_name if s_name.startswith("amz_") else f"amz_{s_name}"
                 t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
                 if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
-                    _download_single(s_fid, t_amz_path, copy_to_base=False, is_gsheet=is_gsheet_sub)
+                    _download_gdrive_file_atomic(service, s_fid, t_amz_path, copy_to_base=False, is_gsheet=False)
                     local_meta[s_fid] = s_mtime
                     downloaded_files.append(save_amz_name)
 
-        for amz_fid in _find_direct_subfolder_ids(folder_id, "アマゾン売上"):
-            scanned_ad_folders = True
-            _sync_amz_folder_recursive(amz_fid, folder_label="", force_ad_mode=False, in_daily_mode=False)
-
-        for amz_ad_fid in _find_direct_subfolder_ids(folder_id, "アマゾン広告"):
-            scanned_ad_folders = True
-            _sync_amz_folder_recursive(amz_ad_fid, folder_label="", force_ad_mode=True, in_daily_mode=False)
-
-        # ドライブの「アマゾン売上/日別」から削除・移動された古い日別キャッシュCSVを掃除
-        if scanned_daily_folders and os.path.exists(AMZ_DAILY_SYNC_DIR):
-            for old_df in glob.glob(os.path.join(AMZ_DAILY_SYNC_DIR, "**", "*.csv"), recursive=True):
-                if os.path.normpath(old_df) not in current_drive_daily_paths:
-                    try:
-                        os.remove(old_df)
-                    except Exception:
-                        pass
-
-        # ドライブ上でリネーム・『広告済み』へ移動された古い広告CSVキャッシュを掃除
-        if scanned_ad_folders:
-            for old_ad_f in glob.glob(os.path.join(GDRIVE_SYNC_DIR, "*")):
-                if not os.path.isfile(old_ad_f):
-                    continue
-                old_ad_bn = os.path.basename(old_ad_f)
-                if old_ad_bn.lower().endswith((".csv", ".xlsx")) and _is_amazon_ad_csv_name(old_ad_bn) and old_ad_bn not in current_drive_ad_names:
-                    try:
-                        os.remove(old_ad_f)
-                    except Exception:
-                        pass
-        st.session_state["_gdrive_ad_diag"] = synced_ad_diag
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(local_meta, f, ensure_ascii=False, indent=2)
-
-        # ③ 「セラースプライト」フォルダ内のリサーチExcelを同期
-        ss_res_dir = os.path.join(GDRIVE_SYNC_DIR, "amazon_research")
-        os.makedirs(ss_res_dir, exist_ok=True)
-        q_ss_folder = (
-            f"'{folder_id}' in parents and name = 'セラースプライト' "
-            f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        )
-        ss_folders = service.files().list(
-            q=q_ss_folder,
-            fields="files(id, name)",
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True
-        ).execute().get("files", [])
-
-        if ss_folders:
-            ss_folder_id = ss_folders[0]["id"]
-            q_ss_files = f"'{ss_folder_id}' in parents and trashed = false"
-            ss_items = service.files().list(
-                q=q_ss_files,
-                fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
-                pageSize=200,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True
-            ).execute().get("files", [])
-
-            current_ss_names = set()
-            for s_it in ss_items:
-                smtype = s_it.get("mimeType", "")
-                if smtype == "application/vnd.google-apps.folder":
-                    continue
-                sfname = s_it.get("name", "")
-                sfid = s_it["id"]
-                smtime = s_it.get("modifiedTime", "")
-                sis_gsheet = (smtype == "application/vnd.google-apps.spreadsheet")
-
-                if smtype == "application/vnd.google-apps.shortcut":
-                    sc_i = s_it.get("shortcutDetails", {})
-                    t_id = sc_i.get("targetId")
-                    if t_id:
-                        sfid = t_id
-                        try:
-                            tm = service.files().get(
-                                fileId=sfid,
-                                fields="name, mimeType, modifiedTime",
-                                supportsAllDrives=True
-                            ).execute()
-                            smtime = tm.get("modifiedTime", smtime)
-                            sis_gsheet = (tm.get("mimeType") == "application/vnd.google-apps.spreadsheet")
-                        except Exception:
-                            pass
-
-                if sis_gsheet and not sfname.lower().endswith(".xlsx"):
-                    sfname = sfname + ".xlsx"
-                if not sfname.lower().endswith((".xlsx", ".xls")):
-                    continue
-
-                current_ss_names.add(sfname)
-                starget_p = os.path.join(ss_res_dir, sfname)
-                if force or not os.path.exists(starget_p) or local_meta.get(sfid) != smtime:
-                    _download_single(sfid, starget_p, copy_to_base=False, is_gsheet=sis_gsheet)
-                    local_meta[sfid] = smtime
-                    downloaded_files.append(f"セラースプライト/{sfname}")
-
-            for old_sf in glob.glob(os.path.join(ss_res_dir, "*")):
-                if os.path.isfile(old_sf) and os.path.basename(old_sf) not in current_ss_names:
-                    try:
-                        os.remove(old_sf)
-                    except Exception:
-                        pass
-
-        # ④ 「アマゾン出荷」フォルダ内のFBA出荷CSVを同期（sync_amazon_sp_local.py出力先）
+        # ④ 「アマゾン出荷」フォルダは直近2ヶ月＋手数料見積のみ軽量同期（過去月・全件はFBA画面でオンデマンド取得）
         os.makedirs(AMZ_SHIP_CACHE_DIR, exist_ok=True)
-        fba_folder_ids = _find_direct_subfolder_ids(folder_id, "アマゾン出荷")
+        _now_j_sync = _now_jst_safe()
+        _prev_j_sync = _now_j_sync.replace(day=1) - timedelta(days=1)
+        _recent_ym_prefixes = (
+            f"{_now_j_sync.year:04d}年{_now_j_sync.month:02d}月",
+            f"{_prev_j_sync.year:04d}年{_prev_j_sync.month:02d}月",
+        )
+        fba_folder_ids = _find_direct_subfolder_ids_global(service, folder_id, "アマゾン出荷")
         if fba_folder_ids:
-            current_fba_names = set()
             for fba_fid in fba_folder_ids:
-                page_tok_f = None
-                while True:
-                    res_f = service.files().list(
-                        q=f"'{fba_fid}' in parents and trashed = false",
-                        fields="nextPageToken, files(id, name, mimeType, modifiedTime, shortcutDetails)",
-                        pageSize=200,
-                        pageToken=page_tok_f,
-                        supportsAllDrives=True,
-                        includeItemsFromAllDrives=True
-                    ).execute()
-                    for f_it in res_f.get("files", []):
-                        fmtype = f_it.get("mimeType", "")
-                        if fmtype == "application/vnd.google-apps.folder":
-                            continue
-                        ffname = f_it.get("name", "")
-                        ffid = f_it["id"]
-                        fmtime = f_it.get("modifiedTime", "")
-                        if fmtype == "application/vnd.google-apps.shortcut":
-                            sc_f = f_it.get("shortcutDetails", {})
-                            t_id = sc_f.get("targetId")
-                            if t_id:
-                                ffid = t_id
-                                try:
-                                    tm_f = service.files().get(
-                                        fileId=ffid,
-                                        fields="name, mimeType, modifiedTime",
-                                        supportsAllDrives=True
-                                    ).execute()
-                                    fmtime = tm_f.get("modifiedTime", fmtime)
-                                except Exception:
-                                    pass
-                        if not ffname.lower().endswith(".csv"):
-                            continue
-                        current_fba_names.add(ffname)
-                        ftarget_p = os.path.join(AMZ_SHIP_CACHE_DIR, ffname)
-                        if force or not os.path.exists(ftarget_p) or local_meta.get(ffid) != fmtime:
-                            _download_single(ffid, ftarget_p, copy_to_base=False, is_gsheet=False)
-                            local_meta[ffid] = fmtime
-                            downloaded_files.append(f"アマゾン出荷/{ffname}")
-                    page_tok_f = res_f.get("nextPageToken")
-                    if not page_tok_f:
-                        break
-            for old_ff in glob.glob(os.path.join(AMZ_SHIP_CACHE_DIR, "*.csv")):
-                if os.path.isfile(old_ff) and os.path.basename(old_ff) not in current_fba_names:
-                    try:
-                        os.remove(old_ff)
-                    except Exception:
-                        pass
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(local_meta, f, ensure_ascii=False, indent=2)
+                for f_it in _list_drive_children_all_global(service, fba_fid):
+                    fmtype = f_it.get("mimeType", "")
+                    if fmtype == "application/vnd.google-apps.folder":
+                        continue
+                    ffname = f_it.get("name", "")
+                    if not ffname.lower().endswith(".csv"):
+                        continue
+                    if (not force) and (not any(ffname.startswith(p) for p in _recent_ym_prefixes)) and ("手数料見積" not in ffname):
+                        continue
+                    ffid = f_it["id"]
+                    fmtime = f_it.get("modifiedTime", "")
+                    if fmtype == "application/vnd.google-apps.shortcut":
+                        t_id = (f_it.get("shortcutDetails") or {}).get("targetId")
+                        if t_id:
+                            ffid = t_id
+                            try:
+                                tm_f = service.files().get(
+                                    fileId=ffid, fields="name, mimeType, modifiedTime", supportsAllDrives=True
+                                ).execute()
+                                fmtime = tm_f.get("modifiedTime", fmtime)
+                            except Exception:
+                                pass
+                    ftarget_p = os.path.join(AMZ_SHIP_CACHE_DIR, ffname)
+                    if force or not os.path.exists(ftarget_p) or local_meta.get(ffid) != fmtime:
+                        _download_gdrive_file_atomic(service, ffid, ftarget_p, copy_to_base=False, is_gsheet=False)
+                        local_meta[ffid] = fmtime
+                        downloaded_files.append(f"アマゾン出荷/{ffname}")
+
+        _atomic_write_json(meta_path, local_meta, keep_backups=0)
 
         now_jst_str = _now_jst_safe().strftime("%H:%M:%S")
         mode_lbl = "全件再同期OK" if force else ("手動差分同期OK" if ignore_interval else "自動差分同期OK")
@@ -1103,14 +993,222 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         auto_state["last_diag"] = diag_str
         _save_auto_sync_state(auto_state)
         if downloaded_files or removed_files:
-            st.cache_data.clear()
+            clear_all_app_caches()
         return True
     except Exception as e:
-        # 一時的な通信エラー時は2分間クールダウンして画面操作が毎回止まらないようにする
         if interval_min > 0:
-            auto_state["last_sync_ts"] = time.time() - max(0, (interval_min * 60) - 120)
+            auto_state["last_sync_ts"] = time.time() - max(0, (interval_min * 60) - 180)
             _save_auto_sync_state(auto_state)
         st.session_state["_gdrive_diag"] = f"❌ ドライブ同期エラー: {str(e)}"
+        return False
+    finally:
+        try:
+            sync_lock.release()
+        except Exception:
+            pass
+
+@st.cache_data(ttl=600, show_spinner=False, max_entries=1)
+def _list_amazon_daily_ym_folders_from_gdrive():
+    """Googleドライブの アマゾン売上/日別/{YYYY}年/{M}月 フォルダ名一覧だけを超軽量取得（CSV本体はDLしない）"""
+    if os.path.exists(BASE_SHARE):
+        return []
+    out_yms = []
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=20)
+    if not service or not folder_id:
+        return out_yms
+    try:
+        for amz_fid in _find_direct_subfolder_ids_global(service, folder_id, "アマゾン売上"):
+            for d_fid in _find_direct_subfolder_ids_global(service, amz_fid, "日別"):
+                for y_it in _list_drive_children_all_global(service, d_fid):
+                    if y_it.get("mimeType") != "application/vnd.google-apps.folder":
+                        continue
+                    ym_m = re.match(r'^(20\d{2})年?$', str(y_it.get("name", "")).strip())
+                    if not ym_m:
+                        continue
+                    y_int = int(ym_m.group(1))
+                    for m_it in _list_drive_children_all_global(service, y_it["id"]):
+                        if m_it.get("mimeType") != "application/vnd.google-apps.folder":
+                            continue
+                        mm_m = re.match(r'^(1[0-2]|0?[1-9])月$', str(m_it.get("name", "")).strip())
+                        if mm_m:
+                            out_yms.append(f"{y_int:04d}年{int(mm_m.group(1)):02d}月")
+    except Exception:
+        pass
+    return sorted(set(out_yms), reverse=True)
+
+def _sync_amazon_daily_month_from_gdrive(year_int, month_int, force=False):
+    """選択された1ヶ月分（アマゾン売上/日別/{YYYY}年/{M}月）の日別CSVだけをオンデマンド差分同期する"""
+    if os.path.exists(BASE_SHARE):
+        return False
+    ym_key = f"{int(year_int):04d}-{int(month_int):02d}"
+    ts_map = st.session_state.setdefault("_amz_daily_month_sync_ts", {})
+    now_ts = time.time()
+    if (not force) and (now_ts - float(ts_map.get(ym_key, 0.0)) < 600):
+        return False
+
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=25)
+    if not service or not folder_id:
+        return False
+
+    try:
+        meta_path = os.path.join(AMZ_DAILY_SYNC_DIR, "_daily_sync_meta.json")
+        local_meta = {}
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    local_meta = json.load(f)
+            except Exception:
+                local_meta = {}
+
+        y_folder = f"{int(year_int)}年"
+        m_folder = f"{int(month_int)}月"
+        target_dir = os.path.join(AMZ_DAILY_SYNC_DIR, y_folder, m_folder)
+        os.makedirs(target_dir, exist_ok=True)
+
+        downloaded = []
+        current_names = set()
+        found_month_folder = False
+        for amz_fid in _find_direct_subfolder_ids_global(service, folder_id, "アマゾン売上"):
+            for d_fid in _find_direct_subfolder_ids_global(service, amz_fid, "日別"):
+                y_ids = _find_direct_subfolder_ids_global(service, d_fid, y_folder) or _find_direct_subfolder_ids_global(service, d_fid, str(int(year_int)))
+                for y_fid in y_ids:
+                    m_ids = _find_direct_subfolder_ids_global(service, y_fid, m_folder) or _find_direct_subfolder_ids_global(service, y_fid, f"{int(month_int):02d}月")
+                    for m_fid in m_ids:
+                        found_month_folder = True
+                        for it in _list_drive_children_all_global(service, m_fid):
+                            if it.get("mimeType") == "application/vnd.google-apps.folder":
+                                continue
+                            fn = it.get("name", "")
+                            if not fn.lower().endswith(".csv"):
+                                continue
+                            fid = it["id"]
+                            mtime = it.get("modifiedTime", "")
+                            current_names.add(fn)
+                            dst_p = os.path.join(target_dir, fn)
+                            if force or (not os.path.exists(dst_p)) or local_meta.get(fid) != mtime:
+                                _download_gdrive_file_atomic(service, fid, dst_p, copy_to_base=False, is_gsheet=False)
+                                local_meta[fid] = mtime
+                                downloaded.append(fn)
+
+        if found_month_folder:
+            for old_f in glob.glob(os.path.join(target_dir, "*.csv")):
+                if os.path.basename(old_f) not in current_names:
+                    try:
+                        os.remove(old_f)
+                    except Exception:
+                        pass
+            _atomic_write_json(meta_path, local_meta, keep_backups=0)
+
+        ts_map[ym_key] = now_ts
+        return bool(downloaded)
+    except Exception:
+        ts_map[ym_key] = now_ts - 480
+        return False
+
+def _sync_price_revision_master_from_gdrive(force=False):
+    """34MB超の『AAAa自動見積書原紙』Excelは価格改定シミュレーターを開いた時だけオンデマンド同期"""
+    if os.path.exists(BASE_SHARE):
+        return False
+    now_ts = time.time()
+    last_ts = float(st.session_state.get("_rev_master_sync_ts", 0.0))
+    if (not force) and (now_ts - last_ts < 600):
+        return False
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=35)
+    if not service or not folder_id:
+        return False
+    try:
+        meta_path = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
+        local_meta = {}
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    local_meta = json.load(f)
+            except Exception:
+                local_meta = {}
+        q = f"'{folder_id}' in parents and trashed = false"
+        items = service.files().list(
+            q=q, fields="files(id, name, mimeType, modifiedTime, shortcutDetails)", pageSize=300,
+            supportsAllDrives=True, includeItemsFromAllDrives=True
+        ).execute().get("files", [])
+        downloaded = False
+        for it in items:
+            fn = it.get("name", "")
+            if not _is_heavy_price_revision_file(fn) or not fn.lower().endswith((".xlsx", ".xls")):
+                continue
+            fid = it["id"]
+            mtime = it.get("modifiedTime", "")
+            dst_p = os.path.join(GDRIVE_SYNC_DIR, fn)
+            if force or (not os.path.exists(dst_p)) or local_meta.get(fid) != mtime:
+                _download_gdrive_file_atomic(service, fid, dst_p, copy_to_base=False, is_gsheet=False)
+                local_meta[fid] = mtime
+                downloaded = True
+        if downloaded:
+            _atomic_write_json(meta_path, local_meta, keep_backups=0)
+            st.cache_data.clear()
+        st.session_state["_rev_master_sync_ts"] = now_ts
+        return downloaded
+    except Exception:
+        st.session_state["_rev_master_sync_ts"] = now_ts - 480
+        return False
+
+def _sync_sellersprite_from_gdrive(force=False):
+    """『セラースプライト』フォルダ内のExcelはリサーチ画面を開いた時だけオンデマンド同期"""
+    if os.path.exists(BASE_SHARE):
+        return False
+    now_ts = time.time()
+    last_ts = float(st.session_state.get("_ss_sync_ts", 0.0))
+    if (not force) and (now_ts - last_ts < 600):
+        return False
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=30)
+    if not service or not folder_id:
+        return False
+    try:
+        ss_res_dir = os.path.join(GDRIVE_SYNC_DIR, "amazon_research")
+        os.makedirs(ss_res_dir, exist_ok=True)
+        meta_path = os.path.join(ss_res_dir, "_ss_sync_meta.json")
+        local_meta = {}
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    local_meta = json.load(f)
+            except Exception:
+                local_meta = {}
+        ss_fids = _find_direct_subfolder_ids_global(service, folder_id, "セラースプライト")
+        downloaded = False
+        current_names = set()
+        for ss_fid in ss_fids:
+            for s_it in _list_drive_children_all_global(service, ss_fid):
+                smtype = s_it.get("mimeType", "")
+                if smtype == "application/vnd.google-apps.folder":
+                    continue
+                sfname = s_it.get("name", "")
+                sfid = s_it["id"]
+                smtime = s_it.get("modifiedTime", "")
+                sis_gsheet = (smtype == "application/vnd.google-apps.spreadsheet")
+                if sis_gsheet and not sfname.lower().endswith(".xlsx"):
+                    sfname = sfname + ".xlsx"
+                if not sfname.lower().endswith((".xlsx", ".xls")):
+                    continue
+                current_names.add(sfname)
+                starget_p = os.path.join(ss_res_dir, sfname)
+                if force or not os.path.exists(starget_p) or local_meta.get(sfid) != smtime:
+                    _download_gdrive_file_atomic(service, sfid, starget_p, copy_to_base=False, is_gsheet=sis_gsheet)
+                    local_meta[sfid] = smtime
+                    downloaded = True
+        if ss_fids:
+            for old_sf in glob.glob(os.path.join(ss_res_dir, "*.xls*")):
+                if os.path.isfile(old_sf) and os.path.basename(old_sf) not in current_names:
+                    try:
+                        os.remove(old_sf)
+                    except Exception:
+                        pass
+            _atomic_write_json(meta_path, local_meta, keep_backups=0)
+        st.session_state["_ss_sync_ts"] = now_ts
+        if downloaded:
+            clear_all_app_caches()
+        return downloaded
+    except Exception:
+        st.session_state["_ss_sync_ts"] = now_ts - 480
         return False
 
 def _ensure_gdrive_subfolder_path(service, root_folder_id, subfolder_parts):
@@ -1206,7 +1304,7 @@ def get_inventory_files_info():
     p_hc, m_hc = find_file_multidir("*発注検討表*.xls*")
     return (p_ao, m_ao), (p_ng, m_ng), (p_kk, m_kk), (p_hc, m_hc)
 
-@st.cache_data(show_spinner=False, max_entries=1)
+@st.cache_resource(show_spinner=False, max_entries=1)
 def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
     logi_map = {}
     for p, _ in [ao_info, ng_info]:
@@ -1392,7 +1490,7 @@ def _extract_jan_13digits(*texts):
             return m.group(1)
     return ""
 
-@st.cache_data(show_spinner=False, max_entries=1)
+@st.cache_resource(show_spinner=False, max_entries=1)
 def _load_order_r_all_sheets(master_path, master_mtime):
     if not master_path or not os.path.exists(master_path):
         return None
@@ -2704,7 +2802,7 @@ def _dedupe_amazon_seller_monthly(df_in):
     return pd.concat([other_part, cleaned_amz], ignore_index=True), True
 
 
-@st.cache_data(show_spinner=False, max_entries=1)
+@st.cache_resource(show_spinner=False, max_entries=1)
 def load_and_prep_data(file_sig=""):
     import gc
     gc.collect()
@@ -2724,7 +2822,11 @@ def load_and_prep_data(file_sig=""):
                 if not tmp_df.empty:
                     loaded_pqs.append(tmp_df)
             except Exception:
-                pass
+                if cf == gdrive_pq:
+                    try:
+                        os.remove(cf)
+                    except Exception:
+                        pass
 
     if len(loaded_pqs) == 1:
         cached_df = loaded_pqs[0]
@@ -2932,6 +3034,20 @@ def load_and_prep_data(file_sig=""):
             # 高速起動パス：すでに確定済みのParquetを最小メモリ変換だけで即返す
             if not pd.api.types.is_datetime64_any_dtype(df["日付_dt"]):
                 df["日付_dt"] = pd.to_datetime(df["日付_dt"], errors="coerce")
+        # 省メモリ最適化（int64→int32 / float64→float32 へ安全ダウンキャスト）
+        for _ic in ("数量", "単価", "金額", "原価合計", "粗利額"):
+            if _ic in df.columns and pd.api.types.is_integer_dtype(df[_ic]):
+                try:
+                    _mn, _mx = int(df[_ic].min()), int(df[_ic].max())
+                    if -2_100_000_000 <= _mn and _mx <= 2_100_000_000:
+                        df[_ic] = df[_ic].astype("int32")
+                except Exception:
+                    pass
+        if "単価原価" in df.columns and pd.api.types.is_float_dtype(df["単価原価"]):
+            try:
+                df["単価原価"] = df["単価原価"].astype("float32")
+            except Exception:
+                pass
         gc.collect()
     return df, len(csv_candidates), cost_master
 
@@ -4229,13 +4345,13 @@ if not _is_mtg_proj_clean:
                 if st.button("☁️ 今すぐ最新ファイルを差分同期（高速）", type="primary", use_container_width=True):
                     sync_all_from_gdrive(force=False, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
-                    st.cache_data.clear()
+                    clear_all_app_caches()
                     st.rerun()
             with _sync_b2:
                 if st.button("🔁 全件再DL", use_container_width=True, help="キャッシュを無視して全ファイルを強制再ダウンロードします"):
                     sync_all_from_gdrive(force=True, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
-                    st.cache_data.clear()
+                    clear_all_app_caches()
                     st.rerun()
 
             if st.button("🔄 全弥生CSVのM列(担当コード)から担当者を再読込・修復", use_container_width=True):
@@ -4288,7 +4404,7 @@ if not _is_mtg_proj_clean:
                         kept_df = df[~df["日付"].isin(re_dates) | (df["得意先名"] == "アマゾンセラー")].copy()
                         fixed_df = finalize_sales_df(pd.concat([kept_df, re_df], ignore_index=True), cost_master_dict, jan_title_dict)
                         save_parquet_and_sync(fixed_df, CACHE_FILE, "sales_cache.parquet")
-                        st.cache_data.clear()
+                        clear_all_app_caches()
                         st.success(f"✅ {len(valid_r)}件の弥生CSVのM列（担当コード）から担当者を正確に復元しました！")
                         time.sleep(0.5)
                         st.rerun()
@@ -4338,7 +4454,7 @@ if not _is_mtg_proj_clean:
 
                         try:
                             save_parquet_and_sync(new_merged, CACHE_FILE, "sales_cache.parquet")
-                            st.cache_data.clear()
+                            clear_all_app_caches()
                             st.success("データを追加・保存しました！")
                             st.rerun()
                         except Exception as e:
@@ -4360,7 +4476,7 @@ if not _is_mtg_proj_clean:
                             with open(os.path.join(target_d, save_name), "wb") as f_out:
                                 f_out.write(iuf.getbuffer())
                         upload_file_to_gdrive(os.path.join(BASE_DIR, save_name), save_name)
-                    st.cache_data.clear()
+                    clear_all_app_caches()
                     st.success("✅ データを更新しました！")
                     time.sleep(0.4)
                     st.rerun()
@@ -4883,38 +4999,98 @@ def read_seller_daily_business_report(f_obj):
         except Exception: continue
     return pd.DataFrame(), pd.DataFrame()
 
+@st.cache_data(show_spinner=False, max_entries=6, ttl=300)
+def _load_amazon_daily_month_cached(tgt_y_int, tgt_m_int, cand_tuples_sig, best_od_p, best_od_mt):
+    """選択した1ヶ月分の日別CSV＋SP-API注文明細補完をキャッシュして高速表示する"""
+    daily_csv_map, raw_daily_df_map, daily_csv_meta = {}, {}, {}
+    for prio, mt_c, c_path in cand_tuples_sig:
+        y_num, m_num, d_num = parse_ymd_from_daily_csv_path(c_path)
+        if y_num == tgt_y_int and m_num == tgt_m_int and d_num and 1 <= d_num <= 31:
+            parsed_d, raw_d = read_seller_daily_business_report(c_path)
+            if not parsed_d.empty:
+                daily_csv_map[d_num] = parsed_d
+                raw_daily_df_map[d_num] = raw_d
+                src_lbl = f"日別/{y_num}年/{m_num}月/{os.path.basename(c_path)}" if prio == 1 else f"直下/{os.path.basename(c_path)}"
+                daily_csv_meta[d_num] = {
+                    "src": src_lbl,
+                    "mtime": mt_c,
+                    "qty": int(parsed_d["qty"].sum()),
+                }
+
+    if best_od_p and os.path.exists(best_od_p):
+        try:
+            _od_df = pd.read_csv(best_od_p, encoding="utf-8-sig", low_memory=False)
+            if not _od_df.empty and "注文日" in _od_df.columns and "SKU" in _od_df.columns:
+                _od_dt_s = pd.to_datetime(_od_df["注文日"], errors="coerce")
+                _od_df = _od_df[(_od_dt_s.dt.year == tgt_y_int) & (_od_dt_s.dt.month == tgt_m_int)].copy()
+                _od_df["_day_num"] = _od_dt_s.loc[_od_df.index].dt.day
+                for _d_val, _grp in _od_df.dropna(subset=["_day_num"]).groupby("_day_num"):
+                    _d_int = int(_d_val)
+                    if not (1 <= _d_int <= 31):
+                        continue
+                    _cur_meta = daily_csv_meta.get(_d_int)
+                    _od_qty_day = int(_grp["注文数量"].apply(clean_num).sum()) if "注文数量" in _grp.columns else 0
+                    if (_cur_meta is None) or (best_od_mt > _cur_meta["mtime"] + 5 and _od_qty_day >= _cur_meta["qty"]):
+                        _agg_day = _grp.groupby("SKU", as_index=False).agg(
+                            asin=("ASIN", lambda s: next((str(x).strip() for x in s if str(x).strip() and str(x).strip() != "nan"), "")),
+                            raw_title=("商品名", lambda s: next((str(x).strip() for x in s if str(x).strip() and str(x).strip() != "nan"), "")),
+                            qty=("注文数量", lambda s: int(s.apply(clean_num).sum())),
+                            sales=("商品金額(税込)", lambda s: int(s.apply(clean_num).sum())),
+                        )
+                        _agg_day["sku"] = _agg_day["SKU"].astype(str).str.strip()
+                        _agg_day["sess"] = 0
+                        _agg_day["pv"] = 0
+                        _agg_day["buybox"] = 0.0
+                        _agg_day["raw_row"] = [{} for _ in range(len(_agg_day))]
+                        daily_csv_map[_d_int] = _agg_day[["asin", "sku", "raw_title", "qty", "sales", "sess", "pv", "buybox", "raw_row"]]
+                        raw_daily_df_map[_d_int] = _agg_day.rename(columns={"asin": "（子）ASIN", "sku": "SKU", "raw_title": "タイトル", "qty": "注文された商品点数", "sales": "注文商品の売上額"})[["（子）ASIN", "SKU", "タイトル", "注文された商品点数", "注文商品の売上額"]]
+                        daily_csv_meta[_d_int] = {
+                            "src": "SP-API注文明細(自動補完)",
+                            "mtime": best_od_mt,
+                            "qty": _od_qty_day,
+                        }
+        except Exception:
+            pass
+    return daily_csv_map, raw_daily_df_map, daily_csv_meta
+
 if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
     asin_map, sku_name_map, seller_prof_map, vendor_prof_map = load_amazon_sku_and_profit_masters()
     code_to_name_local = df.dropna(subset=["商品コード", "商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict() if not df.empty else {}
     for k_t, v_t in (jan_title_dict or {}).items():
         if str(k_t).strip() not in code_to_name_local: code_to_name_local[str(k_t).strip()] = str(v_t).strip()
 
-    # 日別フォルダ（アマゾン売上/日別/{YYYY}年/{M}月/）および旧直下フォルダのCSV候補を事前スキャン
     local_daily_root = os.path.join(BASE_SHARE, "アマゾン売上", "日別")
-    structured_daily_paths = []
+    # プルダウン候補の年月（売上DBの年月＋ドライブ/ローカルに存在する日別フォルダ年月）を軽量取得
+    daily_avail_yms = set(desc_valid_ym)
+    for _ym_d in _list_amazon_daily_ym_folders_from_gdrive():
+        daily_avail_yms.add(_ym_d)
     for s_root in [AMZ_DAILY_STORE_DIR, AMZ_DAILY_SYNC_DIR, local_daily_root]:
         if os.path.exists(s_root):
-            structured_daily_paths.extend(glob.glob(os.path.join(s_root, "**", "*.csv"), recursive=True))
-    legacy_root_paths = []
-    for leg_dir in [GDRIVE_SYNC_DIR, BASE_DIR, BASE_SHARE]:
-        if os.path.exists(leg_dir):
-            legacy_root_paths.extend(glob.glob(os.path.join(leg_dir, "*.csv")))
-
-    # 日別フォルダに実在する年月（2025年など過去実績含む）を年月プルダウン候補へ統合
-    daily_avail_yms = set(desc_valid_ym)
-    for cp in structured_daily_paths:
-        y_c, m_c, d_c = parse_ymd_from_daily_csv_path(cp)
-        if y_c and m_c and d_c:
-            daily_avail_yms.add(f"{y_c:04d}年{m_c:02d}月")
+            for _y_dn in os.listdir(s_root):
+                _ym_m = re.match(r'^(20\d{2})年?$', _y_dn)
+                if not _ym_m:
+                    continue
+                _y_full = os.path.join(s_root, _y_dn)
+                if not os.path.isdir(_y_full):
+                    continue
+                for _m_dn in os.listdir(_y_full):
+                    _mm_m = re.match(r'^(1[0-2]|0?[1-9])月$', _m_dn)
+                    if _mm_m:
+                        daily_avail_yms.add(f"{int(_ym_m.group(1)):04d}年{int(_mm_m.group(1)):02d}月")
     amz_ym_options = sorted(daily_avail_yms, reverse=True)
 
     st.markdown("#### 🛒 アマゾン日別注文数 ＆『アマゾン利益計算』シート自動作成")
-    st.caption("※保存先：`アマゾン売上 > 日別 > {YYYY}年 > {M}月`（例：`2026年/12月/12-3.csv`）。2025年などの過去月フォルダへ入れたCSVも年月を選ぶだけで切り替えて確認できます。")
+    st.caption("※選択中の月フォルダ（`アマゾン売上 > 日別 > {YYYY}年 > {M}月`）だけを高速オンデマンド同期・表示します。")
 
     col_ym_sel, col_up_daily = st.columns([1.2, 2.8])
     with col_ym_sel:
         amz_target_ym = st.selectbox("📅 集計対象の年月を選択", amz_ym_options, index=0, key="amz_daily_ym_sel")
         tgt_y_int, tgt_m_int = int(amz_target_ym[:4]), int(amz_target_ym[5:7])
+        _sync_amazon_daily_month_from_gdrive(tgt_y_int, tgt_m_int, force=False)
+        if st.button(f"🔄 {tgt_y_int}年{tgt_m_int}月の日別CSVをドライブ再取得", use_container_width=True, key="sync_amz_daily_month_btn"):
+            _sync_amazon_daily_month_from_gdrive(tgt_y_int, tgt_m_int, force=True)
+            _load_amazon_daily_month_cached.clear()
+            st.rerun()
         st.info(f"📁 `SKU.xlsx` 登録: **{len(sku_name_map):,} 品番**\n\n📂 参照フォルダ: `日別/{tgt_y_int}年/{tgt_m_int}月`")
 
     with col_up_daily:
@@ -4944,7 +5120,6 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
                 y_folder, m_folder = f"{save_y}年", f"{save_m}月"
                 raw_buf = u_f.getbuffer()
 
-                # ローカルキャッシュ（AMZ_DAILY_STORE_DIR / AMZ_DAILY_SYNC_DIR）およびローカルGドライブの該当フォルダへ保存
                 save_d_p = os.path.join(AMZ_DAILY_STORE_DIR, y_folder, m_folder, save_fn)
                 os.makedirs(os.path.dirname(save_d_p), exist_ok=True)
                 with open(save_d_p, "wb") as f_out:
@@ -4963,90 +5138,48 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
                 except Exception:
                     pass
                 saved_names_up.append(f"{u_f.name} → 日別/{y_folder}/{m_folder}/{save_fn}")
+            _load_amazon_daily_month_cached.clear()
             st.success(f"✅ {len(saved_names_up)} 件の日次CSVを保存・反映しました: {', '.join(saved_names_up)}")
-            # 直後に新保存分も再スキャンへ含める
-            structured_daily_paths = []
-            for s_root in [AMZ_DAILY_STORE_DIR, AMZ_DAILY_SYNC_DIR, local_daily_root]:
-                if os.path.exists(s_root):
-                    structured_daily_paths.extend(glob.glob(os.path.join(s_root, "**", "*.csv"), recursive=True))
 
-    # 年・月が完全一致する日次CSVを優先度＋更新日時順（旧直下→新階層フォルダ、同順位なら新しいmtime優先）で読み込み
-    daily_csv_map, raw_daily_df_map, daily_csv_meta = {}, {}, {}
-    cand_tuples = []  # (priority, mtime, path)
+    # 選択中の1ヶ月フォルダのみを直接スキャン（他23ヶ月分を毎回走査しない）
+    cand_tuples = []
     seen_norm_p = set()
-    for cp in legacy_root_paths:
-        np = os.path.normpath(cp)
-        if np in seen_norm_p:
-            continue
-        seen_norm_p.add(np)
-        cand_tuples.append((0, os.path.getmtime(cp) if os.path.exists(cp) else 0.0, cp))
-    for cp in structured_daily_paths:
-        np = os.path.normpath(cp)
-        if np in seen_norm_p:
-            continue
-        seen_norm_p.add(np)
-        cand_tuples.append((1, os.path.getmtime(cp) if os.path.exists(cp) else 0.0, cp))
+    for leg_dir in [GDRIVE_SYNC_DIR, BASE_DIR, BASE_SHARE]:
+        if os.path.exists(leg_dir):
+            for cp in glob.glob(os.path.join(leg_dir, "*.csv")):
+                if not re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', os.path.basename(cp)):
+                    continue
+                np = os.path.normpath(cp)
+                if np not in seen_norm_p:
+                    seen_norm_p.add(np)
+                    cand_tuples.append((0, os.path.getmtime(cp) if os.path.exists(cp) else 0.0, cp))
+
+    y_sub, m_sub = f"{tgt_y_int}年", f"{tgt_m_int}月"
+    for s_root in [AMZ_DAILY_STORE_DIR, AMZ_DAILY_SYNC_DIR, local_daily_root]:
+        for target_m_dir in [os.path.join(s_root, y_sub, m_sub), os.path.join(s_root, str(tgt_y_int), m_sub), os.path.join(s_root, y_sub, f"{tgt_m_int:02d}月")]:
+            if os.path.exists(target_m_dir):
+                for cp in glob.glob(os.path.join(target_m_dir, "*.csv")):
+                    np = os.path.normpath(cp)
+                    if np not in seen_norm_p:
+                        seen_norm_p.add(np)
+                        cand_tuples.append((1, os.path.getmtime(cp) if os.path.exists(cp) else 0.0, cp))
     cand_tuples.sort(key=lambda x: (x[0], x[1]))
 
-    for prio, mt_c, c_path in cand_tuples:
-        y_num, m_num, d_num = parse_ymd_from_daily_csv_path(c_path)
-        if y_num == tgt_y_int and m_num == tgt_m_int and d_num and 1 <= d_num <= 31:
-            parsed_d, raw_d = read_seller_daily_business_report(c_path)
-            if not parsed_d.empty:
-                daily_csv_map[d_num] = parsed_d
-                raw_daily_df_map[d_num] = raw_d
-                src_lbl = f"日別/{y_num}年/{m_num}月/{os.path.basename(c_path)}" if prio == 1 else f"直下/{os.path.basename(c_path)}"
-                daily_csv_meta[d_num] = {
-                    "src": src_lbl,
-                    "mtime": mt_c,
-                    "qty": int(parsed_d["qty"].sum()),
-                }
-
-    # SP-API の「YYYY年MM月_Amazon注文明細.csv」が存在し、個別日次CSVより新しい（または日次CSVが無い）日は自動補完
     _ord_detail_cands = []
     for _od_dir in [os.path.join(BASE_SHARE, "アマゾン出荷"), AMZ_SHIP_CACHE_DIR]:
         _od_p = os.path.join(_od_dir, f"{tgt_y_int:04d}年{tgt_m_int:02d}月_Amazon注文明細.csv")
         if os.path.exists(_od_p):
             _ord_detail_cands.append(_od_p)
+    _best_od_p = ""
+    _best_od_mt = 0.0
     if _ord_detail_cands:
         _ord_detail_cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
         _best_od_p = _ord_detail_cands[0]
-        _od_mt = os.path.getmtime(_best_od_p)
-        try:
-            _od_df = pd.read_csv(_best_od_p, encoding="utf-8-sig", low_memory=False)
-            if not _od_df.empty and "注文日" in _od_df.columns and "SKU" in _od_df.columns:
-                _od_dt_s = pd.to_datetime(_od_df["注文日"], errors="coerce")
-                _od_df = _od_df[(_od_dt_s.dt.year == tgt_y_int) & (_od_dt_s.dt.month == tgt_m_int)].copy()
-                _od_df["_day_num"] = _od_dt_s.loc[_od_df.index].dt.day
-                for _d_val, _grp in _od_df.dropna(subset=["_day_num"]).groupby("_day_num"):
-                    _d_int = int(_d_val)
-                    if not (1 <= _d_int <= 31):
-                        continue
-                    _cur_meta = daily_csv_meta.get(_d_int)
-                    _od_qty_day = int(_grp["注文数量"].apply(clean_num).sum()) if "注文数量" in _grp.columns else 0
-                    # 日次CSVが未存在、または注文明細CSVの方が新しくかつ注文数が多い場合は自動更新
-                    if (_cur_meta is None) or (_od_mt > _cur_meta["mtime"] + 5 and _od_qty_day >= _cur_meta["qty"]):
-                        _agg_day = _grp.groupby("SKU", as_index=False).agg(
-                            asin=("ASIN", lambda s: next((str(x).strip() for x in s if str(x).strip() and str(x).strip() != "nan"), "")),
-                            raw_title=("商品名", lambda s: next((str(x).strip() for x in s if str(x).strip() and str(x).strip() != "nan"), "")),
-                            qty=("注文数量", lambda s: int(s.apply(clean_num).sum())),
-                            sales=("商品金額(税込)", lambda s: int(s.apply(clean_num).sum())),
-                        )
-                        _agg_day["sku"] = _agg_day["SKU"].astype(str).str.strip()
-                        _agg_day["sess"] = 0
-                        _agg_day["pv"] = 0
-                        _agg_day["buybox"] = 0.0
-                        _agg_day["raw_row"] = [{} for _ in range(len(_agg_day))]
-                        daily_csv_map[_d_int] = _agg_day[["asin", "sku", "raw_title", "qty", "sales", "sess", "pv", "buybox", "raw_row"]]
-                        raw_daily_df_map[_d_int] = _agg_day.rename(columns={"asin": "（子）ASIN", "sku": "SKU", "raw_title": "タイトル", "qty": "注文された商品点数", "sales": "注文商品の売上額"})[["（子）ASIN", "SKU", "タイトル", "注文された商品点数", "注文商品の売上額"]]
-                        daily_csv_meta[_d_int] = {
-                            "src": "SP-API注文明細(自動補完)",
-                            "mtime": _od_mt,
-                            "qty": _od_qty_day,
-                        }
-        except Exception:
-            pass
+        _best_od_mt = os.path.getmtime(_best_od_p)
 
+    daily_csv_map, raw_daily_df_map, daily_csv_meta = _load_amazon_daily_month_cached(
+        tgt_y_int, tgt_m_int, tuple(cand_tuples), _best_od_p, _best_od_mt
+    )
     seller_sku_days, seller_metrics = {}, {}
     for d_num, p_df in daily_csv_map.items():
         for _, r in p_df.iterrows():
@@ -8082,9 +8215,10 @@ elif view_type == '👤 担当者別 売上＆目標達成分析':
                 st.write("")
                 if st.button("✅ 選択した得意先の担当者を更新して保存", type="primary", use_container_width=True):
                     if target_fix_custs:
-                        df.loc[df["得意先名"].isin(target_fix_custs), "担当者"] = new_assign_staff
-                        save_parquet_and_sync(df, CACHE_FILE, "sales_cache.parquet")
-                        st.cache_data.clear()
+                        df_fix = df.copy()
+                        df_fix.loc[df_fix["得意先名"].isin(target_fix_custs), "担当者"] = new_assign_staff
+                        save_parquet_and_sync(df_fix, CACHE_FILE, "sales_cache.parquet")
+                        clear_all_app_caches()
                         st.success(f"✅ {len(target_fix_custs)} 社の担当者を『{new_assign_staff}』に更新し、データベースへ保存しました！")
                         time.sleep(0.5)
                         st.rerun()
@@ -8441,6 +8575,7 @@ if view_type == '🚀 次回値上げ・価格改定シミュレーター':
         "1.45倍": 1.45, "1.5倍": 1.50, "0.9倍": 0.90
     }
 
+    _sync_price_revision_master_from_gdrive(force=False)
     rev_path, rev_mtime = find_file_multidir("*自動見積書原紙*.xls*")
     if not rev_path:
         rev_path, rev_mtime = find_file_multidir("*AAAa*.xls*")
@@ -9122,7 +9257,7 @@ def _slim_b2b_order(od):
         "details": slim_details
     }
 
-@st.cache_data(show_spinner=False, max_entries=1)
+@st.cache_resource(show_spinner=False, max_entries=1)
 def _parse_b2b_orders_json_cached(file_path, file_mtime, file_size):
     try:
         with open(file_path, "r", encoding="utf-8") as f:
@@ -11333,7 +11468,7 @@ if view_type == '💡 商品提案・進捗管理':
         st.write("")
         if st.button("🔄 ドライブ再読込", use_container_width=True, key="reload_prop_drive_cache"):
             sync_all_from_gdrive(force=True)
-            st.cache_data.clear()
+            clear_all_app_caches()
             st.rerun()
 
     with st.expander("➕ 新しい商品提案を登録する（Excelは自動で1ページPDFに変換されます）", expanded=False):
@@ -11711,7 +11846,7 @@ def _format_amz_file_label(fname):
     return stem
 
 
-@st.cache_data(show_spinner=False, max_entries=2)
+@st.cache_resource(show_spinner=False, max_entries=1)
 def load_sellersprite_competitor_files(file_sig=""):
     """Parquetキャッシュを優先利用し、変更時のみ必要列をExcelから高速読込"""
     if file_sig and os.path.exists(AMZ_RESEARCH_PQ) and os.path.exists(AMZ_RESEARCH_META):
@@ -11837,6 +11972,7 @@ def load_sellersprite_competitor_files(file_sig=""):
 
 if view_type == '🔍 Amazon売れ筋リサーチ':
     st.markdown("#### 🔍 Amazon売れ筋リサーチ・商品発掘（セラースプライト連動）")
+    _sync_sellersprite_from_gdrive(force=False)
 
     up_col1, up_col2 = st.columns([2.2, 2.8])
     with up_col1:
@@ -11852,7 +11988,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                 with open(save_p, "wb") as f_out:
                     f_out.write(uf.getbuffer())
                 upload_file_to_gdrive(save_p, uf.name)
-            st.cache_data.clear()
+            clear_all_app_caches()
             st.success(f"✅ {len(up_ss_files)} 件のリサーチExcelを保存・同期しました！")
             time.sleep(0.3)
             st.rerun()
