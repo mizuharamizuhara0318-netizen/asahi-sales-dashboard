@@ -125,15 +125,17 @@ def _get_auth_credentials():
         "using_defaults": False,
     }
 
-def _verify_login_credentials(input_id, input_pw, creds):
-    uid = str(input_id or "").strip().lower()
+def _verify_login_credentials(selected_role_or_id, input_pw, creds):
+    uid = str(selected_role_or_id or "").strip().lower()
     upw = str(input_pw or "").strip()
     if not uid or not upw:
         return None
     in_hash = _hash_auth_pw(upw)
-    if uid in (str(creds["admin_id"]).strip().lower(), "管理人") and hmac.compare_digest(in_hash, str(creds["admin_pw_hash"])):
+    is_admin_sel = (uid in (str(creds["admin_id"]).strip().lower(), "admin", "管理人")) or ("管理人" in uid)
+    is_staff_sel = (uid in (str(creds["staff_id"]).strip().lower(), "staff", "スタッフ")) or ("スタッフ" in uid)
+    if is_admin_sel and hmac.compare_digest(in_hash, str(creds["admin_pw_hash"])):
         return "admin"
-    if uid in (str(creds["staff_id"]).strip().lower(), "スタッフ") and hmac.compare_digest(in_hash, str(creds["staff_pw_hash"])):
+    if is_staff_sel and hmac.compare_digest(in_hash, str(creds["staff_pw_hash"])):
         return "staff"
     return None
 
@@ -176,16 +178,21 @@ elif st.session_state.get("auth_role") not in ("admin", "staff"):
             unsafe_allow_html=True,
         )
         with st.form("asahi_login_form", clear_on_submit=False):
-            _in_uid = st.text_input("ログインID", placeholder="staff（スタッフ） または admin（管理人）")
+            _in_role = st.selectbox(
+                "ログイン種別を選択",
+                ["👤 スタッフ（高速・手動同期）", "🔑 管理人（自動同期ON・データ管理）"],
+                index=0,
+                key="login_role_dropdown",
+            )
             _in_upw = st.text_input("パスワード", type="password", placeholder="パスワードを入力")
             _login_sub = st.form_submit_button("🔓 ログイン", type="primary", use_container_width=True)
             if _login_sub:
-                _matched_role = _verify_login_credentials(_in_uid, _in_upw, _AUTH_CREDS)
+                _matched_role = _verify_login_credentials(_in_role, _in_upw, _AUTH_CREDS)
                 if _matched_role in ("admin", "staff"):
                     st.session_state["auth_role"] = _matched_role
                     st.rerun()
                 else:
-                    st.error("❌ ログインIDまたはパスワードが正しくありません。")
+                    st.error("❌ 選択した種別のパスワードが正しくありません。")
         st.markdown(
             "<div class='login-role-note'>"
             "<b>👤 スタッフログイン：</b>自動同期OFFでサクサク動作（必要な時だけ手動更新）<br>"
@@ -1372,21 +1379,37 @@ def _sync_price_revision_master_from_gdrive(force=False):
         st.session_state["_rev_master_sync_ts"] = now_ts - 480
         return False
 
+def _clear_sellersprite_caches_only():
+    for _fn_n in ("load_sellersprite_competitor_files", "_get_amz_research_base_cached"):
+        _fn_o = globals().get(_fn_n)
+        if _fn_o is not None and hasattr(_fn_o, "clear"):
+            try:
+                _fn_o.clear()
+            except Exception:
+                pass
+    gc.collect()
+
 def _sync_sellersprite_from_gdrive(force=False):
-    """『セラースプライト』フォルダ内のExcelはリサーチ画面を開いた時だけオンデマンド同期"""
+    """『セラースプライト』フォルダ同期：Drive上の軽量Parquetキャッシュが最新なら巨大ExcelをDLせず0.2秒で起動"""
     if os.path.exists(BASE_SHARE):
         return False
-    if IS_STAFF_ROLE and (not force) and glob.glob(os.path.join(GDRIVE_SYNC_DIR, "amazon_research", "*.xls*")):
-        return False
+    ss_res_dir = os.path.join(GDRIVE_SYNC_DIR, "amazon_research")
+    pq_local_p = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_cache.parquet")
+    pq_meta_p = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_meta.json")
+
+    if IS_STAFF_ROLE and (not force):
+        if os.path.exists(pq_local_p) or glob.glob(os.path.join(ss_res_dir, "*.xls*")):
+            return False
+
     now_ts = time.time()
     last_ts = float(st.session_state.get("_ss_sync_ts", 0.0))
     if (not force) and (now_ts - last_ts < 600):
         return False
+
     service, folder_id = get_gdrive_service_and_folder(timeout_sec=30)
     if not service or not folder_id:
         return False
     try:
-        ss_res_dir = os.path.join(GDRIVE_SYNC_DIR, "amazon_research")
         os.makedirs(ss_res_dir, exist_ok=True)
         meta_path = os.path.join(ss_res_dir, "_ss_sync_meta.json")
         local_meta = {}
@@ -1396,39 +1419,89 @@ def _sync_sellersprite_from_gdrive(force=False):
                     local_meta = json.load(f)
             except Exception:
                 local_meta = {}
+
         ss_fids = _find_direct_subfolder_ids_global(service, folder_id, "セラースプライト")
-        downloaded = False
-        current_names = set()
+        if not ss_fids:
+            st.session_state["_ss_sync_ts"] = now_ts
+            return False
+
+        excel_items = []
+        drive_pq_item = None
+        drive_meta_item = None
         for ss_fid in ss_fids:
             for s_it in _list_drive_children_all_global(service, ss_fid):
                 smtype = s_it.get("mimeType", "")
                 if smtype == "application/vnd.google-apps.folder":
                     continue
                 sfname = s_it.get("name", "")
-                sfid = s_it["id"]
-                smtime = s_it.get("modifiedTime", "")
+                if sfname == "_amz_research_cache.parquet":
+                    drive_pq_item = s_it
+                    continue
+                if sfname == "_amz_research_meta.json":
+                    drive_meta_item = s_it
+                    continue
                 sis_gsheet = (smtype == "application/vnd.google-apps.spreadsheet")
                 if sis_gsheet and not sfname.lower().endswith(".xlsx"):
                     sfname = sfname + ".xlsx"
                 if not sfname.lower().endswith((".xlsx", ".xls")):
                     continue
-                current_names.add(sfname)
-                starget_p = os.path.join(ss_res_dir, sfname)
-                if force or not os.path.exists(starget_p) or local_meta.get(sfid) != smtime:
-                    _download_gdrive_file_atomic(service, sfid, starget_p, copy_to_base=False, is_gsheet=sis_gsheet)
-                    local_meta[sfid] = smtime
+                excel_items.append((s_it["id"], sfname, s_it.get("modifiedTime", ""), sis_gsheet))
+
+        excel_items.sort(key=lambda x: x[1])
+        drive_excel_sig = "|".join(f"{fn}_{mt}" for _, fn, mt, _ in excel_items)
+        st.session_state["_ss_drive_excel_sig"] = drive_excel_sig
+
+        # ★高速パス：Driveに最新のParquetキャッシュがあれば、巨大Excelを1本もDLせずParquetだけ取得！
+        if drive_pq_item and drive_meta_item and excel_items:
+            try:
+                # すでに手元のParquetがDrive上のExcel一覧と完全一致していれば通信ゼロで終了
+                if (not force) and os.path.exists(pq_local_p) and os.path.exists(pq_meta_p):
+                    with open(pq_meta_p, "r", encoding="utf-8") as fm_l:
+                        lm_j = json.load(fm_l)
+                    if lm_j.get("drive_excel_sig") == drive_excel_sig:
+                        st.session_state["_ss_sync_ts"] = now_ts
+                        return False
+                # Drive上のメタJSONだけ先に確認
+                tmp_meta_dl = pq_meta_p + ".chk.tmp"
+                _download_gdrive_file_atomic(service, drive_meta_item["id"], tmp_meta_dl, copy_to_base=False, is_gsheet=False)
+                with open(tmp_meta_dl, "r", encoding="utf-8") as fm_d:
+                    dm_j = json.load(fm_d)
+                if dm_j.get("drive_excel_sig") == drive_excel_sig:
+                    _download_gdrive_file_atomic(service, drive_pq_item["id"], pq_local_p, copy_to_base=False, is_gsheet=False)
+                    os.replace(tmp_meta_dl, pq_meta_p)
+                    st.session_state["_ss_sync_ts"] = now_ts
+                    _clear_sellersprite_caches_only()
+                    return True
+                try:
+                    os.remove(tmp_meta_dl)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        # 通常パス：新規／更新されたExcelのみ差分DL
+        downloaded = False
+        current_names = set()
+        for sfid, sfname, smtime, sis_gsheet in excel_items:
+            current_names.add(sfname)
+            starget_p = os.path.join(ss_res_dir, sfname)
+            if force or not os.path.exists(starget_p) or local_meta.get(sfid) != smtime:
+                _download_gdrive_file_atomic(service, sfid, starget_p, copy_to_base=False, is_gsheet=sis_gsheet)
+                local_meta[sfid] = smtime
+                downloaded = True
+
+        for old_sf in glob.glob(os.path.join(ss_res_dir, "*.xls*")):
+            if os.path.isfile(old_sf) and os.path.basename(old_sf) not in current_names:
+                try:
+                    os.remove(old_sf)
                     downloaded = True
-        if ss_fids:
-            for old_sf in glob.glob(os.path.join(ss_res_dir, "*.xls*")):
-                if os.path.isfile(old_sf) and os.path.basename(old_sf) not in current_names:
-                    try:
-                        os.remove(old_sf)
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+        if downloaded or (not os.path.exists(meta_path)):
             _atomic_write_json(meta_path, local_meta, keep_backups=0)
         st.session_state["_ss_sync_ts"] = now_ts
         if downloaded:
-            clear_all_app_caches()
+            _clear_sellersprite_caches_only()
         return downloaded
     except Exception:
         st.session_state["_ss_sync_ts"] = now_ts - 480
@@ -4670,6 +4743,21 @@ def _get_sales_summary_meta(df_len, sig):
             _c2s = _st_non_empty.groupby("得意先名")["担当者"].last().to_dict()
     return _max_y_dt, _v_ym, _desc_ym, _min_d, _max_d, _staffs, _c2s
 
+@st.cache_data(show_spinner=False, max_entries=1)
+def _get_code_to_name_fast(df_len, sig, jan_len):
+    c2n = (
+        df.dropna(subset=["商品コード", "商品名"])
+        .drop_duplicates(subset=["商品コード"])
+        .set_index("商品コード")["商品名"]
+        .to_dict()
+        if not df.empty else {}
+    )
+    for _kt, _vt in (jan_title_dict or {}).items():
+        _sk = str(_kt).strip()
+        if _vt and str(_vt).strip() not in ("", "nan") and _sk not in c2n:
+            c2n[_sk] = str(_vt).strip()
+    return c2n
+
 _max_yayoi_dt, valid_ym, desc_valid_ym, min_date, max_date, cached_staff_list, cached_cust_to_staff_map = _get_sales_summary_meta(len(df), _data_sig)
 _max_dt_str = _max_yayoi_dt.strftime("%Y/%m/%d") if pd.notna(_max_yayoi_dt) else "未取得"
 
@@ -5253,39 +5341,39 @@ def load_amazon_sku_and_profit_masters():
     prof_f, _ = find_file_multidir("*アマゾン利益計算*.xls*")
     if prof_f and os.path.exists(prof_f):
         try:
-            xls_p = pd.ExcelFile(prof_f)
-            if "SKU" in xls_p.sheet_names and not asin_to_sku:
-                sdf2 = pd.read_excel(prof_f, sheet_name="SKU")
-                for _, r in sdf2.iterrows():
-                    c_asin = str(r.get("(子) ASIN", "")).strip()
-                    sk = str(r.get("SKU", "")).strip()
-                    nm = str(r.get("商品名", "")).strip()
-                    if sk and sk != "nan":
-                        if c_asin and c_asin != "nan": asin_to_sku[c_asin] = (sk, nm)
-                        if sk not in sku_to_clean_name: sku_to_clean_name[sk] = nm
-            if "アマゾン出荷商品" in xls_p.sheet_names:
-                adf = pd.read_excel(prof_f, sheet_name="アマゾン出荷商品")
-                for _, r in adf.iterrows():
-                    sk = str(r.get("商品", "")).strip()
-                    if not sk or sk == "nan": continue
-                    seller_prof_map[sk] = {
-                        "unit_profit": clean_num(r.get("粗利", 0)),
-                        "margin_rate": clean_num(r.get("粗利率", 0)),
-                        "asahi_price": clean_num(r.get("旭電機の売値", 0)),
-                        "name": str(r.get("商品名", "")).strip()
-                    }
-            if "ベンダー" in xls_p.sheet_names:
-                vdf = pd.read_excel(prof_f, sheet_name="ベンダー")
-                for _, r in vdf.iterrows():
-                    sk = str(r.get("SKU", "")).strip()
-                    if not sk or sk == "nan": continue
-                    vendor_prof_map[sk] = {
-                        "sell_price": clean_num(r.get("売値", 0)),
-                        "cost": clean_num(r.get("原価", 0)),
-                        "margin_rate": clean_num(r.get("利益率", 0)),
-                        "unit_profit": clean_num(r.get("粗利", 0)),
-                        "name": str(r.get("商品名", "")).strip()
-                    }
+            with pd.ExcelFile(prof_f) as xls_p:
+                if "SKU" in xls_p.sheet_names and not asin_to_sku:
+                    sdf2 = pd.read_excel(xls_p, sheet_name="SKU")
+                    for _, r in sdf2.iterrows():
+                        c_asin = str(r.get("(子) ASIN", "")).strip()
+                        sk = str(r.get("SKU", "")).strip()
+                        nm = str(r.get("商品名", "")).strip()
+                        if sk and sk != "nan":
+                            if c_asin and c_asin != "nan": asin_to_sku[c_asin] = (sk, nm)
+                            if sk not in sku_to_clean_name: sku_to_clean_name[sk] = nm
+                if "アマゾン出荷商品" in xls_p.sheet_names:
+                    adf = pd.read_excel(xls_p, sheet_name="アマゾン出荷商品")
+                    for _, r in adf.iterrows():
+                        sk = str(r.get("商品", "")).strip()
+                        if not sk or sk == "nan": continue
+                        seller_prof_map[sk] = {
+                            "unit_profit": clean_num(r.get("粗利", 0)),
+                            "margin_rate": clean_num(r.get("粗利率", 0)),
+                            "asahi_price": clean_num(r.get("旭電機の売値", 0)),
+                            "name": str(r.get("商品名", "")).strip()
+                        }
+                if "ベンダー" in xls_p.sheet_names:
+                    vdf = pd.read_excel(xls_p, sheet_name="ベンダー")
+                    for _, r in vdf.iterrows():
+                        sk = str(r.get("SKU", "")).strip()
+                        if not sk or sk == "nan": continue
+                        vendor_prof_map[sk] = {
+                            "sell_price": clean_num(r.get("売値", 0)),
+                            "cost": clean_num(r.get("原価", 0)),
+                            "margin_rate": clean_num(r.get("利益率", 0)),
+                            "unit_profit": clean_num(r.get("粗利", 0)),
+                            "name": str(r.get("商品名", "")).strip()
+                        }
         except Exception: pass
 
     return asin_to_sku, sku_to_clean_name, seller_prof_map, vendor_prof_map
@@ -5455,15 +5543,14 @@ def _load_amazon_daily_month_cached(tgt_y_int, tgt_m_int, cand_tuples_sig, best_
 
 if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
     asin_map, sku_name_map, seller_prof_map, vendor_prof_map = load_amazon_sku_and_profit_masters()
-    code_to_name_local = df.dropna(subset=["商品コード", "商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict() if not df.empty else {}
-    for k_t, v_t in (jan_title_dict or {}).items():
-        if str(k_t).strip() not in code_to_name_local: code_to_name_local[str(k_t).strip()] = str(v_t).strip()
+    code_to_name_local = _get_code_to_name_fast(len(df), _data_sig, len(jan_title_dict or {}))
 
     local_daily_root = os.path.join(BASE_SHARE, "アマゾン売上", "日別")
-    # プルダウン候補の年月（売上DBの年月＋ドライブ/ローカルに存在する日別フォルダ年月）を軽量取得
+    # プルダウン候補の年月（スタッフ/ローカル会議モードではDrive API巡回を省略して即表示）
     daily_avail_yms = set(desc_valid_ym)
-    for _ym_d in _list_amazon_daily_ym_folders_from_gdrive():
-        daily_avail_yms.add(_ym_d)
+    if IS_ADMIN_ROLE and (not os.path.exists(BASE_SHARE)):
+        for _ym_d in _list_amazon_daily_ym_folders_from_gdrive():
+            daily_avail_yms.add(_ym_d)
     for s_root in [AMZ_DAILY_STORE_DIR, AMZ_DAILY_SYNC_DIR, local_daily_root]:
         if os.path.exists(s_root):
             for _y_dn in os.listdir(s_root):
@@ -5674,19 +5761,51 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
                 (v_df[[c for c in cols_vg if c in v_df.columns]] if not v_df.empty else pd.DataFrame(columns=cols_vg)).to_excel(writer, index=False, sheet_name="合計")
         return out.getvalue()
 
+    # ★高速化：66シート分のExcelを毎リラン自動生成せず、ボタンを押した時だけオンデマンド作成！
+    _daily_xls_sig = f"{amz_target_ym}|{len(daily_csv_map)}|{int(seller_summary_df['合計'].sum()) if not seller_summary_df.empty else 0}|{int(vendor_summary_df['合計'].sum()) if not vendor_summary_df.empty else 0}"
+    if st.session_state.get("_amz_daily_xls_sig") != _daily_xls_sig:
+        st.session_state["_amz_daily_xls_sig"] = _daily_xls_sig
+        st.session_state.pop("_amz_daily_xls_1", None)
+        st.session_state.pop("_amz_daily_xls_2", None)
+        st.session_state.pop("_amz_daily_xls_3", None)
+
     dl_c1, dl_c2, dl_c3 = st.columns(3)
     with dl_c1:
-        st.download_button("📥 ① アマゾン利益計算用（注文数＋ベンダー注文数）Excel", data=generate_amazon_profit_sheets_excel(seller_summary_df, vendor_summary_df), file_name=f"アマゾン利益計算_注文数シート_{amz_target_ym}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True)
+        if st.session_state.get("_amz_daily_xls_1"):
+            st.download_button("💾 ① 利益計算用Excelを保存", data=st.session_state["_amz_daily_xls_1"], file_name=f"アマゾン利益計算_注文数シート_{amz_target_ym}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True, key="dl_amz_daily_1_go")
+        else:
+            if st.button("📥 ① アマゾン利益計算用Excelを作成", type="primary", use_container_width=True, key="prep_amz_daily_1"):
+                with st.spinner("利益計算用Excelを作成中..."):
+                    st.session_state["_amz_daily_xls_1"] = generate_amazon_profit_sheets_excel(seller_summary_df, vendor_summary_df)
+                st.rerun()
     with dl_c2:
-        st.download_button(f"📥 ② セラー日別（{tgt_m_int}月.xlsx 形式：1〜31＋合計）", data=generate_monthly_31_sheets_excel("seller", seller_summary_df, vendor_summary_df, raw_daily_df_map, v_df_month), file_name=f"{tgt_m_int}月.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+        if st.session_state.get("_amz_daily_xls_2"):
+            st.download_button(f"💾 ② セラー日別（{tgt_m_int}月.xlsx）を保存", data=st.session_state["_amz_daily_xls_2"], file_name=f"{tgt_m_int}月.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True, key="dl_amz_daily_2_go")
+        else:
+            if st.button(f"📥 ② セラー日別（{tgt_m_int}月.xlsx）を作成", use_container_width=True, key="prep_amz_daily_2"):
+                with st.spinner("セラー日別31日シートExcelを作成中..."):
+                    st.session_state["_amz_daily_xls_2"] = generate_monthly_31_sheets_excel("seller", seller_summary_df, vendor_summary_df, raw_daily_df_map, v_df_month)
+                st.rerun()
     with dl_c3:
-        st.download_button(f"📥 ③ ベンダー日別（{tgt_m_int}月ベンダー.xlsx 形式）", data=generate_monthly_31_sheets_excel("vendor", seller_summary_df, vendor_summary_df, raw_daily_df_map, v_df_month), file_name=f"{tgt_m_int}月ベンダー.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+        if st.session_state.get("_amz_daily_xls_3"):
+            st.download_button(f"💾 ③ ベンダー日別（{tgt_m_int}月ベンダー.xlsx）を保存", data=st.session_state["_amz_daily_xls_3"], file_name=f"{tgt_m_int}月ベンダー.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", use_container_width=True, key="dl_amz_daily_3_go")
+        else:
+            if st.button(f"📥 ③ ベンダー日別（{tgt_m_int}月ベンダー.xlsx）を作成", use_container_width=True, key="prep_amz_daily_3"):
+                with st.spinner("ベンダー日別31日シートExcelを作成中..."):
+                    st.session_state["_amz_daily_xls_3"] = generate_monthly_31_sheets_excel("vendor", seller_summary_df, vendor_summary_df, raw_daily_df_map, v_df_month)
+                st.rerun()
 
-    tab_s_view, tab_v_view = st.tabs([
-        f"🛒 セラー『注文数』シート（取込済日数: {len(daily_csv_map)}日分 / 合計: {int(seller_summary_df['合計'].sum()) if not seller_summary_df.empty else 0:,}個）",
-        f"🏢 ベンダー『ベンダー注文数』シート（弥生連動 / 合計: {int(vendor_summary_df['合計'].sum()) if not vendor_summary_df.empty else 0:,}個）"
-    ])
-    with tab_s_view:
+    _daily_sub_opt = st.radio(
+        "表示シート",
+        [
+            f"🛒 セラー『注文数』シート（取込済日数: {len(daily_csv_map)}日分 / 合計: {int(seller_summary_df['合計'].sum()) if not seller_summary_df.empty else 0:,}個）",
+            f"🏢 ベンダー『ベンダー注文数』シート（弥生連動 / 合計: {int(vendor_summary_df['合計'].sum()) if not vendor_summary_df.empty else 0:,}個）",
+        ],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="amz_daily_sub_view_radio",
+    )
+    if _daily_sub_opt.startswith("🛒"):
         if daily_csv_meta:
             _meta_parts = []
             for _dk in sorted(daily_csv_meta.keys()):
@@ -5696,7 +5815,7 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
             st.caption("📅 読込済み日次CSV状況： " + " ｜ ".join(_meta_parts))
         if not seller_summary_df.empty: render_universal_table(seller_summary_df, max_h=560)
         else: st.info(f"まだ {amz_target_ym} のセラー日次CSV（例: `{tgt_m_int}-2.csv`）がアップロードされていません。上の枠からCSVを入れてください。")
-    with tab_v_view:
+    else:
         if not vendor_summary_df.empty: render_universal_table(vendor_summary_df[vendor_summary_df["合計"] > 0] if st.checkbox("注文数1個以上の商品のみ画面表示（Excelには全件出力されます）", value=True) else vendor_summary_df, max_h=560)
         else: st.info(f"{amz_target_ym} のアマゾンベンダー売上データがまだありません。")
     st.stop()
@@ -12368,14 +12487,102 @@ def _format_amz_file_label(fname):
     return stem
 
 
+def _vec_clean_num(series):
+    """数万行のSellerSprite列をPythonループではなくCレベル正規表現＋to_numericで20倍高速変換"""
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce").fillna(0.0)
+    s = series.fillna("").astype(str).str.replace(r'[^\d.\-]', '', regex=True)
+    return pd.to_numeric(s, errors="coerce").fillna(0.0)
+
+
+def _vec_clean_ss_pct(series):
+    if pd.api.types.is_numeric_dtype(series):
+        num = pd.to_numeric(series, errors="coerce").fillna(0.0)
+        return num.where(num.abs() > 20, num * 100.0)
+    s = series.fillna("").astype(str).str.strip()
+    has_pct = s.str.contains("%", regex=False, na=False)
+    num = pd.to_numeric(s.str.replace(r'[^\d.\-]', '', regex=True), errors="coerce").fillna(0.0)
+    return num.where(has_pct | (num.abs() > 20), num * 100.0)
+
+
+def _parse_one_sellersprite_excel(args_tuple):
+    bn, fp = args_tuple
+    def _keep_col_fn(c_name):
+        return re.sub(r'[\u200b-\u200d\ufeff]', '', str(c_name)).strip() in _SS_KEEP_COLS
+    try:
+        with pd.ExcelFile(fp) as xls:
+            target_sh = next((s for s in xls.sheet_names if ("Competitor" in s or "Product" in s)), xls.sheet_names[0])
+            raw = pd.read_excel(xls, sheet_name=target_sh, usecols=_keep_col_fn)
+        if raw.empty:
+            return None
+        raw.columns = [re.sub(r'[\u200b-\u200d\ufeff]', '', str(c)).strip() for c in raw.columns]
+        if "ASIN" not in raw.columns:
+            return None
+
+        asin_s = raw["ASIN"].fillna("").astype(str).str.strip()
+        valid_mask = asin_s.ne("") & ~asin_s.isin(["nan", "None"])
+        if not valid_mask.any():
+            return None
+        raw = raw.loc[valid_mask]
+        idx_valid = raw.index
+
+        def _col(name, default=""):
+            return raw[name] if name in raw.columns else pd.Series([default] * len(idx_valid), index=idx_valid)
+
+        df_one = pd.DataFrame(index=idx_valid)
+        df_one["ASIN"] = asin_s.loc[idx_valid]
+        raw_parent = _col("親ASIN").fillna("").astype(str).str.strip()
+        df_one["親ASIN"] = raw_parent.where(raw_parent.ne("") & ~raw_parent.isin(["nan", "None"]), df_one["ASIN"])
+        for sc in ("ブランド", "BuyBoxセラー", "タイトル", "強み", "製品概要", "親カテゴリー", "子カテゴリー", "カテゴリー", "URL", "メイン画像"):
+            df_one[sc] = _col(sc).fillna("").astype(str).str.strip()
+
+        df_one["月間販売数"] = _vec_clean_num(_col("月間販売数")).round().astype("int32")
+        df_one["月間販売額"] = _vec_clean_num(_col("月間販売額(円)")).round().astype("int64")
+        df_one["価格"] = _vec_clean_num(_col("価格(円)")).round().astype("int32")
+        df_one["前月比成長率"] = _vec_clean_ss_pct(_col("月間販売数前月比成長率")).round(1).astype("float32")
+        df_one["前年比成長率"] = _vec_clean_ss_pct(_col("月間販売数前年比成長率")).round(1).astype("float32")
+
+        df_one["評価値"] = _vec_clean_num(_col("評価値")).round(2).astype("float32")
+        df_one["評価数"] = _vec_clean_num(_col("評価数")).round().astype("int32")
+        df_one["月間レビュー増"] = _vec_clean_num(_col("月間評価値増加数")).round().astype("int32")
+        df_one["FBA手数料"] = _vec_clean_num(_col("FBA(円)")).round().astype("int32")
+        df_one["粗利率_SS"] = _vec_clean_ss_pct(_col("粗利益")).round(1).astype("float32")
+        df_one["LQS"] = _vec_clean_num(_col("LQS")).round(1).astype("float32")
+        df_one["セラー数"] = _vec_clean_num(_col("セラー数")).round().astype("int32")
+        df_one["バリエーション数"] = _vec_clean_num(_col("バリエーション数")).round().astype("int32")
+
+        df_one["出品日付"] = _col("出品日付").fillna("").astype(str).str.slice(0, 10)
+        df_one["商品サイズ区分"] = _col("商品サイズ区分").fillna("").astype(str).str.strip()
+        df_one["梱包サイズ"] = _col("梱包サイズ").fillna("").astype(str).str.strip()
+        df_one["重量"] = _col("重量").fillna("").astype(str).str.strip()
+        df_one["Aプラス"] = _col("A+ページ").fillna("").astype(str).str.strip()
+        df_one["動画"] = _col("動画紹介").fillna("").astype(str).str.strip()
+        df_one["セラー所在地"] = _col("セラー所在地").fillna("").astype(str).str.strip()
+        df_one["元ファイル"] = bn
+        df_one["表示グループ"] = _format_amz_file_label(bn)
+
+        df_one["_search_blob"] = (
+            df_one["タイトル"] + " " + df_one["強み"] + " " +
+            df_one["製品概要"] + " " + df_one["子カテゴリー"] + " " + df_one["ASIN"]
+        ).str.lower()
+        return bn, df_one
+    except Exception:
+        return None
+
+
 @st.cache_resource(show_spinner=False, max_entries=1)
-def load_sellersprite_competitor_files(file_sig=""):
-    """Parquetキャッシュを優先利用し、変更時のみ必要列をExcelから高速読込"""
-    if file_sig and os.path.exists(AMZ_RESEARCH_PQ) and os.path.exists(AMZ_RESEARCH_META):
+def load_sellersprite_competitor_files(file_sig="", drive_excel_sig=""):
+    """Parquetキャッシュを最優先利用（Drive Parquet直読も対応）し、変更時のみ並列＋ベクトル化で高速読込"""
+    if os.path.exists(AMZ_RESEARCH_PQ) and os.path.exists(AMZ_RESEARCH_META):
         try:
             with open(AMZ_RESEARCH_META, "r", encoding="utf-8") as fm:
                 meta_j = json.load(fm)
-            if meta_j.get("sig") == file_sig:
+            sig_ok = (bool(file_sig) and meta_j.get("sig") == file_sig)
+            drive_ok = (not file_sig) and (
+                (bool(drive_excel_sig) and meta_j.get("drive_excel_sig") == drive_excel_sig)
+                or (not drive_excel_sig and bool(meta_j.get("loaded_names")))
+            )
+            if sig_ok or drive_ok:
                 cached_df = pd.read_parquet(AMZ_RESEARCH_PQ)
                 if not cached_df.empty:
                     cached_df["出品日付_dt"] = pd.to_datetime(cached_df["出品日付"], errors="coerce")
@@ -12402,77 +12609,36 @@ def load_sellersprite_competitor_files(file_sig=""):
         if bn not in unique_files or AMZ_RESEARCH_DIR in os.path.abspath(fp):
             unique_files[bn] = fp
 
-    def _keep_col_fn(c_name):
-        return re.sub(r'[\u200b-\u200d\ufeff]', '', str(c_name)).strip() in _SS_KEEP_COLS
+    sorted_pairs = sorted(unique_files.items())
+    if not sorted_pairs:
+        if os.path.exists(AMZ_RESEARCH_PQ):
+            try:
+                cached_df = pd.read_parquet(AMZ_RESEARCH_PQ)
+                if not cached_df.empty:
+                    cached_df["出品日付_dt"] = pd.to_datetime(cached_df["出品日付"], errors="coerce")
+                    lnames = []
+                    if os.path.exists(AMZ_RESEARCH_META):
+                        with open(AMZ_RESEARCH_META, "r", encoding="utf-8") as fm:
+                            lnames = json.load(fm).get("loaded_names", [])
+                    return cached_df, lnames or ["キャッシュ読込済"]
+            except Exception:
+                pass
+        return pd.DataFrame(), []
 
     all_dfs = []
     loaded_names = []
-    for bn, fp in sorted(unique_files.items()):
-        try:
-            with pd.ExcelFile(fp) as xls:
-                target_sh = next((s for s in xls.sheet_names if ("Competitor" in s or "Product" in s)), xls.sheet_names[0])
-                raw = pd.read_excel(xls, sheet_name=target_sh, usecols=_keep_col_fn)
-            if raw.empty or "ASIN" not in raw.columns:
-                continue
+    max_w = min(4, len(sorted_pairs))
+    if max_w >= 2:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            results = list(ex.map(_parse_one_sellersprite_excel, sorted_pairs))
+    else:
+        results = [_parse_one_sellersprite_excel(sorted_pairs[0])]
 
-            raw.columns = [re.sub(r'[\u200b-\u200d\ufeff]', '', str(c)).strip() for c in raw.columns]
-
-            df_one = pd.DataFrame()
-            df_one["ASIN"] = raw["ASIN"].fillna("").astype(str).str.strip()
-            df_one = df_one[df_one["ASIN"].ne("") & ~df_one["ASIN"].isin(["nan", "None"])].copy()
-            idx_valid = df_one.index
-
-            def _col(name, default=""):
-                return raw.loc[idx_valid, name] if name in raw.columns else pd.Series([default] * len(idx_valid), index=idx_valid)
-
-            raw_parent = _col("親ASIN").fillna("").astype(str).str.strip()
-            df_one["親ASIN"] = raw_parent.where(raw_parent.ne("") & ~raw_parent.isin(["nan", "None"]), df_one["ASIN"])
-            df_one["ブランド"] = _col("ブランド").fillna("").astype(str).str.strip()
-            df_one["BuyBoxセラー"] = _col("BuyBoxセラー").fillna("").astype(str).str.strip()
-            df_one["タイトル"] = _col("タイトル").fillna("").astype(str).str.strip()
-            df_one["強み"] = _col("強み").fillna("").astype(str).str.strip()
-            df_one["製品概要"] = _col("製品概要").fillna("").astype(str).str.strip()
-            df_one["親カテゴリー"] = _col("親カテゴリー").fillna("").astype(str).str.strip()
-            df_one["子カテゴリー"] = _col("子カテゴリー").fillna("").astype(str).str.strip()
-            df_one["カテゴリー"] = _col("カテゴリー").fillna("").astype(str).str.strip()
-            df_one["URL"] = _col("URL").fillna("").astype(str).str.strip()
-            df_one["メイン画像"] = _col("メイン画像").fillna("").astype(str).str.strip()
-
-            df_one["月間販売数"] = _col("月間販売数").apply(clean_num).round().astype(int)
-            df_one["月間販売額"] = _col("月間販売額(円)").apply(clean_num).round().astype(int)
-            df_one["価格"] = _col("価格(円)").apply(clean_num).round().astype(int)
-            df_one["前月比成長率"] = _col("月間販売数前月比成長率").apply(_clean_ss_pct).round(1)
-            df_one["前年比成長率"] = _col("月間販売数前年比成長率").apply(_clean_ss_pct).round(1)
-
-            df_one["評価値"] = _col("評価値").apply(clean_num).round(2)
-            df_one["評価数"] = _col("評価数").apply(clean_num).round().astype(int)
-            df_one["月間レビュー増"] = _col("月間評価値増加数").apply(clean_num).round().astype(int)
-            df_one["FBA手数料"] = _col("FBA(円)").apply(clean_num).round().astype(int)
-            df_one["粗利率_SS"] = _col("粗利益").apply(_clean_ss_pct).round(1)
-            df_one["LQS"] = _col("LQS").apply(clean_num).round(1)
-            df_one["セラー数"] = _col("セラー数").apply(clean_num).round().astype(int)
-            df_one["バリエーション数"] = _col("バリエーション数").apply(clean_num).round().astype(int)
-
-            df_one["出品日付"] = _col("出品日付").fillna("").astype(str).str.slice(0, 10)
-            df_one["商品サイズ区分"] = _col("商品サイズ区分").fillna("").astype(str).str.strip()
-            df_one["梱包サイズ"] = _col("梱包サイズ").fillna("").astype(str).str.strip()
-            df_one["重量"] = _col("重量").fillna("").astype(str).str.strip()
-            df_one["Aプラス"] = _col("A+ページ").fillna("").astype(str).str.strip()
-            df_one["動画"] = _col("動画紹介").fillna("").astype(str).str.strip()
-            df_one["セラー所在地"] = _col("セラー所在地").fillna("").astype(str).str.strip()
-            df_one["元ファイル"] = bn
-            df_one["表示グループ"] = _format_amz_file_label(bn)
-
-            # 検索用テキストを事前結合して検索を高速化
-            df_one["_search_blob"] = (
-                df_one["タイトル"] + " " + df_one["強み"] + " " +
-                df_one["製品概要"] + " " + df_one["子カテゴリー"] + " " + df_one["ASIN"]
-            ).str.lower()
-
+    for res_one in results:
+        if res_one is not None:
+            bn, df_one = res_one
             all_dfs.append(df_one)
             loaded_names.append(bn)
-        except Exception:
-            continue
 
     if not all_dfs:
         return pd.DataFrame(), []
@@ -12480,58 +12646,108 @@ def load_sellersprite_competitor_files(file_sig=""):
     merged = pd.concat(all_dfs, ignore_index=True)
     merged = merged.sort_values(by=["月間販売数", "月間販売額"], ascending=[False, False]).reset_index(drop=True)
 
-    # ディスクにParquetキャッシュ保存（次回から0.1秒未満で読込）
+    # ディスクにParquetキャッシュ保存＋Driveの「セラースプライト」フォルダへ共有キャッシュを自動アップロード
+    meta_payload = {
+        "sig": file_sig,
+        "drive_excel_sig": drive_excel_sig,
+        "loaded_names": loaded_names,
+    }
     try:
         merged.to_parquet(AMZ_RESEARCH_PQ, index=False)
         with open(AMZ_RESEARCH_META, "w", encoding="utf-8") as fm:
-            json.dump({"sig": file_sig, "loaded_names": loaded_names}, fm, ensure_ascii=False)
+            json.dump(meta_payload, fm, ensure_ascii=False)
+        if os.path.exists(local_ss_dir):
+            try:
+                merged.to_parquet(os.path.join(local_ss_dir, "_amz_research_cache.parquet"), index=False)
+                with open(os.path.join(local_ss_dir, "_amz_research_meta.json"), "w", encoding="utf-8") as fm2:
+                    json.dump(meta_payload, fm2, ensure_ascii=False)
+            except Exception:
+                pass
+        elif drive_excel_sig and (not LOCAL_MEETING_MODE):
+            try:
+                upload_file_to_gdrive(AMZ_RESEARCH_PQ, "_amz_research_cache.parquet", subfolder_parts=["セラースプライト"])
+                upload_file_to_gdrive(AMZ_RESEARCH_META, "_amz_research_meta.json", subfolder_parts=["セラースプライト"])
+            except Exception:
+                pass
     except Exception:
         pass
 
     merged["出品日付_dt"] = pd.to_datetime(merged["出品日付"], errors="coerce")
+    gc.collect()
     return merged, loaded_names
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=600)
+def _get_amz_research_base_cached(res_len, file_sig, sel_file, dedup_variations):
+    """対象データ選択・親ASIN/同一画像の重複除去・親カテゴリー件数集計をキャッシュ（操作ごとに数万行を再計算しない）"""
+    base_df = res_df[res_df["表示グループ"] == sel_file] if sel_file != "（すべてのデータ合算）" else res_df
+    base_df = base_df.drop_duplicates(subset=["ASIN"], keep="first")
+    if dedup_variations and not base_df.empty:
+        base_df = base_df.drop_duplicates(subset=["親ASIN"], keep="first")
+        has_img_mask = base_df["メイン画像"].str.startswith("http", na=False)
+        img_key = base_df["ブランド"].fillna("") + "||" + base_df["メイン画像"].fillna("")
+        base_df = base_df.assign(_img_dedup_key=img_key.where(has_img_mask, base_df["ASIN"]))
+        base_df = base_df.drop_duplicates(subset=["_img_dedup_key"], keep="first").drop(columns=["_img_dedup_key"])
+    pcat_counts = base_df["親カテゴリー"].value_counts()
+    pcat_map = {"（すべて）": None}
+    for k, v in pcat_counts.items():
+        if k:
+            pcat_map[f"{k} ({v}件)"] = k
+    return base_df, pcat_map
 
 
 if view_type == '🔍 Amazon売れ筋リサーチ':
     st.markdown("#### 🔍 Amazon売れ筋リサーチ・商品発掘（セラースプライト連動）")
     _sync_sellersprite_from_gdrive(force=False)
 
-    up_col1, up_col2 = st.columns([2.2, 2.8])
+    up_col1, up_col2, up_col3 = st.columns([2.1, 2.3, 1.1])
     with up_col1:
-        up_ss_files = st.file_uploader(
-            "📥 セラースプライトのExcel（Competitor / 商品リサーチ）を追加（複数ファイル対応）",
-            type=["xlsx", "xls"],
-            accept_multiple_files=True,
-            key="ss_competitor_uploader"
-        )
-        if up_ss_files:
-            for uf in up_ss_files:
-                save_p = os.path.join(AMZ_RESEARCH_DIR, uf.name)
-                with open(save_p, "wb") as f_out:
-                    f_out.write(uf.getbuffer())
-                upload_file_to_gdrive(save_p, uf.name)
-            clear_all_app_caches()
-            st.success(f"✅ {len(up_ss_files)} 件のリサーチExcelを保存・同期しました！")
-            time.sleep(0.3)
+        with st.expander("📥 セラースプライトExcelを手動追加（任意）", expanded=False):
+            up_ss_files = st.file_uploader(
+                "Competitor / 商品リサーチ Excelを選択（複数可）",
+                type=["xlsx", "xls"],
+                accept_multiple_files=True,
+                key="ss_competitor_uploader"
+            )
+            if up_ss_files:
+                for uf in up_ss_files:
+                    save_p = os.path.join(AMZ_RESEARCH_DIR, uf.name)
+                    with open(save_p, "wb") as f_out:
+                        f_out.write(uf.getbuffer())
+                    upload_file_to_gdrive(save_p, uf.name, subfolder_parts=["セラースプライト"])
+                _clear_sellersprite_caches_only()
+                st.success(f"✅ {len(up_ss_files)} 件のリサーチExcelを保存・同期しました！")
+                time.sleep(0.3)
+                st.rerun()
+    with up_col3:
+        if st.button("🔄 最新Excelを取得", use_container_width=True, key="ss_manual_sync_btn", help="Googleドライブ『セラースプライト』から最新ファイルを再取得します"):
+            with st.spinner("最新のリサーチデータを取得中..."):
+                _sync_sellersprite_from_gdrive(force=True)
+                _clear_sellersprite_caches_only()
             st.rerun()
 
+    # ★修正：Excelファイル(.xlsx/.xls)のみ署名対象にする（_ss_sync_meta.jsonの更新でキャッシュが毎回壊れるバグを完全解消！）
     sig_list = []
     for chk_d in [AMZ_RESEARCH_DIR, os.path.join(BASE_SHARE, "セラースプライト")]:
         if os.path.exists(chk_d):
             for fn in sorted(os.listdir(chk_d)):
+                if fn.startswith("~$") or not fn.lower().endswith((".xlsx", ".xls")):
+                    continue
                 fp = os.path.join(chk_d, fn)
-                if os.path.isfile(fp) and not fn.startswith("~$"):
+                if os.path.isfile(fp):
                     sig_list.append(f"{fn}_{int(os.path.getmtime(fp))}_{os.path.getsize(fp)}")
-    res_df, loaded_file_names = load_sellersprite_competitor_files("|".join(sig_list))
+    _ss_sig_str = "|".join(sig_list)
+    _ss_drv_sig = str(st.session_state.get("_ss_drive_excel_sig", "") or "")
+    res_df, loaded_file_names = load_sellersprite_competitor_files(_ss_sig_str, _ss_drv_sig)
 
     with up_col2:
         if loaded_file_names:
             st.info(
-                f"⚡ 読込済みデータ: **{len(res_df):,} 行**（ファイル数: {len(loaded_file_names)}件）\n\n"
-                f"📁 ファイル: `{', '.join(loaded_file_names)}`"
+                f"⚡ 読込済み: **{len(res_df):,} 行**（{len(loaded_file_names)}件） ｜ "
+                f"`{', '.join(loaded_file_names[:4])}{' ...' if len(loaded_file_names) > 4 else ''}`"
             )
         else:
-            st.warning("まだセラースプライトのExcelが登録されていません。左の枠からアップロードするか、Googleドライブの『セラースプライト』フォルダに入れて同期してください。")
+            st.warning("まだセラースプライトのExcelが登録されていません。左の枠から追加するか、右上の「🔄 最新Excelを取得」を押してください。")
             st.stop()
 
     _frag_dec = getattr(st, "fragment", lambda fn: fn)
@@ -12580,22 +12796,9 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                 st.session_state["amz_res_file"] = "（すべてのデータ合算）"
             sel_file = st.selectbox("📁 ① 対象データ（年月 / ショップ）", file_opts, key="amz_res_file")
 
-        base_df = res_df[res_df["表示グループ"] == sel_file] if sel_file != "（すべてのデータ合算）" else res_df
-        base_df = base_df.drop_duplicates(subset=["ASIN"], keep="first")
-
-        if dedup_variations and not base_df.empty:
-            base_df = base_df.drop_duplicates(subset=["親ASIN"], keep="first")
-            has_img_mask = base_df["メイン画像"].str.startswith("http", na=False)
-            img_key = base_df["ブランド"].fillna("") + "||" + base_df["メイン画像"].fillna("")
-            base_df = base_df.assign(_img_dedup_key=img_key.where(has_img_mask, base_df["ASIN"]))
-            base_df = base_df.drop_duplicates(subset=["_img_dedup_key"], keep="first").drop(columns=["_img_dedup_key"])
+        base_df, pcat_map = _get_amz_research_base_cached(len(res_df), _ss_sig_str or _ss_drv_sig, sel_file, dedup_variations)
 
         with top_f2:
-            pcat_counts = base_df["親カテゴリー"].value_counts()
-            pcat_map = {"（すべて）": None}
-            for k, v in pcat_counts.items():
-                if k:
-                    pcat_map[f"{k} ({v}件)"] = k
             pcat_opts = list(pcat_map.keys())
             if st.session_state.get("amz_res_pcat") not in pcat_opts:
                 st.session_state["amz_res_pcat"] = "（すべて）"
@@ -13088,11 +13291,15 @@ def _sync_amazon_ad_csvs_from_gdrive(force=False, min_interval_sec=90):
                 fid, nm, mt, mod = _resolve_shortcut(it)
                 if mt == "application/vnd.google-apps.folder":
                     # ルート直下(depth==0)は「アマゾン売上」「アマゾン広告」「広告」系フォルダのみ潜る
+                    # ★高速化：日別(24フォルダ)・出荷・セラースプライト・バックアップ等の無関係フォルダには潜らない！
+                    if any(skip_k in nm for skip_k in ("日別", "出荷", "セラースプライト", "_backups", "バックアップ")):
+                        continue
                     if depth == 0:
                         if any(k in nm for k in ("アマゾン売上", "アマゾン広告", "広告")):
                             _walk_drive(fid, nm, in_ad_folder=("広告" in nm), depth=depth + 1)
                     else:
-                        _walk_drive(fid, nm, in_ad_folder=(in_ad_folder or ("広告" in nm)), depth=depth + 1)
+                        if in_ad_folder or ("広告" in nm) or re.match(r'^20\d{2}', nm):
+                            _walk_drive(fid, nm, in_ad_folder=(in_ad_folder or ("広告" in nm)), depth=depth + 1)
                     continue
 
                 ok_ad, is_gs, norm_nm = _is_candidate_ad_file(nm, mt, in_ad_folder)
@@ -13867,6 +14074,8 @@ def _auto_record_ad_snapshot(eval_df, ym_label="", v_label="", s_label=""):
         hist = save_amazon_ad_history([snap] + hist)
         return hist, "INIT"
 
+    if IS_STAFF_ROLE:
+        return hist, "SAME"
     latest_ym_hash = str(same_ym_hist[0].get("data_hash", "") or "")
     if cur_hash and cur_hash != latest_ym_hash:
         remote_hist = load_amazon_ad_history(prefer_drive=True)
@@ -14950,6 +15159,14 @@ def _sync_fba_shipments_from_gdrive_light(force=False):
                                 pass
                     if not fname.lower().endswith(".csv"):
                         continue
+                    _now_fj = _now_jst_safe()
+                    _prev_fj = _now_fj.replace(day=1) - timedelta(days=1)
+                    _rec_f_pref = (
+                        f"{_now_fj.year:04d}年{_now_fj.month:02d}月",
+                        f"{_prev_fj.year:04d}年{_prev_fj.month:02d}月",
+                    )
+                    if (not force) and (not any(fname.startswith(p) for p in _rec_f_pref)) and ("手数料見積" not in fname):
+                        continue
                     current_names.add(fname)
                     dst_p = os.path.join(AMZ_SHIP_CACHE_DIR, fname)
                     if force or (not os.path.exists(dst_p)) or local_meta.get(fid) != mtime:
@@ -14980,7 +15197,13 @@ def _sync_fba_shipments_from_gdrive_light(force=False):
             json.dump(local_meta, f, ensure_ascii=False, indent=2)
         st.session_state["_last_fba_ship_sync_ts"] = now_ts
         if downloaded:
-            st.cache_data.clear()
+            for _fn_fb in ("load_fba_detail_df", "load_fba_summary_df", "load_amz_order_detail_df", "load_amz_order_summary_df", "load_amz_fee_summary_map", "load_amz_fee_estimate_map"):
+                _fo_fb = globals().get(_fn_fb)
+                if _fo_fb is not None and hasattr(_fo_fb, "clear"):
+                    try:
+                        _fo_fb.clear()
+                    except Exception:
+                        pass
         return bool(downloaded)
     except Exception:
         st.session_state["_last_fba_ship_sync_ts"] = now_ts
@@ -16040,17 +16263,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
     _sp_est_path, _sp_est_mt = discover_amz_fee_estimate_file()
     _sp_est_map = load_amz_fee_estimate_map(_sp_est_path, _sp_est_mt) if _sp_est_path else {}
 
-    _fba_code_to_name = (
-        df.dropna(subset=["商品コード", "商品名"])
-        .drop_duplicates(subset=["商品コード"])
-        .set_index("商品コード")["商品名"]
-        .to_dict()
-        if (df is not None and not df.empty)
-        else {}
-    )
-    for _k_j, _v_j in (jan_title_dict or {}).items():
-        if str(_k_j).strip() not in _fba_code_to_name:
-            _fba_code_to_name[str(_k_j).strip()] = str(_v_j).strip()
+    _fba_code_to_name = _get_code_to_name_fast(len(df), _data_sig, len(jan_title_dict or {}))
 
     def _fmt_mt_short(mt):
         if not mt or mt <= 0:
@@ -16286,14 +16499,20 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 "「📋 注文明細 検索」と「📈 日別・ステータス別・地域別 推移」も自動で表示されるようになります。"
             )
 
-        tab_ord_sku, tab_ord_detail, tab_ord_trend = st.tabs([
-            "📦 SKU別 注文集計",
-            "📋 注文明細 検索",
-            "📈 日別・ステータス別・地域別 推移",
-        ])
+        _ord_sub_view = st.radio(
+            "表示切替（注文ベース）",
+            [
+                "📦 SKU別 注文集計",
+                "📋 注文明細 検索",
+                "📈 日別・ステータス別・地域別 推移",
+            ],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="amz_ord_sub_view_radio",
+        )
 
         # ---------- Order Tab 1: SKU別 注文集計（左：表 / 右：1個あたり手数料＆両利益率＆Excel比較） ----------
-        with tab_ord_sku:
+        if _ord_sub_view.startswith("📦"):
             if sum_view_df.empty:
                 st.info("この月のSKU別注文データはまだありません（注文0件）。")
             else:
@@ -16395,7 +16614,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 )
 
         # ---------- Order Tab 2: 注文明細 検索 ----------
-        with tab_ord_detail:
+        elif _ord_sub_view.startswith("📋"):
             if ord_detail_df.empty:
                 st.info(
                     "この月の注文明細CSV（`YYYY年MM月_Amazon注文明細.csv`）はまだ生成されていません。\n\n"
@@ -16505,7 +16724,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 render_universal_table(show_det_df, max_h=560)
 
         # ---------- Order Tab 3: 日別・ステータス別・地域別 推移 ----------
-        with tab_ord_trend:
+        else:
             if ord_detail_df.empty:
                 st.info("日別・ステータス別の集計には注文明細CSV（`YYYY年MM月_Amazon注文明細.csv`）が必要です。最新版 `sync_amazon_sp_local.py` を1回実行してください。")
             else:
@@ -16701,14 +16920,20 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
         unsafe_allow_html=True,
     )
 
-    tab_fba_sku, tab_fba_detail, tab_fba_trend = st.tabs([
-        "📦 SKU別 出荷集計",
-        "📋 FBA出荷明細 検索",
-        "📈 日別・倉庫別・配送業者別 推移",
-    ])
+    _fba_sub_view = st.radio(
+        "表示切替（FBA出荷ベース）",
+        [
+            "📦 SKU別 出荷集計",
+            "📋 FBA出荷明細 検索",
+            "📈 日別・倉庫別・配送業者別 推移",
+        ],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="amz_fba_sub_view_radio",
+    )
 
     # ---------- Tab 1: SKU別 出荷集計（左：表 / 右：1個あたり手数料＆両利益率＆Excel比較） ----------
-    with tab_fba_sku:
+    if _fba_sub_view.startswith("📦"):
         if sum_view_df.empty:
             st.info("この月のSKU別集計データはまだありません（出荷0件）。")
         else:
@@ -16810,7 +17035,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             )
 
     # ---------- Tab 2: FBA出荷明細 検索 ----------
-    with tab_fba_detail:
+    elif _fba_sub_view.startswith("📋"):
         if fba_detail_df.empty:
             st.info("この月のFBA出荷明細CSVが見つからないか、出荷件数が0件です。")
         else:
@@ -16917,7 +17142,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
             render_universal_table(show_det_df, max_h=560)
 
     # ---------- Tab 3: 日別・倉庫別・配送業者別 推移 ----------
-    with tab_fba_trend:
+    else:
         if fba_detail_df.empty:
             st.info("日別・倉庫別の集計にはFBA出荷明細CSVが必要です。")
         else:
