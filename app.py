@@ -8148,6 +8148,350 @@ def build_sales_analysis_notebook_markdown(
     return "\n".join(md_parts)
 
 
+def build_meeting_notebook_markdown(
+    period_label,
+    tgt_ym_label,
+    staff_label,
+    kpi_dict,
+    staff_df,
+    top_cust_df,
+    up_cust_df,
+    down_cust_df,
+    new_prod_df,
+    inv_alert_df,
+    shortage_cnt,
+    reorder_cnt,
+    cards_data,
+    max_yayoi_str="",
+):
+    """営業会議ダッシュボード（統合版）の全確定データ＋各社の営業活動・今後の予定メモを Gemini Notebook 用 Markdown へ出力"""
+    now_s = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+    k_sales = int(kpi_dict.get("sales", 0))
+    k_tgt = int(kpi_dict.get("target", 0))
+    k_bl = int(kpi_dict.get("backlog", 0))
+    k_fc = int(kpi_dict.get("forecast", k_sales + k_bl))
+    k_yoy_diff = int(kpi_dict.get("yoy_diff", 0))
+    k_prof = int(kpi_dict.get("profit", 0))
+    k_custs = int(kpi_dict.get("cust_cnt", 0))
+
+    md_parts = [
+        f"# 営業会議アーカイブ（{tgt_ym_label} ／ 対象：{staff_label}）",
+        "",
+        "## 1. 会議データ前提",
+        f"- **集計期間**: {period_label}",
+        f"- **比較シート基準月**: {tgt_ym_label}",
+        f"- **対象担当**: {staff_label}",
+        f"- **弥生データ最新日**: {max_yayoi_str or '-'} ／ **出力日時**: {now_s} JST",
+        f"- **見込計上基準**: {kpi_dict.get('backlog_note', '-')}",
+        "",
+        "## 2. エグゼクティブKPIサマリー（確定値）",
+        "| 指標 | 実績・数値 | 補足 |",
+        "| --- | --- | --- |",
+        f"| 確定売上合計 | ¥{k_sales:,} | 目標 ¥{k_tgt:,}（差額 {k_sales - k_tgt:+,}円） |",
+        f"| 目標達成率 | {kpi_dict.get('ach_str', '-')} | 通期進捗率: {kpi_dict.get('ytd_ach_str', '-')} |",
+        f"| 着地見込（未出荷残含） | ¥{k_fc:,} | 未出荷残 +¥{k_bl:,} ／ 見込達成率 {kpi_dict.get('fc_ach_str', '-')} |",
+        f"| 前年同期比 | {kpi_dict.get('yoy_str', '-')} | 前年差 {k_yoy_diff:+,}円 |",
+        f"| 粗利額（粗利率） | ¥{k_prof:,}（{kpi_dict.get('margin_str', '-')}） | 稼働得意先数 {k_custs:,}社 |",
+        f"| 在庫アラート | 確保割れ {int(shortage_cnt):,}品番 ／ 要発注 {int(reorder_cnt):,}品番 | 処分品除く |",
+        "",
+    ]
+
+    if staff_df is not None and not staff_df.empty:
+        s_cols = [c for c in ["順位", "担当者", "販売金額", "未出荷注文残", "着地見込額(残含)", "期間目標額", "目標達成率", "見込達成率(残含)", "通期進捗率", "前年比", "増減額", "粗利額", "粗利率"] if c in staff_df.columns]
+        md_parts += [
+            "## 3. 担当者別 売上・目標達成実績",
+            _df_to_md_table(staff_df[s_cols], max_rows=30),
+            "",
+        ]
+
+    if top_cust_df is not None and not top_cust_df.empty:
+        tc_cols = [c for c in ["順位", "客先名", "売上実績", "前年実績", "前年比", "増減", "今期累計実績", "前期累計実績", "累計前年比"] if c in top_cust_df.columns]
+        md_parts += [
+            f"## 4. 上位客先別 売上実績（{tgt_ym_label}）",
+            _df_to_md_table(top_cust_df[tc_cols], max_rows=35),
+            "",
+        ]
+
+    if (up_cust_df is not None and not up_cust_df.empty) or (down_cust_df is not None and not down_cust_df.empty):
+        md_parts.append("## 5. 得意先別 前年比 変動トピック")
+        if up_cust_df is not None and not up_cust_df.empty:
+            uc_cols = [c for c in ["得意先名", "担当者", "当年売上", "前年売上", "増減額", "前年比"] if c in up_cust_df.columns]
+            md_parts += ["### 大幅アップ 得意先 TOP10", _df_to_md_table(up_cust_df[uc_cols], max_rows=10), ""]
+        if down_cust_df is not None and not down_cust_df.empty:
+            dc_cols = [c for c in ["得意先名", "担当者", "当年売上", "前年売上", "増減額", "前年比"] if c in down_cust_df.columns]
+            md_parts += ["### 要注意ダウン 得意先 TOP10", _df_to_md_table(down_cust_df[dc_cols], max_rows=10), ""]
+
+    if new_prod_df is not None and not new_prod_df.empty:
+        np_cols = [c for c in ["順位", "商品コード", "商品名", "初回売上日", "導入社数", "数量", "販売金額", "粗利額", "粗利率"] if c in new_prod_df.columns]
+        md_parts += [
+            "## 6. 直近1年 新商品売上 TOP15",
+            _df_to_md_table(new_prod_df[np_cols], max_rows=15),
+            "",
+        ]
+
+    if inv_alert_df is not None and not inv_alert_df.empty:
+        ia_cols = [c for c in ["判定", "倉庫", "商品コード", "商品名", "良品在庫", "入荷予定", "弥生確保数", "有効フリー在庫", "発注点", "発注検討差", "入荷予定日"] if c in inv_alert_df.columns]
+        md_parts += [
+            f"## 7. 在庫不足・要発注アラート（確保割れ {int(shortage_cnt)}件 ／ 要発注 {int(reorder_cnt)}件）",
+            _df_to_md_table(inv_alert_df[ia_cols], max_rows=25),
+            "",
+        ]
+
+    if cards_data:
+        md_parts.append(f"## 8. 上位社 売上比較シート ＆ 営業活動・今後の予定メモ（{tgt_ym_label}）")
+        for ci, card in enumerate(cards_data, 1):
+            cur_top_s = " / ".join(
+                f"{r['sku']}({int(r['qty']):,}個・¥{int(r['amt']):,})"
+                for r in (card.get("cur_rows") or []) if str(r.get("sku", "")).strip()
+            ) or "なし"
+            ly_top_s = " / ".join(
+                f"{r['sku']}({int(r['qty']):,}個・¥{int(r['amt']):,})"
+                for r in (card.get("ly_rows") or []) if str(r.get("sku", "")).strip()
+            ) or "なし"
+            act_t = str(card.get("activity_text", "") or "").strip() or "（未記入）"
+            pln_t = str(card.get("plan_text", "") or "").strip() or "（未記入）"
+            md_parts += [
+                f"### {ci}. {card.get('cust_name', '')}（ID: {card.get('cust_id', '-') or '-'}）",
+                f"- **{card.get('cur_label', '当月')}**: ¥{int(card.get('cur_total', 0)):,}（前年 ¥{int(card.get('ly_total', 0)):,} ／ 昨対比 **{card.get('yoy_rate', '-')}**）",
+                f"- **{card.get('next_label', '次月進捗')}**: {card.get('as_of_label', '')} ¥{int(card.get('next_total', 0)):,}（前年同月 ¥{int(card.get('prev_fy_total', 0)):,} ／ 昨対進捗 **{card.get('next_yoy_rate', '-')}**）",
+                f"- **当月主力TOP5**: {cur_top_s}",
+                f"- **前年主力TOP5**: {ly_top_s}",
+                f"- **この1ヶ月の主な営業活動**: {act_t}",
+                f"- **今後の予定**: {pln_t}",
+                "",
+            ]
+
+    md_parts += [
+        "## 9. Gemini Notebook 活用プロンプト例",
+        "- 「先月の『今後の予定』に書かれていた施策のうち、今月の『主な営業活動』に結果が出ていない案件を一覧にして」",
+        "- 「過去3ヶ月分のアーカイブを横断して、売上が継続して落ちている取引先と共通要因をまとめて」",
+        "- 「今回の会議サマリーから、経営陣向けの3分報告スライド構成（5枚）を作って」",
+    ]
+    return "\n".join(md_parts)
+
+
+def build_proposals_notebook_markdown(proposals_list, drive_cache_updated_at=""):
+    """商品提案・進捗管理の全件履歴台帳（提案ID・日時・提案者・ステータス・メモ・社内コメント全文）を Gemini Notebook 用 Markdown へ出力"""
+    now_s = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+    p_list = list(proposals_list or [])
+    stat_counts = {s: sum(1 for p in p_list if p.get("status") == s) for s in PROPOSAL_STATUS_LIST}
+
+    md_parts = [
+        "# 商品提案・進捗管理 全履歴台帳（最新統合版）",
+        "",
+        "## 1. 台帳メタ情報（最新1本に差し替え運用推奨）",
+        f"- **出力日時**: {now_s} JST",
+        f"- **登録提案総数**: {len(p_list):,} 件",
+        f"- **Googleドライブ抽出キャッシュ更新**: {drive_cache_updated_at or '未同期'}",
+        "- **ステータス内訳**: " + " ／ ".join(f"{k}: {v}件" for k, v in stat_counts.items() if v > 0),
+        "",
+    ]
+
+    if not p_list:
+        md_parts.append("※現在登録されている商品提案はありません。")
+        return "\n".join(md_parts)
+
+    # 2. 担当者別 提出件数・ポイント集計
+    pt_rows = []
+    for p in p_list:
+        st_nm = str(p.get("status", "起案中") or "起案中")
+        pt_v = PROPOSAL_POINT_MAP.get(st_nm, 1)
+        pt_rows.append({
+            "提案者": str(p.get("staff", "未設定") or "未設定").strip(),
+            "年月": _get_proposal_ym(p),
+            "ステータス": st_nm,
+            "ポイント": pt_v,
+        })
+    pt_df = pd.DataFrame(pt_rows)
+    st_agg = pt_df.groupby("提案者", as_index=False).agg(
+        提出件数=("ステータス", "count"),
+        継続検討=("ポイント", lambda s: int((s == 10).sum())),
+        商品化=("ポイント", lambda s: int((s == 25).sum())),
+        ヒット=("ポイント", lambda s: int((s == 50).sum())),
+        獲得ポイント=("ポイント", "sum"),
+    ).sort_values(["獲得ポイント", "提出件数"], ascending=[False, False]).reset_index(drop=True)
+    st_agg.insert(0, "順位", range(1, len(st_agg) + 1))
+
+    md_parts += [
+        "## 2. 担当者別 提案実績・報奨ポイント集計",
+        _df_to_md_table(st_agg, max_rows=30),
+        "",
+    ]
+
+    # 3. 全提案インデックス表（新しい順）
+    def _prop_sort_key(p):
+        ym_k = str(_get_proposal_ym(p) or "")
+        up_k = str(p.get("updated_at", "") or "")
+        pid_k = str(p.get("prop_id", "") or "")
+        return (ym_k, up_k, pid_k)
+
+    sorted_props = sorted(p_list, key=_prop_sort_key, reverse=True)
+    idx_rows = []
+    for p in sorted_props:
+        cm_l = p.get("comments", []) or []
+        files_s = ", ".join([x for x in [p.get("file_name"), p.get("pdf_file"), p.get("excel_file"), p.get("img_file")] if str(x or "").strip()]) or "-"
+        idx_rows.append({
+            "提案ID": str(p.get("prop_id", "")),
+            "提案年月": _get_proposal_ym(p),
+            "提案者": str(p.get("staff", "未設定") or "未設定"),
+            "ステータス": str(p.get("status", "起案中") or "起案中"),
+            "提案商品名": str(p.get("prod_name", "") or "").replace("\n", " "),
+            "目標時期": str(p.get("target_date", "") or "-"),
+            "コメント数": len(cm_l),
+            "いいね数": len(p.get("likes", []) or []),
+            "更新日": str(p.get("updated_at", "") or "-"),
+            "関連資料": files_s[:50],
+        })
+    md_parts += [
+        f"## 3. 商品提案 一覧インデックス（全 {len(sorted_props):,} 件・新しい順）",
+        _df_to_md_table(pd.DataFrame(idx_rows), max_rows=500),
+        "",
+        "## 4. 個別提案 詳細履歴（提案メモ・社内コメント全文）",
+    ]
+
+    for p in sorted_props:
+        pid = str(p.get("prop_id", "") or "")
+        pname = str(p.get("prod_name", "") or "")
+        staff_s = str(p.get("staff", "未設定") or "未設定")
+        st_s = str(p.get("status", "起案中") or "起案中")
+        ym_s = _get_proposal_ym(p)
+        tgt_s = str(p.get("target_date", "") or "-")
+        upd_s = str(p.get("updated_at", "") or "-")
+        memo_s = str(p.get("memo", "") or "").strip() or "（メモなし）"
+        sh_s = str(p.get("sheet_name", "") or "").strip()
+        rel_s = str(p.get("drive_rel_path", "") or "").strip()
+        fn_s = str(p.get("file_name", "") or "").strip()
+        likes_l = [str(x) for x in (p.get("likes", []) or []) if str(x).strip()]
+        cm_l = p.get("comments", []) or []
+
+        md_parts.append(f"### [{pid}] {pname}")
+        md_parts.append(f"- **提案年月**: {ym_s} ／ **提案者**: {staff_s} ／ **ステータス**: {st_s} ／ **目標時期**: {tgt_s} ／ **最終更新**: {upd_s}")
+        if sh_s or fn_s or rel_s:
+            md_parts.append(f"- **元資料**: ファイル=`{fn_s or '-'}` ／ シート=`{sh_s or '-'}` ／ パス=`{rel_s or '-'}`")
+        if likes_l:
+            md_parts.append(f"- **いいね ({len(likes_l)}名)**: {', '.join(likes_l)}")
+        md_parts.append(f"- **概要・メモ**: {memo_s}")
+        if cm_l:
+            md_parts.append("- **社内コメント履歴**:")
+            for cm in cm_l:
+                if isinstance(cm, dict):
+                    c_at = str(cm.get("at", cm.get("time", "")) or "")
+                    c_au = str(cm.get("author", "") or "")
+                    c_tx = str(cm.get("text", "") or "").replace("\n", " ")
+                    md_parts.append(f"  - [{c_at}] **{c_au}**: {c_tx}")
+        md_parts.append("")
+
+    md_parts += [
+        "## 5. Gemini Notebook 検索・企画活用プロンプト例",
+        "- 「『防災』『防犯』『介護』に関連する過去の提案を、提案日・提案者・ステータス・コメント付きで一覧にして」",
+        "- 「過去に見送りになった提案の主な理由を分類して、次の企画で避けるべきポイントをまとめて」",
+        "- 「〇〇さんが過去に出した提案の傾向と、まだ商品化されていない有望案をピックアップして」",
+    ]
+    return "\n".join(md_parts)
+
+
+def build_amazon_research_notebook_markdown(w_df, cond_info, max_table_rows=100, max_detail_rows=50):
+    """Amazon売れ筋リサーチ（セラースプライト）の絞り込み結果を Gemini Notebook / AI企画立案用 Markdown へ出力"""
+    now_s = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+    tot_hit = len(w_df) if w_df is not None else 0
+    tot_mo_qty = int(w_df["月間販売数"].sum()) if tot_hit > 0 else 0
+    tot_mo_sales = int(w_df["月間販売額"].sum()) if tot_hit > 0 else 0
+    avg_p = int(w_df["価格"].mean()) if tot_hit > 0 else 0
+    med_p = int(w_df["価格"].median()) if tot_hit > 0 else 0
+    avg_rt = float(w_df.loc[w_df["評価値"] > 0, "評価値"].mean()) if (tot_hit > 0 and (w_df["評価値"] > 0).any()) else 0.0
+    low_rt_cnt = int(((w_df["評価値"] > 0) & (w_df["評価値"] <= 3.9)).sum()) if tot_hit > 0 else 0
+
+    md_parts = [
+        f"# Amazon売れ筋リサーチ 市場・競合分析レポート",
+        "",
+        "## 1. 抽出条件（セラースプライト）",
+        f"- **対象データ**: {cond_info.get('file', 'すべて')}",
+        f"- **発掘プリセット**: {cond_info.get('preset', '-')}",
+        f"- **カテゴリー**: {cond_info.get('pcat', 'すべて')} ＞ {cond_info.get('subcat', 'すべて')}",
+        f"- **キーワード**: {cond_info.get('kw', '') or '（指定なし）'}",
+        f"- **ブランド / 所在地**: {cond_info.get('brand', 'すべて')} ／ {cond_info.get('loc', 'すべて')}",
+        f"- **並び順**: {cond_info.get('sort', '-')} ／ **出力日時**: {now_s} JST",
+        "",
+        "## 2. 市場規模・価格帯サマリー（該当全件）",
+        "| 指標 | 集計値 |",
+        "| --- | --- |",
+        f"| 該当商品数 | {tot_hit:,} 件 |",
+        f"| 月間販売数 合計 | {tot_mo_qty:,} 個 |",
+        f"| 月間販売額 合計 | ¥{tot_mo_sales:,} |",
+        f"| 平均価格 / 中央値価格 | ¥{avg_p:,} / ¥{med_p:,} |",
+        f"| 平均評価値 / 評価3.9以下（改良余地あり） | ★{avg_rt:.2f} / {low_rt_cnt:,} 件 |",
+        "",
+    ]
+
+    if tot_hit == 0:
+        md_parts.append("※該当商品はありませんでした。")
+        return "\n".join(md_parts)
+
+    # 3. 子カテゴリー別集計
+    if "子カテゴリー" in w_df.columns:
+        sub_agg = w_df.groupby("子カテゴリー", as_index=False).agg(
+            商品数=("ASIN", "count"),
+            月間販売数計=("月間販売数", "sum"),
+            月間販売額計=("月間販売額", "sum"),
+            平均価格=("価格", "mean"),
+            平均評価=("評価値", "mean"),
+        ).sort_values("月間販売額計", ascending=False).reset_index(drop=True)
+        sub_agg["平均価格"] = sub_agg["平均価格"].round().astype(int)
+        sub_agg["平均評価"] = sub_agg["平均評価"].map(lambda x: f"{x:.2f}" if pd.notna(x) and x > 0 else "-")
+        md_parts += [
+            "## 3. 子カテゴリー別 売れ筋集計（上位20カテゴリー）",
+            _df_to_md_table(sub_agg, max_rows=20),
+            "",
+        ]
+
+    # 4. 上位商品 比較テーブル
+    top_tbl = w_df.head(max_table_rows).copy().reset_index(drop=True)
+    top_tbl.insert(0, "順位", range(1, len(top_tbl) + 1))
+    top_tbl["評価"] = top_tbl["評価値"].map(lambda x: f"★{x:.1f}" if pd.notna(x) and x > 0 else "-")
+    top_tbl["前月比"] = top_tbl["前月比成長率"].map(lambda x: f"{x:+.0f}%" if pd.notna(x) else "-")
+    top_tbl["商品名(抜粋)"] = top_tbl["タイトル"].astype(str).str.slice(0, 42)
+    t_cols = ["順位", "ASIN", "ブランド", "商品名(抜粋)", "価格", "月間販売数", "月間販売額", "評価", "評価数", "月間レビュー増", "前月比", "出品日付", "セラー所在地"]
+    md_parts += [
+        f"## 4. 売れ筋商品 比較一覧（上位 {len(top_tbl):,} 件）",
+        _df_to_md_table(top_tbl[[c for c in t_cols if c in top_tbl.columns]], max_rows=max_table_rows),
+        "",
+        f"## 5. 上位 {min(tot_hit, max_detail_rows):,} 商品の特徴・強み・製品概要（企画・差別化分析用）",
+    ]
+
+    for idx_r, (_, r) in enumerate(w_df.head(max_detail_rows).iterrows(), 1):
+        asin_v = str(r.get("ASIN", "") or "")
+        ttl_v = str(r.get("タイトル", "") or "").replace("\n", " ")
+        br_v = str(r.get("ブランド", "") or "-")
+        p_v = int(clean_num(r.get("価格", 0)))
+        q_v = int(clean_num(r.get("月間販売数", 0)))
+        s_v = int(clean_num(r.get("月間販売額", 0)))
+        rt_v = float(r.get("評価値", 0) or 0)
+        rc_v = int(clean_num(r.get("評価数", 0)))
+        loc_v = str(r.get("セラー所在地", "") or "-")
+        sz_v = str(r.get("商品サイズ区分", "") or "-")
+        dt_v = str(r.get("出品日付", "") or "-")
+        url_v = str(r.get("URL", "") or f"https://www.amazon.co.jp/dp/{asin_v}")
+        str_v = str(r.get("強み", "") or "").replace("\n", " ").strip()
+        ov_v = str(r.get("製品概要", "") or "").replace("\n", " ").strip()
+
+        md_parts.append(f"### {idx_r}. [{asin_v}] {ttl_v}")
+        md_parts.append(f"- **ブランド**: {br_v} ／ **価格**: ¥{p_v:,} ／ **月間販売**: {q_v:,}個（¥{s_v:,}） ／ **評価**: ★{rt_v:.1f}（{rc_v:,}件）")
+        md_parts.append(f"- **出品日**: {dt_v} ／ **セラー**: {loc_v} ／ **サイズ区分**: {sz_v} ／ **URL**: {url_v}")
+        if str_v:
+            md_parts.append(f"- **特徴・強み**: {str_v[:350]}")
+        if ov_v:
+            md_parts.append(f"- **製品概要**: {ov_v[:350]}")
+        md_parts.append("")
+
+    md_parts += [
+        "## 6. Gemini Notebook 企画立案プロンプト例",
+        "- 「評価3.9以下で月間販売数が多い商品の共通点と、自社（旭電機化成・スマイルキッズ）で改良して勝てる新商品コンセプトを3案作って」",
+        "- 「過去の『商品提案・全履歴台帳』と照合して、すでに社内で過去に似た案が出ていないか確認して」",
+        "- 「売れ筋価格帯とサイズ区分から、FBA手数料を抑えて粗利35%以上を狙える仕様と販売価格を提案して」",
+    ]
+    return "\n".join(md_parts)
+
+
 idx = valid_ym.index(latest_ym) if latest_ym in valid_ym else len(valid_ym) - 1
 curr_y, curr_m = int(latest_ym[:4]), int(latest_ym[5:7])
 fiscal_year = curr_y if curr_m >= 7 else curr_y - 1
@@ -8929,9 +9273,33 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     _cur_pptx_sig = f"{m_period_text}|{m_tgt_ym}|{cur_m_staff}|{mtg_inc_kakuho}"
     if st.session_state.get("_mtg_pptx_sig") != _cur_pptx_sig:
         st.session_state.pop("_mtg_pptx_bytes", None)
+        st.session_state.pop("_mtg_nb_md_text", None)
         st.session_state["_mtg_pptx_sig"] = _cur_pptx_sig
 
-    # --- D. 右上の PowerPoint (.pptx) 一括出力ボタン（クリック時のみ必要データを生成） ---
+    def _collect_mtg_export_bundle(n_cards_exp=4, top_n_cust=15):
+        ensure_jan_master()
+        ensure_inventory_masters()
+        _p_up, _p_dn, _p_np = _compute_meeting_topics_cached(
+            len(df), _data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym,
+            cur_m_staff, one_year_ago_date.strftime("%Y-%m-%d"), str(max_date), len(jan_title_dict or {})
+        )
+        _inv_sig_p = f"{ao_info[1]}|{ng_info[1]}|{kk_info[1]}|{hc_info[1]}"
+        _p_inv_df, _p_sh_cnt, _p_re_cnt = _build_meeting_inventory_alert_cached(
+            _inv_sig_p, len(jan_title_dict or {}), len(df), str(max_date), len(jan_title_dict or {})
+        )
+        _p_tc_df = _build_mtg_top_cust_cached(
+            len(df), _data_sig, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_term_s, mt_ly_term_e, cur_m_staff, top_n=top_n_cust
+        )
+        _ppt_kpi = {
+            "sales": kpi_sales, "target": kpi_tgt, "ach_str": kpi_ach_s,
+            "backlog": kpi_bl, "forecast": kpi_fc, "fc_ach_str": kpi_fc_ach_s,
+            "ytd_ach_str": kpi_ytd_ach_s, "yoy_str": kpi_yoy_s, "yoy_diff": kpi_yoy_diff,
+            "profit": kpi_prof, "margin_str": kpi_margin_s, "cust_cnt": kpi_cust_cnt,
+            "backlog_note": m_bl_note,
+        }
+        return _ppt_kpi, _p_tc_df, _p_up, _p_dn, _p_np, _p_inv_df, _p_sh_cnt, _p_re_cnt, _build_mtg_cards(n_cards=n_cards_exp)
+
+    # --- D. 右上の PowerPoint (.pptx) ＆ Gemini Notebook用 (.md) 出力ボタン ---
     with pptx_btn_slot:
         _pptx_ready = False
         try:
@@ -8940,30 +9308,36 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         except ImportError:
             _pptx_ready = False
 
-        if _pptx_ready:
-            if st.button("📊 PowerPoint資料生成", type="primary", use_container_width=True, key="mtg_build_pptx_btn"):
-                with st.spinner("営業会議PowerPoint資料を作成しています..."):
-                    ensure_jan_master()
-                    ensure_inventory_masters()
-                    _p_up, _p_dn, _p_np = _compute_meeting_topics_cached(
-                        len(df), _data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym,
-                        cur_m_staff, one_year_ago_date.strftime("%Y-%m-%d"), str(max_date), len(jan_title_dict or {})
-                    )
-                    _inv_sig_p = f"{ao_info[1]}|{ng_info[1]}|{kk_info[1]}|{hc_info[1]}"
-                    _p_inv_df, _p_sh_cnt, _p_re_cnt = _build_meeting_inventory_alert_cached(
-                        _inv_sig_p, len(jan_title_dict or {}), len(df), str(max_date), len(jan_title_dict or {})
-                    )
-                    _p_tc_df = _build_mtg_top_cust_cached(
-                        len(df), _data_sig, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_term_s, mt_ly_term_e, cur_m_staff, top_n=15
-                    )
-                    _ppt_kpi = {
-                        "sales": kpi_sales, "target": kpi_tgt, "ach_str": kpi_ach_s,
-                        "backlog": kpi_bl, "forecast": kpi_fc, "fc_ach_str": kpi_fc_ach_s,
-                        "ytd_ach_str": kpi_ytd_ach_s, "yoy_str": kpi_yoy_s, "yoy_diff": kpi_yoy_diff,
-                        "profit": kpi_prof, "margin_str": kpi_margin_s, "cust_cnt": kpi_cust_cnt,
-                        "backlog_note": m_bl_note,
-                    }
-                    _ppt_bytes = generate_sales_meeting_pptx(
+        _exp_b1, _exp_b2 = st.columns(2)
+        with _exp_b1:
+            if _pptx_ready:
+                if st.button("📊 PPTX", type="primary", use_container_width=True, key="mtg_build_pptx_btn", help="営業会議用PowerPoint資料 (.pptx) を生成"):
+                    with st.spinner("営業会議PowerPoint資料を作成しています..."):
+                        _ppt_kpi, _p_tc_df, _p_up, _p_dn, _p_np, _p_inv_df, _p_sh_cnt, _p_re_cnt, _p_cards = _collect_mtg_export_bundle(n_cards_exp=4, top_n_cust=15)
+                        _ppt_bytes = generate_sales_meeting_pptx(
+                            period_label=m_period_text,
+                            tgt_ym_label=m_tgt_ym,
+                            staff_label=cur_staff_disp,
+                            kpi_dict=_ppt_kpi,
+                            staff_df=m_st_agg,
+                            top_cust_df=_p_tc_df,
+                            up_cust_df=_p_up,
+                            down_cust_df=_p_dn,
+                            new_prod_df=_p_np,
+                            inv_alert_df=_p_inv_df,
+                            shortage_cnt=_p_sh_cnt,
+                            reorder_cnt=_p_re_cnt,
+                            cards_data=_p_cards,
+                        )
+                        st.session_state["_mtg_pptx_bytes"] = _ppt_bytes
+                        st.session_state["_mtg_pptx_fname"] = f"営業会議資料_{m_tgt_ym}_{cur_staff_disp.replace(' ', '')}_{_now_jst_safe().strftime('%Y%m%d')}.pptx"
+            else:
+                st.warning("⚠️ `python-pptx` 未導入")
+        with _exp_b2:
+            if st.button("📘 AI用.md", use_container_width=True, key="mtg_build_nb_md_btn", help="Gemini Notebookアーカイブ用の確定数値＋営業活動・予定メモ(.md)を生成"):
+                with st.spinner("Gemini Notebook用アーカイブ(.md)を作成しています..."):
+                    _ppt_kpi, _p_tc_df, _p_up, _p_dn, _p_np, _p_inv_df, _p_sh_cnt, _p_re_cnt, _p_cards = _collect_mtg_export_bundle(n_cards_exp=12, top_n_cust=30)
+                    _md_txt = build_meeting_notebook_markdown(
                         period_label=m_period_text,
                         tgt_ym_label=m_tgt_ym,
                         staff_label=cur_staff_disp,
@@ -8976,12 +9350,11 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                         inv_alert_df=_p_inv_df,
                         shortage_cnt=_p_sh_cnt,
                         reorder_cnt=_p_re_cnt,
-                        cards_data=_build_mtg_cards(n_cards=4),
+                        cards_data=_p_cards,
+                        max_yayoi_str=_max_dt_str,
                     )
-                    st.session_state["_mtg_pptx_bytes"] = _ppt_bytes
-                    st.session_state["_mtg_pptx_fname"] = f"営業会議資料_{m_tgt_ym}_{cur_staff_disp.replace(' ', '')}_{_now_jst_safe().strftime('%Y%m%d')}.pptx"
-        else:
-            st.warning("⚠️ `python-pptx` 未導入")
+                    st.session_state["_mtg_nb_md_text"] = _md_txt
+                    st.session_state["_mtg_nb_md_fname"] = f"{m_tgt_ym}_営業会議アーカイブ_{cur_staff_disp.replace(' ', '')}_{_now_jst_safe().strftime('%Y%m%d')}.md"
 
     if st.session_state.get("_mtg_pptx_bytes"):
         dl_p1, dl_p2 = st.columns([3.5, 1.5])
@@ -8997,6 +9370,23 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                 use_container_width=True,
                 key="mtg_dl_pptx_ready_btn",
             )
+
+    if st.session_state.get("_mtg_nb_md_text"):
+        dl_m1, dl_m2 = st.columns([3.5, 1.5])
+        with dl_m1:
+            st.success(f"📘 Gemini Notebook用アーカイブの準備ができました（`{st.session_state.get('_mtg_nb_md_fname', '')}`）")
+        with dl_m2:
+            st.download_button(
+                "💾 Notebook用(.md)をダウンロード",
+                data=st.session_state["_mtg_nb_md_text"].encode("utf-8"),
+                file_name=st.session_state.get("_mtg_nb_md_fname", "営業会議アーカイブ.md"),
+                mime="text/markdown",
+                type="primary",
+                use_container_width=True,
+                key="mtg_dl_nb_md_ready_btn",
+            )
+        with st.expander("📋 営業会議アーカイブ(.md) プレビュー（コピー可）", expanded=False):
+            st.code(st.session_state["_mtg_nb_md_text"][:18000], language="markdown")
 
     st.markdown("<hr style='margin:6px 0 10px 0; border:0; border-top:1px solid #cbd5e1;'>", unsafe_allow_html=True)
 
@@ -13237,7 +13627,7 @@ if view_type == '💡 商品提案・進捗管理':
     _, drive_cache_updated_at = load_drive_extracted_proposals()
     proposals_list = load_saved_proposals()
 
-    c_sync_p1, c_sync_p2, c_sync_p3 = st.columns([2.8, 1.2, 1.0])
+    c_sync_p1, c_sync_p2, c_sync_p3, c_sync_p4 = st.columns([2.2, 1.2, 1.35, 0.95])
     with c_sync_p1:
         st.caption(
             f"📂 **Googleドライブ抽出データ連動中** ｜ 抽出キャッシュ更新: **{drive_cache_updated_at or '未同期'}**"
@@ -13252,12 +13642,42 @@ if view_type == '💡 商品提案・進捗管理':
             staff_vals,
             key="prop_current_operator"
         )
+    _prop_nb_sig = f"{len(proposals_list)}|{drive_cache_updated_at}|{sum(len(p.get('comments') or []) for p in proposals_list)}"
+    if st.session_state.get("_prop_nb_md_sig") != _prop_nb_sig:
+        st.session_state["_prop_nb_md_sig"] = _prop_nb_sig
+        st.session_state.pop("_prop_nb_md_text", None)
     with c_sync_p3:
         st.write("")
-        if st.button("🔄 ドライブ再読込", use_container_width=True, key="reload_prop_drive_cache"):
+        if st.session_state.get("_prop_nb_md_text"):
+            st.download_button(
+                "💾 全履歴台帳(.md)を保存",
+                data=st.session_state["_prop_nb_md_text"].encode("utf-8"),
+                file_name=f"商品提案_全履歴台帳_{_now_jst_safe().strftime('%Y%m%d')}.md",
+                mime="text/markdown",
+                type="primary",
+                use_container_width=True,
+                key="dl_prop_nb_md_go",
+            )
+        else:
+            if st.button(
+                "📘 Notebook用 全履歴台帳(.md)",
+                use_container_width=True,
+                key="prep_prop_nb_md_btn",
+                help="全提案のID・提案年月・提案者・ステータス・メモ・社内コメント全文を1本のMarkdown台帳として出力します。Gemini Notebookの台帳ソースを差し替えると過去提案を即検索できます。",
+            ):
+                st.session_state["_prop_nb_md_text"] = build_proposals_notebook_markdown(proposals_list, drive_cache_updated_at)
+                st.rerun()
+    with c_sync_p4:
+        st.write("")
+        if st.button("🔄 再読込", use_container_width=True, key="reload_prop_drive_cache", help="Googleドライブから最新の商品提案データを再取得します"):
             sync_all_from_gdrive(force=True)
             clear_all_app_caches()
             st.rerun()
+
+    if st.session_state.get("_prop_nb_md_text"):
+        with st.expander("📋 商品提案 全履歴台帳(.md) プレビュー（Gemini Notebookへ差し替え・コピー可）", expanded=False):
+            st.caption("💡 Gemini Notebook の『商品企画・リサーチ整理』ノートブックにある旧台帳を消してこの `.md` に差し替えると、最新のステータス・コメント込みで「いつ誰が何を提案したか」を即検索できます。")
+            st.code(st.session_state["_prop_nb_md_text"][:18000], language="markdown")
 
     with st.expander("➕ 新しい商品提案を登録する（Excelは自動で1ページPDFに変換されます）", expanded=False):
         with st.form("new_proposal_form", clear_on_submit=True):
@@ -14055,7 +14475,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
 
         filter_sig = f"{sel_file}|{sel_pcat_val}|{sel_subcat_val}|{sel_brand}|{sel_loc}|{preset_choice}|{dedup_variations}|{kw_search}|{min_sales_qty}|{min_price}|{max_price}|{max_rating}|{sort_by_col}"
 
-        sc1, sc2 = st.columns([3.8, 1.4])
+        sc1, sc2, sc3 = st.columns([3.2, 1.05, 1.25])
         with sc1:
             st.markdown(f"""
             <div class="total-card" style="margin-bottom:0;">
@@ -14070,7 +14490,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                 # 押されたときだけExcelを生成（普段のページ送りで無駄なExcel生成をしない）
                 if st.session_state.get("_amz_xls_sig") == filter_sig and st.session_state.get("_amz_xls_bytes"):
                     st.download_button(
-                        "💾 Excelをダウンロード",
+                        "💾 Excel保存",
                         data=st.session_state["_amz_xls_bytes"],
                         file_name=f"Amazon売れ筋リサーチ_{datetime.now().strftime('%Y%m%d')}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -14078,11 +14498,48 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
                         use_container_width=True
                     )
                 else:
-                    if st.button("📥 抽出結果をExcel出力", use_container_width=True, key="amz_prep_excel_btn"):
+                    if st.button("📥 Excel出力", use_container_width=True, key="amz_prep_excel_btn"):
                         exp_df = w_df.drop(columns=["出品日付_dt", "_search_blob"], errors="ignore")
                         st.session_state["_amz_xls_bytes"] = generate_excel_bytes(exp_df, "Amazon売れ筋リサーチ")
                         st.session_state["_amz_xls_sig"] = filter_sig
                         st.rerun()
+        with sc3:
+            if tot_hit > 0:
+                _res_tag = re.sub(r'[\/:*?"<>|\s]+', '_', (kw_search.strip() or sel_subcat_val or sel_pcat_val or "市場分析"))[:24]
+                if st.session_state.get("_amz_nb_md_sig") == filter_sig and st.session_state.get("_amz_nb_md_text"):
+                    st.download_button(
+                        "💾 AI企画用(.md)保存",
+                        data=st.session_state["_amz_nb_md_text"].encode("utf-8"),
+                        file_name=f"Amazonリサーチ_{_res_tag}_{_now_jst_safe().strftime('%Y%m%d')}.md",
+                        mime="text/markdown",
+                        type="primary",
+                        use_container_width=True,
+                        key="amz_dl_nb_md_go",
+                    )
+                else:
+                    if st.button(
+                        "📘 AI・Notebook用(.md)",
+                        use_container_width=True,
+                        key="amz_prep_nb_md_btn",
+                        help="絞り込んだ売れ筋上位商品の価格・販売数・評価・強み・概要をMarkdown出力します。Gemini Notebookに入れて商品企画・競合弱点分析に使えます。",
+                    ):
+                        _cond_r = {
+                            "file": sel_file,
+                            "preset": preset_choice,
+                            "pcat": sel_pcat_val or "すべて",
+                            "subcat": sel_subcat_val or "すべて",
+                            "kw": kw_search.strip(),
+                            "brand": sel_brand,
+                            "loc": sel_loc,
+                            "sort": sort_by_col,
+                        }
+                        st.session_state["_amz_nb_md_text"] = build_amazon_research_notebook_markdown(w_df, _cond_r)
+                        st.session_state["_amz_nb_md_sig"] = filter_sig
+                        st.rerun()
+
+        if st.session_state.get("_amz_nb_md_sig") == filter_sig and st.session_state.get("_amz_nb_md_text"):
+            with st.expander("📋 Amazon売れ筋リサーチ AI企画用(.md) プレビュー（コピー可）", expanded=False):
+                st.code(st.session_state["_amz_nb_md_text"][:18000], language="markdown")
 
         st.write("")
         if tot_hit == 0:
