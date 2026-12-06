@@ -11,6 +11,7 @@ import time
 import json
 import glob
 import re
+import unicodedata
 import base64
 import warnings
 from datetime import datetime, timedelta
@@ -3371,7 +3372,7 @@ def render_universal_table(df_data, max_h=600):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return
-    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)", "出荷日", "出荷日時(JST)", "Amazon注文番号", "出荷ID", "出荷明細ID", "お届け予定日", "通貨", "配送チャネル", "注文日", "注文日時(JST)", "注文ステータス", "明細ステータス", "ASIN", "（子）ASIN", "おすすめ率", "利益率", "金額種別", "B2B注文", "配送経路", "配送レベル", "販売チャネル", "手数料根拠", "データ元", "更新日時"}
+    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "年月", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)", "出荷日", "出荷日時(JST)", "Amazon注文番号", "出荷ID", "出荷明細ID", "お届け予定日", "通貨", "配送チャネル", "注文日", "注文日時(JST)", "注文ステータス", "明細ステータス", "ASIN", "（子）ASIN", "おすすめ率", "利益率", "金額種別", "B2B注文", "配送経路", "配送レベル", "販売チャネル", "手数料根拠", "データ元", "更新日時"}
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
         "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
@@ -3390,7 +3391,7 @@ def render_universal_table(df_data, max_h=600):
     for r_i, row in df_data.iterrows():
         _is_tot_row = any(
             str(row.get(tc, "")).strip() in ("合計", "【合計】")
-            for tc in ("タイトル", "商品名", "SKU", "客先名", "得意先名", "担当者", "日付")
+            for tc in ("タイトル", "商品名", "SKU", "客先名", "得意先名", "担当者", "日付", "年月")
             if tc in df_data.columns
         )
         bg = "#eff6ff" if _is_tot_row else ("#ffffff" if r_i % 2 == 0 else "#f8fafc")
@@ -3403,7 +3404,7 @@ def render_universal_table(df_data, max_h=600):
             w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
             _is_fin_num = isinstance(val, numbers.Real) and (not isinstance(val, bool)) and pd.notna(val) and math.isfinite(float(val))
             if _is_fin_num and c not in center_cols:
-                val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減"] else f"{int(round(val)):,}"
+                val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "数量増減", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "color: #0f172a;")
             cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} {_tot_fw} white-space:nowrap;'>{val_str}</td>")
@@ -5318,7 +5319,7 @@ else:
             st.write("")
             quick_choice = '当月'
         else:
-            quick_choice = st.radio("期間ショートカット", ['当月', '前月', '当期累計', '前期累計', '全データ累計', '手動指定'], horizontal=True, key="period_shortcut_radio_top")
+            quick_choice = st.radio("期間ショートカット", ['当月', '前月', '当期累計', '前期累計', '昨年(1〜12月)', '直近12ヶ月', '全データ累計', '手動指定'], horizontal=True, key="period_shortcut_radio_top")
 
 # ========================================================
 # ★ 🛒 アマゾン日別注文数＆利益計算出力（セラー日次CSV ＆ 弥生ベンダー自動連動）
@@ -7924,8 +7925,229 @@ if view_type == '🏷️ ランク価格マスタ一覧':
     st.stop()
 
 # ========================================================
-# ★ 期間設定（売上分析用）
+# ★ 期間設定（売上分析用）＆ 高速・正確な検索＆AI資料出力エンジン
 # ========================================================
+def _norm_search_text(val):
+    """全角/半角・大文字/小文字・法人格表記ゆれ・空白を統一して取りこぼしゼロで検索可能にする"""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = unicodedata.normalize("NFKC", str(val)).lower()
+    s = s.replace("株式会社", "㈱").replace("(株)", "㈱").replace("有限会社", "㈲").replace("(有)", "㈲")
+    s = re.sub(r'[\s\u3000\xa0]+', '', s)
+    return s
+
+
+def _split_search_keywords(query_str):
+    if not query_str or not str(query_str).strip():
+        return []
+    raw_parts = re.split(r'[\s\u3000,、]+', str(query_str).strip())
+    return [_norm_search_text(p) for p in raw_parts if _norm_search_text(p)]
+
+
+def _filter_df_by_cust_keywords_fast(target_df, all_cust_norm_pairs, query_str):
+    """ユニーク得意先リストだけ正規化AND検索→isin()で27万行を数ミリ秒で正確に絞り込む"""
+    kws = _split_search_keywords(query_str)
+    if not kws or target_df.empty:
+        return target_df, []
+    matched = [orig for orig, norm in all_cust_norm_pairs if all(k in norm for k in kws)]
+    return target_df[target_df["得意先名"].isin(matched)], matched
+
+
+def _filter_df_by_prod_keywords_fast(target_df, all_sku_norm_pairs, all_pname_norm_pairs, query_str):
+    """商品コード＋商品名（履歴名含む）に対して全角半角・大文字小文字無視のスペース区切りAND検索"""
+    kws = _split_search_keywords(query_str)
+    if not kws or target_df.empty:
+        return target_df
+    matched_skus = {sk for sk, norm_blob in all_sku_norm_pairs if all(k in norm_blob for k in kws)}
+    matched_pnames = {pn for pn, norm_pn in all_pname_norm_pairs if all(k in norm_pn for k in kws)}
+    if matched_skus and matched_pnames:
+        return target_df[target_df["商品コード"].isin(matched_skus) | target_df["商品名"].isin(matched_pnames)]
+    if matched_skus:
+        return target_df[target_df["商品コード"].isin(matched_skus)]
+    if matched_pnames:
+        return target_df[target_df["商品名"].isin(matched_pnames)]
+    return target_df.iloc[0:0]
+
+
+def _df_to_md_table(df_in, max_rows=100):
+    if df_in is None or df_in.empty:
+        return "（該当データなし）"
+    sub = df_in.head(max_rows)
+    cols = list(sub.columns)
+    lines_md = [
+        "| " + " | ".join(str(c) for c in cols) + " |",
+        "| " + " | ".join("---" for _ in cols) + " |",
+    ]
+    for _, r in sub.iterrows():
+        cells = []
+        for c in cols:
+            v = r[c]
+            if isinstance(v, numbers.Real) and (not isinstance(v, bool)) and pd.notna(v) and math.isfinite(float(v)):
+                if c in ("増減", "増減額"):
+                    cells.append(f"{int(round(v)):+,}")
+                elif c in ("順位", "番号"):
+                    cells.append(str(int(round(v))))
+                else:
+                    cells.append(f"{int(round(v)):,}")
+            else:
+                cells.append(str("" if pd.isna(v) else v).replace("|", "｜").replace("\n", " "))
+        lines_md.append("| " + " | ".join(cells) + " |")
+    if len(df_in) > max_rows:
+        lines_md.append(f"\n*※上位 {max_rows:,} 件を抜粋（全 {len(df_in):,} 件）*")
+    return "\n".join(lines_md)
+
+
+def build_sales_analysis_notebook_markdown(
+    view_label,
+    period_label,
+    cur_df,
+    ly_df,
+    cond_dict,
+    max_yayoi_str="",
+    max_rows_each=100,
+):
+    """現在の絞り込み結果から、1円・1個単位で正確な Gemini Notebook / AI資料作成用 Markdown を生成する"""
+    now_s = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+    tot_amt = int(cur_df["金額"].sum()) if not cur_df.empty else 0
+    tot_qty = int(cur_df["数量"].sum()) if not cur_df.empty else 0
+    tot_cost = int(cur_df["原価合計"].sum()) if not cur_df.empty else 0
+    tot_prof = int(cur_df["粗利額"].sum()) if not cur_df.empty else 0
+    margin_pct = f"{(tot_prof / tot_amt * 100):.1f}%" if tot_amt > 0 else "-"
+    n_custs = int(cur_df["得意先名"].nunique()) if not cur_df.empty else 0
+    n_skus = int(cur_df["商品コード"].nunique()) if not cur_df.empty else 0
+
+    ly_amt = int(ly_df["金額"].sum()) if (ly_df is not None and not ly_df.empty) else 0
+    ly_qty = int(ly_df["数量"].sum()) if (ly_df is not None and not ly_df.empty) else 0
+    yoy_amt_pct = f"{(tot_amt / ly_amt * 100):.1f}%" if ly_amt > 0 else "-"
+    yoy_qty_pct = f"{(tot_qty / ly_qty * 100):.1f}%" if ly_qty > 0 else "-"
+    diff_amt = tot_amt - ly_amt
+    diff_qty = tot_qty - ly_qty
+
+    cond_lines = [
+        f"- **抽出画面**: {view_label}",
+        f"- **抽出期間**: {period_label}",
+        f"- **担当者**: {cond_dict.get('staff', '（すべて）')}",
+        f"- **得意先指定 / 検索**: {cond_dict.get('cust', '（すべて）')}",
+        f"- **商品選択 / 検索**: {cond_dict.get('prod', '（すべて）')}",
+        f"- **自社拠点（スマイルキッズ）除外**: {'ON（除外済）' if cond_dict.get('exclude_sk') else 'OFF（含む）'}",
+        f"- **弥生データ最新日**: {max_yayoi_str or '-'} ／ **出力日時**: {now_s} JST",
+    ]
+
+    md_parts = [
+        f"# 売上分析 確定データレポート（{period_label}）",
+        "",
+        "## 1. 抽出条件（検算前提）",
+        "\n".join(cond_lines),
+        "",
+        "## 2. 全体サマリー（確定集計値）",
+        "| 指標 | 当年実績 | 前年同期 | 前年比 | 前年差 |",
+        "| --- | --- | --- | --- | --- |",
+        f"| 売上金額（税抜） | ¥{tot_amt:,} | ¥{ly_amt:,} | {yoy_amt_pct} | {diff_amt:+,} 円 |",
+        f"| 販売数量 | {tot_qty:,} 個 | {ly_qty:,} 個 | {yoy_qty_pct} | {diff_qty:+,} 個 |",
+        f"| 原価合計 | ¥{tot_cost:,} | - | - | - |",
+        f"| 粗利額（粗利率） | ¥{tot_prof:,}（{margin_pct}） | - | - | - |",
+        f"| 該当得意先数 / 商品コード数 | {n_custs:,} 社 / {n_skus:,} 品番 | - | - | - |",
+        "",
+    ]
+
+    if cur_df.empty:
+        md_parts.append("※指定条件に該当する売上データはありませんでした。")
+        return "\n".join(md_parts)
+
+    # 3. 月別推移
+    if "年月" in cur_df.columns:
+        m_agg = cur_df.groupby("年月", as_index=False).agg(
+            数量=("数量", "sum"),
+            販売金額=("金額", "sum"),
+            粗利額=("粗利額", "sum"),
+            取引社数=("得意先名", "nunique"),
+            稼働品番数=("商品コード", "nunique"),
+        ).sort_values("年月", ascending=True)
+        m_agg["粗利率"] = m_agg.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+        md_parts += [
+            "## 3. 月別推移（時系列）",
+            _df_to_md_table(m_agg[["年月", "数量", "販売金額", "粗利額", "粗利率", "取引社数", "稼働品番数"]], max_rows=60),
+            "",
+        ]
+
+    # 4. 商品別集計（SKU別・全取引先合算）
+    p_cur = cur_df.groupby("商品コード", as_index=False).agg(
+        商品名=("商品名", "last"),
+        数量=("数量", "sum"),
+        販売金額=("金額", "sum"),
+        粗利額=("粗利額", "sum"),
+        導入社数=("得意先名", "nunique"),
+        平均単価=("単価", "mean"),
+    )
+    if ly_df is not None and not ly_df.empty:
+        p_ly = ly_df.groupby("商品コード", as_index=False).agg(前年数量=("数量", "sum"), 前年売上=("金額", "sum"))
+        p_cur = pd.merge(p_cur, p_ly, on="商品コード", how="left").fillna({"前年数量": 0, "前年売上": 0})
+        p_cur["前年数量"] = p_cur["前年数量"].astype(int)
+        p_cur["前年売上"] = p_cur["前年売上"].astype(int)
+        p_cur["前年比"] = p_cur.apply(lambda r: f"{(r['販売金額']/r['前年売上']*100):.1f}%" if r["前年売上"] > 0 else "新規", axis=1)
+    else:
+        p_cur["前年数量"], p_cur["前年売上"], p_cur["前年比"] = 0, 0, "-"
+    p_cur["平均単価"] = p_cur["平均単価"].round().astype(int)
+    p_cur["粗利率"] = p_cur.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+    p_cur = p_cur.sort_values(["販売金額", "数量"], ascending=[False, False]).reset_index(drop=True)
+    p_cur.insert(0, "順位", range(1, len(p_cur) + 1))
+    md_parts += [
+        f"## 4. 商品別（品番別）売れ数・売上集計（全 {len(p_cur):,} 品番）",
+        _df_to_md_table(p_cur[["順位", "商品コード", "商品名", "数量", "平均単価", "販売金額", "粗利額", "粗利率", "導入社数", "前年数量", "前年売上", "前年比"]], max_rows=max_rows_each),
+        "",
+    ]
+
+    # 5. 得意先別集計
+    c_cur = cur_df.groupby("得意先名", as_index=False).agg(
+        担当者=("担当者", "last"),
+        数量=("数量", "sum"),
+        販売金額=("金額", "sum"),
+        粗利額=("粗利額", "sum"),
+        取扱品目数=("商品コード", "nunique"),
+    )
+    if ly_df is not None and not ly_df.empty:
+        c_ly = ly_df.groupby("得意先名", as_index=False).agg(前年数量=("数量", "sum"), 前年売上=("金額", "sum"))
+        c_cur = pd.merge(c_cur, c_ly, on="得意先名", how="left").fillna({"前年数量": 0, "前年売上": 0})
+        c_cur["前年数量"] = c_cur["前年数量"].astype(int)
+        c_cur["前年売上"] = c_cur["前年売上"].astype(int)
+        c_cur["前年比"] = c_cur.apply(lambda r: f"{(r['販売金額']/r['前年売上']*100):.1f}%" if r["前年売上"] > 0 else "新規", axis=1)
+    else:
+        c_cur["前年数量"], c_cur["前年売上"], c_cur["前年比"] = 0, 0, "-"
+    c_cur["粗利率"] = c_cur.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+    c_cur["構成比"] = c_cur["販売金額"].map(lambda x: f"{(x/tot_amt*100):.1f}%" if tot_amt > 0 else "0.0%")
+    c_cur = c_cur.sort_values(["販売金額", "数量"], ascending=[False, False]).reset_index(drop=True)
+    c_cur.insert(0, "順位", range(1, len(c_cur) + 1))
+    md_parts += [
+        f"## 5. 取引先（得意先）別 売れ数・売上集計（全 {len(c_cur):,} 社）",
+        _df_to_md_table(c_cur[["順位", "得意先名", "担当者", "数量", "販売金額", "粗利額", "粗利率", "構成比", "取扱品目数", "前年数量", "前年売上", "前年比"]], max_rows=max_rows_each),
+        "",
+    ]
+
+    # 6. 得意先 × 商品 クロス内訳（上位150件）
+    cx = cur_df.groupby(["得意先名", "商品コード"], as_index=False).agg(
+        担当者=("担当者", "last"),
+        商品名=("商品名", "last"),
+        数量=("数量", "sum"),
+        平均単価=("単価", "mean"),
+        販売金額=("金額", "sum"),
+        粗利額=("粗利額", "sum"),
+    )
+    cx["平均単価"] = cx["平均単価"].round().astype(int)
+    cx["粗利率"] = cx.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+    cx = cx.sort_values(["販売金額", "数量"], ascending=[False, False]).reset_index(drop=True)
+    cx.insert(0, "番号", range(1, len(cx) + 1))
+    md_parts += [
+        f"## 6. 取引先 × 商品別 クロス内訳（全 {len(cx):,} 組）",
+        _df_to_md_table(cx[["番号", "得意先名", "担当者", "商品コード", "商品名", "数量", "平均単価", "販売金額", "粗利額", "粗利率"]], max_rows=min(150, max_rows_each + 50)),
+        "",
+        "## 7. AI・Gemini Notebook 活用プロンプト例",
+        "- 「このデータをもとに、主力品番と主要取引先の傾向・前年比のポイントを営業会議用に3スライド構成でまとめて」",
+        "- 「上位取引先のうち未導入品番がある会社への拡販提案トークを作って」",
+        "- 「月別推移から需要のピーク月を特定し、来期の仕入れ・発注タイミングの提案書を作成して」",
+    ]
+    return "\n".join(md_parts)
+
+
 idx = valid_ym.index(latest_ym) if latest_ym in valid_ym else len(valid_ym) - 1
 curr_y, curr_m = int(latest_ym[:4]), int(latest_ym[5:7])
 fiscal_year = curr_y if curr_m >= 7 else curr_y - 1
@@ -7945,6 +8167,19 @@ elif quick_choice == '当期累計':
 elif quick_choice == '前期累計':
     s_def, e_def = f"{fiscal_year - 1}年07月", f"{fiscal_year}年06月"
     s_date_calc, e_date_calc = datetime(fiscal_year - 1, 7, 1).date(), datetime(fiscal_year, 6, 30).date()
+elif quick_choice == '昨年(1〜12月)':
+    ly_y = curr_y - 1
+    ly_yms = [ym for ym in valid_ym if ym.startswith(f"{ly_y}年")]
+    if ly_yms:
+        s_def, e_def = ly_yms[0], ly_yms[-1]
+    else:
+        s_def, e_def = valid_ym[0], latest_ym
+    s_date_calc = max(min_date, datetime(ly_y, 1, 1).date())
+    e_date_calc = min(max_date, datetime(ly_y, 12, 31).date())
+elif quick_choice == '直近12ヶ月':
+    s_def, e_def = valid_ym[max(0, idx - 11)], latest_ym
+    s_date_calc = max(min_date, (pd.Timestamp(max_date) - pd.DateOffset(months=12) + pd.Timedelta(days=1)).date())
+    e_date_calc = max_date
 elif quick_choice == '全データ累計':
     s_def, e_def = valid_ym[0], valid_ym[-1]
     s_date_calc, e_date_calc = min_date, max_date
@@ -7992,13 +8227,36 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
         if not df.empty
         else []
     )
-    return first_seen, c2n, p_list, u_custs
+    # 高速・取りこぼしゼロ検索用の正規化ペア辞書を事前構築
+    cust_norm_pairs = [(c, _norm_search_text(c)) for c in u_custs]
+    sku_blob_map = {}
+    for sk_v, pn_v in zip(p_codes[valid_p].tolist(), p_names[valid_p].tolist()):
+        cur_b = sku_blob_map.get(sk_v, sk_v)
+        if pn_v and pn_v not in cur_b:
+            cur_b = cur_b + " " + pn_v
+        sku_blob_map[sk_v] = cur_b
+    for sk_v, pn_v in c2n.items():
+        if sk_v in sku_blob_map and pn_v and pn_v not in sku_blob_map[sk_v]:
+            sku_blob_map[sk_v] = sku_blob_map[sk_v] + " " + pn_v
+    sku_norm_pairs = [(sk_v, _norm_search_text(blob)) for sk_v, blob in sku_blob_map.items()]
+    uniq_pnames = sorted(set(p_names[valid_p].tolist()))
+    pname_norm_pairs = [(pn, _norm_search_text(pn)) for pn in uniq_pnames if pn]
+    return first_seen, c2n, p_list, u_custs, cust_norm_pairs, sku_norm_pairs, pname_norm_pairs
 
 _is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']
+exclude_smilekids_ana = False
 if _is_sales_analysis_view:
-    prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = _build_sales_lookup_cache(
+    prod_first_seen_dt, code_to_name, prod_list, all_unique_custs, _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = _build_sales_lookup_cache(
         len(df), str(max_date), len(jan_title_dict or {})
     )
+    # 検索条件クリア予約があればウィジェット描画前に安全リセット
+    if st.session_state.pop("_ana_reset_filters_req", False):
+        st.session_state["ana_sel_cust_box"] = "（すべて）"
+        st.session_state["ana_search_cust_box"] = ""
+        st.session_state["ana_sel_prod_box"] = "（すべて）"
+        st.session_state["ana_search_prod_box"] = ""
+        st.session_state["analysis_staff_sel_v2"] = "（すべて）"
+
     col_mode, col_p1, col_p2, col_staff = st.columns([1, 1.2, 1.2, 1.6])
     with col_mode:
         date_mode = st.radio("指定単位", ["年月で指定", "日で指定"], horizontal=True, key="date_mode_radio_analysis")
@@ -8019,24 +8277,48 @@ if _is_sales_analysis_view:
         sel_staff = st.selectbox("担当者指定", staff_options, key="analysis_staff_sel_v2")
 
     c1, c2, c3, c4 = st.columns(4)
-    with c1: sel_cust = st.selectbox("得意先名", ["（すべて）"] + all_unique_custs)
-    with c2: search_cust = st.text_input("得意先検索", placeholder="会社名の一部を入力（例：丸藤、アマゾン）...")
-    with c3: sel_prod = st.selectbox("商品選択", prod_list)
-    with c4: search_prod = st.text_input("商品検索", placeholder="商品コード・品名の一部を入力...")
+    with c1:
+        _cust_opts_ana = ["（すべて）"] + all_unique_custs
+        if st.session_state.get("ana_sel_cust_box") not in _cust_opts_ana:
+            st.session_state["ana_sel_cust_box"] = "（すべて）"
+        sel_cust = st.selectbox("得意先名", _cust_opts_ana, key="ana_sel_cust_box")
+    with c2:
+        search_cust = st.text_input("🔍 得意先検索（AND・大文字小文字無視）", placeholder="例: 丸藤 / アマゾン セラー...", key="ana_search_cust_box")
+    with c3:
+        if st.session_state.get("ana_sel_prod_box") not in prod_list:
+            st.session_state["ana_sel_prod_box"] = "（すべて）"
+        sel_prod = st.selectbox("商品選択", prod_list, key="ana_sel_prod_box")
+    with c4:
+        search_prod = st.text_input("🔍 商品検索（AND・品番/品名横断）", placeholder="例: 防災 トイレ / abo-08...", key="ana_search_prod_box")
 
     matched_custs = []
     chosen_sub_branch = "（すべて合算）"
     if search_cust.strip():
-        kw_clean = re.sub(r'[\s\u3000\xa0]+', '', search_cust.strip())
-        matched_custs = [c for c in all_unique_custs if kw_clean in re.sub(r'[\s\u3000\xa0]+', '', c)]
+        _kws_c = _split_search_keywords(search_cust)
+        matched_custs = [orig for orig, norm in _cust_norm_pairs if all(k in norm for k in _kws_c)]
     if len(matched_custs) > 1:
         st.info(f"💡 「{search_cust.strip()}」で **{len(matched_custs)} 件** の得意先が見つかりました：")
-        chosen_sub_branch = st.selectbox("🎯 対象の取引先を選択", [f"（該当する全{len(matched_custs)}件を合算表示）"] + matched_custs)
+        chosen_sub_branch = st.selectbox("🎯 対象の取引先を選択", [f"（該当する全{len(matched_custs)}件を合算表示）"] + matched_custs, key="ana_chosen_sub_branch_box")
 
-    limit_col, _, _, _ = st.columns(4)
-    with limit_col: limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0)
+    limit_col, sk_col, clr_col, _ = st.columns([1.0, 1.8, 1.0, 1.2])
+    with limit_col:
+        limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0, key="ana_limit_val_box")
+    with sk_col:
+        st.write("")
+        exclude_smilekids_ana = st.checkbox(
+            "🏢 自社拠点（スマイルキッズ）を除外",
+            value=False,
+            key="ana_exclude_smilekids_chk",
+            help="ONにすると営業会議ダッシュボードと同じくスマイルキッズ株式会社（自社拠点）の売上を除外して集計します。",
+        )
+    with clr_col:
+        st.write("")
+        if st.button("🔄 検索条件クリア", use_container_width=True, key="ana_reset_filters_btn"):
+            st.session_state["_ana_reset_filters_req"] = True
+            st.rerun()
 else:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = {}, {}, ["（すべて）"], []
+    _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = [], [], []
     date_mode = "年月で指定"
     ym_start = st.session_state.get("analysis_ym_start_v3", latest_ym)
     ym_end = st.session_state.get("analysis_ym_end_v3", latest_ym)
@@ -8069,17 +8351,21 @@ else:
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
 if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）']:
+    if exclude_smilekids_ana:
+        filtered = _exclude_smilekids_cust(filtered)
+        if not ly_filtered.empty:
+            ly_filtered = _exclude_smilekids_cust(ly_filtered)
     if sel_cust != "（すべて）":
         filtered = filtered[filtered["得意先名"] == sel_cust]
         if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == sel_cust]
     if search_cust.strip():
-        kw_clean = re.sub(r'[\s\u3000\xa0]+', '', search_cust.strip())
         if len(matched_custs) > 1 and not chosen_sub_branch.startswith("（該当する全"):
             filtered = filtered[filtered["得意先名"] == chosen_sub_branch]
             if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == chosen_sub_branch]
         else:
-            filtered = filtered[filtered["得意先名"].map(lambda x: kw_clean in re.sub(r'[\s\u3000\xa0]+', '', str(x)))]
-            if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"].map(lambda x: kw_clean in re.sub(r'[\s\u3000\xa0]+', '', str(x)))]
+            filtered, _ = _filter_df_by_cust_keywords_fast(filtered, _cust_norm_pairs, search_cust)
+            if not ly_filtered.empty:
+                ly_filtered, _ = _filter_df_by_cust_keywords_fast(ly_filtered, _cust_norm_pairs, search_cust)
     if sel_staff != "（すべて）":
         filtered = filtered[filtered["担当者"] == sel_staff]
         if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["担当者"] == sel_staff]
@@ -8088,12 +8374,92 @@ if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）',
         filtered = filtered[filtered["商品コード"] == code]
         if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["商品コード"] == code]
     if search_prod.strip():
-        kw_p = search_prod.strip()
-        filtered = filtered[filtered["商品名"].str.contains(kw_p, na=False) | filtered["商品コード"].str.contains(kw_p, na=False)]
+        filtered = _filter_df_by_prod_keywords_fast(filtered, _sku_norm_pairs, _pname_norm_pairs, search_prod)
         if not ly_filtered.empty:
-            ly_filtered = ly_filtered[ly_filtered["商品名"].str.contains(kw_p, na=False) | ly_filtered["商品コード"].str.contains(kw_p, na=False)]
+            ly_filtered = _filter_df_by_prod_keywords_fast(ly_filtered, _sku_norm_pairs, _pname_norm_pairs, search_prod)
 
     total_sales = int(filtered["金額"].sum()) if not filtered.empty else 0
+
+    # ★ 全・通常売上分析画面 共通の「抽出条件バッジ ＋ 📘 Gemini Notebook / AI資料用出力(.md)」バー
+    if _is_sales_analysis_view:
+        _cond_cust_lbl = (
+            chosen_sub_branch if (search_cust.strip() and len(matched_custs) > 1 and not chosen_sub_branch.startswith("（該当する全"))
+            else (f"検索「{search_cust.strip()}」" if search_cust.strip() else sel_cust)
+        )
+        if sel_cust != "（すべて）" and search_cust.strip():
+            _cond_cust_lbl = f"{sel_cust} × 検索「{search_cust.strip()}」"
+        _cond_prod_lbl = (
+            f"{sel_prod.split(' : ')[0]} × 検索「{search_prod.strip()}」" if (sel_prod != "（すべて）" and search_prod.strip())
+            else (f"検索「{search_prod.strip()}」" if search_prod.strip() else (sel_prod.split(" : ")[0] if sel_prod != "（すべて）" else "（すべて）"))
+        )
+        _ana_cond_dict = {
+            "staff": sel_staff,
+            "cust": _cond_cust_lbl,
+            "prod": _cond_prod_lbl,
+            "exclude_sk": exclude_smilekids_ana,
+        }
+        _ana_tot_qty = int(filtered["数量"].sum()) if not filtered.empty else 0
+        _ana_tot_prof = int(filtered["粗利額"].sum()) if not filtered.empty else 0
+        _ana_tot_mgn = f"{(_ana_tot_prof / total_sales * 100):.1f}%" if total_sales > 0 else "-"
+        _ana_ly_sales = int(ly_filtered["金額"].sum()) if not ly_filtered.empty else 0
+        _ana_yoy_str = f"{(total_sales / _ana_ly_sales * 100):.1f}%" if _ana_ly_sales > 0 else "-"
+        _ana_cust_cnt = int(filtered["得意先名"].nunique()) if not filtered.empty else 0
+        _ana_sku_cnt = int(filtered["商品コード"].nunique()) if not filtered.empty else 0
+
+        _ana_md_sig = f"{view_type}|{period_text}|{sel_staff}|{_cond_cust_lbl}|{_cond_prod_lbl}|{exclude_smilekids_ana}|{len(filtered)}|{total_sales}"
+        if st.session_state.get("_ana_nb_md_sig") != _ana_md_sig:
+            st.session_state["_ana_nb_md_sig"] = _ana_md_sig
+            st.session_state.pop("_ana_nb_md_text", None)
+
+        _nb_c1, _nb_c2 = st.columns([3.7, 1.5])
+        with _nb_c1:
+            _tag_parts = [f"📅 <b>{period_text}</b>"]
+            if sel_staff != "（すべて）":
+                _tag_parts.append(f"👤 担当: <b>{sel_staff}</b>")
+            if _cond_cust_lbl != "（すべて）":
+                _tag_parts.append(f"🏢 得意先: <b>{_cond_cust_lbl}</b>")
+            if _cond_prod_lbl != "（すべて）":
+                _tag_parts.append(f"📦 商品: <b>{_cond_prod_lbl}</b>")
+            if exclude_smilekids_ana:
+                _tag_parts.append("🚫 自社拠点除外")
+            st.markdown(
+                f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #2563eb; border-radius:6px; padding:6px 11px; font-size:12.5px; line-height:1.55;'>"
+                f"🎯 {' ｜ '.join(_tag_parts)}<br>"
+                f"📊 <b>確定合計:</b> <span style='color:#d93025; font-weight:800;'>¥{total_sales:,}</span>"
+                f"（数量 <b>{_ana_tot_qty:,}個</b> ／ 粗利 <b>¥{_ana_tot_prof:,}</b> [{_ana_tot_mgn}] ／ 前年比 <b>{_ana_yoy_str}</b> ／ {_ana_cust_cnt:,}社・{_ana_sku_cnt:,}品番）"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        with _nb_c2:
+            if not filtered.empty:
+                _safe_fn_tag = re.sub(r'[\\/:*?"<>|\s]+', '_', f"{search_prod.strip() or (sel_prod.split(' : ')[0] if sel_prod != '（すべて）' else '')}_{search_cust.strip() or (sel_cust if sel_cust != '（すべて）' else '')}".strip("_"))[:28]
+                _md_fname = f"売上分析AI資料用_{_safe_fn_tag + '_' if _safe_fn_tag else ''}{_now_jst_safe().strftime('%Y%m%d')}.md"
+                if st.session_state.get("_ana_nb_md_text"):
+                    st.download_button(
+                        "💾 AI資料用(.md)をダウンロード",
+                        data=st.session_state["_ana_nb_md_text"].encode("utf-8"),
+                        file_name=_md_fname,
+                        mime="text/markdown",
+                        type="primary",
+                        use_container_width=True,
+                        key="dl_ana_nb_md_go",
+                    )
+                else:
+                    if st.button(
+                        "📘 AI・Notebook資料用(.md)作成",
+                        use_container_width=True,
+                        key="prep_ana_nb_md_btn",
+                        help="現在の絞り込み条件で『全体サマリー・月別推移・商品別・取引先別・クロス内訳』を正確な確定値のままMarkdown出力します。そのままGemini Notebookへ追加して資料作成できます。",
+                    ):
+                        st.session_state["_ana_nb_md_text"] = build_sales_analysis_notebook_markdown(
+                            view_type, period_text, filtered, ly_filtered, _ana_cond_dict, max_yayoi_str=_max_dt_str
+                        )
+                        st.rerun()
+
+        if st.session_state.get("_ana_nb_md_text"):
+            with st.expander("📋 AI・Gemini Notebook用 確定データプレビュー（コピーしてそのまま貼り付けも可）", expanded=False):
+                st.caption("💡 上の「💾 AI資料用(.md)をダウンロード」で保存して Gemini Notebook のソースへ追加するか、下のコードブロック右上のコピーボタンからそのままAIへ渡せます。")
+                st.code(st.session_state["_ana_nb_md_text"][:18000], language="markdown")
 
 # ========================================================
 # ★ 🏛️ 営業会議ダッシュボード（統合版：A担当者切替・B常時KPI・C変動トピック・Dパワポ出力・F投影モード）
@@ -8916,12 +9282,13 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
 # ★ 🏢 得意先別ランキング
 # ========================================================
 if view_type == '🏢 得意先別ランキング':
+    _cust_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="cust_rank_sort_radio")
     group_cols = [c for c in ["得意先名", "担当者"] if c in filtered.columns]
     agg = filtered.groupby(group_cols).agg(販売金額=("金額", "sum"), 数量=("数量", "sum"), 原価合計=("原価合計", "sum"), 粗利額=("粗利額", "sum"), 取扱品目数=("商品コード", "nunique")).reset_index() if not filtered.empty else pd.DataFrame()
     if not agg.empty:
         agg["粗利率"] = agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r['販売金額'] > 0 else "-", axis=1)
         agg["構成比"] = (agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
-        agg = agg.sort_values(by="販売金額", ascending=False)
+        agg = agg.sort_values(by=[_cust_sort_col, "販売金額"], ascending=[False, False])
         agg.insert(0, "順位", range(1, len(agg) + 1))
         if limit_val != "全件": agg = agg.head(int(limit_val))
         full_cust_df = agg[["順位", "得意先名", "担当者", "販売金額", "粗利額", "粗利率", "原価合計", "数量", "取扱品目数", "構成比"]].copy()
@@ -8998,37 +9365,120 @@ if view_type == '🏢 得意先別ランキング':
 # ★ 📦 商品別売上ランキング
 # ========================================================
 elif view_type == '📦 商品別売上ランキング':
-    group_cols = [c for c in ["得意先名", "担当者", "商品コード", "商品名"] if c in filtered.columns]
+    pr_c1, pr_c2 = st.columns([2.7, 1.5])
+    with pr_c1:
+        prod_agg_mode = st.radio(
+            "📊 集計単位",
+            [
+                "📦 商品コード別（全取引先合算）",
+                "🏢 得意先 × 商品別（取引先ごとの売れ数）",
+                "📅 月別推移（いつ売れたか）",
+            ],
+            horizontal=True,
+            key="prod_rank_agg_mode_radio",
+        )
+    with pr_c2:
+        prod_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="prod_rank_sort_radio")
+
+    if prod_agg_mode.startswith("📅"):
+        if not filtered.empty and "年月" in filtered.columns:
+            m_agg = filtered.groupby("年月", as_index=False).agg(
+                数量=("数量", "sum"),
+                販売金額=("金額", "sum"),
+                原価合計=("原価合計", "sum"),
+                粗利額=("粗利額", "sum"),
+                取引社数=("得意先名", "nunique"),
+                稼働品番数=("商品コード", "nunique"),
+            ).sort_values("年月", ascending=True).reset_index(drop=True)
+            m_agg["粗利率"] = m_agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+            m_agg["構成比"] = (m_agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
+
+            c_sum1, c_sum2 = st.columns([4, 1.2])
+            with c_sum1:
+                st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>月別推移:</b> {len(m_agg):,} ヶ月 &nbsp;|&nbsp; <b>数量合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{int(m_agg['数量'].sum()):,} 個</span> &nbsp;|&nbsp; <b>販売金額合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(total_sales):,}</span></div>", unsafe_allow_html=True)
+            with c_sum2:
+                st.download_button(label="📥 月別推移をExcel保存", data=generate_excel_bytes(m_agg, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
+
+            st.bar_chart(m_agg.set_index("年月")[["販売金額"]], height=240, use_container_width=True)
+            m_tot_row = pd.DataFrame([{
+                "年月": "合計",
+                "数量": int(m_agg["数量"].sum()),
+                "販売金額": int(m_agg["販売金額"].sum()),
+                "原価合計": int(m_agg["原価合計"].sum()),
+                "粗利額": int(m_agg["粗利額"].sum()),
+                "粗利率": f"{(m_agg['粗利額'].sum() / m_agg['販売金額'].sum() * 100):.1f}%" if m_agg["販売金額"].sum() > 0 else "-",
+                "構成比": "100.00%",
+                "取引社数": int(filtered["得意先名"].nunique()),
+                "稼働品番数": int(filtered["商品コード"].nunique()),
+            }])
+            render_universal_table(pd.concat([m_tot_row, m_agg.iloc[::-1].reset_index(drop=True)], ignore_index=True), max_h=480)
+        else:
+            st.info("該当期間のデータがありません。")
+        st.stop()
+
+    is_sku_total_mode = prod_agg_mode.startswith("📦")
     if not filtered.empty:
         valid_date_df = filtered[filtered["日付"].str.strip() != ""]
-        date_agg = valid_date_df.groupby(group_cols).agg(開始日=("日付", "min"), 終了日=("日付", "max")).reset_index()
-        agg = filtered.groupby(group_cols).agg(販売金額=("金額", "sum"), 数量=("数量", "sum"), 単価原価=("単価原価", "first"), 原価合計=("原価合計", "sum"), 粗利額=("粗利額", "sum"), 単価_min=("単価", "min"), 単価_max=("単価", "max")).reset_index()
-        agg = pd.merge(agg, date_agg, on=group_cols, how="left")
-        agg["粗利率"] = agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r['販売金額'] > 0 else "-", axis=1)
-        agg["販売価格帯"] = agg.apply(lambda r: f"{int(round(r['単価_min'])):,} 〜 {int(round(r['単価_max'])):,}" if (pd.notna(r['単価_min']) and pd.notna(r['単価_max'])) else "-", axis=1)
-        agg["販売期間"] = agg.apply(lambda r: f"{r['開始日']} 〜 {r['終了日']}" if pd.notna(r['開始日']) else "-", axis=1)
-        agg["構成比"] = (agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
-        agg = agg.sort_values(by="販売金額", ascending=False)
-        agg.insert(0, "番号", range(1, len(agg) + 1))
-        if limit_val != "全件": agg = agg.head(int(limit_val))
-        full_cols = ["番号", "得意先名", "担当者", "商品コード", "商品名", "数量", "販売価格帯", "単価原価", "販売金額", "原価合計", "粗利額", "粗利率", "構成比", "販売期間"]
-        full_prod_df = agg[[c for c in full_cols if c in agg.columns]].copy()
-        mob_cols = ["番号", "得意先名", "商品コード", "商品名", "数量", "販売金額", "粗利率"]
-        show_df = agg[[c for c in mob_cols if c in agg.columns]].copy() if is_mobile_view else full_prod_df
+        if is_sku_total_mode:
+            date_agg = valid_date_df.groupby("商品コード", as_index=False).agg(開始日=("日付", "min"), 終了日=("日付", "max"))
+            agg = filtered.groupby("商品コード", as_index=False).agg(
+                商品名=("商品名", "last"),
+                導入社数=("得意先名", "nunique"),
+                数量=("数量", "sum"),
+                単価原価=("単価原価", "first"),
+                販売金額=("金額", "sum"),
+                原価合計=("原価合計", "sum"),
+                粗利額=("粗利額", "sum"),
+                単価_min=("単価", "min"),
+                単価_max=("単価", "max"),
+            )
+            agg = pd.merge(agg, date_agg, on="商品コード", how="left")
+            agg["平均単価"] = (agg["販売金額"] / agg["数量"].replace(0, 1)).round().astype(int)
+            agg["粗利率"] = agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r['販売金額'] > 0 else "-", axis=1)
+            agg["販売価格帯"] = agg.apply(lambda r: f"{int(round(r['単価_min'])):,} 〜 {int(round(r['単価_max'])):,}" if (pd.notna(r['単価_min']) and pd.notna(r['単価_max'])) else "-", axis=1)
+            agg["販売期間"] = agg.apply(lambda r: f"{r['開始日']} 〜 {r['終了日']}" if pd.notna(r['開始日']) else "-", axis=1)
+            agg["構成比"] = (agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
+            agg = agg.sort_values(by=[prod_sort_col, "販売金額"], ascending=[False, False]).reset_index(drop=True)
+            agg.insert(0, "順位", range(1, len(agg) + 1))
+            tot_sku_cnt = len(agg)
+            if limit_val != "全件": agg = agg.head(int(limit_val))
+            full_cols = ["順位", "商品コード", "商品名", "導入社数", "数量", "平均単価", "販売価格帯", "単価原価", "販売金額", "原価合計", "粗利額", "粗利率", "構成比", "販売期間"]
+            full_prod_df = agg[[c for c in full_cols if c in agg.columns]].copy()
+            mob_cols = ["順位", "商品コード", "商品名", "導入社数", "数量", "販売金額", "粗利率"]
+            show_df = agg[[c for c in mob_cols if c in agg.columns]].copy() if is_mobile_view else full_prod_df
+        else:
+            group_cols = [c for c in ["得意先名", "担当者", "商品コード", "商品名"] if c in filtered.columns]
+            date_agg = valid_date_df.groupby(group_cols).agg(開始日=("日付", "min"), 終了日=("日付", "max")).reset_index()
+            agg = filtered.groupby(group_cols).agg(販売金額=("金額", "sum"), 数量=("数量", "sum"), 単価原価=("単価原価", "first"), 原価合計=("原価合計", "sum"), 粗利額=("粗利額", "sum"), 単価_min=("単価", "min"), 単価_max=("単価", "max")).reset_index()
+            agg = pd.merge(agg, date_agg, on=group_cols, how="left")
+            agg["粗利率"] = agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r['販売金額'] > 0 else "-", axis=1)
+            agg["販売価格帯"] = agg.apply(lambda r: f"{int(round(r['単価_min'])):,} 〜 {int(round(r['単価_max'])):,}" if (pd.notna(r['単価_min']) and pd.notna(r['単価_max'])) else "-", axis=1)
+            agg["販売期間"] = agg.apply(lambda r: f"{r['開始日']} 〜 {r['終了日']}" if pd.notna(r['開始日']) else "-", axis=1)
+            agg["構成比"] = (agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
+            agg = agg.sort_values(by=[prod_sort_col, "販売金額"], ascending=[False, False]).reset_index(drop=True)
+            agg.insert(0, "番号", range(1, len(agg) + 1))
+            tot_sku_cnt = len(agg)
+            if limit_val != "全件": agg = agg.head(int(limit_val))
+            full_cols = ["番号", "得意先名", "担当者", "商品コード", "商品名", "数量", "販売価格帯", "単価原価", "販売金額", "原価合計", "粗利額", "粗利率", "構成比", "販売期間"]
+            full_prod_df = agg[[c for c in full_cols if c in agg.columns]].copy()
+            mob_cols = ["番号", "得意先名", "商品コード", "商品名", "数量", "販売金額", "粗利率"]
+            show_df = agg[[c for c in mob_cols if c in agg.columns]].copy() if is_mobile_view else full_prod_df
     else:
-        full_prod_df, show_df = pd.DataFrame(), pd.DataFrame()
+        full_prod_df, show_df, tot_sku_cnt = pd.DataFrame(), pd.DataFrame(), 0
 
     c_sum1, c_sum2 = st.columns([4, 1.2])
     with c_sum1:
-        st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>抽出期間:</b> <span style='color:#1a73e8; font-weight:bold;'>{period_text}</span> &nbsp;|&nbsp; <b>販売金額合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>{int(total_sales):,} 円</span></div>", unsafe_allow_html=True)
+        _tot_q_p = int(filtered["数量"].sum()) if not filtered.empty else 0
+        st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>抽出期間:</b> <span style='color:#1a73e8; font-weight:bold;'>{period_text}</span> &nbsp;|&nbsp; <b>該当:</b> {tot_sku_cnt:,} 件 &nbsp;|&nbsp; <b>数量合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{_tot_q_p:,} 個</span> &nbsp;|&nbsp; <b>販売金額合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(total_sales):,}</span></div>", unsafe_allow_html=True)
     with c_sum2:
         if not full_prod_df.empty:
-            st.download_button(label="📥 Excelで保存", data=generate_excel_bytes(full_prod_df, "商品別売上ランキング"), file_name=f"商品別売上ランキング_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+            _xl_title = "商品別売上ランキング_SKU合算" if is_sku_total_mode else "商品別売上ランキング_得意先別"
+            st.download_button(label="📥 Excelで保存", data=generate_excel_bytes(full_prod_df, _xl_title), file_name=f"{_xl_title}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
 
     st.write("")
     if not show_df.empty:
         st.caption("💡 表内の **「🔍 商品コード」** をクリック（またはタップ）すると、その商品の **「ロジザード現在庫・弥生確保数・発注検討ステータス詳細」** がポップアップ表示されます。")
-        clicked_prod = render_clickable_product_table(show_df, comp_key="prod_rank_clickable_tbl_v1", max_h=600)
+        clicked_prod = render_clickable_product_table(show_df, comp_key=f"prod_rank_clickable_tbl_{'sku' if is_sku_total_mode else 'det'}", max_h=600)
         if clicked_prod and isinstance(clicked_prod, dict) and clicked_prod.get("sku"):
             last_p_ts = st.session_state.get("_last_prod_click_ts", 0)
             cur_p_ts = clicked_prod.get("ts", 0)
@@ -9747,18 +10197,42 @@ elif view_type == '📑 営業会議用：上位客先別売上実績':
 # ========================================================
 elif view_type == '📈 商品別 前年実績比較':
     st.markdown(f"#### 📈 商品別 前年実績比較（対象期間: {period_text}）")
-    cur_p = filtered.groupby(["商品コード", "商品名"]).agg(当年数量=("数量", "sum"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum")).reset_index() if not filtered.empty else pd.DataFrame(columns=["商品コード", "商品名", "当年数量", "当年売上", "当年粗利"])
-    ly_p = ly_filtered.groupby(["商品コード"]).agg(前年数量=("数量", "sum"), 前年売上=("金額", "sum"), 前年粗利=("粗利額", "sum")).reset_index() if not ly_filtered.empty else pd.DataFrame(columns=["商品コード", "前年数量", "前年売上", "前年粗利"])
+    _cp_sort = st.radio("🔃 並び替え", ["当年売上（高い順）", "📈 増減額（アップ順）", "📉 増減額（ダウン順）", "前年売上（高い順）", "当年数量（多い順）"], horizontal=True, key="yoy_prod_sort_radio")
+    cur_p = filtered.groupby("商品コード", as_index=False).agg(商品名=("商品名", "last"), 当年数量=("数量", "sum"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum")) if not filtered.empty else pd.DataFrame(columns=["商品コード", "商品名", "当年数量", "当年売上", "当年粗利"])
+    ly_p = ly_filtered.groupby("商品コード", as_index=False).agg(前年数量=("数量", "sum"), 前年売上=("金額", "sum"), 前年粗利=("粗利額", "sum")) if not ly_filtered.empty else pd.DataFrame(columns=["商品コード", "前年数量", "前年売上", "前年粗利"])
     comp_p = pd.merge(cur_p, ly_p, on="商品コード", how="outer").fillna(0)
-    comp_p["商品名"] = comp_p.apply(lambda r: r["商品名"] if r["商品名"] not in [0, "0", ""] else code_to_name.get(r["商品コード"], r["商品コード"]), axis=1)
-    for col_int in ["当年数量", "前年数量", "当年売上", "前年売上", "当年粗利", "前年粗利"]: comp_p[col_int] = comp_p[col_int].astype(int)
-    comp_p["増減額"] = comp_p["当年売上"] - comp_p["前年売上"]
-    comp_p["前年比"] = comp_p.apply(lambda r: f"{(r['当年売上'] / r['前年売上'] * 100):.1f}%" if r["前年売上"] > 0 else "-", axis=1)
-    comp_p = comp_p.sort_values(by="当年売上", ascending=False)
-    comp_p.insert(0, "順位", range(1, len(comp_p) + 1))
-    if limit_val != "全件": comp_p = comp_p.head(int(limit_val))
-    show_cp = comp_p[["順位", "商品コード", "商品名", "当年数量", "前年数量", "当年売上", "前年売上", "前年比", "増減額", "当年粗利"]].copy()
-    render_universal_table(show_cp)
+    if not comp_p.empty:
+        comp_p["商品名"] = comp_p.apply(lambda r: r["商品名"] if r["商品名"] not in [0, "0", ""] else code_to_name.get(r["商品コード"], r["商品コード"]), axis=1)
+        for col_int in ["当年数量", "前年数量", "当年売上", "前年売上", "当年粗利", "前年粗利"]: comp_p[col_int] = comp_p[col_int].astype(int)
+        comp_p["数量増減"] = comp_p["当年数量"] - comp_p["前年数量"]
+        comp_p["増減額"] = comp_p["当年売上"] - comp_p["前年売上"]
+        comp_p["前年比"] = comp_p.apply(lambda r: f"{(r['当年売上'] / r['前年売上'] * 100):.1f}%" if r["前年売上"] > 0 else ("新規" if r["当年売上"] > 0 else "-"), axis=1)
+
+        if _cp_sort.startswith("📈"): comp_p = comp_p.sort_values(by=["増減額", "当年売上"], ascending=[False, False])
+        elif _cp_sort.startswith("📉"): comp_p = comp_p.sort_values(by=["増減額", "前年売上"], ascending=[True, False])
+        elif _cp_sort.startswith("前年売上"): comp_p = comp_p.sort_values(by=["前年売上", "当年売上"], ascending=[False, False])
+        elif _cp_sort.startswith("当年数量"): comp_p = comp_p.sort_values(by=["当年数量", "当年売上"], ascending=[False, False])
+        else: comp_p = comp_p.sort_values(by=["当年売上", "前年売上"], ascending=[False, False])
+        comp_p = comp_p.reset_index(drop=True)
+        comp_p.insert(0, "順位", range(1, len(comp_p) + 1))
+
+        tot_cy_p, tot_ly_p = int(comp_p["当年売上"].sum()), int(comp_p["前年売上"].sum())
+        tot_cy_qp, tot_ly_qp = int(comp_p["当年数量"].sum()), int(comp_p["前年数量"].sum())
+        tot_diff_p = tot_cy_p - tot_ly_p
+        tot_yoy_p = f"{(tot_cy_p / tot_ly_p * 100):.1f}%" if tot_ly_p > 0 else "-"
+
+        full_cp = comp_p[["順位", "商品コード", "商品名", "当年数量", "前年数量", "数量増減", "当年売上", "前年売上", "前年比", "増減額", "当年粗利"]].copy()
+        show_cp = full_cp.head(int(limit_val)) if limit_val != "全件" else full_cp
+
+        yc1, yc2 = st.columns([4.0, 1.2])
+        with yc1:
+            st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>全 {len(full_cp):,} 品番計:</b> 当年 <b>¥{tot_cy_p:,}</b> ({tot_cy_qp:,}個) &nbsp;|&nbsp; 前年 <b>¥{tot_ly_p:,}</b> ({tot_ly_qp:,}個) &nbsp;|&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_p < 0 else '#15803d'}; font-weight:bold;'>{tot_diff_p:+,}円</span>（前年比 <b>{tot_yoy_p}</b>）</div>", unsafe_allow_html=True)
+        with yc2:
+            st.download_button("📥 Excelで保存", data=generate_excel_bytes(full_cp, "商品別前年比較"), file_name=f"商品別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_prod_xlsx")
+        st.write("")
+        render_universal_table(show_cp)
+    else:
+        st.info("該当する商品データがありません。")
     st.stop()
 
 # ========================================================
@@ -9766,18 +10240,42 @@ elif view_type == '📈 商品別 前年実績比較':
 # ========================================================
 elif view_type == '📊 得意先別 前年実績比較':
     st.markdown(f"#### 📊 得意先別 前年実績比較（対象期間: {period_text}）")
-    cur_c = filtered.groupby(["得意先名"]).agg(担当者=("担当者", "last"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum"), 当年数量=("数量", "sum")).reset_index() if not filtered.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年売上", "当年粗利", "当年数量"])
-    ly_c = ly_filtered.groupby(["得意先名"]).agg(前年売上=("金額", "sum"), 前年粗利=("粗利額", "sum"), 前年数量=("数量", "sum")).reset_index() if not ly_filtered.empty else pd.DataFrame(columns=["得意先名", "前年売上", "前年粗利", "前年数量"])
+    _cc_sort = st.radio("🔃 並び替え", ["当年売上（高い順）", "📈 増減額（アップ順）", "📉 増減額（ダウン順）", "前年売上（高い順）", "当年数量（多い順）"], horizontal=True, key="yoy_cust_sort_radio")
+    cur_c = filtered.groupby("得意先名", as_index=False).agg(担当者=("担当者", "last"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum"), 当年数量=("数量", "sum")) if not filtered.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年売上", "当年粗利", "当年数量"])
+    ly_c = ly_filtered.groupby("得意先名", as_index=False).agg(担当者_前年=("担当者", "last"), 前年売上=("金額", "sum"), 前年粗利=("粗利額", "sum"), 前年数量=("数量", "sum")) if not ly_filtered.empty else pd.DataFrame(columns=["得意先名", "担当者_前年", "前年売上", "前年粗利", "前年数量"])
     comp_c = pd.merge(cur_c, ly_c, on="得意先名", how="outer").fillna(0)
-    comp_c["担当者"] = comp_c["担当者"].replace(0, "")
-    for col_int in ["当年売上", "前年売上", "当年粗利", "前年粗利", "当年数量", "前年数量"]: comp_c[col_int] = comp_c[col_int].astype(int)
-    comp_c["増減額"] = comp_c["当年売上"] - comp_c["前年売上"]
-    comp_c["前年比"] = comp_c.apply(lambda r: f"{(r['当年売上'] / r['前年売上'] * 100):.1f}%" if r["前年売上"] > 0 else "-", axis=1)
-    comp_c = comp_c.sort_values(by="当年売上", ascending=False)
-    comp_c.insert(0, "順位", range(1, len(comp_c) + 1))
-    if limit_val != "全件": comp_c = comp_c.head(int(limit_val))
-    show_cc = comp_c[["順位", "得意先名", "担当者", "当年売上", "前年売上", "前年比", "増減額", "当年粗利", "当年数量"]].copy()
-    render_universal_table(show_cc)
+    if not comp_c.empty:
+        comp_c["担当者"] = comp_c.apply(lambda r: str(r["担当者"]).strip() if str(r["担当者"]).strip() not in ("", "0", "nan") else (str(r.get("担当者_前年", "")).strip() if str(r.get("担当者_前年", "")).strip() not in ("", "0", "nan") else ""), axis=1)
+        for col_int in ["当年売上", "前年売上", "当年粗利", "前年粗利", "当年数量", "前年数量"]: comp_c[col_int] = comp_c[col_int].astype(int)
+        comp_c["数量増減"] = comp_c["当年数量"] - comp_c["前年数量"]
+        comp_c["増減額"] = comp_c["当年売上"] - comp_c["前年売上"]
+        comp_c["前年比"] = comp_c.apply(lambda r: f"{(r['当年売上'] / r['前年売上'] * 100):.1f}%" if r["前年売上"] > 0 else ("新規" if r["当年売上"] > 0 else "-"), axis=1)
+
+        if _cc_sort.startswith("📈"): comp_c = comp_c.sort_values(by=["増減額", "当年売上"], ascending=[False, False])
+        elif _cc_sort.startswith("📉"): comp_c = comp_c.sort_values(by=["増減額", "前年売上"], ascending=[True, False])
+        elif _cc_sort.startswith("前年売上"): comp_c = comp_c.sort_values(by=["前年売上", "当年売上"], ascending=[False, False])
+        elif _cc_sort.startswith("当年数量"): comp_c = comp_c.sort_values(by=["当年数量", "当年売上"], ascending=[False, False])
+        else: comp_c = comp_c.sort_values(by=["当年売上", "前年売上"], ascending=[False, False])
+        comp_c = comp_c.reset_index(drop=True)
+        comp_c.insert(0, "順位", range(1, len(comp_c) + 1))
+
+        tot_cy_c, tot_ly_c = int(comp_c["当年売上"].sum()), int(comp_c["前年売上"].sum())
+        tot_cy_qc, tot_ly_qc = int(comp_c["当年数量"].sum()), int(comp_c["前年数量"].sum())
+        tot_diff_c = tot_cy_c - tot_ly_c
+        tot_yoy_c = f"{(tot_cy_c / tot_ly_c * 100):.1f}%" if tot_ly_c > 0 else "-"
+
+        full_cc = comp_c[["順位", "得意先名", "担当者", "当年売上", "前年売上", "前年比", "増減額", "当年数量", "前年数量", "数量増減", "当年粗利"]].copy()
+        show_cc = full_cc.head(int(limit_val)) if limit_val != "全件" else full_cc
+
+        yc1, yc2 = st.columns([4.0, 1.2])
+        with yc1:
+            st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>全 {len(full_cc):,} 社計:</b> 当年 <b>¥{tot_cy_c:,}</b> ({tot_cy_qc:,}個) &nbsp;|&nbsp; 前年 <b>¥{tot_ly_c:,}</b> ({tot_ly_qc:,}個) &nbsp;|&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_c < 0 else '#15803d'}; font-weight:bold;'>{tot_diff_c:+,}円</span>（前年比 <b>{tot_yoy_c}</b>）</div>", unsafe_allow_html=True)
+        with yc2:
+            st.download_button("📥 Excelで保存", data=generate_excel_bytes(full_cc, "得意先別前年比較"), file_name=f"得意先別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_cust_xlsx")
+        st.write("")
+        render_universal_table(show_cc)
+    else:
+        st.info("該当する得意先データがありません。")
     st.stop()
 # ========================================================
 # ★ 🚀 次回値上げ・価格改定シミュレーター（AAAa自動見積書原紙Ⅱ 第２弾 9 連動・横一列統合版）
