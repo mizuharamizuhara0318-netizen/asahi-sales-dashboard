@@ -189,39 +189,106 @@ def _read_auth_cookie_safe():
         pass
     return ""
 
-def _emit_auth_cookie_js(token_val=None, clear=False):
-    if clear:
-        js = f"""<script>
-        (function(){{
-          try {{
-            var isHttps = (window.location.protocol === "https:");
-            var suf = "; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; SameSite=Lax" + (isHttps ? "; Secure" : "");
-            var names = ["{_AUTH_COOKIE_NAME}", "{_LEGACY_AUTH_COOKIE_NAME}"];
-            for (var i = 0; i < names.length; i++) {{
-              var c = names[i] + "=" + suf;
-              try {{ window.parent.document.cookie = c; }} catch(e) {{}}
-              try {{ document.cookie = c; }} catch(e) {{}}
-            }}
-          }} catch(e) {{}}
-        }})();
-        </script>"""
-        components.html(js, height=0, width=0)
-    elif token_val:
-        safe_tok = re.sub(r'[^a-zA-Z0-9._-]', '', str(token_val))
-        # ★ max-age / expires を付けない「ブラウザ・セッションCookie」→ ブラウザ/PCを閉じると自動消滅！
-        js = f"""<script>
-        (function(){{
-          try {{
-            var isHttps = (window.location.protocol === "https:");
-            var sec = isHttps ? "; Secure" : "";
-            var cNew = "{_AUTH_COOKIE_NAME}={safe_tok}; path=/; SameSite=Lax" + sec;
-            var cOld = "{_LEGACY_AUTH_COOKIE_NAME}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; SameSite=Lax" + sec;
-            try {{ window.parent.document.cookie = cOld; window.parent.document.cookie = cNew; }} catch(e) {{}}
-            try {{ document.cookie = cOld; document.cookie = cNew; }} catch(e) {{}}
-          }} catch(e) {{}}
-        }})();
-        </script>"""
-        components.html(js, height=0, width=0)
+_AUTH_BRIDGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_auth_session_bridge_v1")
+os.makedirs(_AUTH_BRIDGE_DIR, exist_ok=True)
+_AUTH_BRIDGE_HTML = os.path.join(_AUTH_BRIDGE_DIR, "index.html")
+_AUTH_BRIDGE_CONTENT = r"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;overflow:hidden;background:transparent;">
+<script>
+function sendMsg(type, data) {
+  window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+}
+function sendValue(v) { sendMsg("streamlit:setComponentValue", { value: v }); }
+function readCookie(name) {
+  try {
+    var parts = (document.cookie || "").split(";");
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].trim();
+      if (kv.indexOf(name + "=") === 0) return kv.substring(name.length + 1);
+    }
+  } catch (e) {}
+  return "";
+}
+function setSessionCookie(name, val) {
+  try {
+    var isHttps = (window.location.protocol === "https:");
+    if (isHttps) {
+      document.cookie = name + "=" + val + "; path=/; SameSite=None; Secure";
+      document.cookie = name + "=" + val + "; path=/; SameSite=Lax; Secure";
+    } else {
+      document.cookie = name + "=" + val + "; path=/; SameSite=Lax";
+    }
+  } catch (e) {}
+}
+function clearCookie(name) {
+  try {
+    var isHttps = (window.location.protocol === "https:");
+    var exp = "; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0";
+    if (isHttps) {
+      document.cookie = name + "=" + exp + "; SameSite=None; Secure";
+      document.cookie = name + "=" + exp + "; SameSite=Lax; Secure";
+    } else {
+      document.cookie = name + "=" + exp + "; SameSite=Lax";
+    }
+  } catch (e) {}
+}
+
+var lastSavedTok = "";
+var sentRead = false;
+
+window.addEventListener("message", function(event) {
+  if (!event.data || event.data.type !== "streamlit:render") return;
+  var args = event.data.args || {};
+  var action = args.action || "noop";
+  var name = args.name || "asahi_dash_session_v2";
+  var legacy = args.legacy || "asahi_dash_auth_v1";
+  var token = args.token || "";
+
+  if (action === "set" && token) {
+    if (lastSavedTok !== token) {
+      lastSavedTok = token;
+      try { window.sessionStorage.setItem(name, token); } catch (e) {}
+      try { window.sessionStorage.removeItem(legacy); } catch (e) {}
+      clearCookie(legacy);
+      setSessionCookie(name, token);
+    }
+  } else if (action === "clear") {
+    lastSavedTok = "";
+    try { window.sessionStorage.removeItem(name); } catch (e) {}
+    try { window.sessionStorage.removeItem(legacy); } catch (e) {}
+    clearCookie(name);
+    clearCookie(legacy);
+  } else if (action === "read" && !sentRead) {
+    sentRead = true;
+    var found = "";
+    try { found = window.sessionStorage.getItem(name) || ""; } catch (e) {}
+    if (!found) found = readCookie(name);
+    if (found) {
+      sendValue({ token: found, ts: Date.now() });
+    }
+  }
+  sendMsg("streamlit:setFrameHeight", { height: 0 });
+});
+
+sendMsg("streamlit:componentReady", { apiVersion: 1 });
+sendMsg("streamlit:setFrameHeight", { height: 0 });
+</script>
+</body>
+</html>"""
+try:
+    _need_w_ab = True
+    if os.path.exists(_AUTH_BRIDGE_HTML):
+        with open(_AUTH_BRIDGE_HTML, "r", encoding="utf-8") as _fab_r:
+            if _fab_r.read() == _AUTH_BRIDGE_CONTENT:
+                _need_w_ab = False
+    if _need_w_ab:
+        with open(_AUTH_BRIDGE_HTML, "w", encoding="utf-8") as _fab_w:
+            _fab_w.write(_AUTH_BRIDGE_CONTENT)
+except Exception:
+    pass
+_auth_session_bridge_func = components.declare_component("auth_session_bridge_v1", path=_AUTH_BRIDGE_DIR)
 
 _AUTH_CREDS = _get_auth_credentials()
 _AUTH_USING_DEFAULT_PW = bool(_AUTH_CREDS["using_defaults"])
@@ -235,20 +302,52 @@ else:
         if _cur_exp > 0 and _cur_exp <= int(time.time()):
             st.session_state.pop("auth_role", None)
             st.session_state.pop("_auth_exp_ts", None)
+            st.session_state.pop("_auth_session_tok", None)
             st.session_state["_pending_clear_auth_cookie"] = True
 
+    # ① まずセッションCookie（st.context.cookies）から即復元（リラン不要・最速）
     if (
         st.session_state.get("auth_role") not in ("admin", "staff")
         and not st.session_state.get("_logged_out_explicitly", False)
     ):
-        _cookie_role, _cookie_exp = _verify_auth_token(_read_auth_cookie_safe(), _AUTH_CREDS)
+        _raw_ck_tok = _read_auth_cookie_safe()
+        _cookie_role, _cookie_exp = _verify_auth_token(_raw_ck_tok, _AUTH_CREDS)
         if _cookie_role in ("admin", "staff"):
             st.session_state["auth_role"] = _cookie_role
             st.session_state["_auth_exp_ts"] = _cookie_exp
+            st.session_state["_auth_session_tok"] = _raw_ck_tok
 
     if st.session_state.get("auth_role") not in ("admin", "staff"):
+        # ② Cookieが読めない環境（Streamlit Cloudのiframe等）でも同一オリジンのsessionStorageから自動復元
         if st.session_state.pop("_pending_clear_auth_cookie", False):
-            _emit_auth_cookie_js(clear=True)
+            _auth_session_bridge_func(
+                action="clear",
+                name=_AUTH_COOKIE_NAME,
+                legacy=_LEGACY_AUTH_COOKIE_NAME,
+                key="auth_bridge_gate_v1",
+                default=None,
+            )
+        elif not st.session_state.get("_logged_out_explicitly", False):
+            _br_res = _auth_session_bridge_func(
+                action="read",
+                name=_AUTH_COOKIE_NAME,
+                legacy=_LEGACY_AUTH_COOKIE_NAME,
+                key="auth_bridge_gate_v1",
+                default=None,
+            )
+            if (
+                isinstance(_br_res, dict)
+                and _br_res.get("token")
+                and _br_res.get("ts") != st.session_state.get("_auth_bridge_last_ts")
+            ):
+                st.session_state["_auth_bridge_last_ts"] = _br_res.get("ts")
+                _br_role, _br_exp = _verify_auth_token(_br_res.get("token"), _AUTH_CREDS)
+                if _br_role in ("admin", "staff"):
+                    st.session_state["auth_role"] = _br_role
+                    st.session_state["_auth_exp_ts"] = _br_exp
+                    st.session_state["_auth_session_tok"] = str(_br_res.get("token"))
+                    st.rerun()
+
         st.markdown(
             """
             <style>
@@ -296,8 +395,8 @@ else:
                         _new_tok, _new_exp = _make_auth_token(_matched_role, _AUTH_CREDS)
                         st.session_state["auth_role"] = _matched_role
                         st.session_state["_auth_exp_ts"] = _new_exp
+                        st.session_state["_auth_session_tok"] = _new_tok
                         st.session_state.pop("_logged_out_explicitly", None)
-                        st.session_state["_pending_set_auth_cookie"] = _new_tok
                         st.rerun()
                     else:
                         st.error("❌ 選択した種別のパスワードが正しくありません。")
@@ -305,17 +404,23 @@ else:
                 "<div class='login-role-note'>"
                 "<b>👤 スタッフログイン：</b>自動同期OFFでサクサク動作（必要な時だけ手動更新）<br>"
                 "<b>🔑 管理人ログイン：</b>裏処理でGoogleドライブ自動差分同期・データ管理対応<br>"
-                "<span style='color:#475569;'><b>🔒 自動ログアウト：</b>ブラウザ・PCを閉じると自動ログアウトされます"
+                "<span style='color:#475569;'><b>🔒 自動ログアウト：</b>タブ・ブラウザ・PCを閉じると自動ログアウトされます"
                 "（作業中の画面更新では切れません／スリープ対策で最大12時間・翌朝4時にも自動リセット）。</span>"
                 "</div>",
                 unsafe_allow_html=True,
             )
         st.stop()
 
-if st.session_state.get("_pending_set_auth_cookie"):
-    _emit_auth_cookie_js(token_val=st.session_state.pop("_pending_set_auth_cookie"))
-elif st.session_state.pop("_pending_clear_auth_cookie", False):
-    _emit_auth_cookie_js(clear=True)
+    # ログイン中は同一オリジンブリッジへセッション情報を確実に保存（更新時に維持・タブ/PC終了で消滅）
+    if st.session_state.get("_auth_session_tok"):
+        _auth_session_bridge_func(
+            action="set",
+            token=st.session_state["_auth_session_tok"],
+            name=_AUTH_COOKIE_NAME,
+            legacy=_LEGACY_AUTH_COOKIE_NAME,
+            key="auth_bridge_save_v1",
+            default=None,
+        )
 
 AUTH_ROLE = st.session_state.get("auth_role", "staff")
 IS_ADMIN_ROLE = (AUTH_ROLE == "admin") and (not LOCAL_MEETING_MODE)
@@ -6000,6 +6105,7 @@ with st.sidebar:
             if st.button("🚪 ログアウト", key="sb_logout_btn", use_container_width=True):
                 st.session_state.pop("auth_role", None)
                 st.session_state.pop("_auth_exp_ts", None)
+                st.session_state.pop("_auth_session_tok", None)
                 st.session_state["_logged_out_explicitly"] = True
                 st.session_state["_pending_clear_auth_cookie"] = True
                 st.rerun()
