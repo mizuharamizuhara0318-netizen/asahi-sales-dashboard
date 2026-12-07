@@ -189,7 +189,7 @@ def _read_auth_cookie_safe():
         pass
     return ""
 
-_AUTH_BRIDGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_auth_session_bridge_v1")
+_AUTH_BRIDGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_auth_session_bridge_v2")
 os.makedirs(_AUTH_BRIDGE_DIR, exist_ok=True)
 _AUTH_BRIDGE_HTML = os.path.join(_AUTH_BRIDGE_DIR, "index.html")
 _AUTH_BRIDGE_CONTENT = r"""<!DOCTYPE html>
@@ -265,9 +265,8 @@ window.addEventListener("message", function(event) {
     var found = "";
     try { found = window.sessionStorage.getItem(name) || ""; } catch (e) {}
     if (!found) found = readCookie(name);
-    if (found) {
-      sendValue({ token: found, ts: Date.now() });
-    }
+    // トークンが空でも checked:true を即時返却し、更新時のログイン画面チラつきを完全防止する
+    sendValue({ token: found || "", checked: true, ts: Date.now() });
   }
   sendMsg("streamlit:setFrameHeight", { height: 0 });
 });
@@ -288,7 +287,7 @@ try:
             _fab_w.write(_AUTH_BRIDGE_CONTENT)
 except Exception:
     pass
-_auth_session_bridge_func = components.declare_component("auth_session_bridge_v1", path=_AUTH_BRIDGE_DIR)
+_auth_session_bridge_func = components.declare_component("auth_session_bridge_v2", path=_AUTH_BRIDGE_DIR)
 
 _AUTH_CREDS = _get_auth_credentials()
 _AUTH_USING_DEFAULT_PW = bool(_AUTH_CREDS["using_defaults"])
@@ -324,7 +323,7 @@ else:
                 action="clear",
                 name=_AUTH_COOKIE_NAME,
                 legacy=_LEGACY_AUTH_COOKIE_NAME,
-                key="auth_bridge_gate_v1",
+                key="auth_bridge_gate_v2",
                 default=None,
             )
         elif not st.session_state.get("_logged_out_explicitly", False):
@@ -332,21 +331,26 @@ else:
                 action="read",
                 name=_AUTH_COOKIE_NAME,
                 legacy=_LEGACY_AUTH_COOKIE_NAME,
-                key="auth_bridge_gate_v1",
+                key="auth_bridge_gate_v2",
                 default=None,
             )
-            if (
-                isinstance(_br_res, dict)
-                and _br_res.get("token")
-                and _br_res.get("ts") != st.session_state.get("_auth_bridge_last_ts")
-            ):
-                st.session_state["_auth_bridge_last_ts"] = _br_res.get("ts")
-                _br_role, _br_exp = _verify_auth_token(_br_res.get("token"), _AUTH_CREDS)
-                if _br_role in ("admin", "staff"):
-                    st.session_state["auth_role"] = _br_role
-                    st.session_state["_auth_exp_ts"] = _br_exp
-                    st.session_state["_auth_session_tok"] = str(_br_res.get("token"))
-                    st.rerun()
+            if isinstance(_br_res, dict) and _br_res.get("checked"):
+                if _br_res.get("token") and _br_res.get("ts") != st.session_state.get("_auth_bridge_last_ts"):
+                    st.session_state["_auth_bridge_last_ts"] = _br_res.get("ts")
+                    _br_role, _br_exp = _verify_auth_token(_br_res.get("token"), _AUTH_CREDS)
+                    if _br_role in ("admin", "staff"):
+                        st.session_state["auth_role"] = _br_role
+                        st.session_state["_auth_exp_ts"] = _br_exp
+                        st.session_state["_auth_session_tok"] = str(_br_res.get("token"))
+                        st.rerun()
+            else:
+                # 更新直後の約0.1秒間はログイン画面を描画せずセッション確認中のみ表示（チラつき防止）
+                st.markdown(
+                    "<style>section[data-testid='stSidebar'], div[data-testid='collapsedControl'] { display: none !important; }</style>"
+                    "<div style='text-align:center; padding:90px 0; color:#64748b; font-size:13px;'>🔄 セッションを確認しています...</div>",
+                    unsafe_allow_html=True,
+                )
+                st.stop()
 
         st.markdown(
             """
@@ -418,7 +422,7 @@ else:
             token=st.session_state["_auth_session_tok"],
             name=_AUTH_COOKIE_NAME,
             legacy=_LEGACY_AUTH_COOKIE_NAME,
-            key="auth_bridge_save_v1",
+            key="auth_bridge_save_v2",
             default=None,
         )
 
