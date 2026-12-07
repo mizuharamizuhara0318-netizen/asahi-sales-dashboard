@@ -19937,6 +19937,9 @@ def _parse_rakuten_item_csv_cached(file_path, file_mtime, file_size):
     ).map(_norm_search_text)
 
     out = out[out["商品番号"].ne("") | out["商品名"].ne("")].reset_index(drop=True)
+    _ik = out["商品ID"].where(out["商品ID"].ne(""), out["商品管理番号"])
+    _ik = _ik.where(_ik.ne(""), out["商品番号"])
+    out["_item_key"] = _ik.where(_ik.ne(""), out.index.astype(str))
     return out, period_label
 
 
@@ -19957,12 +19960,13 @@ def _aggregate_rakuten_period_cached(file_sigs_tuple):
             dfs.append(d_c)
     if not dfs:
         return pd.DataFrame(), 0
-    if len(dfs) == 1:
+    if len(dfs) == 1 and dfs[0]["_item_key"].is_unique:
         res_1 = dfs[0].drop(columns=["_stay_weighted", "_stay_w_den"], errors="ignore").reset_index(drop=True)
         return res_1, 1
 
     comb = pd.concat(dfs, ignore_index=True)
-    agg_df = comb.groupby("商品番号", as_index=False, sort=False).agg(
+    agg_df = comb.groupby("_item_key", as_index=False, sort=False).agg(
+        商品番号=("商品番号", "last"),
         商品管理番号=("商品管理番号", "last"),
         商品ID=("商品ID", "last"),
         カタログID=("カタログID", "last"),
@@ -20281,13 +20285,28 @@ def build_rakuten_notebook_markdown(diag_df, period_label, cmp_label, cmp_df, mi
     ]
 
     if cmp_df is not None and not cmp_df.empty:
-        c_m = diag_df[["商品番号", "商品名", "売上", "売上個数", "アクセス人数", "転換率_num", "在庫0日日数"]].rename(
-            columns={"売上": "当期売上", "売上個数": "当期個数", "アクセス人数": "当期アクセス", "転換率_num": "当期CVR", "在庫0日日数": "当期欠品日"}
+        _mk_md = "_item_key" if ("_item_key" in diag_df.columns and "_item_key" in cmp_df.columns) else "商品番号"
+        c_m = diag_df.groupby(_mk_md, as_index=False, sort=False).agg(
+            商品番号=("商品番号", "last"),
+            商品名=("商品名", "last"),
+            当期売上=("売上", "sum"),
+            当期個数=("売上個数", "sum"),
+            当期件数=("売上件数", "sum"),
+            当期アクセス=("アクセス人数", "sum"),
+            当期欠品日=("在庫0日日数", "sum"),
         )
-        p_m = cmp_df[["商品番号", "商品名", "売上", "売上個数", "アクセス人数", "転換率_num"]].rename(
-            columns={"商品名": "比較商品名", "売上": "比較売上", "売上個数": "比較個数", "アクセス人数": "比較アクセス", "転換率_num": "比較CVR"}
+        c_m["当期CVR"] = (c_m["当期件数"] / c_m["当期アクセス"].replace(0, 1) * 100.0).where(c_m["当期アクセス"] > 0, 0.0).round(2)
+        p_m = cmp_df.groupby(_mk_md, as_index=False, sort=False).agg(
+            比較商品番号=("商品番号", "last"),
+            比較商品名=("商品名", "last"),
+            比較売上=("売上", "sum"),
+            比較個数=("売上個数", "sum"),
+            比較件数=("売上件数", "sum"),
+            比較アクセス=("アクセス人数", "sum"),
         )
-        dm = pd.merge(c_m, p_m, on="商品番号", how="outer")
+        p_m["比較CVR"] = (p_m["比較件数"] / p_m["比較アクセス"].replace(0, 1) * 100.0).where(p_m["比較アクセス"] > 0, 0.0).round(2)
+        dm = pd.merge(c_m, p_m, on=_mk_md, how="outer")
+        dm["商品番号"] = dm["商品番号"].fillna(dm["比較商品番号"]).fillna("").astype(str)
         dm["商品名"] = dm["商品名"].fillna(dm["比較商品名"]).fillna("").astype(str).str.slice(0, 28)
         for nc in ("当期売上", "比較売上", "当期個数", "比較個数", "当期アクセス", "比較アクセス", "当期欠品日"):
             dm[nc] = dm[nc].fillna(0).round().astype(int)
@@ -20517,14 +20536,24 @@ if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)'
         n_months=rk_loaded_months,
     )
 
-    # 比較データがあれば各商品へ比較売上・比較アクセス・比較CVRを付与
+    # 比較データがあれば各商品へ比較売上・比較アクセス・比較CVRを付与（商品IDベースの _item_key で重複安全に突合）
     cmp_lookup = {}
     if not cmp_scope_df.empty and not rk_diag_df.empty:
-        cmp_lookup = cmp_scope_df.set_index("商品番号")[["売上", "売上個数", "アクセス人数", "転換率_num"]].to_dict("index")
-        rk_diag_df["比較売上"] = rk_diag_df["商品番号"].map(lambda k: int(cmp_lookup[k]["売上"]) if k in cmp_lookup else 0)
-        rk_diag_df["比較個数"] = rk_diag_df["商品番号"].map(lambda k: int(cmp_lookup[k]["売上個数"]) if k in cmp_lookup else 0)
-        rk_diag_df["比較アクセス"] = rk_diag_df["商品番号"].map(lambda k: int(cmp_lookup[k]["アクセス人数"]) if k in cmp_lookup else 0)
-        rk_diag_df["比較CVR"] = rk_diag_df["商品番号"].map(lambda k: float(cmp_lookup[k]["転換率_num"]) if k in cmp_lookup else 0.0)
+        _k_col_cmp = "_item_key" if ("_item_key" in cmp_scope_df.columns and "_item_key" in rk_diag_df.columns) else "商品番号"
+        _cmp_uniq = cmp_scope_df.groupby(_k_col_cmp, as_index=False, sort=False).agg(
+            売上=("売上", "sum"),
+            売上個数=("売上個数", "sum"),
+            売上件数=("売上件数", "sum"),
+            アクセス人数=("アクセス人数", "sum"),
+        )
+        _cmp_uniq["転換率_num"] = (
+            _cmp_uniq["売上件数"] / _cmp_uniq["アクセス人数"].replace(0, 1) * 100.0
+        ).where(_cmp_uniq["アクセス人数"] > 0, 0.0).round(2)
+        cmp_lookup = _cmp_uniq.set_index(_k_col_cmp)[["売上", "売上個数", "アクセス人数", "転換率_num"]].to_dict("index")
+        rk_diag_df["比較売上"] = rk_diag_df[_k_col_cmp].map(lambda k: int(cmp_lookup[k]["売上"]) if k in cmp_lookup else 0)
+        rk_diag_df["比較個数"] = rk_diag_df[_k_col_cmp].map(lambda k: int(cmp_lookup[k]["売上個数"]) if k in cmp_lookup else 0)
+        rk_diag_df["比較アクセス"] = rk_diag_df[_k_col_cmp].map(lambda k: int(cmp_lookup[k]["アクセス人数"]) if k in cmp_lookup else 0)
+        rk_diag_df["比較CVR"] = rk_diag_df[_k_col_cmp].map(lambda k: float(cmp_lookup[k]["転換率_num"]) if k in cmp_lookup else 0.0)
         rk_diag_df["売上増減"] = rk_diag_df["売上"] - rk_diag_df["比較売上"]
         rk_diag_df["アクセス増減"] = rk_diag_df["アクセス人数"] - rk_diag_df["比較アクセス"]
         rk_diag_df["前年比"] = rk_diag_df.apply(
@@ -20909,13 +20938,29 @@ if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)'
         st.markdown("---")
         if not cmp_scope_df.empty:
             st.markdown(f"##### ⚖️ 商品別 過去比較：{rk_cmp_label}  ➔  {rk_period_label}")
-            c_m = rk_scope_df[["商品番号", "商品名", "売上", "売上個数", "アクセス人数", "転換率_num", "在庫数", "在庫0日日数"]].rename(
-                columns={"売上": "当期売上", "売上個数": "当期個数", "アクセス人数": "当期アクセス", "転換率_num": "当期CVR", "在庫数": "現在庫", "在庫0日日数": "当期欠品日"}
+            _mk_v2 = "_item_key" if ("_item_key" in rk_scope_df.columns and "_item_key" in cmp_scope_df.columns) else "商品番号"
+            c_m = rk_scope_df.groupby(_mk_v2, as_index=False, sort=False).agg(
+                商品番号=("商品番号", "last"),
+                商品名=("商品名", "last"),
+                当期売上=("売上", "sum"),
+                当期個数=("売上個数", "sum"),
+                当期件数=("売上件数", "sum"),
+                当期アクセス=("アクセス人数", "sum"),
+                現在庫=("在庫数", "last"),
+                当期欠品日=("在庫0日日数", "sum"),
             )
-            p_m = cmp_scope_df[["商品番号", "商品名", "売上", "売上個数", "アクセス人数", "転換率_num"]].rename(
-                columns={"商品名": "比較商品名", "売上": "比較売上", "売上個数": "比較個数", "アクセス人数": "比較アクセス", "転換率_num": "比較CVR"}
+            c_m["当期CVR"] = (c_m["当期件数"] / c_m["当期アクセス"].replace(0, 1) * 100.0).where(c_m["当期アクセス"] > 0, 0.0).round(2)
+            p_m = cmp_scope_df.groupby(_mk_v2, as_index=False, sort=False).agg(
+                比較商品番号=("商品番号", "last"),
+                比較商品名=("商品名", "last"),
+                比較売上=("売上", "sum"),
+                比較個数=("売上個数", "sum"),
+                比較件数=("売上件数", "sum"),
+                比較アクセス=("アクセス人数", "sum"),
             )
-            diff_m = pd.merge(c_m, p_m, on="商品番号", how="outer")
+            p_m["比較CVR"] = (p_m["比較件数"] / p_m["比較アクセス"].replace(0, 1) * 100.0).where(p_m["比較アクセス"] > 0, 0.0).round(2)
+            diff_m = pd.merge(c_m, p_m, on=_mk_v2, how="outer")
+            diff_m["商品番号"] = diff_m["商品番号"].fillna(diff_m["比較商品番号"]).fillna("").astype(str)
             diff_m["商品名"] = diff_m["商品名"].fillna(diff_m["比較商品名"]).fillna("").astype(str).str.slice(0, 30)
             for nc in ("当期売上", "比較売上", "当期個数", "比較個数", "当期アクセス", "比較アクセス", "現在庫", "当期欠品日"):
                 diff_m[nc] = diff_m[nc].fillna(0).round().astype(int)
