@@ -934,6 +934,8 @@ def clear_all_app_caches():
     for _fn_name in (
         "load_and_prep_data",
         "_load_order_r_all_sheets",
+        "_build_raw_prod_title_map_cached",
+        "_build_simulator_master_cache",
         "load_inventory_and_order_data",
         "_parse_b2b_orders_json_cached",
         "load_sellersprite_competitor_files",
@@ -2076,144 +2078,416 @@ def _extract_jan_13digits(*texts):
             return m.group(1)
     return ""
 
-@st.cache_resource(show_spinner=False, max_entries=1)
-def _load_order_r_all_sheets(master_path, master_mtime):
-    if not master_path or not os.path.exists(master_path):
-        return None
-    try:
-        import gc
-        res = {
-            "cost_dict": {}, "cust_sku_map": {}, "default_min_map": {},
-            "sku_meta": {}, "grp_map": {}, "rank_df": pd.DataFrame(),
-            "jan_dict": {}, "full_title_dict": {}, "raw_title_dict": {}, "std_price_dict": {},
-            "customer_df": pd.DataFrame()
-        }
-        with pd.ExcelFile(master_path) as xls:
-            s_names = xls.sheet_names
+EST_RANK_MULTIPLIERS = {
+    "0.9倍": 0.90, "1.05倍": 1.05, "1.07倍": 1.07,
+    "1.1倍": 1.10, "1.15倍": 1.15, "1.2倍": 1.20, "1.25倍": 1.25,
+    "1.3倍": 1.30, "1.35倍": 1.35, "1.4倍": 1.40, "1.45倍": 1.45, "1.5倍": 1.50,
+}
+
+def _norm_comp_key_strict(val):
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return ""
+    s = unicodedata.normalize("NFKC", str(val)).strip()
+    if not s or s.lower() in ("nan", "none", "#n/a"):
+        return ""
+    return re.sub(r'[\s\u3000\xa0]+', '', s)
+
+def _normalize_cust_rank_label(raw_val, extra_valid_ranks=None):
+    """注文者会社名の『加盟店ランク』文字列（例: '1.1', '1.10', '1:1.1倍', '1.1倍'）を標準ランク名へ正規化する。未登録・無効値は空文字を返す。"""
+    if raw_val is None or (isinstance(raw_val, float) and math.isnan(raw_val)):
+        return ""
+    s = unicodedata.normalize("NFKC", str(raw_val)).strip()
+    if not s or s.lower() in ("nan", "none", "-", "—", "なし", "無し", "未設定", "登録なし", "登録無し", "通常", "一般", "標準", "ロット単価", "0"):
+        return ""
+    if ":" in s:
+        s = s.rsplit(":", 1)[-1].strip()
+    if not s:
+        return ""
+    if s in EST_RANK_MULTIPLIERS:
+        return s
+    if extra_valid_ranks and s in extra_valid_ranks:
+        return s
+    m = re.search(r'(\d+\.\d+|\d+\s*倍)', s)
+    if m:
+        num_s = re.sub(r'[^\d.]', '', m.group(1))
+        try:
+            f_val = float(num_s)
+            cand = f"{f_val:g}倍"
+            if cand in EST_RANK_MULTIPLIERS:
+                return cand
+            if extra_valid_ranks and cand in extra_valid_ranks:
+                return cand
+        except Exception:
+            pass
+    return ""
+
+def _fast_read_xlsx_sheet_rows(wb, sheet_name):
+    """openpyxl read_only モードで1シートの全行をリストで高速取得（ヘッダ＋データ行）"""
+    ws = wb[sheet_name]
+    it = ws.iter_rows(values_only=True)
+    header = next(it, None)
+    if header is None:
+        return [], []
+    cols = [("" if c is None else str(c).strip()) for c in header]
+    rows = list(it)
+    return cols, rows
+
+def _build_order_r_parsed_dict(master_path):
+    res = {
+        "cost_dict": {}, "cust_sku_map": {}, "cust_sku_counts": {}, "default_min_map": {},
+        "sku_meta": {}, "grp_map": {}, "rank_df": pd.DataFrame(), "rank_price_map": {},
+        "jan_dict": {}, "full_title_dict": {}, "raw_title_dict": {}, "std_price_dict": {},
+        "customer_df": pd.DataFrame(), "cust_options": ["（手動入力）"],
+        "cust_lookup": {}, "cust_lookup_norm": {}, "cust_rank_map": {},
+    }
+
+    def _cell(row, idx):
+        return row[idx] if idx < len(row) else None
+
+    def _clean_s(val):
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return ""
+        s = str(val).strip()
+        return "" if s.lower() in ("nan", "none") else s
+
+    def _col_idx(cols, candidates, fallback=None):
+        for cand in candidates:
+            for i, c in enumerate(cols):
+                if c == cand:
+                    return i
+        for cand in candidates:
+            for i, c in enumerate(cols):
+                if cand in c:
+                    return i
+        return fallback
+
+    use_openpyxl_ro = str(master_path).lower().endswith((".xlsx", ".xlsm"))
+    if use_openpyxl_ro:
+        wb = openpyxl.load_workbook(master_path, read_only=True, data_only=True)
+        try:
+            s_names = wb.sheetnames
 
             if "新原価" in s_names:
-                cdf = pd.read_excel(xls, sheet_name="新原価")
-                for _, r in cdf.iterrows():
-                    sk = clean_code_str(r.iloc[0]) if len(r) > 0 else ""
-                    if not sk: continue
-                    co = clean_num(r.iloc[1]) if len(r) > 1 else 0.0
-                    if co > 0: res["cost_dict"][sk] = co
-                    if len(r) > 3:
-                        min_p = int(clean_num(r.iloc[3]))
-                        if 50 <= min_p < 90000:
-                            res["default_min_map"][sk] = min_p
+                _, rows = _fast_read_xlsx_sheet_rows(wb, "新原価")
+                for r in rows:
+                    sk = clean_code_str(_cell(r, 0))
+                    if not sk:
+                        continue
+                    co = clean_num(_cell(r, 1))
+                    if co > 0:
+                        res["cost_dict"][sk] = co
+                    min_p = int(clean_num(_cell(r, 3)))
+                    if 50 <= min_p < 90000:
+                        res["default_min_map"][sk] = min_p
 
             if "加盟店価格" in s_names:
-                mdf = pd.read_excel(xls, sheet_name="加盟店価格")
-                if len(mdf.columns) >= 14:
-                    for _, r in mdf.iterrows():
-                        sku_mgmt = clean_code_str(r.iloc[3]) if len(r) > 3 else ""
-                        sku_num = clean_code_str(r.iloc[4]) if len(r) > 4 else ""
-                        skus = [s for s in [sku_mgmt, sku_num] if s]
-                        if not skus: continue
-                        j_price = int(clean_num(r.iloc[9])) if len(r) > 9 else 0
-                        n_min_price = int(clean_num(r.iloc[13])) if len(r) > 13 else 0
-                        m_comp = str(r.iloc[12]).strip() if len(r) > 12 and pd.notna(r.iloc[12]) else ""
+                cols, rows = _fast_read_xlsx_sheet_rows(wb, "加盟店価格")
+                if len(cols) >= 14:
+                    seen_comp_skus = {}
+                    for r in rows:
+                        sku_mgmt = clean_code_str(_cell(r, 3))
+                        sku_num = clean_code_str(_cell(r, 4))
+                        if not sku_mgmt and not sku_num:
+                            continue
+                        skus = (sku_mgmt,) if (sku_mgmt and sku_mgmt == sku_num) else tuple(s for s in (sku_mgmt, sku_num) if s)
+                        j_price = int(clean_num(_cell(r, 9)))
+                        n_min_price = int(clean_num(_cell(r, 13)))
+                        m_comp = _clean_s(_cell(r, 12))
+                        if m_comp == "#N/A":
+                            m_comp = ""
+                        norm_comp = re.sub(r'[\s\u3000\xa0]+', '', m_comp) if m_comp else ""
+                        norm_nfkc = _norm_comp_key_strict(m_comp) if m_comp else ""
                         for s in skus:
                             if 50 <= n_min_price < 90000:
                                 res["default_min_map"][s] = n_min_price
-                            if m_comp and m_comp not in ["nan", "None", "#N/A", ""]:
-                                norm_comp = re.sub(r'[\s\u3000\xa0]+', '', m_comp)
-                                if 50 <= j_price < 90000:
-                                    res["cust_sku_map"][(m_comp, s)] = j_price
+                            if m_comp and 50 <= j_price < 90000:
+                                res["cust_sku_map"][(m_comp, s)] = j_price
+                                if norm_comp:
                                     res["cust_sku_map"][(norm_comp, s)] = j_price
+                                if norm_nfkc:
+                                    res["cust_sku_map"][(norm_nfkc, s)] = j_price
+                                    seen_comp_skus.setdefault(norm_nfkc, set()).add(s)
+                    res["cust_sku_counts"] = {k: len(v) for k, v in seen_comp_skus.items()}
 
             if "加盟店価格データ" in s_names:
-                ldf = pd.read_excel(xls, sheet_name="加盟店価格データ")
-                for _, r in ldf.drop_duplicates(subset=['商品番号']).iterrows():
-                    sk = clean_code_str(r.get('商品番号', ''))
-                    if not sk: continue
+                cols, rows = _fast_read_xlsx_sheet_rows(wb, "加盟店価格データ")
+                i_sk = _col_idx(cols, ["商品番号"], 4)
+                i_spec = _col_idx(cols, ["商品規格ID"], 1)
+                i_pid = _col_idx(cols, ["商品ID"], 2)
+                i_mgmt = _col_idx(cols, ["商品管理番号"], 3)
+                for r in rows:
+                    sk = clean_code_str(_cell(r, i_sk))
+                    if not sk or sk in res["sku_meta"]:
+                        continue
+                    v_spec = _cell(r, i_spec)
+                    v_pid = _cell(r, i_pid)
                     res["sku_meta"][sk] = {
-                        '商品規格ID': int(clean_num(r.get('商品規格ID', 0))) if pd.notna(r.get('商品規格ID')) else "",
-                        '商品ID': int(clean_num(r.get('商品ID', 0))) if pd.notna(r.get('商品ID')) else "",
-                        '商品管理番号': clean_code_str(r.get('商品管理番号', sk)) or sk,
-                        '商品番号': sk
+                        "商品規格ID": int(clean_num(v_spec)) if (v_spec is not None and str(v_spec).strip() != "") else "",
+                        "商品ID": int(clean_num(v_pid)) if (v_pid is not None and str(v_pid).strip() != "") else "",
+                        "商品管理番号": clean_code_str(_cell(r, i_mgmt)) or sk,
+                        "商品番号": sk,
                     }
 
             if "加盟店グループ管理" in s_names:
-                gdf = pd.read_excel(xls, sheet_name="加盟店グループ管理")
-                for _, r in gdf.iterrows():
-                    c_name = str(r.get('加盟店名', '')).strip()
-                    if not c_name or c_name == 'nan': continue
-                    g_no = clean_code_str(r.get('グループ番号', ''))
-                    m_cd = clean_code_str(r.get('加盟店コード', ''))
-                    res["grp_map"][c_name] = {'group_no': g_no, 'member_code': m_cd}
+                cols, rows = _fast_read_xlsx_sheet_rows(wb, "加盟店グループ管理")
+                i_cn = _col_idx(cols, ["加盟店名"], 0)
+                i_gn = _col_idx(cols, ["グループ番号"], 1)
+                i_mc = _col_idx(cols, ["加盟店コード"], 2)
+                for r in rows:
+                    c_name = _clean_s(_cell(r, i_cn))
+                    if not c_name:
+                        continue
+                    g_no = clean_code_str(_cell(r, i_gn))
+                    m_cd = clean_code_str(_cell(r, i_mc))
+                    info_g = {"group_no": g_no, "member_code": m_cd}
+                    res["grp_map"][c_name] = info_g
                     norm_c = re.sub(r'[\s\u3000\xa0]+', '', c_name)
-                    if norm_c not in res["grp_map"]:
-                        res["grp_map"][norm_c] = {'group_no': g_no, 'member_code': m_cd}
+                    if norm_c and norm_c not in res["grp_map"]:
+                        res["grp_map"][norm_c] = info_g
 
             if "ランク価格" in s_names:
-                res["rank_df"] = pd.read_excel(xls, sheet_name="ランク価格")
+                cols, rows = _fast_read_xlsx_sheet_rows(wb, "ランク価格")
+                if cols:
+                    res["rank_df"] = pd.DataFrame(rows, columns=cols)
+                    i_rk = _col_idx(cols, ["ランク名", "ランク"], None)
+                    i_sk = _col_idx(cols, ["商品番号", "商品コード", "商品管理番号", "SKU", "品番"], 0)
+                    i_pr = _col_idx(cols, ["ロット単価", "単価", "下代", "価格"], None)
+                    if i_rk is not None and i_sk is not None and i_pr is not None:
+                        for r in rows:
+                            sk = clean_code_str(_cell(r, i_sk))
+                            rk = _normalize_cust_rank_label(_cell(r, i_rk))
+                            pr = int(clean_num(_cell(r, i_pr)))
+                            if sk and rk and 50 <= pr < 90000:
+                                res["rank_price_map"][(sk, rk)] = pr
 
             if "item" in s_names:
-                idf = pd.read_excel(xls, sheet_name="item")
-                for _, r in idf.iterrows():
-                    sk = clean_code_str(r.iloc[1]) if len(r) > 1 else ""
-                    if not sk:
-                        sk = clean_code_str(r.iloc[4]) if len(r) > 4 else ""
+                _, rows = _fast_read_xlsx_sheet_rows(wb, "item")
+                for r in rows:
+                    sk = clean_code_str(_cell(r, 1)) or clean_code_str(_cell(r, 4))
                     if not sk:
                         continue
-                    raw_nm = str(r.iloc[5]).strip() if len(r) > 5 and pd.notna(r.iloc[5]) else ""
-                    cat_id = r.iloc[14] if len(r) > 14 else None
-
+                    raw_nm = _clean_s(_cell(r, 5))
+                    cat_id = _cell(r, 14)
                     jan_str = _extract_jan_13digits(cat_id, raw_nm)
                     if jan_str:
                         res["jan_dict"][sk] = jan_str
-
-                    if raw_nm and raw_nm != "nan":
+                    if raw_nm:
                         res["raw_title_dict"][sk] = raw_nm
                         nm_clean = raw_nm.split("】", 1)[-1] if "】" in raw_nm else raw_nm
                         nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
                         res["full_title_dict"][sk] = nm_clean
-
-                    std_p = int(clean_num(r.iloc[9])) if len(r) > 9 else 0
-                    if std_p > 0: res["std_price_dict"][sk] = std_p
-                    sell_p = int(clean_num(r.iloc[8])) if len(r) > 8 else 0
+                    std_p = int(clean_num(_cell(r, 9)))
+                    if std_p > 0:
+                        res["std_price_dict"][sk] = std_p
+                    sell_p = int(clean_num(_cell(r, 8)))
                     if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
                         res["default_min_map"][sk] = sell_p
-                    c_val = clean_num(r.iloc[16]) if len(r) > 16 else 0.0
+                    c_val = clean_num(_cell(r, 16))
                     if c_val > 0:
                         res["cost_dict"][sk] = c_val
 
             if "select" in s_names:
-                sdf = pd.read_excel(xls, sheet_name="select")
-                for _, r in sdf.iterrows():
-                    sk = clean_code_str(r.iloc[0]) if len(r) > 0 else ""
-                    if not sk:
-                        sk = clean_code_str(r.iloc[7]) if len(r) > 7 else ""
+                _, rows = _fast_read_xlsx_sheet_rows(wb, "select")
+                for r in rows:
+                    sk = clean_code_str(_cell(r, 0)) or clean_code_str(_cell(r, 7))
                     if not sk:
                         continue
-                    raw_nm = str(r.iloc[8]).strip() if len(r) > 8 and pd.notna(r.iloc[8]) else ""
-                    cat_id = r.iloc[16] if len(r) > 16 else None
-                    opt_d = str(r.iloc[3]).strip() if len(r) > 3 and pd.notna(r.iloc[3]) else ""
-
+                    raw_nm = _clean_s(_cell(r, 8))
+                    cat_id = _cell(r, 16)
+                    opt_d = _clean_s(_cell(r, 3))
                     jan_str = _extract_jan_13digits(cat_id, opt_d, raw_nm)
                     if jan_str:
                         res["jan_dict"][sk] = jan_str
-
-                    if raw_nm and raw_nm != "nan":
+                    if raw_nm:
                         res["raw_title_dict"][sk] = raw_nm
                         nm_clean = raw_nm.split("】", 1)[-1].strip() if "】" in raw_nm else raw_nm.strip()
                         nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
                         res["full_title_dict"][sk] = nm_clean
-
-                    std_p = int(clean_num(r.iloc[10])) if len(r) > 10 else 0
-                    if std_p > 0: res["std_price_dict"][sk] = std_p
-                    sell_p = int(clean_num(r.iloc[11])) if len(r) > 11 else 0
+                    std_p = int(clean_num(_cell(r, 10)))
+                    if std_p > 0:
+                        res["std_price_dict"][sk] = std_p
+                    sell_p = int(clean_num(_cell(r, 11)))
                     if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
                         res["default_min_map"][sk] = sell_p
-                    c_val = clean_num(r.iloc[9]) if len(r) > 9 else 0.0
+                    c_val = clean_num(_cell(r, 9))
                     if c_val > 0:
                         res["cost_dict"][sk] = c_val
 
             if "注文者会社名" in s_names:
+                cols, rows = _fast_read_xlsx_sheet_rows(wb, "注文者会社名")
+                if cols:
+                    res["customer_df"] = pd.DataFrame(rows, columns=cols)
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
+    else:
+        with pd.ExcelFile(master_path) as xls:
+            s_names = xls.sheet_names
+            if "新原価" in s_names:
+                cdf = pd.read_excel(xls, sheet_name="新原価")
+                for r in cdf.itertuples(index=False, name=None):
+                    sk = clean_code_str(_cell(r, 0))
+                    if not sk: continue
+                    co = clean_num(_cell(r, 1))
+                    if co > 0: res["cost_dict"][sk] = co
+                    min_p = int(clean_num(_cell(r, 3)))
+                    if 50 <= min_p < 90000: res["default_min_map"][sk] = min_p
+            if "加盟店価格" in s_names:
+                mdf = pd.read_excel(xls, sheet_name="加盟店価格")
+                if len(mdf.columns) >= 14:
+                    seen_comp_skus = {}
+                    for r in mdf.itertuples(index=False, name=None):
+                        sku_mgmt = clean_code_str(_cell(r, 3))
+                        sku_num = clean_code_str(_cell(r, 4))
+                        skus = [s for s in (sku_mgmt, sku_num) if s]
+                        if not skus: continue
+                        j_price = int(clean_num(_cell(r, 9)))
+                        n_min_price = int(clean_num(_cell(r, 13)))
+                        m_comp = _clean_s(_cell(r, 12))
+                        if m_comp == "#N/A": m_comp = ""
+                        norm_comp = re.sub(r'[\s\u3000\xa0]+', '', m_comp) if m_comp else ""
+                        norm_nfkc = _norm_comp_key_strict(m_comp) if m_comp else ""
+                        for s in skus:
+                            if 50 <= n_min_price < 90000: res["default_min_map"][s] = n_min_price
+                            if m_comp and 50 <= j_price < 90000:
+                                res["cust_sku_map"][(m_comp, s)] = j_price
+                                if norm_comp: res["cust_sku_map"][(norm_comp, s)] = j_price
+                                if norm_nfkc:
+                                    res["cust_sku_map"][(norm_nfkc, s)] = j_price
+                                    seen_comp_skus.setdefault(norm_nfkc, set()).add(s)
+                    res["cust_sku_counts"] = {k: len(v) for k, v in seen_comp_skus.items()}
+            if "加盟店価格データ" in s_names:
+                ldf = pd.read_excel(xls, sheet_name="加盟店価格データ").drop_duplicates(subset=["商品番号"])
+                for r in ldf.to_dict("records"):
+                    sk = clean_code_str(r.get("商品番号", ""))
+                    if not sk: continue
+                    res["sku_meta"][sk] = {
+                        "商品規格ID": int(clean_num(r.get("商品規格ID", 0))) if pd.notna(r.get("商品規格ID")) else "",
+                        "商品ID": int(clean_num(r.get("商品ID", 0))) if pd.notna(r.get("商品ID")) else "",
+                        "商品管理番号": clean_code_str(r.get("商品管理番号", sk)) or sk,
+                        "商品番号": sk,
+                    }
+            if "加盟店グループ管理" in s_names:
+                gdf = pd.read_excel(xls, sheet_name="加盟店グループ管理")
+                for r in gdf.to_dict("records"):
+                    c_name = _clean_s(r.get("加盟店名", ""))
+                    if not c_name: continue
+                    info_g = {"group_no": clean_code_str(r.get("グループ番号", "")), "member_code": clean_code_str(r.get("加盟店コード", ""))}
+                    res["grp_map"][c_name] = info_g
+                    norm_c = re.sub(r'[\s\u3000\xa0]+', '', c_name)
+                    if norm_c and norm_c not in res["grp_map"]: res["grp_map"][norm_c] = info_g
+            if "ランク価格" in s_names:
+                rdf = pd.read_excel(xls, sheet_name="ランク価格")
+                res["rank_df"] = rdf
+                rk_c = next((c for c in rdf.columns if "ランク名" in str(c) or "ランク" in str(c)), None)
+                sk_c = next((c for c in rdf.columns if any(k in str(c) for k in ("商品番号", "商品コード", "SKU", "品番"))), rdf.columns[0] if len(rdf.columns) else None)
+                pr_c = next((c for c in rdf.columns if any(k in str(c) for k in ("ロット単価", "単価", "下代", "価格"))), None)
+                if rk_c and sk_c and pr_c:
+                    for sk_v, rk_v, pr_v in zip(rdf[sk_c], rdf[rk_c], rdf[pr_c]):
+                        sk = clean_code_str(sk_v)
+                        rk = _normalize_cust_rank_label(rk_v)
+                        pr = int(clean_num(pr_v))
+                        if sk and rk and 50 <= pr < 90000:
+                            res["rank_price_map"][(sk, rk)] = pr
+            if "item" in s_names:
+                idf = pd.read_excel(xls, sheet_name="item")
+                for r in idf.itertuples(index=False, name=None):
+                    sk = clean_code_str(_cell(r, 1)) or clean_code_str(_cell(r, 4))
+                    if not sk: continue
+                    raw_nm = _clean_s(_cell(r, 5))
+                    jan_str = _extract_jan_13digits(_cell(r, 14), raw_nm)
+                    if jan_str: res["jan_dict"][sk] = jan_str
+                    if raw_nm:
+                        res["raw_title_dict"][sk] = raw_nm
+                        nm_clean = raw_nm.split("】", 1)[-1] if "】" in raw_nm else raw_nm
+                        nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
+                        res["full_title_dict"][sk] = nm_clean
+                    std_p = int(clean_num(_cell(r, 9)))
+                    if std_p > 0: res["std_price_dict"][sk] = std_p
+                    sell_p = int(clean_num(_cell(r, 8)))
+                    if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
+                    c_val = clean_num(_cell(r, 16))
+                    if c_val > 0: res["cost_dict"][sk] = c_val
+            if "select" in s_names:
+                sdf = pd.read_excel(xls, sheet_name="select")
+                for r in sdf.itertuples(index=False, name=None):
+                    sk = clean_code_str(_cell(r, 0)) or clean_code_str(_cell(r, 7))
+                    if not sk: continue
+                    raw_nm = _clean_s(_cell(r, 8))
+                    jan_str = _extract_jan_13digits(_cell(r, 16), _clean_s(_cell(r, 3)), raw_nm)
+                    if jan_str: res["jan_dict"][sk] = jan_str
+                    if raw_nm:
+                        res["raw_title_dict"][sk] = raw_nm
+                        nm_clean = raw_nm.split("】", 1)[-1].strip() if "】" in raw_nm else raw_nm.strip()
+                        nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
+                        res["full_title_dict"][sk] = nm_clean
+                    std_p = int(clean_num(_cell(r, 10)))
+                    if std_p > 0: res["std_price_dict"][sk] = std_p
+                    sell_p = int(clean_num(_cell(r, 11)))
+                    if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
+                    c_val = clean_num(_cell(r, 9))
+                    if c_val > 0: res["cost_dict"][sk] = c_val
+            if "注文者会社名" in s_names:
                 res["customer_df"] = pd.read_excel(xls, sheet_name="注文者会社名")
 
+    # 注文者会社名シートから高速O(1)検索用の会社辞書・加盟店ランク辞書を事前構築
+    cdf_cust = res.get("customer_df")
+    if isinstance(cdf_cust, pd.DataFrame) and not cdf_cust.empty:
+        c_name_col = "加盟店名" if "加盟店名" in cdf_cust.columns else cdf_cust.columns[0]
+        rank_col_c = next((c for c in cdf_cust.columns if "加盟店ランク" in str(c)), None)
+        if rank_col_c is None:
+            rank_col_c = next((c for c in cdf_cust.columns if "ランク" in str(c)), None)
+        extra_rks = {rk for (_, rk) in res["rank_price_map"].keys()}
+        seen_opts = set()
+        for r_dict in cdf_cust.to_dict("records"):
+            cn = _clean_s(r_dict.get(c_name_col, ""))
+            if not cn:
+                continue
+            if cn not in seen_opts:
+                seen_opts.add(cn)
+                res["cust_options"].append(cn)
+            res["cust_lookup"][cn] = r_dict
+            norm_cn = _norm_comp_key_strict(cn)
+            if norm_cn and norm_cn not in res["cust_lookup_norm"]:
+                res["cust_lookup_norm"][norm_cn] = r_dict
+            if rank_col_c is not None:
+                rk_norm = _normalize_cust_rank_label(r_dict.get(rank_col_c), extra_valid_ranks=extra_rks)
+                if rk_norm:
+                    res["cust_rank_map"][cn] = rk_norm
+                    if norm_cn:
+                        res["cust_rank_map"][norm_cn] = rk_norm
+    return res
+
+@st.cache_resource(show_spinner=False, max_entries=1)
+def _load_order_r_all_sheets(master_path, master_mtime):
+    if not master_path or not os.path.exists(master_path):
+        return None
+    import pickle
+    try:
+        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v2")
+    except Exception:
+        sig = None
+    pkl_path = os.path.join(GDRIVE_SYNC_DIR, "_order_r_master_cache_v2.pkl")
+    if sig is not None and os.path.exists(pkl_path):
+        try:
+            with open(pkl_path, "rb") as fp_r:
+                cached = pickle.load(fp_r)
+            if isinstance(cached, dict) and cached.get("_sig") == sig and isinstance(cached.get("data"), dict):
+                return cached["data"]
+        except Exception:
+            pass
+    try:
+        res = _build_order_r_parsed_dict(master_path)
+        if sig is not None:
+            try:
+                tmp_pkl = f"{pkl_path}.{os.getpid()}.tmp"
+                with open(tmp_pkl, "wb") as fp_w:
+                    pickle.dump({"_sig": sig, "data": res}, fp_w, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(tmp_pkl, pkl_path)
+            except Exception:
+                pass
         gc.collect()
         return res
     except Exception:
@@ -2756,6 +3030,25 @@ def _consume_smaregi_order_id(order_id_str):
     _save_smaregi_seq_map(cur_map)
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def _scan_b2b_cache_max_smaregi_seq(b2b_path, b2b_mtime, b2b_size, prefix):
+    best = 799
+    try:
+        with open(b2b_path, "r", encoding="utf-8") as f:
+            c_map = json.load(f).get("orders_map", {})
+        for od in c_map.values():
+            if not isinstance(od, dict):
+                continue
+            ec_id = str(od.get("ec_order_id", "") or "").strip()
+            if ec_id.startswith(prefix) and len(ec_id) >= 8 and ec_id[5:].isdigit():
+                seq_v = int(ec_id[5:])
+                if seq_v >= 800 and seq_v > best:
+                    best = seq_v
+    except Exception:
+        pass
+    return best
+
+
 def get_next_smaregi_order_id(ref_dt=None, check_drive=True):
     """スマレジCSV用注文番号を生成する（形式: 西暦下1桁 + MMDD + 800から連番 例: 61202800 -> 61202801 / 翌日 61203800 / 2027年 70101800）"""
     prefix = _smaregi_order_date_prefix(ref_dt=ref_dt)
@@ -2782,20 +3075,14 @@ def get_next_smaregi_order_id(ref_dt=None, check_drive=True):
     except Exception:
         pass
 
-    # 3) B2B受注キャッシュ内に同日800番台のEC注文番号が既に取り込まれていれば自動で追い越す
+    # 3) B2B受注キャッシュ内に同日800番台のEC注文番号が既に取り込まれていれば自動で追い越す（ファイル更新時のみ再走査）
     b2b_cache_p = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
     if os.path.exists(b2b_cache_p):
         try:
-            with open(b2b_cache_p, "r", encoding="utf-8") as f:
-                c_map = json.load(f).get("orders_map", {})
-            for od in c_map.values():
-                if not isinstance(od, dict):
-                    continue
-                ec_id = str(od.get("ec_order_id", "") or "").strip()
-                if ec_id.startswith(prefix) and len(ec_id) >= 8 and ec_id[5:].isdigit():
-                    seq_v = int(ec_id[5:])
-                    if seq_v >= 800:
-                        max_used = max(max_used, seq_v)
+            _b2b_max_s = _scan_b2b_cache_max_smaregi_seq(
+                b2b_cache_p, os.path.getmtime(b2b_cache_p), os.path.getsize(b2b_cache_p), prefix
+            )
+            max_used = max(max_used, int(_b2b_max_s))
         except Exception:
             pass
 
@@ -2920,14 +3207,21 @@ def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map, overr
 
     norm_comp = _norm_c(comp_raw)
     matched_m_row = None
-    if norm_comp and "customer_master_df" in globals() and not customer_master_df.empty:
-        c_col = "加盟店名" if "加盟店名" in customer_master_df.columns else customer_master_df.columns[0]
-        for _, mr in customer_master_df.iterrows():
-            mc_name = str(mr.get(c_col, "")).strip()
-            norm_mc = _norm_c(mc_name)
-            if norm_mc and (norm_mc == norm_comp or norm_comp in norm_mc or norm_mc in norm_comp):
-                matched_m_row = mr
-                break
+    if norm_comp:
+        _cm_fast = globals().get("est_cust_lookup_norm") or {}
+        _cm_exact = globals().get("est_cust_lookup") or {}
+        if comp_raw in _cm_exact:
+            matched_m_row = _cm_exact[comp_raw]
+        elif _norm_comp_key_strict(comp_raw) in _cm_fast:
+            matched_m_row = _cm_fast[_norm_comp_key_strict(comp_raw)]
+        elif "customer_master_df" in globals() and not customer_master_df.empty:
+            c_col = "加盟店名" if "加盟店名" in customer_master_df.columns else customer_master_df.columns[0]
+            for mr in customer_master_df.to_dict("records"):
+                mc_name = str(mr.get(c_col, "")).strip()
+                norm_mc = _norm_c(mc_name)
+                if norm_mc and (norm_mc == norm_comp or norm_comp in norm_mc or norm_mc in norm_comp):
+                    matched_m_row = mr
+                    break
 
     def _m_val(col_candidates, fallback=""):
         if matched_m_row is not None:
@@ -5661,6 +5955,12 @@ ao_info, ng_info, kk_info, hc_info = get_inventory_files_info()
 # 遅延読み込み対象マスタの初期プレースホルダ（必要な画面でのみ実体を読込）
 member_p_path, member_p_mtime = None, 0
 member_cust_sku_map, member_default_min_map = {}, {}
+member_cust_sku_counts = {}
+rank_price_master_map = {}
+est_cust_options = ["（手動入力）"]
+est_cust_lookup = {}
+est_cust_lookup_norm = {}
+est_cust_rank_map = {}
 lotmember_sku_meta_dict = {}
 member_group_master_dict = {}
 jan_master_dict, jan_title_dict, jan_std_price_dict = {}, {}, {}
@@ -5672,45 +5972,103 @@ raw_prod_title_map = {}
 
 _loaded_master_flags = set()
 
+def _get_order_r_master_zero_copy():
+    """@st.cache_resource の order_r 辞書をコピー無し・0.1ms で取得する"""
+    m_p, m_t = get_order_r_master_info()
+    if m_p:
+        return _load_order_r_all_sheets(m_p, m_t), m_p, m_t
+    return None, None, 0
+
 def ensure_cost_master():
     global cost_master_dict
     if not cost_master_dict:
-        _cp, _cm = get_cost_master_file_info()
-        cost_master_dict = load_cost_master(_cp, _cm)
+        m_data, _, _ = _get_order_r_master_zero_copy()
+        if m_data and m_data.get("cost_dict"):
+            cost_master_dict = m_data["cost_dict"]
+        else:
+            _cp, _cm = get_cost_master_file_info()
+            cost_master_dict = load_cost_master(_cp, _cm)
     _loaded_master_flags.add("cost")
     return cost_master_dict
 
 def ensure_jan_master():
     global jan_master_dict, jan_title_dict, jan_std_price_dict
     if "jan" not in _loaded_master_flags:
-        _jp, _jm = get_jan_file_info()
-        jan_master_dict, jan_title_dict, jan_std_price_dict = load_jan_master_v2(_jp, _jm)
+        m_data, _, _ = _get_order_r_master_zero_copy()
+        if m_data and (m_data.get("jan_dict") or m_data.get("full_title_dict")):
+            jan_master_dict = m_data["jan_dict"]
+            jan_title_dict = m_data["full_title_dict"]
+            jan_std_price_dict = m_data["std_price_dict"]
+        else:
+            _jp, _jm = get_jan_file_info()
+            jan_master_dict, jan_title_dict, jan_std_price_dict = load_jan_master_v2(_jp, _jm)
         _loaded_master_flags.add("jan")
     return jan_master_dict, jan_title_dict, jan_std_price_dict
 
 def ensure_member_price_master():
-    global member_p_path, member_p_mtime, member_cust_sku_map, member_default_min_map
+    global member_p_path, member_p_mtime, member_cust_sku_map, member_default_min_map, member_cust_sku_counts, rank_price_master_map
     if "member_price" not in _loaded_master_flags:
-        member_p_path, member_p_mtime = get_member_price_file_info()
-        member_cust_sku_map, member_default_min_map = load_member_price_master_v2(member_p_path, member_p_mtime)
+        m_data, m_p, m_t = _get_order_r_master_zero_copy()
+        if m_data and (m_data.get("cust_sku_map") or m_data.get("default_min_map")):
+            member_p_path, member_p_mtime = m_p, m_t
+            member_cust_sku_map = m_data["cust_sku_map"]
+            member_default_min_map = m_data["default_min_map"]
+            member_cust_sku_counts = m_data.get("cust_sku_counts") or {}
+            rank_price_master_map = m_data.get("rank_price_map") or {}
+        else:
+            member_p_path, member_p_mtime = get_member_price_file_info()
+            member_cust_sku_map, member_default_min_map = load_member_price_master_v2(member_p_path, member_p_mtime)
         _loaded_master_flags.add("member_price")
     return member_cust_sku_map, member_default_min_map
 
 def ensure_lotmember_and_group_masters():
     global lotmember_sku_meta_dict, member_group_master_dict
     if "lot_grp" not in _loaded_master_flags:
-        _lp, _lm = get_lotmember_template_file_info()
-        lotmember_sku_meta_dict = load_lotmember_sku_master(_lp, _lm)
-        _gp, _gm = get_member_group_file_info()
-        member_group_master_dict = load_member_group_master(_gp, _gm)
+        m_data, _, _ = _get_order_r_master_zero_copy()
+        if m_data and (m_data.get("sku_meta") or m_data.get("grp_map")):
+            lotmember_sku_meta_dict = m_data["sku_meta"]
+            member_group_master_dict = m_data["grp_map"]
+        else:
+            _lp, _lm = get_lotmember_template_file_info()
+            lotmember_sku_meta_dict = load_lotmember_sku_master(_lp, _lm)
+            _gp, _gm = get_member_group_file_info()
+            member_group_master_dict = load_member_group_master(_gp, _gm)
         _loaded_master_flags.add("lot_grp")
     return lotmember_sku_meta_dict, member_group_master_dict
 
 def ensure_customer_master():
-    global customer_master_df
+    global customer_master_df, est_cust_options, est_cust_lookup, est_cust_lookup_norm, est_cust_rank_map
     if "customer" not in _loaded_master_flags:
-        _cup, _cum = get_customer_file_info()
-        customer_master_df = load_customer_master(_cup, _cum)
+        m_data, _, _ = _get_order_r_master_zero_copy()
+        if m_data and isinstance(m_data.get("customer_df"), pd.DataFrame) and not m_data["customer_df"].empty:
+            customer_master_df = m_data["customer_df"]
+            est_cust_options = m_data.get("cust_options") or ["（手動入力）"]
+            est_cust_lookup = m_data.get("cust_lookup") or {}
+            est_cust_lookup_norm = m_data.get("cust_lookup_norm") or {}
+            est_cust_rank_map = m_data.get("cust_rank_map") or {}
+        else:
+            _cup, _cum = get_customer_file_info()
+            customer_master_df = load_customer_master(_cup, _cum)
+            if not customer_master_df.empty:
+                c_name_col = "加盟店名" if "加盟店名" in customer_master_df.columns else customer_master_df.columns[0]
+                rank_col_c = next((c for c in customer_master_df.columns if "加盟店ランク" in str(c) or "ランク" in str(c)), None)
+                opts, lk, lkn, rkm = ["（手動入力）"], {}, {}, {}
+                seen_o = set()
+                for r_d in customer_master_df.to_dict("records"):
+                    cn = str(r_d.get(c_name_col, "") or "").strip()
+                    if not cn or cn.lower() == "nan": continue
+                    if cn not in seen_o:
+                        seen_o.add(cn)
+                        opts.append(cn)
+                    lk[cn] = r_d
+                    ncn = _norm_comp_key_strict(cn)
+                    if ncn and ncn not in lkn: lkn[ncn] = r_d
+                    if rank_col_c is not None:
+                        rn = _normalize_cust_rank_label(r_d.get(rank_col_c))
+                        if rn:
+                            rkm[cn] = rn
+                            if ncn: rkm[ncn] = rn
+                est_cust_options, est_cust_lookup, est_cust_lookup_norm, est_cust_rank_map = opts, lk, lkn, rkm
         _loaded_master_flags.add("customer")
     return customer_master_df
 
@@ -5736,27 +6094,27 @@ def ensure_inventory_masters():
         _loaded_master_flags.add("inventory")
     return logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
 
-@st.cache_data(show_spinner=False, max_entries=1)
+@st.cache_resource(show_spinner=False, max_entries=1)
 def _build_raw_prod_title_map_cached(df_len, sig, m_p_raw, m_t_raw):
     rmap = {}
     if not df.empty and "元商品名" in df.columns and "商品コード" in df.columns:
         rmap = df.dropna(subset=["商品コード", "元商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["元商品名"].to_dict()
     if m_p_raw:
         _m_data_raw = _load_order_r_all_sheets(m_p_raw, m_t_raw)
-        if _m_data_raw and _m_data_raw.get("raw_title_dict"):
-            rmap.update(_m_data_raw["raw_title_dict"])
+        if _m_data_raw:
+            if _m_data_raw.get("full_title_dict"):
+                for _kt, _vt in _m_data_raw["full_title_dict"].items():
+                    if _kt not in rmap and _vt:
+                        rmap[_kt] = str(_vt).strip()
+            if _m_data_raw.get("raw_title_dict"):
+                rmap.update(_m_data_raw["raw_title_dict"])
     return rmap
 
 def ensure_raw_prod_title_map():
     global raw_prod_title_map
     if "raw_title" not in _loaded_master_flags:
-        _, _j_titles, _ = ensure_jan_master()
         _mp, _mt = get_order_r_master_info()
-        raw_prod_title_map = dict(_build_raw_prod_title_map_cached(len(df), _data_sig, _mp, _mt))
-        for k_t, v_t in (_j_titles or {}).items():
-            sk_trim = str(k_t).strip()
-            if sk_trim not in raw_prod_title_map:
-                raw_prod_title_map[sk_trim] = str(v_t).strip()
+        raw_prod_title_map = _build_raw_prod_title_map_cached(len(df), _data_sig, _mp, _mt)
         _loaded_master_flags.add("raw_title")
     return raw_prod_title_map
 
@@ -6286,7 +6644,6 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
     ensure_jan_master()
     ensure_customer_master()
     ensure_hanko()
-    ensure_inventory_masters()
     ensure_raw_prod_title_map()
 elif view_type == '🚀 次回値上げ・価格改定シミュレーター':
     ensure_cost_master()
@@ -8068,104 +8425,164 @@ def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df
 # ========================================================
 # ★ 🧮 簡易見積＆利益シミュレーター（＋ 🏷️ 加盟店価格登録CSV作成）
 # ========================================================
-@st.cache_data(show_spinner=False, max_entries=1)
-def _build_simulator_master_cache(df_len, _jan_title_dict, _cost_master_dict, _jan_master_dict, _member_default_min_map, _lotmember_sku_meta_dict):
-    code_to_name_map = df.dropna(subset=["商品コード", "商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict() if not df.empty else {}
-    for k_t, v_t in _jan_title_dict.items():
+@st.cache_resource(show_spinner=False, max_entries=1)
+def _build_simulator_master_cache(df_len, master_mtime, _jan_title_dict, _cost_master_dict, _jan_master_dict, _member_default_min_map, _lotmember_sku_meta_dict):
+    code_to_name_map = (
+        df.dropna(subset=["商品コード", "商品名"])
+        .drop_duplicates(subset=["商品コード"])
+        .set_index("商品コード")["商品名"]
+        .to_dict()
+        if not df.empty else {}
+    )
+    for k_t, v_t in (_jan_title_dict or {}).items():
         sk_trim = str(k_t).strip()
-        if v_t and str(v_t).strip() not in ["", "nan"]:
+        if v_t and str(v_t).strip() not in ("", "nan"):
             code_to_name_map[sk_trim] = str(v_t).strip()
 
-    for sk_inv, inv_info in (logi_inv_map or {}).items():
-        sk_t = str(sk_inv).strip()
-        if sk_t and sk_t not in code_to_name_map and inv_info.get("name"):
-            code_to_name_map[sk_t] = clean_product_name(inv_info["name"])
+    all_code_set = set()
+    for d_src in (code_to_name_map, _cost_master_dict, _jan_master_dict, _jan_title_dict, _member_default_min_map, _lotmember_sku_meta_dict):
+        if d_src:
+            for c in d_src.keys():
+                s = str(c).strip()
+                if s:
+                    all_code_set.add(s)
+    all_code_set.discard("ABA-40")
+    all_code_set.discard("")
+    raw_calc_codes = sorted(all_code_set)
 
-    rev_p_sim, _ = find_file_multidir("*自動見積書原紙*.xls*")
-    if not rev_p_sim:
-        rev_p_sim, _ = find_file_multidir("*AAAa*.xls*")
-    if rev_p_sim and os.path.exists(rev_p_sim):
-        try:
-            with pd.ExcelFile(rev_p_sim) as xls_r:
-                s_nm = next((s for s in xls_r.sheet_names if "商品一覧" in s), xls_r.sheet_names[0])
-                r_df_sim = pd.read_excel(xls_r, sheet_name=s_nm)
-            for _, rr in r_df_sim.iterrows():
-                sk_r = clean_code_str(rr.iloc[0]) if len(rr) > 0 else ""
-                if not sk_r:
-                    continue
-                nm_r = str(rr.iloc[1]).strip() if len(rr) > 1 and pd.notna(rr.iloc[1]) else ""
-                jan_r = _extract_jan_13digits(rr.iloc[6] if len(rr) > 6 else "")
-                cost_r = clean_num(rr.iloc[17]) if len(rr) > 17 else 0.0
-                min_s = int(round(clean_num(rr.iloc[18]))) if len(rr) > 18 else 0
-                if nm_r and sk_r not in code_to_name_map:
-                    code_to_name_map[sk_r] = nm_r
-                    _jan_title_dict[sk_r] = nm_r
-                if jan_r and sk_r not in _jan_master_dict:
-                    _jan_master_dict[sk_r] = jan_r
-                if cost_r > 0 and sk_r not in _cost_master_dict:
-                    _cost_master_dict[sk_r] = cost_r
-                if min_s >= 50 and sk_r not in _member_default_min_map:
-                    _member_default_min_map[sk_r] = min_s
-        except Exception:
-            pass
-
-    raw_calc_codes = sorted(list(set(
-        [str(c).strip() for c in code_to_name_map.keys()] +
-        [str(c).strip() for c in _cost_master_dict.keys()] +
-        [str(c).strip() for c in _jan_master_dict.keys()] +
-        [str(c).strip() for c in _jan_title_dict.keys()] +
-        [str(c).strip() for c in _member_default_min_map.keys()] +
-        [str(c).strip() for c in _lotmember_sku_meta_dict.keys()] +
-        [str(c).strip() for c in (logi_inv_map or {}).keys()] +
-        [str(c).strip() for c in (hacchu_master_map or {}).keys()]
-    )))
-    if "ABA-40" in raw_calc_codes: raw_calc_codes.remove("ABA-40")
-    if "" in raw_calc_codes: raw_calc_codes.remove("")
-
-    valid_real_skus = set(_jan_master_dict.keys()) | set(_cost_master_dict.keys()) | set(_member_default_min_map.keys()) | set(_lotmember_sku_meta_dict.keys())
-    parent_sku_candidates = set()
-    for c in raw_calc_codes:
-        if c in valid_real_skus:
+    valid_real_skus = (
+        set((_jan_master_dict or {}).keys())
+        | set((_cost_master_dict or {}).keys())
+        | set((_member_default_min_map or {}).keys())
+        | set((_lotmember_sku_meta_dict or {}).keys())
+    )
+    # ソート済みリスト上の隣接比較（O(N)）で親品番候補を高速除外
+    all_calc_codes = []
+    n_rc = len(raw_calc_codes)
+    for idx_c, c in enumerate(raw_calc_codes):
+        if c not in valid_real_skus and idx_c + 1 < n_rc and raw_calc_codes[idx_c + 1].startswith(c):
             continue
-        for other in raw_calc_codes:
-            if other != c and other.startswith(c) and len(other) > len(c):
-                parent_sku_candidates.add(c)
-                break
-    all_calc_codes = [c for c in raw_calc_codes if c not in parent_sku_candidates]
+        all_calc_codes.append(c)
     return code_to_name_map, all_calc_codes
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def _encode_hanko_b64_cached(h_bytes):
+    return base64.b64encode(h_bytes).decode("utf-8") if h_bytes else ""
 
 if view_type == '🧮 簡易見積＆利益シミュレーター':
     code_to_name_map, all_calc_codes = _build_simulator_master_cache(
-        len(df), jan_title_dict, cost_master_dict, jan_master_dict, member_default_min_map, lotmember_sku_meta_dict
+        len(df), member_p_mtime, jan_title_dict, cost_master_dict, jan_master_dict, member_default_min_map, lotmember_sku_meta_dict
     )
 
-    STANDARD_RANKS = ["ロット単価", "1.05倍", "1.07倍", "1.1倍", "1.15倍", "1.2倍", "1.25倍", "1.3倍", "1.35倍", "1.4倍", "1.45倍", "1.5倍", "0.9倍"]
-    RANK_MULTIPLIERS = {"1.05倍": 1.05, "1.07倍": 1.07, "1.1倍": 1.10, "1.15倍": 1.15, "1.2倍": 1.20, "1.25倍": 1.25, "1.3倍": 1.30, "1.35倍": 1.35, "1.4倍": 1.40, "1.45倍": 1.45, "1.5倍": 1.50, "0.9倍": 0.90}
+    EST_UNREGISTERED_LABEL = "登録無し"
+    EST_UNREGISTERED_PRICE = 99999
+    EST_MANUAL_LABEL = "手動入力"
+    EST_AUTO_BULK_LABEL = "🔄 自動判定（ロット＞ランク）"
+    STANDARD_RANKS = [
+        "ロット単価", EST_UNREGISTERED_LABEL, EST_MANUAL_LABEL,
+        "1.05倍", "1.07倍", "1.1倍", "1.15倍", "1.2倍", "1.25倍",
+        "1.3倍", "1.35倍", "1.4倍", "1.45倍", "1.5倍", "0.9倍"
+    ]
+    BULK_RANK_OPTIONS = [EST_AUTO_BULK_LABEL] + [r for r in STANDARD_RANKS if r != EST_MANUAL_LABEL]
+    RANK_MULTIPLIERS = dict(EST_RANK_MULTIPLIERS)
 
-    def get_sku_details(sku_code, rank_selection="ロット単価", cust_comp_name=""):
+    def get_customer_rank_for_comp(cust_comp_name):
+        c_raw = str(cust_comp_name or "").strip()
+        if not c_raw:
+            return ""
+        if c_raw in est_cust_rank_map:
+            return est_cust_rank_map[c_raw]
+        c_norm = _norm_comp_key_strict(c_raw)
+        if c_norm and c_norm in est_cust_rank_map:
+            return est_cust_rank_map[c_norm]
+        return ""
+
+    def get_lot_price_for_comp_sku(cust_comp_name, sku):
+        c_raw = str(cust_comp_name or "").strip()
+        if not c_raw or not sku:
+            return 0
+        p = member_cust_sku_map.get((c_raw, sku), 0)
+        if p > 0:
+            return int(p)
+        c_nosp = re.sub(r'[\s\u3000\xa0]+', '', c_raw)
+        if c_nosp:
+            p = member_cust_sku_map.get((c_nosp, sku), 0)
+            if p > 0:
+                return int(p)
+        c_nfkc = _norm_comp_key_strict(c_raw)
+        if c_nfkc:
+            p = member_cust_sku_map.get((c_nfkc, sku), 0)
+            if p > 0:
+                return int(p)
+        return 0
+
+    def get_rank_price_for_sku(sku, rank_label, min_p):
+        rk = _normalize_cust_rank_label(rank_label)
+        if not rk:
+            return 0
+        # 1) order_r（マスター）.xlsx の「ランク価格」シートに正確な登録単価があれば最優先
+        reg_p = int(rank_price_master_map.get((sku, rk), 0) or 0)
+        if reg_p > 0:
+            return reg_p
+        # 2) シート未登録の新商品等は 最低下代 × ランク倍率 で算出
+        mult = RANK_MULTIPLIERS.get(rk)
+        if mult and min_p > 0:
+            return int(round(min_p * mult))
+        return 0
+
+    def get_sku_details(sku_code, rank_selection="AUTO", cust_comp_name=""):
+        """
+        価格優先ルール：
+          1) order_r（マスター）.xlsx『加盟店価格』のロット単価（最優先）
+          2) 『注文者会社名』の加盟店ランクに基づくランク価格
+          3) どちらも登録がない場合は 適用ランク='登録無し'・見積単価=99,999
+        """
         s_trim = str(sku_code).strip()
         matched_key = s_trim
         if s_trim not in jan_title_dict and s_trim not in cost_master_dict and s_trim not in member_default_min_map:
-            candidates = [k for k in jan_title_dict.keys() if str(k).strip().startswith(s_trim) or s_trim in str(k)]
-            if candidates: matched_key = str(candidates[0]).strip()
+            for k in jan_title_dict.keys():
+                ks = str(k).strip()
+                if ks.startswith(s_trim) or s_trim in ks:
+                    matched_key = ks
+                    break
         p_name = jan_title_dict.get(matched_key, "")
-        if not p_name or p_name in ["nan", matched_key]:
+        if not p_name or p_name in ("nan", matched_key):
             p_name = code_to_name_map.get(matched_key, s_trim)
         p_jan = jan_master_dict.get(matched_key, "")
         p_cost = int(cost_master_dict.get(matched_key, 0.0))
-        norm_cust = re.sub(r'[\s\u3000\xa0]+', '', str(cust_comp_name)) if cust_comp_name else ""
-        min_p = member_default_min_map.get(matched_key, 0)
-        comp_lot_p = 0
-        if cust_comp_name and (cust_comp_name, matched_key) in member_cust_sku_map:
-            comp_lot_p = member_cust_sku_map[(cust_comp_name, matched_key)]
-        elif norm_cust and (norm_cust, matched_key) in member_cust_sku_map:
-            comp_lot_p = member_cust_sku_map[(norm_cust, matched_key)]
-        clean_r = str(rank_selection).strip() if rank_selection else "ロット単価"
+        min_p = int(member_default_min_map.get(matched_key, 0) or 0)
+        comp_lot_p = get_lot_price_for_comp_sku(cust_comp_name, matched_key)
+        cust_rank = get_customer_rank_for_comp(cust_comp_name)
+
+        clean_r = str(rank_selection).strip() if rank_selection is not None else ""
+        if clean_r in ("", "None", "AUTO", EST_AUTO_BULK_LABEL):
+            # 自動判定（最優先: 加盟店価格ロット単価 ＞ 得意先加盟店ランク ＞ 登録無し）
+            if comp_lot_p > 0:
+                return p_name, p_jan, comp_lot_p, p_cost, min_p, "ロット単価"
+            if cust_rank:
+                rk_p = get_rank_price_for_sku(matched_key, cust_rank, min_p)
+                if rk_p > 0:
+                    return p_name, p_jan, rk_p, p_cost, min_p, cust_rank
+            return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+        if clean_r == "ロット単価":
+            if comp_lot_p > 0:
+                return p_name, p_jan, comp_lot_p, p_cost, min_p, "ロット単価"
+            return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+        if clean_r == EST_UNREGISTERED_LABEL:
+            return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+        if clean_r == EST_MANUAL_LABEL:
+            return p_name, p_jan, 0, p_cost, min_p, EST_MANUAL_LABEL
+
         if clean_r in RANK_MULTIPLIERS:
-            p_price = int(round(min_p * RANK_MULTIPLIERS[clean_r])) if min_p > 0 else 99999
-        else:
-            p_price = comp_lot_p if comp_lot_p > 0 else (min_p if min_p > 0 else 99999)
-        return p_name, p_jan, (p_price if p_price > 0 else 99999), p_cost, min_p, clean_r
+            rk_p = get_rank_price_for_sku(matched_key, clean_r, min_p)
+            if rk_p > 0:
+                return p_name, p_jan, rk_p, p_cost, min_p, clean_r
+            return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+        return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
 
     if "saved_estimates" not in st.session_state:
         st.session_state.saved_estimates = load_saved_quotes()
@@ -8274,7 +8691,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             st.selectbox("🔄 登録区分一括変更", REG_TYPE_OPTIONS, index=1, key=reg_all_k, on_change=lambda: apply_regtype_to_lot_items(st.session_state[reg_all_k]))
         with lc_rk_all:
             rk_all_k = f"lot_rk_all_{s_key}"
-            st.selectbox("🏷️ 価格ランク一括指定", STANDARD_RANKS, key=rk_all_k, on_change=lambda: apply_rank_to_lot_items(st.session_state[rk_all_k], sel_lot_comp))
+            st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_all_k, on_change=lambda: apply_rank_to_lot_items(st.session_state[rk_all_k], sel_lot_comp))
 
         lot_cols_order = ["選択", "登録区分", "商品コード", "商品名", "最低下代", "適用ランク", "登録単価", "単価原価", "粗利額", "粗利率"]
         if st.session_state[lot_items_key]:
@@ -8331,20 +8748,22 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             cur_name = str(row_l.get("商品名", "")).strip() if pd.notna(row_l.get("商品名")) else ""
             cur_min = int(clean_num(row_l.get("最低下代", 0)))
 
-            auto_name_chk, _, auto_price_chk, auto_cost_chk, auto_min_chk, applied_lbl_chk = get_sku_details(c_code, cur_rank if cur_rank != "None" else "ロット単価", sel_lot_comp)
-
-            if c_code != prev_code or not cur_name or cur_name in ["None", c_code] or cur_price == 0:
-                if cur_name in ["", "None", c_code] and auto_name_chk and auto_name_chk != cur_name:
-                    cur_name = auto_name_chk
-                    lot_needs_rerun = True
-                if c_code != prev_code or cur_price == 0:
-                    cur_name, cur_price, cur_cost, cur_min, cur_rank = auto_name_chk, int(auto_price_chk), int(auto_cost_chk), int(auto_min_chk), applied_lbl_chk
-                    lot_needs_rerun = True
-            elif cur_rank != prev_rank:
-                cur_price, cur_rank = int(auto_price_chk), applied_lbl_chk
+            if c_code != prev_code or cur_price == 0:
+                auto_name_chk, _, auto_price_chk, auto_cost_chk, auto_min_chk, applied_lbl_chk = get_sku_details(c_code, "AUTO", sel_lot_comp)
+                cur_name, cur_price, cur_cost, cur_min, cur_rank = auto_name_chk, int(auto_price_chk), int(auto_cost_chk), int(auto_min_chk), applied_lbl_chk
                 lot_needs_rerun = True
-            elif cur_price != prev_price or cur_reg != prev_reg:
-                lot_needs_rerun = True
+            else:
+                if cur_rank != prev_rank:
+                    if cur_rank != EST_MANUAL_LABEL:
+                        _, _, auto_price_chk, _, _, applied_lbl_chk = get_sku_details(c_code, cur_rank, sel_lot_comp)
+                        cur_price, cur_rank = int(auto_price_chk), applied_lbl_chk
+                    lot_needs_rerun = True
+                elif cur_price != prev_price:
+                    if cur_rank == EST_UNREGISTERED_LABEL and cur_price != EST_UNREGISTERED_PRICE and cur_price > 0:
+                        cur_rank = EST_MANUAL_LABEL
+                    lot_needs_rerun = True
+                elif cur_reg != prev_reg:
+                    lot_needs_rerun = True
 
             unit_profit = cur_price - cur_cost
             updated_lot_records.append({
@@ -8391,46 +8810,66 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
 
     elif tab_choice.startswith("📝"):
         st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
-        cust_options, cust_lookup = ["（手動入力）"], {}
-        if not customer_master_df.empty:
-            c_name_col = "加盟店名" if "加盟店名" in customer_master_df.columns else customer_master_df.columns[0]
-            for _, c_row in customer_master_df.iterrows():
-                c_name = str(c_row[c_name_col]).strip()
-                if c_name and c_name != "nan":
-                    cust_options.append(c_name)
-                    cust_lookup[c_name] = c_row
+        cust_options = est_cust_options
+        cust_lookup = est_cust_lookup
+
+        def _recalc_items_for_customer(target_comp_name):
+            if st.session_state[k_items]:
+                for itm in st.session_state[k_items]:
+                    sk_i = str(itm.get("商品コード", "")).strip()
+                    if not sk_i:
+                        continue
+                    _, _, new_p, new_cost, new_min, applied_lbl = get_sku_details(sk_i, "AUTO", target_comp_name)
+                    q_i = max(1, int(clean_num(itm.get("数量", 1))))
+                    c_i = int(new_cost) if int(new_cost) > 0 else int(clean_num(itm.get("単価原価", 0)))
+                    tot_i = q_i * int(new_p)
+                    prof_i = tot_i - (q_i * c_i)
+                    itm["適用ランク"] = applied_lbl
+                    itm["見積単価"] = int(new_p)
+                    itm["最低下代"] = int(new_min)
+                    itm["単価原価"] = c_i
+                    itm["合計金額"] = tot_i
+                    itm["粗利額"] = prof_i
+                    itm["粗利率"] = f"{(prof_i / tot_i * 100):.1f}%" if tot_i > 0 else "-"
+                st.session_state[k_ver] += 1
 
         def on_customer_change():
             selected = st.session_state.get(k_sel_c, "（手動入力）")
             if selected == "（手動入力）" or selected not in cust_lookup:
                 for k_f in [k_comp, k_person, k_post, k_addr, k_s_comp, k_s_person, k_s_post, k_s_addr, k_s_tel]: st.session_state[k_f] = ""
+                _recalc_items_for_customer("")
             else:
                 row_c = cust_lookup[selected]
-                sei = str(row_c.get("責任者姓", "")).strip() if pd.notna(row_c.get("責任者姓", "")) else ""
-                mei = str(row_c.get("責任者名", "")).strip() if pd.notna(row_c.get("責任者名", "")) else ""
+                def _gv(col_nm):
+                    v = row_c.get(col_nm, "")
+                    if v is None or (isinstance(v, float) and math.isnan(v)): return ""
+                    s = str(v).strip()
+                    return "" if s.lower() == "nan" else s
+                sei, mei = _gv("責任者姓"), _gv("責任者名")
                 p_name = f"{sei} {mei}".strip()
                 if p_name and "様" not in p_name: p_name += " 様"
-                p_code = str(row_c.get("郵便番号", "")).replace(".0", "").strip() if pd.notna(row_c.get("郵便番号", "")) else ""
-                pref = str(row_c.get("都道府県", "")).strip() if pd.notna(row_c.get("都道府県", "")) else ""
-                a1 = str(row_c.get("住所１", "")).strip() if pd.notna(row_c.get("住所１", "")) else ""
-                a2 = str(row_c.get("住所２", "")).strip() if pd.notna(row_c.get("住所２", "")) else ""
+                p_code = _gv("郵便番号").replace(".0", "")
+                pref, a1, a2 = _gv("都道府県"), _gv("住所１"), _gv("住所２")
                 full_addr = f"{pref}{a1} {a2}".strip()
-                tel = str(row_c.get("電話番号", "")).strip() if pd.notna(row_c.get("電話番号", "")) else ""
+                tel = _gv("電話番号")
                 st.session_state[k_comp] = st.session_state[k_s_comp] = selected
                 st.session_state[k_person] = st.session_state[k_s_person] = p_name
                 st.session_state[k_post] = st.session_state[k_s_post] = p_code
                 st.session_state[k_addr] = st.session_state[k_s_addr] = full_addr
                 st.session_state[k_s_tel] = tel
-                if st.session_state[k_items]:
-                    for itm in st.session_state[k_items]:
-                        if itm.get("適用ランク") == "ロット単価":
-                            _, _, new_p, _, new_min, _ = get_sku_details(itm["商品コード"], "ロット単価", selected)
-                            itm["見積単価"], itm["最低下代"] = new_p, new_min
-                    st.session_state[k_ver] += 1
+                _recalc_items_for_customer(selected)
 
         if st.session_state.get(k_sel_c) not in cust_options:
             st.session_state[k_sel_c] = "（手動入力）"
         st.selectbox("🔍 加盟店・取引先を選択（検索可能）", cust_options, key=k_sel_c, on_change=on_customer_change)
+        _sel_comp_preview = st.session_state.get(k_comp, "") or ("" if st.session_state.get(k_sel_c) == "（手動入力）" else st.session_state.get(k_sel_c, ""))
+        if _sel_comp_preview:
+            _c_rk_disp = get_customer_rank_for_comp(_sel_comp_preview)
+            _c_lot_cnt = int(member_cust_sku_counts.get(_norm_comp_key_strict(_sel_comp_preview), 0))
+            if _c_rk_disp:
+                st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク **`{_c_rk_disp}`** ＞ 未登録は **`登録無し (¥99,999)`**")
+            else:
+                st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク：**未設定**（ロット単価が無い商品は **`登録無し (¥99,999)`** を表示）")
 
         col_addr1, col_addr2 = st.columns(2)
         with col_addr1:
@@ -8471,7 +8910,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                     item["粗利率"] = f"{(item['粗利額'] / item['合計金額'] * 100):.1f}%" if item["合計金額"] > 0 else "-"
                 st.session_state[k_ver] += 1
 
-        c_btn_del, c_btn_clear, c_rank_box, _ = st.columns([1.5, 1.2, 2.0, 1.3])
+        c_btn_del, c_btn_clear, c_rank_box, c_btn_recalc = st.columns([1.4, 1.0, 2.1, 1.5])
         trigger_delete_selected = False
         with c_btn_del:
             if st.button("🗑️ 選択した行を削除", key=f"btn_del_{s_key}"): trigger_delete_selected = True
@@ -8482,7 +8921,13 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                 st.rerun()
         with c_rank_box:
             rk_key = f"in_cust_rank_{s_key}"
-            st.selectbox("🏷️ 価格ランク一括指定", STANDARD_RANKS, key=rk_key, on_change=lambda: apply_rank_to_all_items(st.session_state[rk_key], q_cust_comp), label_visibility="collapsed")
+            if st.session_state.get(rk_key) not in BULK_RANK_OPTIONS:
+                st.session_state[rk_key] = EST_AUTO_BULK_LABEL
+            st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_key, on_change=lambda: apply_rank_to_all_items(st.session_state[rk_key], q_cust_comp), label_visibility="collapsed")
+        with c_btn_recalc:
+            if st.button("🔄 優先順で再判定", key=f"btn_recalc_auto_{s_key}", use_container_width=True, help="全行を『加盟店価格ロット単価 ＞ 得意先ランク ＞ 登録無し(¥99,999)』で再計算します"):
+                _recalc_items_for_customer(q_cust_comp)
+                st.rerun()
 
         cols_order = ["選択", "商品コード", "商品名", "JANコード", "最低下代", "適用ランク", "数量", "見積単価", "合計金額", "単価原価", "粗利額", "粗利率"]
         if st.session_state[k_items]:
@@ -8543,29 +8988,36 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             cur_jan = str(row_e.get("JANコード", "")).strip() if pd.notna(row_e.get("JANコード")) else ""
             cur_min = int(clean_num(row_e.get("最低下代", 0)))
 
-            auto_name, auto_jan, auto_price, auto_cost, auto_min, applied_lbl = get_sku_details(c_code, cur_rank if cur_rank != "None" else "ロット単価", q_cust_comp)
-
             if c_code != prev_code or cur_price == 0:
+                auto_name, auto_jan, auto_price, auto_cost, auto_min, applied_lbl = get_sku_details(c_code, "AUTO", q_cust_comp)
                 cur_name, cur_jan, cur_price, cur_cost, cur_min, cur_rank = auto_name, str(auto_jan), int(auto_price), int(auto_cost), int(auto_min), applied_lbl
                 needs_rerun = True
             else:
-                if (not cur_name or cur_name in ["None", "nan", c_code]) and auto_name and auto_name != cur_name:
-                    cur_name = auto_name
-                    needs_rerun = True
-                if (not cur_jan or cur_jan in ["None", "nan"]) and auto_jan and str(auto_jan) != cur_jan:
-                    cur_jan = str(auto_jan)
-                    needs_rerun = True
-                if int(auto_cost) > 0 and cur_cost != int(auto_cost):
-                 cur_cost = int(auto_cost)
-                 needs_rerun = True
-                if cur_min == 0 and int(auto_min) > 0:
-                    cur_min = int(auto_min)
-                    needs_rerun = True
                 if cur_rank != prev_rank:
-                    cur_price, cur_rank = int(auto_price), applied_lbl
+                    if cur_rank != EST_MANUAL_LABEL:
+                        _, _, auto_price, _, _, applied_lbl = get_sku_details(c_code, cur_rank, q_cust_comp)
+                        cur_price, cur_rank = int(auto_price), applied_lbl
                     needs_rerun = True
-                elif cur_qty != prev_qty or cur_price != prev_price:
+                elif cur_price != prev_price:
+                    if cur_rank == EST_UNREGISTERED_LABEL and cur_price != EST_UNREGISTERED_PRICE and cur_price > 0:
+                        cur_rank = EST_MANUAL_LABEL
                     needs_rerun = True
+                elif cur_qty != prev_qty:
+                    needs_rerun = True
+                if (not cur_name or cur_name in ("None", "nan", c_code)) or (not cur_jan or cur_jan in ("None", "nan")) or (cur_min == 0):
+                    auto_name, auto_jan, _, auto_cost, auto_min, _ = get_sku_details(c_code, "AUTO", q_cust_comp)
+                    if (not cur_name or cur_name in ("None", "nan", c_code)) and auto_name and auto_name != cur_name:
+                        cur_name = auto_name
+                        needs_rerun = True
+                    if (not cur_jan or cur_jan in ("None", "nan")) and auto_jan and str(auto_jan) != cur_jan:
+                        cur_jan = str(auto_jan)
+                        needs_rerun = True
+                    if int(auto_cost) > 0 and cur_cost == 0:
+                        cur_cost = int(auto_cost)
+                        needs_rerun = True
+                    if cur_min == 0 and int(auto_min) > 0:
+                        cur_min = int(auto_min)
+                        needs_rerun = True
 
             new_total = cur_qty * cur_price
             new_profit = new_total - (cur_qty * cur_cost)
@@ -8590,6 +9042,16 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             q_tax = int(round((q_tot_sales + q_shipping_fee) * 0.10))
             q_grand_total = q_tot_sales + q_shipping_fee + q_tax
 
+            _unreg_skus = [
+                str(r["商品コード"]) for r in updated_records
+                if r.get("適用ランク") == EST_UNREGISTERED_LABEL or int(clean_num(r.get("見積単価", 0))) == EST_UNREGISTERED_PRICE
+            ]
+            if _unreg_skus:
+                st.warning(
+                    f"⚠️ **価格未登録（`登録無し` / `¥99,999`）の商品が {len(_unreg_skus)} 品目あります：** `{', '.join(_unreg_skus)}`  \n"
+                    f"表の **「適用ランク」** を選ぶか、**「見積単価」** を直接入力してください（入力すると自動で手動入力へ切り替わります）。"
+                )
+
             st.markdown(f"""
             <div class="total-card" style="margin-top:10px;">
                 <b>数量合計:</b> <span style="font-size:16px; font-weight:bold; color:#1a73e8;">{q_tot_qty:,} 個</span> &nbsp;|&nbsp;
@@ -8601,18 +9063,25 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
             </div>
             """, unsafe_allow_html=True)
 
-            row_cust_master = cust_lookup.get(q_cust_comp, {})
-            cust_id_val = str(row_cust_master.get("加盟店ID", row_cust_master.get("顧客ID", -1))).replace(".0", "") if isinstance(row_cust_master, pd.Series) else -1
-            cust_sei_val = str(row_cust_master.get("責任者姓", "ご担当者")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("責任者姓")) else "ご担当者"
-            cust_mei_val = str(row_cust_master.get("責任者名", "様")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("責任者名")) else "様"
-            cust_k_sei = str(row_cust_master.get("責任者姓カナ", "")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("責任者姓カナ")) else ""
-            cust_k_mei = str(row_cust_master.get("責任者名カナ", "")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("責任者名カナ")) else ""
-            cust_email_val = str(row_cust_master.get("メールアドレス", "")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("メールアドレス")) else ""
-            cust_fax_val = str(row_cust_master.get("FAX番号", "")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("FAX番号")) else ""
-            cust_pref_val = str(row_cust_master.get("都道府県", "")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("都道府県")) else ""
-            cust_addr1_val = str(row_cust_master.get("住所１", q_cust_addr)).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("住所１")) else q_cust_addr
-            cust_addr2_val = str(row_cust_master.get("住所２", "")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("住所２")) else ""
-            cust_rank_label = str(row_cust_master.get("加盟店ランク", "ロット単価")).strip() if isinstance(row_cust_master, pd.Series) and pd.notna(row_cust_master.get("加盟店ランク")) else "ロット単価"
+            row_cust_master = cust_lookup.get(q_cust_comp) or est_cust_lookup_norm.get(_norm_comp_key_strict(q_cust_comp)) or {}
+            def _cm_str(k_col, default_v=""):
+                v = row_cust_master.get(k_col, None) if isinstance(row_cust_master, (dict, pd.Series)) else None
+                if v is None or (isinstance(v, float) and math.isnan(v)):
+                    return default_v
+                s = str(v).strip()
+                return default_v if (not s or s.lower() == "nan") else s
+            _raw_cid = _cm_str("加盟店ID", _cm_str("顧客ID", ""))
+            cust_id_val = _raw_cid.replace(".0", "") if _raw_cid else -1
+            cust_sei_val = _cm_str("責任者姓", "ご担当者")
+            cust_mei_val = _cm_str("責任者名", "様")
+            cust_k_sei = _cm_str("責任者姓カナ", "")
+            cust_k_mei = _cm_str("責任者名カナ", "")
+            cust_email_val = _cm_str("メールアドレス", "")
+            cust_fax_val = _cm_str("FAX番号", "")
+            cust_pref_val = _cm_str("都道府県", "")
+            cust_addr1_val = _cm_str("住所１", q_cust_addr)
+            cust_addr2_val = _cm_str("住所２", "")
+            cust_rank_label = _cm_str("加盟店ランク", "登録無し")
 
             current_estimate_obj = {
                 "id": len(st.session_state.saved_estimates) + 840, "q_no": q_no, "staff": est_staff,
@@ -8715,7 +9184,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                 wb.save(out)
                 return out.getvalue()
 
-            hanko_base64 = base64.b64encode(hanko_bytes).decode("utf-8") if hanko_bytes else ""
+            hanko_base64 = _encode_hanko_b64_cached(hanko_bytes)
             pdf_rows_html = "".join([
                 f"<tr><td style='text-align:center;'>{idx + 1}</td><td style='text-align:left;'>{r['商品名']} ({r['商品コード']})</td>"
                 f"<td style='text-align:center;'>{r['JANコード']}</td><td style='text-align:right;'>{r['数量']:,}</td>"
@@ -8795,8 +9264,8 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
                     args=(next_smaregi_id,)
                 )
             st.write("")
-            st.markdown("##### 👁️ PDFプレビュー表示＆ワンクリックPDF保存")
-            components.html(pdf_template_html, height=720, scrolling=True)
+            with st.expander("👁️ PDFプレビュー表示＆ワンクリックPDF保存（クリックして開く）", expanded=False):
+                components.html(pdf_template_html, height=720, scrolling=True)
 
     elif tab_choice.startswith("📋"):
         st.markdown(f"##### 📋 保存済み見積一覧（担当: {est_staff}）")
