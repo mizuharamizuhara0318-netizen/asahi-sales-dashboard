@@ -140,31 +140,44 @@ def _verify_login_credentials(selected_role_or_id, input_pw, creds):
         return "staff"
     return None
 
-_AUTH_COOKIE_NAME = "asahi_dash_auth_v1"
-_AUTH_COOKIE_TTL_SEC = 30 * 86400  # 30日間ログイン維持
+_AUTH_COOKIE_NAME = "asahi_dash_session_v2"
+_LEGACY_AUTH_COOKIE_NAME = "asahi_dash_auth_v1"
+_AUTH_SESSION_MAX_SEC = 12 * 3600  # 復元・スリープ対策の安全上限（最大12時間 or 翌朝4時JST）
 
 def _auth_signing_key(creds):
-    return f"{creds['admin_pw_hash']}:{creds['staff_pw_hash']}:asahi-cookie-v1".encode("utf-8")
+    return f"{creds['admin_pw_hash']}:{creds['staff_pw_hash']}:asahi-session-v2".encode("utf-8")
 
-def _make_auth_token(role, creds, ttl_sec=_AUTH_COOKIE_TTL_SEC):
-    exp_ts = int(time.time()) + int(ttl_sec)
-    payload = f"{role}.{exp_ts}"
+def _calc_session_expiry_ts(now_epoch=None, max_sec=_AUTH_SESSION_MAX_SEC):
+    """最大12時間、または翌朝4:00(JST)の早い方を安全上限にする"""
+    now_t = int(time.time()) if now_epoch is None else int(now_epoch)
+    cap_12h = now_t + int(max_sec)
+    jst_now = datetime.utcfromtimestamp(now_t) + timedelta(hours=9)
+    next_4am_jst = jst_now.replace(hour=4, minute=0, second=0, microsecond=0)
+    if jst_now >= next_4am_jst:
+        next_4am_jst = next_4am_jst + timedelta(days=1)
+    delta_4am = int((next_4am_jst - jst_now).total_seconds())
+    return min(cap_12h, now_t + max(60, delta_4am))
+
+def _make_auth_token(role, creds, exp_ts=None):
+    exp_val = _calc_session_expiry_ts() if exp_ts is None else int(exp_ts)
+    payload = f"{role}.{exp_val}"
     sig = hmac.new(_auth_signing_key(creds), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
+    return f"{payload}.{sig}", exp_val
 
 def _verify_auth_token(token_str, creds):
     s = str(token_str or "").strip()
     if not s or s.count(".") != 2:
-        return None
+        return None, 0
     role, exp_s, sig = s.split(".", 2)
     if role not in ("admin", "staff") or not exp_s.isdigit():
-        return None
-    if int(exp_s) <= int(time.time()):
-        return None
+        return None, 0
+    exp_val = int(exp_s)
+    if exp_val <= int(time.time()):
+        return None, 0
     expected = hmac.new(_auth_signing_key(creds), f"{role}.{exp_s}".encode("utf-8"), hashlib.sha256).hexdigest()
     if hmac.compare_digest(sig, expected):
-        return role
-    return None
+        return role, exp_val
+    return None, 0
 
 def _read_auth_cookie_safe():
     try:
@@ -182,22 +195,29 @@ def _emit_auth_cookie_js(token_val=None, clear=False):
         (function(){{
           try {{
             var isHttps = (window.location.protocol === "https:");
-            var c = "{_AUTH_COOKIE_NAME}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; SameSite=Lax" + (isHttps ? "; Secure" : "");
-            try {{ window.parent.document.cookie = c; }} catch(e) {{}}
-            try {{ document.cookie = c; }} catch(e) {{}}
+            var suf = "; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; SameSite=Lax" + (isHttps ? "; Secure" : "");
+            var names = ["{_AUTH_COOKIE_NAME}", "{_LEGACY_AUTH_COOKIE_NAME}"];
+            for (var i = 0; i < names.length; i++) {{
+              var c = names[i] + "=" + suf;
+              try {{ window.parent.document.cookie = c; }} catch(e) {{}}
+              try {{ document.cookie = c; }} catch(e) {{}}
+            }}
           }} catch(e) {{}}
         }})();
         </script>"""
         components.html(js, height=0, width=0)
     elif token_val:
         safe_tok = re.sub(r'[^a-zA-Z0-9._-]', '', str(token_val))
+        # ★ max-age / expires を付けない「ブラウザ・セッションCookie」→ ブラウザ/PCを閉じると自動消滅！
         js = f"""<script>
         (function(){{
           try {{
             var isHttps = (window.location.protocol === "https:");
-            var c = "{_AUTH_COOKIE_NAME}={safe_tok}; path=/; max-age={_AUTH_COOKIE_TTL_SEC}; SameSite=Lax" + (isHttps ? "; Secure" : "");
-            try {{ window.parent.document.cookie = c; }} catch(e) {{}}
-            try {{ document.cookie = c; }} catch(e) {{}}
+            var sec = isHttps ? "; Secure" : "";
+            var cNew = "{_AUTH_COOKIE_NAME}={safe_tok}; path=/; SameSite=Lax" + sec;
+            var cOld = "{_LEGACY_AUTH_COOKIE_NAME}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; SameSite=Lax" + sec;
+            try {{ window.parent.document.cookie = cOld; window.parent.document.cookie = cNew; }} catch(e) {{}}
+            try {{ document.cookie = cOld; document.cookie = cNew; }} catch(e) {{}}
           }} catch(e) {{}}
         }})();
         </script>"""
@@ -209,13 +229,22 @@ _AUTH_USING_DEFAULT_PW = bool(_AUTH_CREDS["using_defaults"])
 if LOCAL_MEETING_MODE:
     st.session_state["auth_role"] = "staff"
 else:
+    # 開きっぱなし＋PCスリープで翌朝を迎えた場合も確実に期限切れログアウトさせる
+    if st.session_state.get("auth_role") in ("admin", "staff"):
+        _cur_exp = int(st.session_state.get("_auth_exp_ts", 0) or 0)
+        if _cur_exp > 0 and _cur_exp <= int(time.time()):
+            st.session_state.pop("auth_role", None)
+            st.session_state.pop("_auth_exp_ts", None)
+            st.session_state["_pending_clear_auth_cookie"] = True
+
     if (
         st.session_state.get("auth_role") not in ("admin", "staff")
         and not st.session_state.get("_logged_out_explicitly", False)
     ):
-        _cookie_role = _verify_auth_token(_read_auth_cookie_safe(), _AUTH_CREDS)
+        _cookie_role, _cookie_exp = _verify_auth_token(_read_auth_cookie_safe(), _AUTH_CREDS)
         if _cookie_role in ("admin", "staff"):
             st.session_state["auth_role"] = _cookie_role
+            st.session_state["_auth_exp_ts"] = _cookie_exp
 
     if st.session_state.get("auth_role") not in ("admin", "staff"):
         if st.session_state.pop("_pending_clear_auth_cookie", False):
@@ -260,21 +289,15 @@ else:
                     key="login_role_dropdown",
                 )
                 _in_upw = st.text_input("パスワード", type="password", placeholder="パスワードを入力")
-                _keep_30d = st.checkbox(
-                    "🔓 ログイン状態を30日間保持する（再読み込み・休止後も自動ログイン）",
-                    value=True,
-                    key="login_keep_30d_chk",
-                )
                 _login_sub = st.form_submit_button("🔓 ログイン", type="primary", use_container_width=True)
                 if _login_sub:
                     _matched_role = _verify_login_credentials(_in_role, _in_upw, _AUTH_CREDS)
                     if _matched_role in ("admin", "staff"):
+                        _new_tok, _new_exp = _make_auth_token(_matched_role, _AUTH_CREDS)
                         st.session_state["auth_role"] = _matched_role
+                        st.session_state["_auth_exp_ts"] = _new_exp
                         st.session_state.pop("_logged_out_explicitly", None)
-                        if _keep_30d:
-                            st.session_state["_pending_set_auth_cookie"] = _make_auth_token(_matched_role, _AUTH_CREDS)
-                        else:
-                            st.session_state["_pending_clear_auth_cookie"] = True
+                        st.session_state["_pending_set_auth_cookie"] = _new_tok
                         st.rerun()
                     else:
                         st.error("❌ 選択した種別のパスワードが正しくありません。")
@@ -282,7 +305,8 @@ else:
                 "<div class='login-role-note'>"
                 "<b>👤 スタッフログイン：</b>自動同期OFFでサクサク動作（必要な時だけ手動更新）<br>"
                 "<b>🔑 管理人ログイン：</b>裏処理でGoogleドライブ自動差分同期・データ管理対応<br>"
-                "<span style='color:#64748b;'>※30日間保持がONなら、画面更新・PCスリープ・アプリ更新後も自動ログインされます。</span>"
+                "<span style='color:#475569;'><b>🔒 自動ログアウト：</b>ブラウザ・PCを閉じると自動ログアウトされます"
+                "（作業中の画面更新では切れません／スリープ対策で最大12時間・翌朝4時にも自動リセット）。</span>"
                 "</div>",
                 unsafe_allow_html=True,
             )
@@ -5975,6 +5999,7 @@ with st.sidebar:
         with _sb_rc2:
             if st.button("🚪 ログアウト", key="sb_logout_btn", use_container_width=True):
                 st.session_state.pop("auth_role", None)
+                st.session_state.pop("_auth_exp_ts", None)
                 st.session_state["_logged_out_explicitly"] = True
                 st.session_state["_pending_clear_auth_cookie"] = True
                 st.rerun()
