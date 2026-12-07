@@ -239,6 +239,8 @@ AMZ_DAILY_SYNC_DIR = os.path.join(GDRIVE_SYNC_DIR, "amazon_daily")
 os.makedirs(AMZ_DAILY_SYNC_DIR, exist_ok=True)
 AMZ_SHIP_CACHE_DIR = os.path.join(GDRIVE_SYNC_DIR, "amazon_shipments")
 os.makedirs(AMZ_SHIP_CACHE_DIR, exist_ok=True)
+RAKUTEN_CACHE_DIR = os.path.join(GDRIVE_SYNC_DIR, "rakuten_data")
+os.makedirs(RAKUTEN_CACHE_DIR, exist_ok=True)
 
 CACHE_FILE = os.path.join(BASE_DIR, "sales_cache.parquet")
 SAVED_QUOTES_FILE = os.path.join(BASE_SHARE, "saved_estimates.json")
@@ -358,6 +360,12 @@ def _is_amazon_ad_csv_name(fname):
     s = str(fname or "").lower()
     bn = os.path.basename(s)
     return any(k in bn for k in ("広告", "amz_ad_", "campaign", "キャンペーン")) or ("広告済み" in s) or ("アマゾン広告" in s)
+
+
+def _is_rakuten_item_csv_name(fname):
+    s = str(fname or "").lower()
+    bn = os.path.basename(s)
+    return ("item_list" in bn) or ("楽天" in bn) or ("rakuten" in bn) or ("楽天売上" in s) or ("rakuten_data" in s)
 
 # ========================================================
 # ★ 🛡️ Phase 1 安全基盤（年度動的判定・原子的保存・3世代バックアップ・マージ保存）
@@ -3209,7 +3217,7 @@ def load_and_prep_data(file_sig=""):
     for norm_key in sorted(unique_by_name.keys()):
         f = unique_by_name[norm_key]
         bname = os.path.basename(f)
-        if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname or _is_amazon_ad_csv_name(f):
+        if bname.startswith("order_") or bname.startswith("item_class_lotmember") or "ランク" in bname or "ロジザード" in bname or "在庫" in bname or _is_amazon_ad_csv_name(f) or _is_rakuten_item_csv_name(f):
             continue
         _abs_f_norm = os.path.abspath(f).replace("\\", "/")
         if (
@@ -3372,11 +3380,11 @@ def render_universal_table(df_data, max_h=600):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return
-    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "年月", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)", "出荷日", "出荷日時(JST)", "Amazon注文番号", "出荷ID", "出荷明細ID", "お届け予定日", "通貨", "配送チャネル", "注文日", "注文日時(JST)", "注文ステータス", "明細ステータス", "ASIN", "（子）ASIN", "おすすめ率", "利益率", "金額種別", "B2B注文", "配送経路", "配送レベル", "販売チャネル", "手数料根拠", "データ元", "更新日時"}
+    center_cols = {"番号", "順位", "優先", "日付", "販売期間", "最終売上日", "初回売上日", "未販売期間", "目標達成率", "通期進捗率", "前年比", "粗利率", "構成比", "倉庫", "センター", "判定", "受注日", "納入期日", "チャネル", "状態", "ROAS", "損益分岐ROAS", "ACOS", "CVR", "実効粗利率", "検索上部IS", "V_ROAS", "S_ROAS", "費用構成比", "売上構成比", "前回ROAS", "今回ROAS", "ROAS変動", "前回比ROAS", "変化率", "年月", "月度", "区分", "平均CPC", "平均CVR", "ベンダーROAS", "セラーROAS", "受注ID", "EC注文番号", "受注日時", "出荷予定日", "ステータス", "見込達成率(残含)", "出荷日", "出荷日時(JST)", "Amazon注文番号", "出荷ID", "出荷明細ID", "お届け予定日", "通貨", "配送チャネル", "注文日", "注文日時(JST)", "注文ステータス", "明細ステータス", "ASIN", "（子）ASIN", "おすすめ率", "利益率", "金額種別", "B2B注文", "配送経路", "配送レベル", "販売チャネル", "手数料根拠", "データ元", "更新日時", "転換率", "直帰率", "離脱率", "お気に入り率", "商品リピート率", "評価", "在庫0日", "診断区分", "自社区分"}
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
         "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
-        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "タイトル", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県"
+        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "タイトル", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県", "商品管理番号", "親ジャンル", "ジャンル", "売れない原因・診断詳細", "推奨改善アクション"
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -3404,7 +3412,7 @@ def render_universal_table(df_data, max_h=600):
             w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
             _is_fin_num = isinstance(val, numbers.Real) and (not isinstance(val, bool)) and pd.notna(val) and math.isfinite(float(val))
             if _is_fin_num and c not in center_cols:
-                val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "数量増減", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減"] else f"{int(round(val)):,}"
+                val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "数量増減", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減", "アクセス増減", "個数増減"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "color: #0f172a;")
             cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} {_tot_fw} white-space:nowrap;'>{val_str}</td>")
@@ -5025,13 +5033,14 @@ VIEW_CATEGORIES = {
         '📈 商品別 前年実績比較',
         '📊 得意先別 前年実績比較',
     ],
-    "⚡ B2B・在庫・Amazon": [
+    "⚡ B2B・在庫・Amazon・楽天": [
         '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
         '🏭 在庫・確保数＆発注検討アラート',
         '🛒 アマゾン日別注文数＆利益計算出力',
         '📦 Amazon注文・FBA出荷実績（SP-API）',
         '📢 Amazon広告ROAS・損益分岐分析',
         '🔍 Amazon売れ筋リサーチ',
+        '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)',
     ],
     "🧮 見積・価格改定": [
         '🧮 簡易見積＆利益シミュレーター',
@@ -5315,7 +5324,7 @@ else:
             st.write("")
             st.info(f"📦 ロジザード登録: **{len(logi_inv_map):,} 品番** | 🔒 弥生確保: **{len(yayoi_kakuho_map):,} 品番** | 📋 発注検討表: **{len(hacchu_master_map):,} 品番**")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']:
+        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
             st.write("")
             quick_choice = '当月'
         else:
@@ -8587,7 +8596,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     pname_norm_pairs = [(pn, _norm_search_text(pn)) for pn in uniq_pnames if pn]
     return first_seen, c2n, p_list, u_custs, cust_norm_pairs, sku_norm_pairs, pname_norm_pairs
 
-_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']
+_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']
 exclude_smilekids_ana = False
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs, _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = _build_sales_lookup_cache(
@@ -8670,7 +8679,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）']:
+if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
     filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
@@ -8694,7 +8703,7 @@ else:
         ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）']:
+if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
     if exclude_smilekids_ana:
         filtered = _exclude_smilekids_cust(filtered)
         if not ly_filtered.empty:
@@ -18819,5 +18828,1093 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
                 )
                 car_agg["構成比"] = car_agg["出荷数量合計"].apply(lambda q: f"{(q / tot_q_tr * 100.0):.1f}%")
                 render_universal_table(car_agg[["配送業者", "出荷件数", "出荷数量合計", "構成比", "商品金額合計(税込)"]], max_h=360)
+
+    st.stop()
+
+
+# ========================================================
+# ★ 🛍️ 楽天：商品分析＆売れない原因診断（RMS商品分析CSV連動・月別履歴対応）
+# ========================================================
+def _sync_rakuten_csvs_from_gdrive(force=False):
+    """Googleドライブの『楽天売上』『楽天』『楽天データ』フォルダおよび直下から楽天商品分析CSVを超軽量差分同期"""
+    if LOCAL_MEETING_MODE or os.path.exists(BASE_SHARE):
+        return False
+    os.makedirs(RAKUTEN_CACHE_DIR, exist_ok=True)
+    if IS_STAFF_ROLE and (not force) and glob.glob(os.path.join(RAKUTEN_CACHE_DIR, "*.csv")):
+        return False
+    now_ts = time.time()
+    last_ts = float(st.session_state.get("_rakuten_sync_ts", 0.0))
+    if (not force) and (now_ts - last_ts < 300):
+        return False
+
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=25)
+    if not service or not folder_id:
+        return False
+
+    try:
+        meta_p = os.path.join(RAKUTEN_CACHE_DIR, "_rakuten_sync_meta.json")
+        local_meta = {}
+        if os.path.exists(meta_p):
+            try:
+                with open(meta_p, "r", encoding="utf-8") as fm:
+                    local_meta = json.load(fm)
+            except Exception:
+                local_meta = {}
+
+        target_fids = []
+        for sub_nm in ("楽天売上", "楽天データ", "楽天"):
+            target_fids.extend(_find_direct_subfolder_ids_global(service, folder_id, sub_nm))
+
+        downloaded = []
+        # 1) 専用サブフォルダ内のCSVをすべて同期
+        for tfid in target_fids:
+            for it in _list_drive_children_all_global(service, tfid):
+                if it.get("mimeType") == "application/vnd.google-apps.folder":
+                    continue
+                fn = it.get("name", "")
+                if not fn.lower().endswith(".csv"):
+                    continue
+                fid = it["id"]
+                mt = it.get("modifiedTime", "")
+                dst_p = os.path.join(RAKUTEN_CACHE_DIR, fn)
+                if force or (not os.path.exists(dst_p)) or local_meta.get(fid) != mt:
+                    _download_gdrive_file_atomic(service, fid, dst_p, copy_to_base=False, is_gsheet=False)
+                    local_meta[fid] = mt
+                    downloaded.append(fn)
+
+        # 2) ルート直下に置かれた *item_list*.csv / *楽天*.csv も自動回収
+        for it in _list_drive_children_all_global(service, folder_id):
+            if it.get("mimeType") == "application/vnd.google-apps.folder":
+                continue
+            fn = it.get("name", "")
+            if not fn.lower().endswith(".csv") or (not _is_rakuten_item_csv_name(fn)):
+                continue
+            fid = it["id"]
+            mt = it.get("modifiedTime", "")
+            dst_p = os.path.join(RAKUTEN_CACHE_DIR, fn)
+            if force or (not os.path.exists(dst_p)) or local_meta.get(fid) != mt:
+                _download_gdrive_file_atomic(service, fid, dst_p, copy_to_base=False, is_gsheet=False)
+                local_meta[fid] = mt
+                downloaded.append(fn)
+
+        if downloaded or (not os.path.exists(meta_p)):
+            _atomic_write_json(meta_p, local_meta, keep_backups=0)
+        st.session_state["_rakuten_sync_ts"] = now_ts
+        if downloaded:
+            _parse_rakuten_item_csv_cached.clear()
+        return bool(downloaded)
+    except Exception:
+        st.session_state["_rakuten_sync_ts"] = now_ts - 240
+        return False
+
+
+def _extract_rakuten_ym_from_meta_or_name(file_path):
+    """RMS商品分析CSVの3行目『表示期間,2026年11月から2026年11月』またはファイル名から YYYY年MM月 を判定"""
+    bn = os.path.basename(str(file_path or ""))
+    period_raw = ""
+    if file_path and os.path.exists(file_path):
+        try:
+            raw_head = open(file_path, "rb").read(2048)
+            for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+                try:
+                    txt = raw_head.decode(enc)
+                    for ln in txt.splitlines()[:8]:
+                        if "表示期間" in ln:
+                            parts = ln.split(",", 1)
+                            period_raw = parts[1].strip().strip('"') if len(parts) > 1 else ln
+                            m_p = re.search(r'(20\d{2})年(0?[1-9]|1[0-2])月', period_raw)
+                            if m_p:
+                                return f"{int(m_p.group(1)):04d}年{int(m_p.group(2)):02d}月", period_raw
+                    break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    m_fn = re.search(r'(20\d{2})[-_年]?(0[1-9]|1[0-2])', bn)
+    if m_fn:
+        ym_s = f"{int(m_fn.group(1)):04d}年{int(m_fn.group(2)):02d}月"
+        return ym_s, period_raw or ym_s
+    mt_dt = (datetime.utcfromtimestamp(os.path.getmtime(file_path)) + timedelta(hours=9)) if (file_path and os.path.exists(file_path)) else _now_jst_safe()
+    ym_fb = mt_dt.strftime("%Y年%m月")
+    return ym_fb, period_raw or ym_fb
+
+
+def _discover_rakuten_item_csvs():
+    """ローカル共有フォルダ・キャッシュ・BASE_DIRから月別の楽天商品分析CSVを自動検出する"""
+    scan_roots = [
+        (os.path.join(BASE_SHARE, "楽天売上"), 3, False),
+        (os.path.join(BASE_SHARE, "楽天データ"), 3, False),
+        (os.path.join(BASE_SHARE, "楽天"), 3, False),
+        (RAKUTEN_CACHE_DIR, 2, False),
+        (BASE_SHARE, 2, True),
+        (GDRIVE_SYNC_DIR, 1, True),
+        (BASE_DIR, 1, True),
+    ]
+    cands = []
+    seen = set()
+    for d, prio, require_name_match in scan_roots:
+        if not d or not os.path.exists(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                if not fn.lower().endswith(".csv"):
+                    continue
+                if require_name_match and (not _is_rakuten_item_csv_name(fn)):
+                    continue
+                fp = os.path.join(d, fn)
+                if not os.path.isfile(fp):
+                    continue
+                ap = os.path.abspath(fp)
+                if ap in seen:
+                    continue
+                seen.add(ap)
+                cands.append((fp, prio, os.path.getmtime(fp)))
+        except Exception:
+            continue
+
+    by_ym = {}
+    for fp, prio, mt in cands:
+        ym, period_raw = _extract_rakuten_ym_from_meta_or_name(fp)
+        rank_t = (prio, mt)
+        cur = by_ym.get(ym)
+        if cur is None or rank_t > (cur["prio"], cur["mtime"]):
+            by_ym[ym] = {
+                "ym": ym,
+                "path": fp,
+                "name": os.path.basename(fp),
+                "mtime": mt,
+                "size": os.path.getsize(fp),
+                "prio": prio,
+                "period_raw": period_raw,
+            }
+    return {ym: by_ym[ym] for ym in sorted(by_ym.keys(), reverse=True)}
+
+
+@st.cache_data(show_spinner=False, max_entries=12)
+def _parse_rakuten_item_csv_cached(file_path, file_mtime, file_size):
+    """楽天市場RMS『商品分析CSV（*_item_list.csv）』を高速ベクトル解析し、診断用指標を付与する"""
+    if not file_path or not os.path.exists(file_path):
+        return pd.DataFrame(), ""
+
+    raw_df = None
+    period_label = ""
+    for enc in ("utf-8-sig", "utf-8", "cp932", "shift_jis"):
+        try:
+            with open(file_path, "r", encoding=enc, errors="replace") as fp:
+                head_lines = [fp.readline() for _ in range(15)]
+            hdr_idx = None
+            for idx_l, ln in enumerate(head_lines):
+                if "表示期間" in ln and not period_label:
+                    parts = ln.split(",", 1)
+                    if len(parts) > 1:
+                        period_label = parts[1].strip().strip('"')
+                if ("商品名" in ln) and ("アクセス人数" in ln or "転換率" in ln or "商品管理番号" in ln):
+                    hdr_idx = idx_l
+                    break
+            if hdr_idx is None:
+                continue
+            raw_df = pd.read_csv(file_path, encoding=enc, skiprows=hdr_idx, low_memory=False)
+            if raw_df is not None and not raw_df.empty:
+                break
+        except Exception:
+            continue
+
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame(), period_label
+
+    raw_df.columns = [str(c).strip() for c in raw_df.columns]
+
+    def _pnum_s(col_name, default=0.0):
+        if col_name not in raw_df.columns:
+            return pd.Series([default] * len(raw_df), index=raw_df.index, dtype="float64")
+        return pd.to_numeric(
+            raw_df[col_name].astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False).str.strip(),
+            errors="coerce",
+        ).fillna(default)
+
+    def _pstr_s(col_name):
+        if col_name not in raw_df.columns:
+            return pd.Series([""] * len(raw_df), index=raw_df.index, dtype="object")
+        return raw_df[col_name].fillna("").astype(str).str.strip().replace({"nan": "", "None": ""})
+
+    out = pd.DataFrame(index=raw_df.index)
+    out["商品管理番号"] = _pstr_s("商品管理番号")
+    out["商品番号"] = _pstr_s("商品番号")
+    out["商品番号"] = out["商品番号"].where(out["商品番号"].ne(""), out["商品管理番号"])
+    out["商品ID"] = _pstr_s("商品ID").str.replace(r'\.0$', '', regex=True)
+    out["カタログID"] = _pstr_s("カタログID").str.replace(r'\.0$', '', regex=True)
+
+    raw_title = _pstr_s("商品名")
+    out["元商品名"] = raw_title
+    clean_ttl = raw_title.str.replace(r'(?i)<br\s*/?>', ' ', regex=True)
+    clean_ttl = clean_ttl.str.replace(r'【ポイント\d+倍[^】]*】', '', regex=True)
+    clean_ttl = clean_ttl.str.replace(r'\s+', ' ', regex=True).str.strip()
+    out["商品名"] = clean_ttl.where(clean_ttl.ne(""), raw_title)
+
+    out["ジャンル"] = _pstr_s("ジャンル")
+    out["親ジャンル"] = out["ジャンル"].str.split(">").str[0].str.strip()
+    out["小ジャンル"] = out["ジャンル"].str.split(">").str[-1].str.strip()
+
+    out["売上"] = _pnum_s("売上").round().astype("int64")
+    out["売上件数"] = _pnum_s("売上件数").round().astype("int32")
+    out["売上個数"] = _pnum_s("売上個数").round().astype("int32")
+    out["アクセス人数"] = _pnum_s("アクセス人数").round().astype("int32")
+    out["ユニークユーザー数"] = _pnum_s("ユニークユーザー数").round().astype("int32")
+    out["転換率_num"] = _pnum_s("転換率").round(2)
+    out["客単価"] = _pnum_s("客単価").round().astype("int32")
+    out["新規購入件数"] = _pnum_s("新規購入件数").round().astype("int32")
+    out["リピート購入件数"] = _pnum_s("リピート購入件数").round().astype("int32")
+    out["商品リピート件数"] = _pnum_s("商品リピート件数").round().astype("int32")
+    out["商品リピート率_num"] = _pnum_s("商品リピート率").round(2)
+    out["未購入アクセス人数"] = _pnum_s("未購入アクセス人数").round().astype("int32")
+    out["レビュー投稿数"] = _pnum_s("レビュー投稿数").round().astype("int32")
+    out["レビュー評価"] = _pnum_s("レビュー総合評価（点）").round(2)
+    out["総レビュー数"] = _pnum_s("総レビュー数").round().astype("int32")
+    out["滞在時間_秒"] = _pnum_s("滞在時間（秒）").round().astype("int32")
+    out["直帰数"] = _pnum_s("直帰数").round().astype("int32")
+    out["離脱数"] = _pnum_s("離脱数").round().astype("int32")
+    out["離脱率_num"] = _pnum_s("離脱率").round(2)
+    out["お気に入り登録"] = _pnum_s("お気に入り登録ユーザ数").round().astype("int32")
+    out["お気に入り累計"] = _pnum_s("お気に入り総ユーザ数").round().astype("int32")
+    out["在庫数"] = _pnum_s("在庫数").round().astype("int32")
+    out["在庫0日日数"] = _pnum_s("在庫0日日数").round().astype("int32")
+
+    acc_safe = out["アクセス人数"].replace(0, 1)
+    out["直帰率_num"] = (out["直帰数"] / acc_safe * 100.0).where(out["アクセス人数"] > 0, 0.0).round(1)
+    out["お気に入り率_num"] = (out["お気に入り登録"] / acc_safe * 100.0).where(out["アクセス人数"] > 0, 0.0).round(2)
+
+    out["ブランド接頭辞"] = out["商品番号"].str.extract(r'^([a-zA-Z]+)-', expand=False).fillna("その他").str.lower()
+    is_own = out["商品番号"].str.lower().str.startswith("sk-") | raw_title.str.contains("スマイルキッズ|旭電機", regex=True, na=False)
+    out["自社区分"] = is_own.map(lambda b: "🏢 自社(SK)" if b else "🏷️ 仕入・他社")
+
+    out["_search_blob"] = (
+        out["商品番号"] + " " + out["商品管理番号"] + " " + out["元商品名"] + " " + out["ジャンル"] + " " + out["カタログID"]
+    ).map(_norm_search_text)
+
+    out = out[out["商品番号"].ne("") | out["商品名"].ne("")].reset_index(drop=True)
+    return out, period_label
+
+
+def _diagnose_rakuten_items(
+    rk_df,
+    min_access_th=30,
+    low_cvr_th=2.0,
+    high_cvr_th=5.0,
+    stockout_days_th=3,
+    store_avg_unit_price=None,
+):
+    """全商品に『売れない原因タイプ』『具体的な原因メモ』『推奨改善アクション』『推定機会損失額』を自動判定"""
+    if rk_df is None or rk_df.empty:
+        return pd.DataFrame()
+
+    w = rk_df.copy()
+    sold_pos = w[w["客単価"] > 0]
+    if store_avg_unit_price is None:
+        store_avg_unit_price = int(sold_pos["客単価"].median()) if not sold_pos.empty else 1500
+    est_price_s = w["客単価"].where(w["客単価"] > 0, store_avg_unit_price)
+
+    diag_cat = []
+    diag_reason = []
+    diag_action = []
+    loss_yen = []
+    priority_rank = []
+
+    for r, est_p in zip(w.itertuples(index=False), est_price_s.tolist()):
+        acc = int(r.アクセス人数)
+        qty = int(r.売上個数)
+        orders = int(r.売上件数)
+        sales = int(r.売上)
+        cvr = float(r.転換率_num)
+        stay = int(r.滞在時間_秒)
+        bounce = float(r.直帰率_num)
+        fav = int(r.お気に入り登録)
+        fav_tot = int(r.お気に入り累計)
+        fav_rate = float(r.お気に入り率_num)
+        rev_score = float(r.レビュー評価)
+        rev_cnt = int(r.総レビュー数)
+        stock = int(r.在庫数)
+        so_days = int(r.在庫0日日数)
+
+        # 1) 欠品・在庫切れによる機会損失
+        if (so_days >= stockout_days_th or (stock == 0 and so_days > 0)) and acc >= 10:
+            cat = "🚨 欠品・在庫切れ損失"
+            if sales > 0 and so_days < 30:
+                est_loss = int(round((sales / max(1, 30 - so_days)) * so_days))
+            else:
+                target_rate = max(cvr, low_cvr_th) / 100.0
+                est_loss = int(round(acc * target_rate * est_p * min(1.0, max(0.3, so_days / 30.0))))
+            rsn = f"月間{so_days}日間欠品（現在庫{stock}個）なのにアクセス{acc:,}人あり"
+            act = "最優先で在庫補充／納品リードタイム見直し・欠品再入荷通知の活用"
+            prio = 1
+
+        # 2) アクセスは十分あるのに転換率が低い（ページ・価格・送料・レビュー問題）
+        elif acc >= min_access_th and cvr < low_cvr_th:
+            cat = "🔥 高アクセス×低転換（要ページ改善）"
+            sub_reasons = []
+            sub_actions = []
+            if fav >= 5 or fav_rate >= 3.0 or fav_tot >= 100:
+                sub_reasons.append(f"お気に入り多(当月{fav}件/累計{fav_tot}件)＝価格・送料・SALE待ち")
+                sub_actions.append("お気に入り層向けクーポン/ポイント倍増・送料込み見直し")
+            if stay <= 55 and bounce >= 80.0:
+                sub_reasons.append(f"即直帰(滞在{stay}秒・直帰率{bounce:.0f}%)＝1枚目画像・タイトルと内容にギャップ")
+                sub_actions.append("サムネ1枚目・冒頭ベネフィット・価格/送料表記を即改善")
+            if rev_cnt > 0 and rev_score <= 3.8:
+                sub_reasons.append(f"低レビュー(★{rev_score:.2f}/{rev_cnt}件)が購入を阻害")
+                sub_actions.append("低評価の不満点に対するQ&A・注意点・改良点をLP冒頭へ追記")
+            elif rev_cnt == 0:
+                sub_reasons.append("レビュー0件で安心感不足")
+                sub_actions.append("レビュー投稿特典/サンクスメールで初期レビュー獲得")
+            if not sub_reasons:
+                if stay >= 60:
+                    sub_reasons.append(f"滞在{stay}秒と読まれているが離脱＝競合との価格・送料・納期負け")
+                    sub_actions.append("競合の送料込み価格・あす楽/翌日配送・セット割を比較見直し")
+                else:
+                    sub_reasons.append(f"アクセス{acc:,}人に対し転換率{cvr:.2f}%と低迷")
+                    sub_actions.append("サムネ刷新・送料ハードル緩和・LP構成見直し")
+
+            rsn = " ／ ".join(sub_reasons[:2])
+            act = " ／ ".join(sub_actions[:2])
+            est_loss = int(round(acc * max(0.0, (low_cvr_th - cvr) / 100.0) * est_p))
+            prio = 2
+
+        # 3) 転換率が高いのにアクセスが少ない（隠れヒット候補＝露出を増やせば即売れる）
+        elif cvr >= high_cvr_th and qty >= 2 and 10 <= acc < max(80, min_access_th * 2):
+            cat = "💎 高転換×露出不足（伸ばし頃）"
+            rsn = f"転換率{cvr:.1f}%と非常に高いがアクセス{acc:,}人のみ（見られていない）"
+            act = "RPP広告の個別入札UP・商品名に検索キーワード追加・サムネ訴求強化"
+            scaled_cvr = min(cvr * 0.5, 10.0) / 100.0
+            add_acc = min(60, max(10, max(80, min_access_th * 2) - acc))
+            est_loss = int(round(add_acc * scaled_cvr * est_p))
+            prio = 3
+
+        # 4) 主力エース商品（アクセスも転換率も良好）
+        elif acc >= min_access_th and cvr >= low_cvr_th:
+            cat = "🌟 主力エース（好調）"
+            if stock <= 5:
+                rsn = f"好調（売上¥{sales:,}/CVR{cvr:.1f}%）だが現在庫{stock}個と少なめ"
+                act = "欠品防止の早め補充＋まとめ買い・関連商品回遊で客単価UP"
+            else:
+                rsn = f"アクセス{acc:,}人・転換率{cvr:.1f}%で安定稼動（リピート{int(r.リピート購入件数)}件）"
+                act = "現状維持＋お気に入り累計層へのイベント時クーポン配信"
+            est_loss = 0
+            prio = 5
+
+        # 5) 露出・アクセス不足で未販売
+        elif acc > 0 and qty == 0:
+            cat = "🧊 アクセス不足（埋没・未販売）"
+            if rev_cnt == 0:
+                rsn = f"アクセス{acc:,}人と露出不足＋レビュー0件で埋没"
+            else:
+                rsn = f"アクセス{acc:,}人とそもそも見られていない"
+            act = "検索サジェスト語を商品名冒頭へ追加・サムネ刷新（需要薄なら整理検討）"
+            est_loss = 0
+            prio = 4
+
+        # 6) 完全未稼働
+        elif acc == 0:
+            cat = "💤 アクセス0（未稼働）"
+            rsn = "月間アクセス0人（検索圏外・季節外・在庫0等）"
+            act = "売る商品ならSEO/カテゴリ設定確認・不要品なら商品整理"
+            est_loss = 0
+            prio = 6
+
+        # 7) 安定稼働（少量売上）
+        else:
+            cat = "✅ 安定稼働（少量売上）"
+            rsn = f"アクセス{acc:,}人から{qty:,}個販売（CVR{cvr:.1f}%）"
+            act = "レビュー蓄積・キーワード補強でアクセス底上げ"
+            est_loss = 0
+            prio = 7
+
+        diag_cat.append(cat)
+        diag_reason.append(rsn)
+        diag_action.append(act)
+        loss_yen.append(est_loss)
+        priority_rank.append(prio)
+
+    w["診断区分"] = diag_cat
+    w["売れない原因・診断詳細"] = diag_reason
+    w["推奨改善アクション"] = diag_action
+    w["推定機会損失"] = loss_yen
+    w["_prio"] = priority_rank
+    return w
+
+
+def build_rakuten_notebook_markdown(diag_df, ym_label, period_raw, min_acc, low_cvr, high_cvr, own_only=False):
+    """楽天商品分析の確定集計・売れない原因別改善リストを Gemini Notebook / AI企画資料用 Markdown へ出力"""
+    now_s = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+    tot_items = len(diag_df)
+    sold_items = int((diag_df["売上個数"] > 0).sum()) if tot_items > 0 else 0
+    tot_sales = int(diag_df["売上"].sum()) if tot_items > 0 else 0
+    tot_orders = int(diag_df["売上件数"].sum()) if tot_items > 0 else 0
+    tot_qty = int(diag_df["売上個数"].sum()) if tot_items > 0 else 0
+    tot_acc = int(diag_df["アクセス人数"].sum()) if tot_items > 0 else 0
+    store_cvr = (tot_orders / tot_acc * 100.0) if tot_acc > 0 else 0.0
+    tot_loss = int(diag_df["推定機会損失"].sum()) if tot_items > 0 else 0
+
+    md_parts = [
+        f"# 楽天市場 商品分析＆売れない原因診断レポート（{ym_label}）",
+        "",
+        "## 1. 集計前提・診断基準",
+        f"- **対象月度**: {ym_label}（CSV期間: {period_raw or ym_label}）",
+        f"- **対象範囲**: {'自社商品（スマイルキッズ/SK）のみ' if own_only else '店舗全商品'}",
+        f"- **診断しきい値**: アクセス基準 `{min_acc}人以上` ／ 低転換率 `{low_cvr:.1f}%未満` ／ 高転換率 `{high_cvr:.1f}%以上`",
+        f"- **出力日時**: {now_s} JST",
+        "",
+        "## 2. 全体サマリー（確定値）",
+        "| 指標 | 実績値 |",
+        "| --- | --- |",
+        f"| 対象商品数（うち売上1個以上） | {tot_items:,} 商品（{sold_items:,} 商品 / 稼働率 {(sold_items/tot_items*100 if tot_items else 0):.1f}%） |",
+        f"| 売上合計 / 売上個数（件数） | ¥{tot_sales:,} / {tot_qty:,} 個（{tot_orders:,} 件） |",
+        f"| 合計アクセス人数 / 店舗平均転換率 | {tot_acc:,} 人 / {store_cvr:.2f}% |",
+        f"| 推定機会損失 合計（欠品＋低転換＋露出不足） | ¥{tot_loss:,} |",
+        "",
+    ]
+
+    if diag_df.empty:
+        return "\n".join(md_parts)
+
+    # 3. 診断区分別サマリー
+    cat_agg = diag_df.groupby("診断区分", as_index=False).agg(
+        商品数=("商品番号", "count"),
+        売上合計=("売上", "sum"),
+        売上個数=("売上個数", "sum"),
+        アクセス計=("アクセス人数", "sum"),
+        推定機会損失=("推定機会損失", "sum"),
+    ).sort_values("推定機会損失", ascending=False)
+    md_parts += [
+        "## 3. 診断区分別 サマリー（売れない原因の内訳）",
+        _df_to_md_table(cat_agg, max_rows=15),
+        "",
+    ]
+
+    def _fmt_sub_tbl(sub_df, max_r=30):
+        if sub_df.empty:
+            return "（該当なし）"
+        t = sub_df.head(max_r).copy().reset_index(drop=True)
+        t.insert(0, "順位", range(1, len(t) + 1))
+        t["商品名(抜粋)"] = t["商品名"].astype(str).str.slice(0, 32)
+        t["転換率"] = t["転換率_num"].map(lambda x: f"{x:.2f}%")
+        t["直帰率"] = t["直帰率_num"].map(lambda x: f"{x:.0f}%")
+        t["評価"] = t.apply(lambda r: f"★{r['レビュー評価']:.1f}({r['総レビュー数']})" if r["総レビュー数"] > 0 else "0件", axis=1)
+        cols_s = ["順位", "商品番号", "商品名(抜粋)", "売上", "売上個数", "アクセス人数", "転換率", "お気に入り登録", "滞在時間_秒", "直帰率", "評価", "在庫数", "在庫0日日数", "推定機会損失", "売れない原因・診断詳細", "推奨改善アクション"]
+        return _df_to_md_table(t[[c for c in cols_s if c in t.columns]], max_rows=max_r)
+
+    low_cvr_df = diag_df[diag_df["診断区分"].str.startswith("🔥")].sort_values(["アクセス人数", "推定機会損失"], ascending=[False, False])
+    so_df = diag_df[diag_df["診断区分"].str.startswith("🚨")].sort_values(["推定機会損失", "アクセス人数"], ascending=[False, False])
+    gem_df = diag_df[diag_df["診断区分"].str.startswith("💎")].sort_values(["売上", "転換率_num"], ascending=[False, False])
+    top_df = diag_df.sort_values(["売上", "売上個数"], ascending=[False, False])
+
+    md_parts += [
+        f"## 4. 【最優先改善】アクセスがあるのに売れていない商品 TOP30（全 {len(low_cvr_df):,} 商品）",
+        _fmt_sub_tbl(low_cvr_df, max_r=30),
+        "",
+        f"## 5. 【欠品損失】在庫切れで機会損失している商品 TOP25（全 {len(so_df):,} 商品）",
+        _fmt_sub_tbl(so_df, max_r=25),
+        "",
+        f"## 6. 【伸ばし頃】転換率が高いのにアクセス不足の隠れヒット TOP25（全 {len(gem_df):,} 商品）",
+        _fmt_sub_tbl(gem_df, max_r=25),
+        "",
+        "## 7. 売上上位商品 TOP30",
+        _fmt_sub_tbl(top_df, max_r=30),
+        "",
+        "## 8. Gemini Notebook 改善立案プロンプト例",
+        "- 「『高アクセス×低転換』の上位10商品について、サムネ・商品名・価格/送料・レビューの観点で具体的な改善優先順位と施策案を表にして」",
+        "- 「『高転換×露出不足』の商品から、RPP広告やイベント露出を増やすべきTOP5とその理由をまとめて」",
+        "- 「欠品損失が出ている商品の補充優先リストを会議報告用に3分で説明できる形に要約して」",
+    ]
+    return "\n".join(md_parts)
+
+
+if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)':
+    st.markdown("#### 🛍️ 楽天市場：商品分析 ＆ 売れない原因診断（RMS商品分析CSV連動）")
+    _sync_rakuten_csvs_from_gdrive(force=False)
+
+    rk_files_map = _discover_rakuten_item_csvs()
+
+    rk_top1, rk_top2, rk_top3 = st.columns([1.45, 2.55, 1.0])
+    with rk_top2:
+        with st.expander("📥 楽天RMS『商品分析CSV（*_item_list.csv）』をアップロード（複数月同時OK）", expanded=(not bool(rk_files_map))):
+            st.caption("※RMS「データ分析 ＞ 商品分析」からダウンロードしたCSVをそのままドロップすると、月別に自動整理してGoogleドライブ『楽天売上』フォルダへ保存します。")
+            up_rk_files = st.file_uploader(
+                "楽天 商品分析CSV（例: 202611_item_list.csv）を選択",
+                type=["csv"],
+                accept_multiple_files=True,
+                key="rakuten_item_csv_uploader",
+            )
+            if up_rk_files and st.button("💾 楽天CSVを取り込んで保存", type="primary", use_container_width=True, key="rakuten_save_up_btn"):
+                saved_rk = []
+                local_rk_dir = os.path.join(BASE_SHARE, "楽天売上")
+                for uf in up_rk_files:
+                    fn_r = uf.name
+                    raw_b = uf.getbuffer()
+                    dst_cache = os.path.join(RAKUTEN_CACHE_DIR, fn_r)
+                    os.makedirs(RAKUTEN_CACHE_DIR, exist_ok=True)
+                    with open(dst_cache, "wb") as fo:
+                        fo.write(raw_b)
+                    if os.path.exists(BASE_SHARE):
+                        try:
+                            os.makedirs(local_rk_dir, exist_ok=True)
+                            with open(os.path.join(local_rk_dir, fn_r), "wb") as fo2:
+                                fo2.write(raw_b)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            upload_file_to_gdrive(dst_cache, fn_r, subfolder_parts=["楽天売上"])
+                        except Exception:
+                            pass
+                    saved_rk.append(fn_r)
+                _parse_rakuten_item_csv_cached.clear()
+                st.success(f"✅ {len(saved_rk)} 件の楽天商品分析CSVを保存・反映しました: {', '.join(saved_rk)}")
+                time.sleep(0.3)
+                st.rerun()
+
+    with rk_top3:
+        st.write("")
+        if st.button("🔄 ドライブ再同期", use_container_width=True, key="rk_force_sync_btn", help="Googleドライブ『楽天売上』から最新CSVを再取得します"):
+            with st.spinner("楽天CSVを再同期しています..."):
+                _sync_rakuten_csvs_from_gdrive(force=True)
+                _parse_rakuten_item_csv_cached.clear()
+            st.rerun()
+
+    if not rk_files_map:
+        st.info("まだ楽天の商品分析CSVが登録されていません。上のアップローダーから `202611_item_list.csv` 等を取り込むか、Googleドライブの `楽天売上` フォルダへ配置してください。")
+        st.stop()
+
+    rk_ym_list = list(rk_files_map.keys())
+    with rk_top1:
+        sel_rk_ym = st.selectbox("📅 対象月度", rk_ym_list, index=0, key="rk_target_ym_sel")
+
+    sel_rk_meta = rk_files_map[sel_rk_ym]
+    rk_raw_df, rk_period_raw = _parse_rakuten_item_csv_cached(
+        sel_rk_meta["path"], sel_rk_meta["mtime"], sel_rk_meta["size"]
+    )
+    if rk_raw_df.empty:
+        st.warning(f"選択されたCSV（`{sel_rk_meta['name']}`）から商品データを読み取れませんでした。RMS『商品分析』CSVか確認してください。")
+        st.stop()
+
+    # 前月データがあれば自動ロード（前月比比較用）
+    sel_rk_idx = rk_ym_list.index(sel_rk_ym)
+    prev_rk_ym = rk_ym_list[sel_rk_idx + 1] if (sel_rk_idx + 1) < len(rk_ym_list) else None
+    prev_rk_df = pd.DataFrame()
+    if prev_rk_ym:
+        pm_meta = rk_files_map[prev_rk_ym]
+        prev_rk_df, _ = _parse_rakuten_item_csv_cached(pm_meta["path"], pm_meta["mtime"], pm_meta["size"])
+
+    # --- 診断しきい値＆絞り込みバー ---
+    with st.expander("⚙️ 売れない原因の診断基準（しきい値）を調整する", expanded=False):
+        th_c1, th_c2, th_c3, th_c4 = st.columns(4)
+        with th_c1:
+            rk_min_acc = st.number_input("高アクセス判定（人以上）", min_value=5, max_value=500, value=30, step=5, key="rk_th_acc")
+        with th_c2:
+            rk_low_cvr = st.number_input("低転換率の基準（%未満）", min_value=0.1, max_value=15.0, value=2.0, step=0.5, key="rk_th_low_cvr")
+        with th_c3:
+            rk_high_cvr = st.number_input("高転換率の基準（%以上）", min_value=1.0, max_value=30.0, value=5.0, step=0.5, key="rk_th_high_cvr")
+        with th_c4:
+            rk_so_days = st.number_input("欠品警告の在庫0日数（日以上）", min_value=1, max_value=30, value=3, step=1, key="rk_th_so_days")
+
+    rk_f1, rk_f2, rk_f3, rk_f4 = st.columns([1.15, 1.35, 1.65, 1.15])
+    with rk_f1:
+        rk_own_filter = st.selectbox("🏢 自社 / 仕入区分", ["（すべて）", "🏢 自社(SK)のみ", "🏷️ 仕入・他社のみ"], key="rk_own_flt")
+    with rk_f2:
+        pgenre_opts = ["（すべてのジャンル）"] + sorted([g for g in rk_raw_df["親ジャンル"].unique() if g])
+        sel_rk_pgenre = st.selectbox("🗂️ 親ジャンル", pgenre_opts, key="rk_pgenre_flt")
+    with rk_f3:
+        rk_kw = st.text_input("🔍 商品番号・商品名・ジャンル検索（AND対応）", placeholder="例: スマイルキッズ / 防災 / お香 / sk-ape...", key="rk_kw_search")
+    with rk_f4:
+        brand_pref_counts = rk_raw_df["ブランド接頭辞"].value_counts()
+        pref_opts = ["（全接頭辞）"] + [f"{k} ({v}件)" for k, v in brand_pref_counts.items() if v >= 3]
+        sel_rk_pref_lbl = st.selectbox("🏷️ 品番接頭辞", pref_opts, key="rk_pref_flt")
+
+    # 絞り込み適用
+    rk_scope_df = rk_raw_df.copy()
+    if rk_own_filter == "🏢 自社(SK)のみ":
+        rk_scope_df = rk_scope_df[rk_scope_df["自社区分"].str.startswith("🏢")]
+    elif rk_own_filter == "🏷️ 仕入・他社のみ":
+        rk_scope_df = rk_scope_df[rk_scope_df["自社区分"].str.startswith("🏷️")]
+    if sel_rk_pgenre != "（すべてのジャンル）":
+        rk_scope_df = rk_scope_df[rk_scope_df["親ジャンル"] == sel_rk_pgenre]
+    if sel_rk_pref_lbl != "（全接頭辞）":
+        sel_pref_k = sel_rk_pref_lbl.split(" (")[0]
+        rk_scope_df = rk_scope_df[rk_scope_df["ブランド接頭辞"] == sel_pref_k]
+    if rk_kw.strip():
+        rk_kws = _split_search_keywords(rk_kw)
+        if rk_kws:
+            mask_rk = pd.Series(True, index=rk_scope_df.index)
+            for kw_i in rk_kws:
+                mask_rk &= rk_scope_df["_search_blob"].str.contains(kw_i, regex=False, na=False)
+            rk_scope_df = rk_scope_df[mask_rk]
+
+    rk_diag_df = _diagnose_rakuten_items(
+        rk_scope_df,
+        min_access_th=int(rk_min_acc),
+        low_cvr_th=float(rk_low_cvr),
+        high_cvr_th=float(rk_high_cvr),
+        stockout_days_th=int(rk_so_days),
+    )
+
+    # --- KPIサマリーカード（5枚） ---
+    tot_rk_items = len(rk_diag_df)
+    sold_rk_items = int((rk_diag_df["売上個数"] > 0).sum()) if tot_rk_items > 0 else 0
+    tot_rk_sales = int(rk_diag_df["売上"].sum()) if tot_rk_items > 0 else 0
+    tot_rk_orders = int(rk_diag_df["売上件数"].sum()) if tot_rk_items > 0 else 0
+    tot_rk_qty = int(rk_diag_df["売上個数"].sum()) if tot_rk_items > 0 else 0
+    tot_rk_acc = int(rk_diag_df["アクセス人数"].sum()) if tot_rk_items > 0 else 0
+    tot_rk_cvr = (tot_rk_orders / tot_rk_acc * 100.0) if tot_rk_acc > 0 else 0.0
+    avg_order_val = int(round(tot_rk_sales / tot_rk_orders)) if tot_rk_orders > 0 else 0
+
+    cnt_so = int(rk_diag_df["診断区分"].str.startswith("🚨").sum()) if tot_rk_items > 0 else 0
+    cnt_low_cvr = int(rk_diag_df["診断区分"].str.startswith("🔥").sum()) if tot_rk_items > 0 else 0
+    cnt_gem = int(rk_diag_df["診断区分"].str.startswith("💎").sum()) if tot_rk_items > 0 else 0
+    tot_rk_loss = int(rk_diag_df["推定機会損失"].sum()) if tot_rk_items > 0 else 0
+
+    prev_sales_note = f"ファイル: {sel_rk_meta['name']}"
+    if not prev_rk_df.empty and rk_own_filter == "（すべて）" and sel_rk_pgenre == "（すべてのジャンル）" and not rk_kw.strip():
+        p_s = int(prev_rk_df["売上"].sum())
+        if p_s > 0:
+            prev_sales_note = f"前月({prev_rk_ym})比: {tot_rk_sales / p_s * 100:.1f}% ({tot_rk_sales - p_s:+,}円)"
+
+    st.markdown(f"""
+    <div class="mtg-kpi-grid">
+        <div class="mtg-kpi-card" style="border-top-color:#bf0000;">
+            <div class="mtg-kpi-lbl">💰 楽天 売上合計（{sel_rk_ym}）</div>
+            <div class="mtg-kpi-val" style="color:#bf0000;">¥{tot_rk_sales:,}</div>
+            <div class="mtg-kpi-sub">{prev_sales_note}</div>
+        </div>
+        <div class="mtg-kpi-card" style="border-top-color:#2563eb;">
+            <div class="mtg-kpi-lbl">📦 売れ数（売上個数 / 件数）</div>
+            <div class="mtg-kpi-val" style="color:#1d4ed8;">{tot_rk_qty:,} 個 <span style="font-size:12px; color:#475569;">({tot_rk_orders:,}件)</span></div>
+            <div class="mtg-kpi-sub">稼働商品: <b>{sold_rk_items:,}</b> / {tot_rk_items:,}品 ｜ 客単価 ¥{avg_order_val:,}</div>
+        </div>
+        <div class="mtg-kpi-card" style="border-top-color:#0284c7;">
+            <div class="mtg-kpi-lbl">👀 合計アクセス人数</div>
+            <div class="mtg-kpi-val" style="color:#0369a1;">{tot_rk_acc:,} 人</div>
+            <div class="mtg-kpi-sub">1商品平均: {(tot_rk_acc / tot_rk_items if tot_rk_items else 0):.1f}人</div>
+        </div>
+        <div class="mtg-kpi-card" style="border-top-color:#16a34a;">
+            <div class="mtg-kpi-lbl">🎯 店舗平均 転換率 (CVR)</div>
+            <div class="mtg-kpi-val" style="color:#15803d;">{tot_rk_cvr:.2f}%</div>
+            <div class="mtg-kpi-sub">お気に入り登録計: <b>{int(rk_diag_df['お気に入り登録'].sum()) if tot_rk_items else 0:,}件</b></div>
+        </div>
+        <div class="mtg-kpi-card" style="border-top-color:#ea580c;">
+            <div class="mtg-kpi-lbl">🩺 改善チャンス / 推定損失</div>
+            <div class="mtg-kpi-val" style="color:#c2410c;">¥{tot_rk_loss:,}</div>
+            <div class="mtg-kpi-sub">🔥低転換:{cnt_low_cvr} ｜ 🚨欠品:{cnt_so} ｜ 💎露出不足:{cnt_gem}</div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # --- Excel / AI・Notebook用(.md) エクスポートバー ---
+    _rk_exp_sig = f"{sel_rk_ym}|{rk_own_filter}|{sel_rk_pgenre}|{sel_rk_pref_lbl}|{rk_kw}|{rk_min_acc}|{rk_low_cvr}|{rk_high_cvr}|{rk_so_days}|{tot_rk_items}"
+    if st.session_state.get("_rk_exp_sig") != _rk_exp_sig:
+        st.session_state["_rk_exp_sig"] = _rk_exp_sig
+        st.session_state.pop("_rk_nb_md_text", None)
+
+    ex_c1, ex_c2, ex_c3 = st.columns([2.8, 1.1, 1.3])
+    with ex_c1:
+        st.caption(
+            f"📌 読込ファイル: `{sel_rk_meta['name']}`（期間: {rk_period_raw or sel_rk_ym} ／ 登録済月数: {len(rk_ym_list)}ヶ月）"
+        )
+    with ex_c2:
+        if not rk_diag_df.empty:
+            exp_cols_rk = [
+                "診断区分", "自社区分", "商品番号", "商品管理番号", "商品名", "親ジャンル",
+                "売上", "売上個数", "売上件数", "アクセス人数", "転換率_num", "客単価",
+                "お気に入り登録", "お気に入り累計", "滞在時間_秒", "直帰率_num", "離脱率_num",
+                "レビュー評価", "総レビュー数", "在庫数", "在庫0日日数", "推定機会損失",
+                "売れない原因・診断詳細", "推奨改善アクション",
+            ]
+            st.download_button(
+                "📥 診断結果をExcel保存",
+                data=generate_excel_bytes(rk_diag_df[[c for c in exp_cols_rk if c in rk_diag_df.columns]], f"楽天商品分析_{sel_rk_ym}"),
+                file_name=f"楽天商品分析_売れない原因診断_{sel_rk_ym}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_rk_diag_xlsx",
+            )
+    with ex_c3:
+        if not rk_diag_df.empty:
+            if st.session_state.get("_rk_nb_md_text"):
+                st.download_button(
+                    "💾 AI・Notebook用(.md)保存",
+                    data=st.session_state["_rk_nb_md_text"].encode("utf-8"),
+                    file_name=f"楽天商品分析_原因診断_{sel_rk_ym}.md",
+                    mime="text/markdown",
+                    type="primary",
+                    use_container_width=True,
+                    key="dl_rk_nb_md_go",
+                )
+            else:
+                if st.button("📘 AI・Notebook用(.md)作成", use_container_width=True, key="prep_rk_nb_md_btn"):
+                    st.session_state["_rk_nb_md_text"] = build_rakuten_notebook_markdown(
+                        rk_diag_df, sel_rk_ym, rk_period_raw, int(rk_min_acc), float(rk_low_cvr), float(rk_high_cvr),
+                        own_only=(rk_own_filter == "🏢 自社(SK)のみ"),
+                    )
+                    st.rerun()
+
+    if st.session_state.get("_rk_nb_md_text"):
+        with st.expander("📋 楽天商品分析 AI・Notebook用(.md) プレビュー（コピー可）", expanded=False):
+            st.code(st.session_state["_rk_nb_md_text"][:18000], language="markdown")
+
+    # --- メイン5ビュー切替 ---
+    rk_sub_view = st.radio(
+        "表示モード",
+        [
+            "🩺 ① 売れない原因診断（改善優先リスト）",
+            "📊 ② 全商品ランキング（売れ数・アクセス・転換率）",
+            "🎯 ③ アクセス × 転換率 4象限マップ",
+            "📂 ④ ジャンル・ブランド別集計",
+            "📅 ⑤ 月別推移・前月比変化",
+        ],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="rk_sub_view_radio",
+    )
+
+    def _format_rk_display_table(df_in, max_rows=200):
+        if df_in is None or df_in.empty:
+            return pd.DataFrame()
+        t = df_in.head(max_rows).copy().reset_index(drop=True)
+        t.insert(0, "順位", range(1, len(t) + 1))
+        t["商品名"] = t["商品名"].astype(str).str.slice(0, 34)
+        t["転換率"] = t["転換率_num"].map(lambda x: f"{x:.2f}%")
+        t["直帰率"] = t["直帰率_num"].map(lambda x: f"{x:.0f}%")
+        t["評価"] = t.apply(lambda r: f"★{r['レビュー評価']:.1f}({int(r['総レビュー数'])})" if int(r["総レビュー数"]) > 0 else "0件", axis=1)
+        t["在庫0日"] = t["在庫0日日数"].map(lambda x: f"🚨{int(x)}日" if int(x) >= int(rk_so_days) else (f"{int(x)}日" if int(x) > 0 else "0日"))
+        return t
+
+    # ==================== VIEW ①: 売れない原因診断 ====================
+    if rk_sub_view.startswith("🩺"):
+        if rk_diag_df.empty:
+            st.info("条件に一致する商品がありません。")
+        else:
+            # 診断区分ごとの件数・機会損失サマリーテーブル
+            diag_sum = rk_diag_df.groupby(["_prio", "診断区分"], as_index=False).agg(
+                商品数=("商品番号", "count"),
+                売上合計=("売上", "sum"),
+                売上個数=("売上個数", "sum"),
+                アクセス計=("アクセス人数", "sum"),
+                平均転換率=("転換率_num", "mean"),
+                推定機会損失=("推定機会損失", "sum"),
+            ).sort_values("_prio")
+            diag_sum["転換率"] = diag_sum["平均転換率"].map(lambda x: f"{x:.2f}%")
+            render_universal_table(
+                diag_sum[["診断区分", "商品数", "売上合計", "売上個数", "アクセス計", "転換率", "推定機会損失"]],
+                max_h=285,
+            )
+
+            dc1, dc2, dc3 = st.columns([2.4, 1.3, 0.9])
+            with dc1:
+                diag_flt_opts = [
+                    "🎯 要改善すべて（🔥低転換 ＋ 🚨欠品 ＋ 💎露出不足）",
+                    "🔥 高アクセス×低転換（要ページ改善）",
+                    "🚨 欠品・在庫切れ損失",
+                    "💎 高転換×露出不足（伸ばし頃）",
+                    "🧊 アクセス不足（埋没・未販売）",
+                    "🌟 主力エース（好調）",
+                    "💤 アクセス0（未稼働）",
+                    "（すべて表示）",
+                ]
+                sel_diag_cat = st.selectbox("🩺 診断カテゴリで絞り込み", diag_flt_opts, key="rk_diag_cat_sel")
+            with dc2:
+                diag_sort_opt = st.selectbox(
+                    "🔃 並び順",
+                    ["推定機会損失（大きい順）", "アクセス人数（多い順）", "売上（高い順）", "お気に入り登録（多い順）", "在庫0日日数（多い順）"],
+                    key="rk_diag_sort_sel",
+                )
+            with dc3:
+                rk_diag_lim = st.selectbox("表示件数", [50, 100, 200, 500], index=1, key="rk_diag_lim_sel")
+
+            d_work = rk_diag_df.copy()
+            if sel_diag_cat.startswith("🎯"):
+                d_work = d_work[d_work["_prio"].isin([1, 2, 3])]
+            elif sel_diag_cat != "（すべて表示）":
+                d_work = d_work[d_work["診断区分"] == sel_diag_cat]
+
+            sort_d_map = {
+                "推定機会損失（大きい順）": (["推定機会損失", "アクセス人数"], [False, False]),
+                "アクセス人数（多い順）": (["アクセス人数", "推定機会損失"], [False, False]),
+                "売上（高い順）": (["売上", "売上個数"], [False, False]),
+                "お気に入り登録（多い順）": (["お気に入り登録", "アクセス人数"], [False, False]),
+                "在庫0日日数（多い順）": (["在庫0日日数", "アクセス人数"], [False, False]),
+            }
+            sc_d, sa_d = sort_d_map[diag_sort_opt]
+            d_work = d_work.sort_values(by=sc_d, ascending=sa_d).reset_index(drop=True)
+
+            # 個別商品 徹底カルテ（選択した1商品の全指標＋売れない理由の深掘り）
+            if not d_work.empty:
+                item_choices = [f"{r.商品番号} ｜ {str(r.商品名)[:30]}（アクセス{int(r.アクセス人数):,} / CVR{r.転換率_num:.1f}%）" for r in d_work.head(150).itertuples(index=False)]
+                sel_card_idx = st.selectbox("🔍 商品を選んで『個別カルテ（なぜ売れないかの詳細診断）』を見る", range(len(item_choices)), format_func=lambda i: item_choices[i], key="rk_item_karte_sel")
+                kr = d_work.iloc[sel_card_idx]
+                k_cvr_diff = float(kr["転換率_num"]) - tot_rk_cvr
+                k_color = "#dc2626" if kr["_prio"] in (1, 2) else ("#0284c7" if kr["_prio"] == 3 else "#16a34a")
+                st.markdown(f"""
+                <div style="border:1px solid #cbd5e1; border-left:5px solid {k_color}; border-radius:7px; background:#ffffff; padding:10px 14px; margin:4px 0 10px 0;">
+                    <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; align-items:center;">
+                        <div style="font-size:14.5px; font-weight:800; color:#0f172a;">【{kr['商品番号']}】 {kr['商品名']}</div>
+                        <span style="background:{k_color}; color:#fff; padding:2px 9px; border-radius:4px; font-size:12px; font-weight:700;">{kr['診断区分']}</span>
+                    </div>
+                    <div style="font-size:12px; color:#475569; margin:4px 0 6px 0;">
+                        📂 {kr['ジャンル']} &nbsp;|&nbsp; 管理番号: <b>{kr['商品管理番号']}</b> &nbsp;|&nbsp; JAN: <b>{kr['カタログID'] or '-'}</b>
+                    </div>
+                    <div style="display:grid; grid-template-columns: repeat(6, 1fr); gap:6px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:7px 9px; font-size:12px;">
+                        <div>💰 売上<br><b style="font-size:14px; color:#bf0000;">¥{int(kr['売上']):,}</b><br><span style="color:#64748b;">{int(kr['売上個数']):,}個 ({int(kr['売上件数'])}件)</span></div>
+                        <div>👀 アクセス<br><b style="font-size:14px; color:#1d4ed8;">{int(kr['アクセス人数']):,}人</b><br><span style="color:#64748b;">未購入 {int(kr['未購入アクセス人数']):,}人</span></div>
+                        <div>🎯 転換率<br><b style="font-size:14px; color:{'#dc2626' if k_cvr_diff < 0 else '#15803d'};">{float(kr['転換率_num']):.2f}%</b><br><span style="color:#64748b;">店平均比 {k_cvr_diff:+.2f}pt</span></div>
+                        <div>❤️ お気に入り<br><b style="font-size:14px;">{int(kr['お気に入り登録']):,}件</b><br><span style="color:#64748b;">累計 {int(kr['お気に入り累計']):,} / 率{float(kr['お気に入り率_num']):.1f}%</span></div>
+                        <div>⏱️ 滞在 / 直帰<br><b style="font-size:14px;">{int(kr['滞在時間_秒'])}秒 / {float(kr['直帰率_num']):.0f}%</b><br><span style="color:#64748b;">離脱率 {float(kr['離脱率_num']):.1f}%</span></div>
+                        <div>📦 在庫 / 評価<br><b style="font-size:14px;">残{int(kr['在庫数'])} / 欠品{int(kr['在庫0日日数'])}日</b><br><span style="color:#64748b;">★{float(kr['レビュー評価']):.2f} ({int(kr['総レビュー数'])}件)</span></div>
+                    </div>
+                    <div style="margin-top:7px; font-size:12.5px; line-height:1.55;">
+                        <b>🔎 診断された原因：</b> <span style="color:#991b1b; font-weight:700;">{kr['売れない原因・診断詳細']}</span><br>
+                        <b>🛠️ 推奨改善アクション：</b> <span style="color:#1e40af; font-weight:700;">{kr['推奨改善アクション']}</span>
+                        {f" &nbsp;｜&nbsp; <b>推定機会損失：</b> <span style='color:#dc2626; font-weight:800;'>¥{int(kr['推定機会損失']):,}</span>" if int(kr['推定機会損失']) > 0 else ""}
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            disp_d = _format_rk_display_table(d_work, max_rows=int(rk_diag_lim))
+            cols_diag_tbl = [
+                "順位", "診断区分", "商品番号", "商品名", "売上", "売上個数", "アクセス人数",
+                "転換率", "お気に入り登録", "滞在時間_秒", "直帰率", "評価", "在庫数", "在庫0日",
+                "推定機会損失", "売れない原因・診断詳細", "推奨改善アクション",
+            ]
+            render_universal_table(disp_d[[c for c in cols_diag_tbl if c in disp_d.columns]], max_h=560)
+
+    # ==================== VIEW ②: 全商品ランキング ====================
+    elif rk_sub_view.startswith("📊"):
+        sc1, sc2, sc3 = st.columns([1.8, 1.4, 1.0])
+        with sc1:
+            rk_all_sort = st.selectbox(
+                "🔃 並び替え項目",
+                ["売上（高い順）", "売上個数（多い順）", "アクセス人数（多い順）", "転換率（高い順・アクセス10+）", "転換率（低い順・アクセス30+）", "お気に入り登録（多い順）", "在庫0日日数（多い順）"],
+                key="rk_all_sort_sel",
+            )
+        with sc2:
+            rk_only_sold = st.radio("売上フィルタ", ["すべて", "売上1個以上のみ", "売上0個（未販売）のみ"], horizontal=True, key="rk_sold_flt_radio")
+        with sc3:
+            rk_all_lim = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=1, key="rk_all_lim_sel")
+
+        a_work = rk_diag_df.copy()
+        if rk_only_sold == "売上1個以上のみ":
+            a_work = a_work[a_work["売上個数"] > 0]
+        elif rk_only_sold == "売上0個（未販売）のみ":
+            a_work = a_work[a_work["売上個数"] == 0]
+
+        if rk_all_sort == "売上（高い順）":
+            a_work = a_work.sort_values(["売上", "売上個数"], ascending=[False, False])
+        elif rk_all_sort == "売上個数（多い順）":
+            a_work = a_work.sort_values(["売上個数", "売上"], ascending=[False, False])
+        elif rk_all_sort == "アクセス人数（多い順）":
+            a_work = a_work.sort_values(["アクセス人数", "売上"], ascending=[False, False])
+        elif rk_all_sort.startswith("転換率（高い順"):
+            a_work = a_work[a_work["アクセス人数"] >= 10].sort_values(["転換率_num", "売上個数"], ascending=[False, False])
+        elif rk_all_sort.startswith("転換率（低い順"):
+            a_work = a_work[a_work["アクセス人数"] >= int(rk_min_acc)].sort_values(["転換率_num", "アクセス人数"], ascending=[True, False])
+        elif rk_all_sort == "お気に入り登録（多い順）":
+            a_work = a_work.sort_values(["お気に入り登録", "お気に入り累計"], ascending=[False, False])
+        else:
+            a_work = a_work.sort_values(["在庫0日日数", "アクセス人数"], ascending=[False, False])
+
+        max_r_a = len(a_work) if rk_all_lim == "全件" else int(rk_all_lim)
+        disp_a = _format_rk_display_table(a_work, max_rows=max_r_a)
+        cols_all_tbl = [
+            "順位", "自社区分", "商品番号", "商品名", "売上", "売上個数", "売上件数", "客単価",
+            "アクセス人数", "転換率", "お気に入り登録", "お気に入り累計", "滞在時間_秒", "直帰率",
+            "評価", "在庫数", "在庫0日", "診断区分",
+        ]
+        render_universal_table(disp_a[[c for c in cols_all_tbl if c in disp_a.columns]], max_h=600)
+
+    # ==================== VIEW ③: 4象限マトリクス（アクセス × 転換率） ====================
+    elif rk_sub_view.startswith("🎯"):
+        st.caption(
+            f"💡 **右下の赤いエリア（アクセス{int(rk_min_acc)}人以上 × 転換率{rk_low_cvr:.1f}%未満）** が『見られているのに売れていない最優先改善ゾーン』、"
+            f"**左上の青いエリア（アクセス少 × 転換率{rk_high_cvr:.1f}%以上）** が『RPP・SEOで露出を増やせば即伸びる宝の山ゾーン』です。"
+        )
+        m_df = rk_diag_df[rk_diag_df["アクセス人数"] >= 10].copy()
+        if m_df.empty:
+            st.info("アクセス10人以上の商品が該当しません。")
+        else:
+            mc1, mc2 = st.columns([2.2, 1.3])
+            with mc1:
+                try:
+                    import matplotlib.pyplot as plt
+                    fig, ax = plt.subplots(figsize=(8.6, 4.9), dpi=120)
+                    color_map_q = {
+                        1: "#dc2626",  # 欠品
+                        2: "#ea580c",  # 高アクセス低CVR
+                        3: "#2563eb",  # 高CVR露出不足
+                        5: "#16a34a",  # エース
+                        4: "#94a3b8",  # 埋没
+                        7: "#64748b",  # 安定
+                    }
+                    lbl_map_q = {
+                        1: "Stockout",
+                        2: "HighAccess_LowCVR",
+                        3: "HighCVR_LowAccess",
+                        5: "Ace",
+                        4: "ZeroSold",
+                        7: "Normal",
+                    }
+                    for p_code in [4, 7, 5, 3, 2, 1]:
+                        sub_p = m_df[m_df["_prio"] == p_code]
+                        if sub_p.empty:
+                            continue
+                        sizes = (sub_p["売上"].clip(lower=1000) / 1200.0).clip(lower=22, upper=260)
+                        ax.scatter(
+                            sub_p["アクセス人数"],
+                            sub_p["転換率_num"].clip(upper=35.0),
+                            s=sizes,
+                            c=color_map_q.get(p_code, "#64748b"),
+                            alpha=0.72,
+                            edgecolors="#ffffff",
+                            linewidths=0.6,
+                            label=f"{lbl_map_q.get(p_code, str(p_code))} ({len(sub_p)})",
+                        )
+                    ax.axvline(float(rk_min_acc), color="#dc2626", linestyle="--", linewidth=1.1, alpha=0.8)
+                    ax.axhline(float(rk_low_cvr), color="#ea580c", linestyle="--", linewidth=1.1, alpha=0.8)
+                    ax.axhline(float(rk_high_cvr), color="#2563eb", linestyle=":", linewidth=1.0, alpha=0.7)
+                    ax.set_xscale("log")
+                    ax.set_xlabel("Access Users (log scale)")
+                    ax.set_ylabel("CVR (%) [capped at 35%]")
+                    ax.set_title(f"Rakuten Access vs CVR Matrix ({sel_rk_ym} / Access>=10)")
+                    ax.grid(True, linestyle=":", alpha=0.45)
+                    ax.legend(loc="upper right", fontsize=8, framealpha=0.9)
+
+                    # 上位注目商品（低CVR上位5件・売上上位4件）に品番ラベルを付与
+                    ann_df = pd.concat([
+                        m_df[m_df["_prio"] == 2].nlargest(5, "アクセス人数"),
+                        m_df.nlargest(4, "売上"),
+                    ]).drop_duplicates(subset=["商品番号"])
+                    for ar in ann_df.itertuples(index=False):
+                        ax.annotate(
+                            str(ar.商品番号)[:14],
+                            (float(ar.アクセス人数), min(35.0, float(ar.転換率_num))),
+                            fontsize=7.5,
+                            xytext=(4, 3),
+                            textcoords="offset points",
+                            color="#0f172a",
+                        )
+                    fig.tight_layout()
+                    st.pyplot(fig, use_container_width=True)
+                    plt.close(fig)
+                except Exception as e:
+                    st.warning(f"グラフ描画エラー: {e}")
+
+            with mc2:
+                st.markdown("##### 🔎 4象限の読み方＆重点対象")
+                q1_cnt = len(m_df[(m_df["アクセス人数"] >= int(rk_min_acc)) & (m_df["転換率_num"] >= float(rk_low_cvr))])
+                q2_cnt = len(m_df[(m_df["アクセス人数"] >= int(rk_min_acc)) & (m_df["転換率_num"] < float(rk_low_cvr))])
+                q3_cnt = len(m_df[(m_df["アクセス人数"] < int(rk_min_acc)) & (m_df["転換率_num"] >= float(rk_high_cvr)) & (m_df["売上個数"] >= 2)])
+                q4_cnt = len(m_df[(m_df["アクセス人数"] < int(rk_min_acc)) & (m_df["転換率_num"] < float(rk_low_cvr))])
+                st.markdown(f"""
+                <div style="font-size:12.5px; line-height:1.65;">
+                  <div style="background:#f0fdf4; border-left:4px solid #16a34a; padding:6px 9px; border-radius:4px; margin-bottom:6px;">
+                    <b>🌟 右上：主力エース（{q1_cnt}商品）</b><br>高アクセス×高転換。欠品厳禁・セット売り強化。
+                  </div>
+                  <div style="background:#fff5f5; border-left:4px solid #dc2626; padding:6px 9px; border-radius:4px; margin-bottom:6px;">
+                    <b>🔥 右下：ページ/価格改善（{q2_cnt}商品）</b><br>見られているのに買われていない。<b>最優先でサムネ・価格・送料・レビュー改善</b>。
+                  </div>
+                  <div style="background:#eff6ff; border-left:4px solid #2563eb; padding:6px 9px; border-radius:4px; margin-bottom:6px;">
+                    <b>💎 左上：露出強化で即伸び（{q3_cnt}商品）</b><br>見られれば売れる商品。<b>RPP広告・キーワード追加</b>で売上直結。
+                  </div>
+                  <div style="background:#f8fafc; border-left:4px solid #64748b; padding:6px 9px; border-radius:4px;">
+                    <b>🧊 左下：埋没・整理候補（{q4_cnt}商品）</b><br>アクセスも転換も低い。注力品だけSEOテコ入れ。
+                  </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+    # ==================== VIEW ④: ジャンル・ブランド別集計 ====================
+    elif rk_sub_view.startswith("📂"):
+        g_col1, g_col2 = st.columns(2)
+        with g_col1:
+            st.markdown("##### 🗂️ 親ジャンル別 実績・転換率")
+            g_agg = rk_diag_df.groupby("親ジャンル", as_index=False).agg(
+                商品数=("商品番号", "count"),
+                売上合計=("売上", "sum"),
+                売上個数=("売上個数", "sum"),
+                売上件数=("売上件数", "sum"),
+                アクセス計=("アクセス人数", "sum"),
+                要改善件数=("_prio", lambda s: int(s.isin([1, 2]).sum())),
+            ).sort_values("売上合計", ascending=False).reset_index(drop=True)
+            g_agg["転換率"] = g_agg.apply(lambda r: f"{(r['売上件数']/r['アクセス計']*100):.2f}%" if r["アクセス計"] > 0 else "-", axis=1)
+            g_agg["構成比"] = g_agg["売上合計"].map(lambda x: f"{(x/tot_rk_sales*100):.1f}%" if tot_rk_sales > 0 else "0.0%")
+            render_universal_table(g_agg[["親ジャンル", "商品数", "売上合計", "構成比", "売上個数", "アクセス計", "転換率", "要改善件数"]], max_h=480)
+        with g_col2:
+            st.markdown("##### 🏷️ 自社(SK) vs 品番接頭辞別 実績・転換率")
+            b_agg = rk_diag_df.groupby(["自社区分", "ブランド接頭辞"], as_index=False).agg(
+                商品数=("商品番号", "count"),
+                売上合計=("売上", "sum"),
+                売上個数=("売上個数", "sum"),
+                売上件数=("売上件数", "sum"),
+                アクセス計=("アクセス人数", "sum"),
+                要改善件数=("_prio", lambda s: int(s.isin([1, 2]).sum())),
+            ).sort_values("売上合計", ascending=False).reset_index(drop=True)
+            b_agg["転換率"] = b_agg.apply(lambda r: f"{(r['売上件数']/r['アクセス計']*100):.2f}%" if r["アクセス計"] > 0 else "-", axis=1)
+            b_agg["構成比"] = b_agg["売上合計"].map(lambda x: f"{(x/tot_rk_sales*100):.1f}%" if tot_rk_sales > 0 else "0.0%")
+            render_universal_table(b_agg[["自社区分", "ブランド接頭辞", "商品数", "売上合計", "構成比", "売上個数", "アクセス計", "転換率", "要改善件数"]], max_h=480)
+
+    # ==================== VIEW ⑤: 月別推移・前月比変化 ====================
+    else:
+        mo_rows = []
+        for ym_k in sorted(rk_ym_list):
+            m_info = rk_files_map[ym_k]
+            m_df, _ = _parse_rakuten_item_csv_cached(m_info["path"], m_info["mtime"], m_info["size"])
+            if m_df.empty:
+                continue
+            m_sales = int(m_df["売上"].sum())
+            m_orders = int(m_df["売上件数"].sum())
+            m_qty = int(m_df["売上個数"].sum())
+            m_acc = int(m_df["アクセス人数"].sum())
+            m_cvr = (m_orders / m_acc * 100.0) if m_acc > 0 else 0.0
+            mo_rows.append({
+                "年月": ym_k,
+                "登録商品数": len(m_df),
+                "稼働商品数": int((m_df["売上個数"] > 0).sum()),
+                "売上合計": m_sales,
+                "売上個数": m_qty,
+                "アクセス人数": m_acc,
+                "転換率": f"{m_cvr:.2f}%",
+                "客単価": int(round(m_sales / m_orders)) if m_orders > 0 else 0,
+            })
+        if mo_rows:
+            mo_df = pd.DataFrame(mo_rows)
+            render_universal_table(mo_df.iloc[::-1].reset_index(drop=True), max_h=300)
+            if len(mo_df) >= 2:
+                st.bar_chart(mo_df.set_index("年月")[["売上合計"]], height=220, use_container_width=True)
+
+        if not prev_rk_df.empty:
+            st.markdown(f"##### 📉 前月（{prev_rk_ym}）→ 当月（{sel_rk_ym}） 売上・アクセス・転換率の変動比較")
+            c_m = rk_scope_df[["商品番号", "商品名", "売上", "売上個数", "アクセス人数", "転換率_num"]].rename(
+                columns={"売上": "当月売上", "売上個数": "当月個数", "アクセス人数": "当月アクセス", "転換率_num": "当月CVR"}
+            )
+            p_m = prev_rk_df[["商品番号", "商品名", "売上", "売上個数", "アクセス人数", "転換率_num"]].rename(
+                columns={"商品名": "前月商品名", "売上": "前月売上", "売上個数": "前月個数", "アクセス人数": "前月アクセス", "転換率_num": "前月CVR"}
+            )
+            diff_m = pd.merge(c_m, p_m, on="商品番号", how="outer")
+            diff_m["商品名"] = diff_m["商品名"].fillna(diff_m["前月商品名"]).fillna("").astype(str).str.slice(0, 32)
+            for nc in ("当月売上", "前月売上", "当月個数", "前月個数", "当月アクセス", "前月アクセス"):
+                diff_m[nc] = diff_m[nc].fillna(0).round().astype(int)
+            for fc in ("当月CVR", "前月CVR"):
+                diff_m[fc] = diff_m[fc].fillna(0.0)
+            diff_m["売上増減"] = diff_m["当月売上"] - diff_m["前月売上"]
+            diff_m["個数増減"] = diff_m["当月個数"] - diff_m["前月個数"]
+            diff_m["アクセス増減"] = diff_m["当月アクセス"] - diff_m["前月アクセス"]
+            diff_m["転換率"] = diff_m.apply(lambda r: f"{r['前月CVR']:.1f}%→{r['当月CVR']:.1f}%", axis=1)
+
+            dm_c1, dm_c2 = st.columns(2)
+            with dm_c1:
+                st.markdown("**📉 売上ダウン TOP20**")
+                dn_m = diff_m[diff_m["売上増減"] < 0].sort_values("売上増減", ascending=True).head(20).reset_index(drop=True)
+                dn_m.insert(0, "順位", range(1, len(dn_m) + 1))
+                render_universal_table(dn_m[["順位", "商品番号", "商品名", "前月売上", "当月売上", "売上増減", "アクセス増減", "転換率"]], max_h=420)
+            with dm_c2:
+                st.markdown("**📈 売上アップ TOP20**")
+                up_m = diff_m[diff_m["売上増減"] > 0].sort_values("売上増減", ascending=False).head(20).reset_index(drop=True)
+                up_m.insert(0, "順位", range(1, len(up_m) + 1))
+                render_universal_table(up_m[["順位", "商品番号", "商品名", "前月売上", "当月売上", "売上増減", "アクセス増減", "転換率"]], max_h=420)
+        else:
+            st.info("2ヶ月以上の楽天商品分析CSV（例：`202610_item_list.csv` と `202611_item_list.csv`）を登録すると、月別推移グラフと前月比アップ／ダウン商品が自動表示されます。")
 
     st.stop()
