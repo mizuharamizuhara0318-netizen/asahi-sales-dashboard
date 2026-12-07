@@ -140,69 +140,158 @@ def _verify_login_credentials(selected_role_or_id, input_pw, creds):
         return "staff"
     return None
 
+_AUTH_COOKIE_NAME = "asahi_dash_auth_v1"
+_AUTH_COOKIE_TTL_SEC = 30 * 86400  # 30日間ログイン維持
+
+def _auth_signing_key(creds):
+    return f"{creds['admin_pw_hash']}:{creds['staff_pw_hash']}:asahi-cookie-v1".encode("utf-8")
+
+def _make_auth_token(role, creds, ttl_sec=_AUTH_COOKIE_TTL_SEC):
+    exp_ts = int(time.time()) + int(ttl_sec)
+    payload = f"{role}.{exp_ts}"
+    sig = hmac.new(_auth_signing_key(creds), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+def _verify_auth_token(token_str, creds):
+    s = str(token_str or "").strip()
+    if not s or s.count(".") != 2:
+        return None
+    role, exp_s, sig = s.split(".", 2)
+    if role not in ("admin", "staff") or not exp_s.isdigit():
+        return None
+    if int(exp_s) <= int(time.time()):
+        return None
+    expected = hmac.new(_auth_signing_key(creds), f"{role}.{exp_s}".encode("utf-8"), hashlib.sha256).hexdigest()
+    if hmac.compare_digest(sig, expected):
+        return role
+    return None
+
+def _read_auth_cookie_safe():
+    try:
+        ctx = getattr(st, "context", None)
+        cookies = getattr(ctx, "cookies", None) if ctx is not None else None
+        if cookies is not None:
+            return str(cookies.get(_AUTH_COOKIE_NAME, "") or "")
+    except Exception:
+        pass
+    return ""
+
+def _emit_auth_cookie_js(token_val=None, clear=False):
+    if clear:
+        js = f"""<script>
+        (function(){{
+          try {{
+            var isHttps = (window.location.protocol === "https:");
+            var c = "{_AUTH_COOKIE_NAME}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=0; SameSite=Lax" + (isHttps ? "; Secure" : "");
+            try {{ window.parent.document.cookie = c; }} catch(e) {{}}
+            try {{ document.cookie = c; }} catch(e) {{}}
+          }} catch(e) {{}}
+        }})();
+        </script>"""
+        components.html(js, height=0, width=0)
+    elif token_val:
+        safe_tok = re.sub(r'[^a-zA-Z0-9._-]', '', str(token_val))
+        js = f"""<script>
+        (function(){{
+          try {{
+            var isHttps = (window.location.protocol === "https:");
+            var c = "{_AUTH_COOKIE_NAME}={safe_tok}; path=/; max-age={_AUTH_COOKIE_TTL_SEC}; SameSite=Lax" + (isHttps ? "; Secure" : "");
+            try {{ window.parent.document.cookie = c; }} catch(e) {{}}
+            try {{ document.cookie = c; }} catch(e) {{}}
+          }} catch(e) {{}}
+        }})();
+        </script>"""
+        components.html(js, height=0, width=0)
+
 _AUTH_CREDS = _get_auth_credentials()
 _AUTH_USING_DEFAULT_PW = bool(_AUTH_CREDS["using_defaults"])
 
 if LOCAL_MEETING_MODE:
     st.session_state["auth_role"] = "staff"
-elif st.session_state.get("auth_role") not in ("admin", "staff"):
-    st.markdown(
-        """
-        <style>
-            section[data-testid="stSidebar"] { display: none !important; }
-            div[data-testid="collapsedControl"] { display: none !important; }
-            .login-card-hdr {
-                background: linear-gradient(135deg, #1e3a8a, #2563eb);
-                color: #ffffff; padding: 18px 22px; border-radius: 10px 10px 0 0;
-                text-align: center; margin-top: 24px;
-            }
-            .login-card-body {
-                background: #ffffff; border: 1px solid #cbd5e1; border-top: none;
-                border-radius: 0 0 10px 10px; padding: 18px 22px 14px 22px;
-                box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
-            }
-            .login-role-note {
-                background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;
-                padding: 10px 12px; font-size: 12px; color: #334155; line-height: 1.6; margin-top: 10px;
-            }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    _, _lc_mid, _ = st.columns([1.15, 1.5, 1.15])
-    with _lc_mid:
+else:
+    if (
+        st.session_state.get("auth_role") not in ("admin", "staff")
+        and not st.session_state.get("_logged_out_explicitly", False)
+    ):
+        _cookie_role = _verify_auth_token(_read_auth_cookie_safe(), _AUTH_CREDS)
+        if _cookie_role in ("admin", "staff"):
+            st.session_state["auth_role"] = _cookie_role
+
+    if st.session_state.get("auth_role") not in ("admin", "staff"):
+        if st.session_state.pop("_pending_clear_auth_cookie", False):
+            _emit_auth_cookie_js(clear=True)
         st.markdown(
-            "<div class='login-card-hdr'>"
-            "<div style='font-size:21px; font-weight:800;'>🔐 売上管理＆営業分析表</div>"
-            "<div style='font-size:12.5px; color:#dbeafe; margin-top:4px;'>社内専用ダッシュボード ログイン</div>"
-            "</div>",
+            """
+            <style>
+                section[data-testid="stSidebar"] { display: none !important; }
+                div[data-testid="collapsedControl"] { display: none !important; }
+                .login-card-hdr {
+                    background: linear-gradient(135deg, #1e3a8a, #2563eb);
+                    color: #ffffff; padding: 18px 22px; border-radius: 10px 10px 0 0;
+                    text-align: center; margin-top: 24px;
+                }
+                .login-card-body {
+                    background: #ffffff; border: 1px solid #cbd5e1; border-top: none;
+                    border-radius: 0 0 10px 10px; padding: 18px 22px 14px 22px;
+                    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+                }
+                .login-role-note {
+                    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;
+                    padding: 10px 12px; font-size: 12px; color: #334155; line-height: 1.6; margin-top: 10px;
+                }
+            </style>
+            """,
             unsafe_allow_html=True,
         )
-        with st.form("asahi_login_form", clear_on_submit=False):
-            _in_role = st.selectbox(
-                "ログイン種別を選択",
-                ["👤 スタッフ（高速・手動同期）", "🔑 管理人（自動同期ON・データ管理）"],
-                index=0,
-                key="login_role_dropdown",
+        _, _lc_mid, _ = st.columns([1.15, 1.5, 1.15])
+        with _lc_mid:
+            st.markdown(
+                "<div class='login-card-hdr'>"
+                "<div style='font-size:21px; font-weight:800;'>🔐 売上管理＆営業分析表</div>"
+                "<div style='font-size:12.5px; color:#dbeafe; margin-top:4px;'>社内専用ダッシュボード ログイン</div>"
+                "</div>",
+                unsafe_allow_html=True,
             )
-            _in_upw = st.text_input("パスワード", type="password", placeholder="パスワードを入力")
-            _login_sub = st.form_submit_button("🔓 ログイン", type="primary", use_container_width=True)
-            if _login_sub:
-                _matched_role = _verify_login_credentials(_in_role, _in_upw, _AUTH_CREDS)
-                if _matched_role in ("admin", "staff"):
-                    st.session_state["auth_role"] = _matched_role
-                    st.rerun()
-                else:
-                    st.error("❌ 選択した種別のパスワードが正しくありません。")
-        st.markdown(
-            "<div class='login-role-note'>"
-            "<b>👤 スタッフログイン：</b>自動同期OFFでサクサク動作（必要な時だけ手動更新）<br>"
-            "<b>🔑 管理人ログイン：</b>Googleドライブ自動同期ON・データ管理／バックアップ対応<br>"
-            "<span style='color:#64748b;'>※Chromeのパスワード保存を使うと次回からワンクリックでログインできます。</span>"
-            "</div>",
-            unsafe_allow_html=True,
-        )
-    st.stop()
+            with st.form("asahi_login_form", clear_on_submit=False):
+                _in_role = st.selectbox(
+                    "ログイン種別を選択",
+                    ["👤 スタッフ（高速・手動同期）", "🔑 管理人（自動同期ON・データ管理）"],
+                    index=0,
+                    key="login_role_dropdown",
+                )
+                _in_upw = st.text_input("パスワード", type="password", placeholder="パスワードを入力")
+                _keep_30d = st.checkbox(
+                    "🔓 ログイン状態を30日間保持する（再読み込み・休止後も自動ログイン）",
+                    value=True,
+                    key="login_keep_30d_chk",
+                )
+                _login_sub = st.form_submit_button("🔓 ログイン", type="primary", use_container_width=True)
+                if _login_sub:
+                    _matched_role = _verify_login_credentials(_in_role, _in_upw, _AUTH_CREDS)
+                    if _matched_role in ("admin", "staff"):
+                        st.session_state["auth_role"] = _matched_role
+                        st.session_state.pop("_logged_out_explicitly", None)
+                        if _keep_30d:
+                            st.session_state["_pending_set_auth_cookie"] = _make_auth_token(_matched_role, _AUTH_CREDS)
+                        else:
+                            st.session_state["_pending_clear_auth_cookie"] = True
+                        st.rerun()
+                    else:
+                        st.error("❌ 選択した種別のパスワードが正しくありません。")
+            st.markdown(
+                "<div class='login-role-note'>"
+                "<b>👤 スタッフログイン：</b>自動同期OFFでサクサク動作（必要な時だけ手動更新）<br>"
+                "<b>🔑 管理人ログイン：</b>裏処理でGoogleドライブ自動差分同期・データ管理対応<br>"
+                "<span style='color:#64748b;'>※30日間保持がONなら、画面更新・PCスリープ・アプリ更新後も自動ログインされます。</span>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+        st.stop()
+
+if st.session_state.get("_pending_set_auth_cookie"):
+    _emit_auth_cookie_js(token_val=st.session_state.pop("_pending_set_auth_cookie"))
+elif st.session_state.pop("_pending_clear_auth_cookie", False):
+    _emit_auth_cookie_js(clear=True)
 
 AUTH_ROLE = st.session_state.get("auth_role", "staff")
 IS_ADMIN_ROLE = (AUTH_ROLE == "admin") and (not LOCAL_MEETING_MODE)
@@ -994,6 +1083,36 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             st.session_state["_gdrive_diag"] = f"⚡ 自動同期待機中（前回同期: {last_jst} JST ｜ 次回自動確認まで約{rem_min}分 ｜ 間隔:{interval_min}分）"
             return True
 
+    # ★ 高速ログイン＆無停止化：すでにキャッシュがある場合の自動差分同期は裏スレッドで実行し、画面を1秒も止めない！
+    _has_sales_pq_fast = os.path.exists(CACHE_FILE) or os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet"))
+    if (not force) and (not ignore_interval) and _has_sales_pq_fast:
+        _bg_info, _bg_fid = _get_gdrive_creds_info()
+        if _bg_info and _bg_fid:
+            sync_lock = _get_gdrive_sync_lock()
+            if sync_lock.acquire(blocking=False):
+                # 二重起動を防ぐため先にタイムスタンプを仮更新
+                auto_state["last_sync_ts"] = now_ts
+                _save_auto_sync_state(auto_state)
+
+                def _bg_gdrive_sync_worker():
+                    try:
+                        _run_gdrive_sync_core(_bg_info, _bg_fid, force=False, mode_lbl="自動差分同期(裏処理)OK", interval_min=interval_min)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            sync_lock.release()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=_bg_gdrive_sync_worker, daemon=True).start()
+                st.session_state["_last_gdrive_sync_ts"] = now_ts
+                st.session_state["_gdrive_diag"] = "⚡ キャッシュから即起動（裏でGoogleドライブ最新確認中…）"
+                return True
+            else:
+                st.session_state["_gdrive_diag"] = "⚡ 裏でGoogleドライブ同期中（キャッシュで高速表示中）"
+                return True
+
     # 同時アクセス時の二重同期・メモリスパイクを排他ロックで防止
     sync_lock = _get_gdrive_sync_lock()
     acquired = sync_lock.acquire(blocking=(force or ignore_interval))
@@ -1002,11 +1121,38 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         return True
 
     try:
-        service, folder_id = get_gdrive_service_and_folder(timeout_sec=25)
-        if not service or not folder_id:
+        _c_info, _c_fid = _get_gdrive_creds_info()
+        if not _c_info or not _c_fid:
             st.session_state["_gdrive_diag"] = "❌ Googleドライブ未接続（st.secrets の設定を確認してください）"
             return False
+        mode_lbl = "全件再同期OK" if force else ("手動差分同期OK" if ignore_interval else "自動差分同期OK")
+        ok_sync, diag_str = _run_gdrive_sync_core(_c_info, _c_fid, force=force, mode_lbl=mode_lbl, interval_min=interval_min)
+        st.session_state["_gdrive_diag"] = diag_str
+        st.session_state["_last_gdrive_sync_ts"] = time.time()
+        return ok_sync
+    finally:
+        try:
+            sync_lock.release()
+        except Exception:
+            pass
 
+
+def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動差分同期OK", interval_min=DEFAULT_AUTO_SYNC_INTERVAL_MIN):
+    """スレッドセーフなGoogleドライブ差分同期コア（st.session_stateへ一切アクセスしない）"""
+    auto_state = _load_auto_sync_state()
+    try:
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+        creds = service_account.Credentials.from_service_account_info(
+            creds_info, scopes=["https://www.googleapis.com/auth/drive"]
+        )
+        try:
+            import httplib2
+            import google_auth_httplib2
+            authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=25))
+            service = build("drive", "v3", http=authed_http, cache_discovery=False)
+        except Exception:
+            service = build("drive", "v3", credentials=creds, cache_discovery=False)
         os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
         meta_path = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
         local_meta = {}
@@ -1207,15 +1353,12 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         _atomic_write_json(meta_path, local_meta, keep_backups=0)
 
         now_jst_str = _now_jst_safe().strftime("%H:%M:%S")
-        mode_lbl = "全件再同期OK" if force else ("手動差分同期OK" if ignore_interval else "自動差分同期OK")
         diag_str = (
             f"☁️ {mode_lbl}（{now_jst_str} JST）｜"
             f"マスターExcel: {master_detected_name} ｜ "
             f"直下の売上CSV: {sorted(drive_csv_names)} ｜ "
             f"今回DL: {downloaded_files if downloaded_files else '変更なし'}"
         )
-        st.session_state["_gdrive_diag"] = diag_str
-        st.session_state["_last_gdrive_sync_ts"] = time.time()
         auto_state["last_sync_ts"] = time.time()
         auto_state["last_sync_jst"] = now_jst_str
         auto_state["last_diag"] = diag_str
@@ -1225,18 +1368,12 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
                 clear_all_app_caches()
             else:
                 clear_caches_for_changed_files(list(downloaded_files) + list(removed_files))
-        return True
+        return True, diag_str
     except Exception as e:
         if interval_min > 0:
             auto_state["last_sync_ts"] = time.time() - max(0, (interval_min * 60) - 180)
             _save_auto_sync_state(auto_state)
-        st.session_state["_gdrive_diag"] = f"❌ ドライブ同期エラー: {str(e)}"
-        return False
-    finally:
-        try:
-            sync_lock.release()
-        except Exception:
-            pass
+        return False, f"❌ ドライブ同期エラー: {str(e)}"
 
 @st.cache_data(ttl=600, show_spinner=False, max_entries=1)
 def _list_amazon_daily_ym_folders_from_gdrive():
@@ -3479,14 +3616,21 @@ init();
 </script>
 </body>
 </html>"""
-try:
-    with open(_CLICKABLE_INDEX_HTML, "w", encoding="utf-8") as _f:
-        _f.write(_COMP_HTML_CONTENT)
-except Exception:
-    pass
+def _ensure_component_html_once(html_path, html_content):
+    try:
+        if os.path.exists(html_path):
+            with open(html_path, "r", encoding="utf-8") as _fr:
+                if _fr.read() == html_content:
+                    return
+        with open(html_path, "w", encoding="utf-8") as _fw:
+            _fw.write(html_content)
+    except Exception:
+        pass
+
+_ensure_component_html_once(_CLICKABLE_INDEX_HTML, _COMP_HTML_CONTENT)
 _clickable_cust_table_func = components.declare_component("clickable_cust_table_v3", path=_CLICKABLE_TABLE_DIR)
 
-_MONTH_CAL_DIR = os.path.join(BASE_DIR, "_month_cal_picker_v1")
+_MONTH_CAL_DIR = os.path.join(BASE_DIR, "_month_cal_picker_v2")
 os.makedirs(_MONTH_CAL_DIR, exist_ok=True)
 _MONTH_CAL_HTML = os.path.join(_MONTH_CAL_DIR, "index.html")
 _MONTH_CAL_CONTENT = r"""<!DOCTYPE html>
@@ -3501,6 +3645,8 @@ _MONTH_CAL_CONTENT = r"""<!DOCTYPE html>
     background: transparent;
     color: #1e293b;
     overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
   }
   .mcp-label {
     font-size: 13px;
@@ -3525,8 +3671,7 @@ _MONTH_CAL_CONTENT = r"""<!DOCTYPE html>
     cursor: pointer;
     font-size: 13.5px;
     color: #0f172a;
-    transition: border-color 0.15s, box-shadow 0.15s;
-    user-select: none;
+    transition: border-color 0.12s, box-shadow 0.12s;
   }
   .mcp-trigger:hover { border-color: #94a3b8; }
   .mcp-trigger.open {
@@ -3541,21 +3686,9 @@ _MONTH_CAL_CONTENT = r"""<!DOCTYPE html>
     white-space: nowrap;
     text-overflow: ellipsis;
   }
-  .mcp-cal-ico {
-    color: #64748b;
-    font-size: 14px;
-    flex-shrink: 0;
-  }
-  .mcp-val-txt {
-    font-variant-numeric: tabular-nums;
-    font-weight: 500;
-    letter-spacing: 0.2px;
-  }
-  .mcp-chev {
-    font-size: 11px;
-    color: #64748b;
-    flex-shrink: 0;
-  }
+  .mcp-cal-ico { color: #64748b; font-size: 14px; flex-shrink: 0; }
+  .mcp-val-txt { font-variant-numeric: tabular-nums; font-weight: 500; letter-spacing: 0.2px; }
+  .mcp-chev { font-size: 11px; color: #64748b; flex-shrink: 0; }
   .mcp-panel {
     margin-top: 6px;
     background: #ffffff;
@@ -3566,169 +3699,66 @@ _MONTH_CAL_CONTENT = r"""<!DOCTYPE html>
     max-width: 590px;
     overflow: hidden;
   }
-  .mcp-body {
-    display: flex;
-    flex-direction: row;
-    align-items: stretch;
-  }
-  .mcp-years {
-    display: flex;
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .mcp-year-col {
-    flex: 1 1 50%;
-    padding: 12px 14px 10px 14px;
-    min-width: 0;
-  }
-  .mcp-year-col + .mcp-year-col {
-    border-left: 1px solid #e2e8f0;
-  }
-  .mcp-y-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 10px;
-    height: 26px;
-  }
-  .mcp-y-title {
-    font-size: 14px;
-    font-weight: 700;
-    color: #0f172a;
-    text-align: center;
-    flex: 1;
-    font-variant-numeric: tabular-nums;
-  }
+  .mcp-body { display: flex; flex-direction: row; align-items: stretch; }
+  .mcp-years { display: flex; flex: 1 1 auto; min-width: 0; }
+  .mcp-year-col { flex: 1 1 50%; padding: 12px 14px 10px 14px; min-width: 0; }
+  .mcp-year-col + .mcp-year-col { border-left: 1px solid #e2e8f0; }
+  .mcp-y-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; height: 26px; }
+  .mcp-y-title { font-size: 14px; font-weight: 700; color: #0f172a; text-align: center; flex: 1; font-variant-numeric: tabular-nums; }
   .mcp-nav-btn {
-    width: 26px;
-    height: 26px;
-    border: none;
-    background: transparent;
-    color: #334155;
-    font-size: 16px;
-    font-weight: 700;
-    cursor: pointer;
-    border-radius: 4px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
+    width: 28px; height: 28px; border: none; background: transparent;
+    color: #334155; font-size: 16px; font-weight: 700; cursor: pointer;
+    border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; padding: 0;
   }
   .mcp-nav-btn:hover:not(:disabled) { background: #f1f5f9; color: #0f172a; }
   .mcp-nav-btn:disabled { color: #cbd5e1; cursor: default; }
-  .mcp-nav-spacer { width: 26px; height: 26px; flex-shrink: 0; }
-  .mcp-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 5px 6px;
-  }
+  .mcp-nav-spacer { width: 28px; height: 28px; flex-shrink: 0; }
+  .mcp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px 6px; }
   .mcp-m-btn {
-    height: 36px;
-    border: none;
-    background: transparent;
-    border-radius: 4px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: #1e293b;
-    cursor: pointer;
-    transition: background 0.1s, color 0.1s;
-    padding: 0;
-    font-variant-numeric: tabular-nums;
+    height: 36px; border: none; background: transparent; border-radius: 4px;
+    font-size: 12.5px; font-weight: 600; color: #1e293b; cursor: pointer;
+    padding: 0; font-variant-numeric: tabular-nums; touch-action: manipulation;
   }
   .mcp-m-btn:hover:not(:disabled) { background: #f1f5f9; }
-  .mcp-m-btn.disabled {
-    color: #cbd5e1;
-    font-weight: 400;
-    cursor: not-allowed;
-  }
+  .mcp-m-btn:active:not(:disabled) { transform: scale(0.97); }
+  .mcp-m-btn.disabled { color: #cbd5e1; font-weight: 400; cursor: not-allowed; }
   .mcp-m-btn.is-cur { color: #0284c7; }
-  .mcp-m-btn.in-range {
-    background: #e0f2fe;
-    color: #0369a1;
-  }
-  .mcp-m-btn.preview-range {
-    background: #f0f9ff;
-    color: #0284c7;
-  }
-  .mcp-m-btn.selected {
-    background: #2b2b2b !important;
-    color: #ffffff !important;
-    font-weight: 700;
-  }
+  .mcp-m-btn.in-range { background: #e0f2fe; color: #0369a1; }
+  .mcp-m-btn.preview-range { background: #f0f9ff; color: #0284c7; }
+  .mcp-m-btn.selected { background: #2b2b2b !important; color: #ffffff !important; font-weight: 700; }
   .mcp-presets {
-    width: 116px;
-    flex-shrink: 0;
-    border-left: 1px solid #e2e8f0;
-    padding: 12px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    background: #fcfcfd;
+    width: 118px; flex-shrink: 0; border-left: 1px solid #e2e8f0;
+    padding: 12px 10px; display: flex; flex-direction: column; gap: 6px; background: #fcfcfd;
   }
   .mcp-preset-btn {
-    border: none;
-    background: transparent;
-    text-align: left;
-    font-size: 12px;
-    font-weight: 500;
-    color: #38bdf8;
-    color: #0284c7;
-    cursor: pointer;
-    padding: 4px 6px;
-    border-radius: 4px;
-    white-space: nowrap;
+    border: none; background: transparent; text-align: left; font-size: 12px; font-weight: 500;
+    color: #0284c7; cursor: pointer; padding: 5px 6px; border-radius: 4px; white-space: nowrap;
+    touch-action: manipulation;
   }
   .mcp-preset-btn:hover { background: #eff6ff; color: #1d4ed8; }
   .mcp-preset-btn.active-p { background: #dbeafe; color: #1e3a8a; font-weight: 700; }
   .mcp-footer {
-    border-top: 1px solid #e2e8f0;
-    padding: 8px 14px;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 14px;
-    background: #ffffff;
+    border-top: 1px solid #e2e8f0; padding: 8px 14px;
+    display: flex; align-items: center; justify-content: flex-end; gap: 10px; background: #ffffff;
   }
-  .mcp-preview-txt {
-    font-size: 12.5px;
-    color: #334155;
-    font-variant-numeric: tabular-nums;
-    margin-right: auto;
-  }
+  .mcp-preview-wrap { margin-right: auto; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .mcp-preview-txt { font-size: 12.5px; font-weight: 600; color: #0f172a; font-variant-numeric: tabular-nums; }
+  .mcp-hint-txt { font-size: 10.5px; color: #64748b; }
   .mcp-cancel-btn {
-    border: none;
-    background: transparent;
-    color: #0284c7;
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-    padding: 5px 8px;
-    border-radius: 4px;
+    border: none; background: transparent; color: #0284c7; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; padding: 5px 8px; border-radius: 4px;
   }
   .mcp-cancel-btn:hover { background: #f1f5f9; }
   .mcp-ok-btn {
-    border: 1.5px solid #0284c7;
-    background: #ffffff;
-    color: #0284c7;
-    font-size: 12.5px;
-    font-weight: 700;
-    cursor: pointer;
-    padding: 4px 18px;
-    border-radius: 999px;
-    transition: background 0.12s, color 0.12s;
+    border: 1.5px solid #0284c7; background: #ffffff; color: #0284c7; font-size: 12.5px; font-weight: 700;
+    cursor: pointer; padding: 4px 18px; border-radius: 999px; transition: background 0.1s, color 0.1s;
   }
   .mcp-ok-btn:hover { background: #0284c7; color: #ffffff; }
 
-  /* Responsive: compact width (< 460px) moves presets to top row */
   .mcp-panel.compact .mcp-body { flex-direction: column-reverse; }
   .mcp-panel.compact .mcp-presets {
-    width: 100%;
-    border-left: none;
-    border-bottom: 1px solid #e2e8f0;
-    flex-direction: row;
-    flex-wrap: wrap;
-    padding: 7px 10px;
-    gap: 4px 8px;
+    width: 100%; border-left: none; border-bottom: 1px solid #e2e8f0;
+    flex-direction: row; flex-wrap: wrap; padding: 7px 10px; gap: 4px 8px;
   }
   .mcp-panel.compact .mcp-year-col { padding: 10px 10px 8px 10px; }
   .mcp-panel.narrow .mcp-year-col.second-year { display: none; }
@@ -3763,39 +3793,46 @@ var state = {
   hoverYm: "",
   rightYear: 2026,
   minYear: 2020,
-  maxYear: 2026
+  maxYear: 2026,
+  lastClickYm: "",
+  lastClickAt: 0,
+  lastPresetIdx: -1,
+  lastPresetAt: 0,
+  pendingTs: 0,
+  pendingStart: "",
+  pendingEnd: "",
+  pendingAll: false,
+  lastHeight: 0
 };
 
-function fmtSlash(ym) {
-  return ym ? ym.replace("-", "/") : "";
-}
+function fmtSlash(ym) { return ym ? ym.replace("-", "/") : ""; }
 function ymToInt(ym) {
   if (!ym || ym.indexOf("-") < 0) return 0;
   var p = ym.split("-");
   return parseInt(p[0], 10) * 12 + parseInt(p[1], 10);
 }
-function makeYm(y, m) {
-  return String(y) + "-" + (m < 10 ? "0" + m : String(m));
-}
+function makeYm(y, m) { return String(y) + "-" + (m < 10 ? "0" + m : String(m)); }
 function displayText(s, e, isAll) {
   if (isAll) return "全月合算";
   if (!s) return "未選択";
   if (state.mode === "single") return fmtSlash(s);
   return fmtSlash(s) + " - " + fmtSlash(e || s);
 }
-
 function getLayoutMode() {
   var w = window.innerWidth || 560;
   if (w < 330) return "narrow";
   if (w < 465) return "compact";
   return "wide";
 }
-
 function syncHeight() {
   requestAnimationFrame(function() {
     var root = document.getElementById("root");
     var h = root ? Math.ceil(root.getBoundingClientRect().height) : 44;
-    setFrameHeight(Math.max(42, h + 6));
+    var targetH = Math.max(42, h + 6);
+    if (targetH !== state.lastHeight) {
+      state.lastHeight = targetH;
+      setFrameHeight(targetH);
+    }
   });
 }
 
@@ -3806,18 +3843,24 @@ function openPicker() {
   state.tempAll = state.allSelected;
   state.clickStage = 0;
   state.hoverYm = "";
+  state.lastClickYm = "";
+  state.lastClickAt = 0;
+  state.lastPresetIdx = -1;
+  state.lastPresetAt = 0;
   var focusYm = state.tempEnd || state.tempStart || state.curYm;
   var fy = focusYm ? parseInt(focusYm.split("-")[0], 10) : state.maxYear;
   if (isNaN(fy)) fy = state.maxYear;
   state.rightYear = Math.max(state.minYear + 1, Math.min(state.maxYear, fy));
   if (state.rightYear < fy) state.rightYear = fy;
-  render();
+  buildDom();
 }
 
 function closePicker() {
   state.open = false;
   state.hoverYm = "";
-  render();
+  state.lastClickYm = "";
+  state.lastClickAt = 0;
+  buildDom();
 }
 
 function confirmSelection() {
@@ -3831,22 +3874,49 @@ function confirmSelection() {
   state.allSelected = state.tempAll;
   state.open = false;
   state.hoverYm = "";
-  render();
+  state.lastClickYm = "";
+  state.lastClickAt = 0;
+
+  var nowTs = Date.now();
+  state.pendingTs = nowTs;
+  state.pendingStart = state.start;
+  state.pendingEnd = state.end;
+  state.pendingAll = !!state.allSelected;
+
+  buildDom();
   sendValue({
     start: state.start,
     end: state.end,
     all_selected: !!state.allSelected,
-    ts: Date.now()
+    ts: nowTs
   });
 }
 
-function onMonthClick(ym) {
+function handleMonthClick(ym) {
   if (!state.availSet[ym]) return;
+  var now = Date.now();
+  var isDouble = (ym === state.lastClickYm) && ((now - state.lastClickAt) <= 450);
+
+  if (isDouble) {
+    state.lastClickYm = "";
+    state.lastClickAt = 0;
+    state.tempAll = false;
+    state.tempStart = ym;
+    state.tempEnd = ym;
+    state.clickStage = 2;
+    state.hoverYm = "";
+    confirmSelection();
+    return;
+  }
+
+  state.lastClickYm = ym;
+  state.lastClickAt = now;
   state.tempAll = false;
+
   if (state.mode === "single") {
     state.tempStart = ym;
     state.tempEnd = ym;
-    render();
+    updateVisualsOnly();
     return;
   }
   if (state.clickStage === 0 || state.clickStage === 2) {
@@ -3863,21 +3933,23 @@ function onMonthClick(ym) {
     state.clickStage = 2;
     state.hoverYm = "";
   }
-  render();
+  updateVisualsOnly();
 }
 
-function onMonthDblClick(ym) {
-  if (!state.availSet[ym]) return;
-  state.tempAll = false;
-  state.tempStart = ym;
-  state.tempEnd = ym;
-  confirmSelection();
-}
+function handlePresetClick(idx) {
+  var p = state.presets[idx];
+  if (!p) return;
+  var now = Date.now();
+  var isDouble = (idx === state.lastPresetIdx) && ((now - state.lastPresetAt) <= 450);
+  state.lastPresetIdx = idx;
+  state.lastPresetAt = now;
+  state.lastClickYm = "";
+  state.lastClickAt = 0;
 
-function applyPreset(p) {
   if (p.all_selected) {
     state.tempAll = true;
-    render();
+    if (isDouble) { confirmSelection(); return; }
+    updateVisualsOnly();
     return;
   }
   state.tempAll = false;
@@ -3885,22 +3957,26 @@ function applyPreset(p) {
   state.tempEnd = (state.mode === "single") ? p.start : (p.end || p.start);
   state.clickStage = 2;
   state.hoverYm = "";
-  var ey = parseInt((state.tempEnd || state.tempStart).split("-")[0], 10);
-  if (!isNaN(ey)) {
-    state.rightYear = Math.max(state.minYear + 1, Math.min(state.maxYear, ey));
+
+  if (isDouble) {
+    confirmSelection();
+    return;
   }
-  render();
+
+  var ey = parseInt((state.tempEnd || state.tempStart).split("-")[0], 10);
+  var newRY = !isNaN(ey) ? Math.max(state.minYear + 1, Math.min(state.maxYear, ey)) : state.rightYear;
+  if (newRY !== state.rightYear) {
+    state.rightYear = newRY;
+    buildDom();
+  } else {
+    updateVisualsOnly();
+  }
 }
 
-function buildYearColHtml(yearVal, showLeftArrow, showRightArrow, extraCls) {
-  var canPrev = (yearVal - 1) >= state.minYear;
-  var canNext = yearVal < state.maxYear;
-  var leftBtn = showLeftArrow
-    ? '<button type="button" class="mcp-nav-btn" data-nav="-1" ' + (canPrev ? '' : 'disabled') + ' title="前年へ">&lt;</button>'
-    : '<span class="mcp-nav-spacer"></span>';
-  var rightBtn = showRightArrow
-    ? '<button type="button" class="mcp-nav-btn" data-nav="1" ' + (canNext ? '' : 'disabled') + ' title="翌年へ">&gt;</button>'
-    : '<span class="mcp-nav-spacer"></span>';
+/* ★ 高速・無再構築ビジュアル更新：既存DOMのclassとテキストだけ差し替える（ダブルクリックを絶対に壊さない） */
+function updateVisualsOnly() {
+  var root = document.getElementById("root");
+  if (!root) return;
 
   var sInt = ymToInt(state.tempStart);
   var eInt = ymToInt(state.tempEnd || state.tempStart);
@@ -3913,26 +3989,59 @@ function buildYearColHtml(yearVal, showLeftArrow, showRightArrow, extraCls) {
     pMax = Math.max(sInt, hInt);
   }
 
+  var mBtns = root.querySelectorAll(".mcp-m-btn");
+  for (var i = 0; i < mBtns.length; i++) {
+    var b = mBtns[i];
+    var ym = b.getAttribute("data-ym");
+    var isAvail = !!state.availSet[ym];
+    var mInt = ymToInt(ym);
+    b.classList.remove("selected", "in-range", "preview-range");
+    if (!state.tempAll && isAvail) {
+      if (mInt === sInt || mInt === eInt) {
+        b.classList.add("selected");
+      } else if (state.mode === "range" && mInt > sInt && mInt < eInt) {
+        b.classList.add("in-range");
+      } else if (pMin > 0 && mInt >= pMin && mInt <= pMax) {
+        b.classList.add("preview-range");
+      }
+    }
+  }
+
+  var pBtns = root.querySelectorAll(".mcp-preset-btn");
+  for (var j = 0; j < pBtns.length; j++) {
+    var pb = pBtns[j];
+    var pi = parseInt(pb.getAttribute("data-pidx"), 10);
+    var pr = state.presets[pi];
+    if (!pr) continue;
+    var isAct = (pr.all_selected && state.tempAll) ||
+      (!pr.all_selected && !state.tempAll && pr.start === state.tempStart && (pr.end || pr.start) === (state.tempEnd || state.tempStart));
+    if (isAct) pb.classList.add("active-p");
+    else pb.classList.remove("active-p");
+  }
+
+  var prevEl = document.getElementById("mcpPreviewTxt");
+  if (prevEl) prevEl.textContent = displayText(state.tempStart, state.tempEnd, state.tempAll);
+}
+
+function buildYearColHtml(yearVal, showLeftArrow, showRightArrow, extraCls) {
+  var canPrev = (yearVal - 1) >= state.minYear;
+  var canNext = yearVal < state.maxYear;
+  var leftBtn = showLeftArrow
+    ? '<button type="button" class="mcp-nav-btn" data-nav="-1" ' + (canPrev ? '' : 'disabled') + ' title="前年へ">&lt;</button>'
+    : '<span class="mcp-nav-spacer"></span>';
+  var rightBtn = showRightArrow
+    ? '<button type="button" class="mcp-nav-btn" data-nav="1" ' + (canNext ? '' : 'disabled') + ' title="翌年へ">&gt;</button>'
+    : '<span class="mcp-nav-spacer"></span>';
+
   var cells = "";
   for (var m = 1; m <= 12; m++) {
     var ym = makeYm(yearVal, m);
     var isAvail = !!state.availSet[ym];
-    var mInt = ymToInt(ym);
     var cls = ["mcp-m-btn"];
     if (!isAvail) cls.push("disabled");
     if (ym === state.curYm) cls.push("is-cur");
-    if (!state.tempAll && isAvail) {
-      if (mInt === sInt || mInt === eInt) {
-        cls.push("selected");
-      } else if (state.mode === "range" && mInt > sInt && mInt < eInt) {
-        cls.push("in-range");
-      } else if (pMin > 0 && mInt >= pMin && mInt <= pMax) {
-        cls.push("preview-range");
-      }
-    }
     cells += '<button type="button" class="' + cls.join(" ") + '" data-ym="' + ym + '" ' + (isAvail ? '' : 'disabled') + '>' + m + '月</button>';
   }
-
   return (
     '<div class="mcp-year-col ' + (extraCls || "") + '">' +
       '<div class="mcp-y-hdr">' + leftBtn + '<div class="mcp-y-title">' + yearVal + '</div>' + rightBtn + '</div>' +
@@ -3941,7 +4050,7 @@ function buildYearColHtml(yearVal, showLeftArrow, showRightArrow, extraCls) {
   );
 }
 
-function render() {
+function buildDom() {
   var root = document.getElementById("root");
   if (!root) return;
   var lmode = getLayoutMode();
@@ -3952,7 +4061,7 @@ function render() {
   html += '<div class="mcp-trigger' + (state.open ? ' open' : '') + '" id="mcpTrigger">' +
             '<span class="mcp-trigger-left">' +
               '<span class="mcp-cal-ico">📅</span>' +
-              '<span class="mcp-val-txt">' + displayText(state.start, state.end, state.allSelected) + '</span>' +
+              '<span class="mcp-val-txt" id="mcpTriggerVal">' + displayText(state.start, state.end, state.allSelected) + '</span>' +
             '</span>' +
             '<span class="mcp-chev">' + (state.open ? '▴' : '▾') + '</span>' +
           '</div>';
@@ -3961,31 +4070,30 @@ function render() {
     var rY = state.rightYear;
     var lY = rY - 1;
     var panelCls = "mcp-panel" + (lmode !== "wide" ? " compact" : "") + (lmode === "narrow" ? " narrow" : "");
-    var yearsHtml = "";
-    if (lmode === "narrow") {
-      yearsHtml = buildYearColHtml(rY, true, true, "");
-    } else {
-      yearsHtml = buildYearColHtml(lY, true, false, "") + buildYearColHtml(rY, false, true, "second-year");
-    }
+    var yearsHtml = (lmode === "narrow")
+      ? buildYearColHtml(rY, true, true, "")
+      : buildYearColHtml(lY, true, false, "") + buildYearColHtml(rY, false, true, "second-year");
 
     var presetsHtml = "";
     if (state.presets && state.presets.length > 0) {
       presetsHtml += '<div class="mcp-presets">';
       for (var i = 0; i < state.presets.length; i++) {
-        var pr = state.presets[i];
-        var isAct = (pr.all_selected && state.tempAll) || (!pr.all_selected && !state.tempAll && pr.start === state.tempStart && (pr.end || pr.start) === (state.tempEnd || state.tempStart));
-        presetsHtml += '<button type="button" class="mcp-preset-btn' + (isAct ? ' active-p' : '') + '" data-pidx="' + i + '">' + pr.label + '</button>';
+        presetsHtml += '<button type="button" class="mcp-preset-btn" data-pidx="' + i + '">' + state.presets[i].label + '</button>';
       }
       presetsHtml += '</div>';
     }
 
+    var hintTxt = (state.mode === "range") ? "開始月→終了月を選択 ／ 単月はダブルクリックで即決定" : "月をダブルクリックで即決定";
     html += '<div class="' + panelCls + '">' +
               '<div class="mcp-body">' +
                 '<div class="mcp-years">' + yearsHtml + '</div>' +
                 presetsHtml +
               '</div>' +
               '<div class="mcp-footer">' +
-                '<span class="mcp-preview-txt">' + displayText(state.tempStart, state.tempEnd, state.tempAll) + '</span>' +
+                '<div class="mcp-preview-wrap">' +
+                  '<span class="mcp-preview-txt" id="mcpPreviewTxt">' + displayText(state.tempStart, state.tempEnd, state.tempAll) + '</span>' +
+                  '<span class="mcp-hint-txt">' + hintTxt + '</span>' +
+                '</div>' +
                 '<button type="button" class="mcp-cancel-btn" id="mcpCancel">キャンセル</button>' +
                 '<button type="button" class="mcp-ok-btn" id="mcpOk">決定</button>' +
               '</div>' +
@@ -3996,42 +4104,61 @@ function render() {
 
   var trig = document.getElementById("mcpTrigger");
   if (trig) {
+    trig.addEventListener("mousedown", function(e) { e.preventDefault(); });
     trig.addEventListener("click", function() {
       if (state.open) closePicker(); else openPicker();
     });
   }
+
   if (state.open) {
+    updateVisualsOnly();
+
     var navBtns = root.querySelectorAll(".mcp-nav-btn");
     navBtns.forEach(function(b) {
+      b.addEventListener("mousedown", function(e) { e.preventDefault(); });
       b.addEventListener("click", function() {
         var delta = parseInt(this.getAttribute("data-nav"), 10);
         var nextR = state.rightYear + delta;
         var minR = (lmode === "narrow") ? state.minYear : (state.minYear + 1);
         state.rightYear = Math.max(minR, Math.min(state.maxYear, nextR));
-        render();
+        buildDom();
       });
     });
+
     var mBtns = root.querySelectorAll(".mcp-m-btn");
     mBtns.forEach(function(b) {
       var ym = b.getAttribute("data-ym");
-      b.addEventListener("click", function() { onMonthClick(ym); });
-      b.addEventListener("dblclick", function() { onMonthDblClick(ym); });
+      b.addEventListener("mousedown", function(e) { e.preventDefault(); });
+      b.addEventListener("click", function() { handleMonthClick(ym); });
       if (state.mode === "range") {
         b.addEventListener("mouseenter", function() {
           if (state.clickStage === 1 && state.availSet[ym] && state.hoverYm !== ym) {
             state.hoverYm = ym;
-            render();
+            updateVisualsOnly();
           }
         });
       }
     });
+
+    var yearsWrap = root.querySelector(".mcp-years");
+    if (yearsWrap && state.mode === "range") {
+      yearsWrap.addEventListener("mouseleave", function() {
+        if (state.clickStage === 1 && state.hoverYm) {
+          state.hoverYm = "";
+          updateVisualsOnly();
+        }
+      });
+    }
+
     var pBtns = root.querySelectorAll(".mcp-preset-btn");
     pBtns.forEach(function(b) {
+      b.addEventListener("mousedown", function(e) { e.preventDefault(); });
       b.addEventListener("click", function() {
         var idx = parseInt(this.getAttribute("data-pidx"), 10);
-        if (state.presets[idx]) applyPreset(state.presets[idx]);
+        handlePresetClick(idx);
       });
     });
+
     var cBtn = document.getElementById("mcpCancel");
     if (cBtn) cBtn.addEventListener("click", closePicker);
     var oBtn = document.getElementById("mcpOk");
@@ -4040,7 +4167,7 @@ function render() {
   syncHeight();
 }
 
-window.addEventListener("resize", function() { if (state.open) render(); });
+window.addEventListener("resize", function() { if (state.open) buildDom(); });
 
 window.addEventListener("message", function(event) {
   if (event.data.type !== "streamlit:render") return;
@@ -4063,11 +4190,30 @@ window.addEventListener("message", function(event) {
   state.maxYear = Math.max(maxY, cy);
   state.minYear = Math.min(minY, state.maxYear - 1);
 
-  state.start = args.start || "";
-  state.end = args.end || state.start;
-  state.allSelected = !!args.all_selected;
+  var argStart = args.start || "";
+  var argEnd = args.end || argStart;
+  var argAll = !!args.all_selected;
+
+  // 確定直後に古い値が届いた中間リランを無視してスナップバックを防止
+  var nowT = Date.now();
+  if (state.pendingTs && (nowT - state.pendingTs) < 2000) {
+    if (argStart === state.pendingStart && argEnd === state.pendingEnd && argAll === state.pendingAll) {
+      state.pendingTs = 0;
+    } else {
+      argStart = state.pendingStart;
+      argEnd = state.pendingEnd;
+      argAll = state.pendingAll;
+    }
+  } else {
+    state.pendingTs = 0;
+  }
+
+  state.start = argStart;
+  state.end = argEnd;
+  state.allSelected = argAll;
   state.allowAll = !!args.allow_all;
   state.presets = args.presets || [];
+
   if (!state.open) {
     state.tempStart = state.start;
     state.tempEnd = state.end;
@@ -4075,19 +4221,19 @@ window.addEventListener("message", function(event) {
     var fy = (state.end || state.start || state.curYm || String(state.maxYear)).split("-")[0];
     var fyi = parseInt(fy, 10);
     state.rightYear = isNaN(fyi) ? state.maxYear : Math.max(state.minYear + 1, Math.min(state.maxYear, fyi));
+    buildDom();
+  } else {
+    // パネルを開いて操作中ならDOMを壊さずトリガー表示だけ同期
+    var tv = document.getElementById("mcpTriggerVal");
+    if (tv) tv.textContent = displayText(state.start, state.end, state.allSelected);
   }
-  render();
 });
 init();
 </script>
 </body>
 </html>"""
-try:
-    with open(_MONTH_CAL_HTML, "w", encoding="utf-8") as _f_mcp:
-        _f_mcp.write(_MONTH_CAL_CONTENT)
-except Exception:
-    pass
-_month_cal_picker_func = components.declare_component("month_cal_picker_v1", path=_MONTH_CAL_DIR)
+_ensure_component_html_once(_MONTH_CAL_HTML, _MONTH_CAL_CONTENT)
+_month_cal_picker_func = components.declare_component("month_cal_picker_v2", path=_MONTH_CAL_DIR)
 
 
 def _ym_ja_to_iso(ym_str):
@@ -4177,6 +4323,28 @@ def render_month_calendar_picker(
     if cur_s_iso > cur_e_iso:
         cur_s_iso, cur_e_iso = cur_e_iso, cur_s_iso
 
+    comp_key = f"mcp_comp_v2_{key}"
+    ts_state_k = f"_mcp_last_ts_{key}"
+
+    # ★重要：コンポーネント描画前に新しい選択イベントを先読みして反映（古い値でのスナップバックを根絶）
+    pending_res = st.session_state.get(comp_key)
+    eff_all = bool(is_all_selected)
+    if isinstance(pending_res, dict) and pending_res.get("ts") and pending_res.get("ts") != st.session_state.get(ts_state_k):
+        if pending_res.get("all_selected") and allow_all:
+            eff_all = True
+        else:
+            eff_all = False
+            ps = _ym_ja_to_iso(pending_res.get("start"))
+            pe = _ym_ja_to_iso(pending_res.get("end")) or ps
+            if ps in avail_isos:
+                cur_s_iso = ps
+            if pe in avail_isos:
+                cur_e_iso = pe
+            elif mode == "single":
+                cur_e_iso = cur_s_iso
+            if cur_s_iso > cur_e_iso:
+                cur_s_iso, cur_e_iso = cur_e_iso, cur_s_iso
+
     presets = custom_presets if custom_presets is not None else _build_default_month_presets(
         avail_isos, mode=mode, allow_all=allow_all, include_fiscal=include_fiscal
     )
@@ -4189,14 +4357,13 @@ def render_month_calendar_picker(
         cur_ym=cur_real_ym,
         start=cur_s_iso,
         end=cur_e_iso,
-        all_selected=bool(is_all_selected),
+        all_selected=eff_all,
         allow_all=bool(allow_all),
         presets=presets,
-        key=f"mcp_comp_{key}",
+        key=comp_key,
         default=None,
     )
 
-    ts_state_k = f"_mcp_last_ts_{key}"
     if isinstance(res, dict) and res.get("ts") and res.get("ts") != st.session_state.get(ts_state_k):
         st.session_state[ts_state_k] = res["ts"]
         if res.get("all_selected") and allow_all:
@@ -4207,7 +4374,7 @@ def render_month_calendar_picker(
             new_s, new_e = new_e, new_s
         return new_s if mode == "single" else (new_s, new_e)
 
-    if is_all_selected and allow_all:
+    if eff_all and allow_all:
         return "（全月合算）"
     out_s = _ym_iso_to_ja(cur_s_iso)
     out_e = _ym_iso_to_ja(cur_e_iso)
@@ -5704,15 +5871,18 @@ if not _is_mtg_proj_clean:
                         st.rerun()
 
                 with up_tab3:
-                    if os.path.exists(CACHE_FILE):
-                        with open(CACHE_FILE, "rb") as f_pq:
-                            st.download_button("💾 ① 売上DB (sales_cache.parquet) DL", data=f_pq.read(), file_name="sales_cache.parquet", mime="application/octet-stream", use_container_width=True)
-                    quotes_now = load_saved_quotes()
-                    st.download_button("💾 ② 保存済み見積 (saved_estimates.json) DL", data=json.dumps(quotes_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_estimates.json", mime="application/json", use_container_width=True)
-                    meeting_now = load_saved_meeting_sheet_data()
-                    st.download_button("💾 ③ 会議シート (saved_meeting_sheet.json) DL", data=json.dumps(meeting_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_meeting_sheet.json", mime="application/json", use_container_width=True)
-                    _prop_raw_bak = _load_newest_json_from_paths([os.path.join(BASE_SHARE, "saved_proposals.json"), os.path.join(BASE_DIR, "saved_proposals.json"), os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")], list) or []
-                    st.download_button("💾 ④ 商品提案 (saved_proposals.json) DL", data=json.dumps(_prop_raw_bak, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_proposals.json", mime="application/json", use_container_width=True)
+                    if st.button("📦 バックアップDLボタンを準備（押した時だけ読込）", use_container_width=True, key="prep_admin_backup_btn"):
+                        st.session_state["_admin_backup_ready"] = True
+                    if st.session_state.get("_admin_backup_ready"):
+                        if os.path.exists(CACHE_FILE):
+                            with open(CACHE_FILE, "rb") as f_pq:
+                                st.download_button("💾 ① 売上DB (sales_cache.parquet) DL", data=f_pq.read(), file_name="sales_cache.parquet", mime="application/octet-stream", use_container_width=True)
+                        quotes_now = load_saved_quotes()
+                        st.download_button("💾 ② 保存済み見積 (saved_estimates.json) DL", data=json.dumps(quotes_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_estimates.json", mime="application/json", use_container_width=True)
+                        meeting_now = load_saved_meeting_sheet_data()
+                        st.download_button("💾 ③ 会議シート (saved_meeting_sheet.json) DL", data=json.dumps(meeting_now, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_meeting_sheet.json", mime="application/json", use_container_width=True)
+                        _prop_raw_bak = _load_newest_json_from_paths([os.path.join(BASE_SHARE, "saved_proposals.json"), os.path.join(BASE_DIR, "saved_proposals.json"), os.path.join(GDRIVE_SYNC_DIR, "saved_proposals.json")], list) or []
+                        st.download_button("💾 ④ 商品提案 (saved_proposals.json) DL", data=json.dumps(_prop_raw_bak, ensure_ascii=False, indent=2).encode("utf-8"), file_name="saved_proposals.json", mime="application/json", use_container_width=True)
                     _bak_cnt = len(glob.glob(os.path.join(_get_backup_dir(), "*.bak.json")))
                     st.caption(f"🛡️ 自動世代バックアップ保護中（直近3世代自動退避／現在 {_bak_cnt} ファイル保持）")
                     restore_json = st.file_uploader("📂 JSONバックアップを復元", type=["json"], key="restore_json_up")
@@ -5805,6 +5975,8 @@ with st.sidebar:
         with _sb_rc2:
             if st.button("🚪 ログアウト", key="sb_logout_btn", use_container_width=True):
                 st.session_state.pop("auth_role", None)
+                st.session_state["_logged_out_explicitly"] = True
+                st.session_state["_pending_clear_auth_cookie"] = True
                 st.rerun()
     st.markdown("### 🧭 ナビゲーション")
     _bm_opts = ["（指定なし）"] + _valid_staff_names
@@ -7423,11 +7595,7 @@ init();
 </script>
 </body>
 </html>"""
-try:
-    with open(_CLICKABLE_PROD_HTML, "w", encoding="utf-8") as _f:
-        _f.write(_PROD_COMP_CONTENT)
-except Exception:
-    pass
+_ensure_component_html_once(_CLICKABLE_PROD_HTML, _PROD_COMP_CONTENT)
 _clickable_prod_table_func = components.declare_component("clickable_prod_table_v1", path=_CLICKABLE_PROD_DIR)
 
 def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620):
@@ -7622,11 +7790,7 @@ init();
 </script>
 </body>
 </html>"""
-try:
-    with open(_CLICKABLE_STAFF_HTML, "w", encoding="utf-8") as _f:
-        _f.write(_STAFF_COMP_CONTENT)
-except Exception:
-    pass
+_ensure_component_html_once(_CLICKABLE_STAFF_HTML, _STAFF_COMP_CONTENT)
 _clickable_staff_table_func = components.declare_component("clickable_staff_table_v1", path=_CLICKABLE_STAFF_DIR)
 
 
