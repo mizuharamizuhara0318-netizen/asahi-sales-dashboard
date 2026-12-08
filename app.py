@@ -8352,7 +8352,7 @@ if view_type == '🏭 在庫・確保数＆発注検討アラート':
 # ========================================================
 # ★ 📦 商品コードクリック対応テーブル ＆ 在庫・確保詳細ポップアップ（POP）
 # ========================================================
-_CLICKABLE_PROD_DIR = os.path.join(BASE_DIR, "_prod_table_comp_v1")
+_CLICKABLE_PROD_DIR = os.path.join(BASE_DIR, "_prod_table_comp_v2")
 os.makedirs(_CLICKABLE_PROD_DIR, exist_ok=True)
 _CLICKABLE_PROD_HTML = os.path.join(_CLICKABLE_PROD_DIR, "index.html")
 _PROD_COMP_CONTENT = """<!DOCTYPE html>
@@ -8370,6 +8370,8 @@ _PROD_COMP_CONTENT = """<!DOCTYPE html>
   tr:hover { background: #eff6ff !important; }
   .sku-link { color: #1d4ed8; font-weight: bold; text-decoration: underline; cursor: pointer; }
   .sku-link:hover { color: #1e40af; }
+  .cust-cnt-link { color: #0f766e; font-weight: bold; text-decoration: underline; cursor: pointer; background: #f0fdfa; padding: 2px 7px; border-radius: 4px; border: 1px solid #99f6e4; display: inline-block; }
+  .cust-cnt-link:hover { background: #ccfbf1; color: #115e59; }
 </style>
 </head>
 <body>
@@ -8392,7 +8394,14 @@ window.addEventListener("message", function(event) {
   links.forEach(function(el) {
     el.addEventListener("click", function() {
       var s_code = this.getAttribute("data-sku");
-      sendValue({sku: s_code, ts: Date.now()});
+      sendValue({sku: s_code, action: "inventory", ts: Date.now()});
+    });
+  });
+  var custLinks = root.querySelectorAll(".cust-cnt-link");
+  custLinks.forEach(function(el) {
+    el.addEventListener("click", function() {
+      var s_code = this.getAttribute("data-sku");
+      sendValue({sku: s_code, action: "customers", ts: Date.now()});
     });
   });
   setFrameHeight(args.height || 610);
@@ -8402,9 +8411,9 @@ init();
 </body>
 </html>"""
 _ensure_component_html_once(_CLICKABLE_PROD_HTML, _PROD_COMP_CONTENT)
-_clickable_prod_table_func = components.declare_component("clickable_prod_table_v1", path=_CLICKABLE_PROD_DIR)
+_clickable_prod_table_func = components.declare_component("clickable_prod_table_v2", path=_CLICKABLE_PROD_DIR)
 
-def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620):
+def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return None
@@ -8418,12 +8427,13 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
 
     header_cells = []
     for c in df_data.columns:
-        align = 'center' if c in center_cols else ('left' if c in left_cols else 'right')
+        align = 'center' if (c in center_cols or (clickable_cust_count and c == "導入社数")) else ('left' if c in left_cols else 'right')
         w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
         header_cells.append(f"<th style='text-align:{align}; {w_style}'>{c}</th>")
 
     body_rows = []
     for _, row in df_data.iterrows():
+        row_sku_val = str(row.get("商品コード", "") or "").strip() if "商品コード" in df_data.columns else ""
         cells = []
         for c in df_data.columns:
             val = row[c]
@@ -8440,6 +8450,9 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
                 safe_s = val_str.replace('"', '&quot;')
                 _tip = "クリックして1個あたりの手数料・粗利を表示" if c == "SKU" else "クリックして在庫・確保情報を表示"
                 cells.append(f"<td style='text-align:left;' title='{_tip}'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span></td>")
+            elif clickable_cust_count and c == "導入社数" and row_sku_val and _is_fin_num and int(round(val)) > 0:
+                safe_row_sku = row_sku_val.replace('"', '&quot;')
+                cells.append(f"<td style='text-align:center;' title='クリックして導入会社の内訳を表示'><span class='cust-cnt-link' data-sku=\"{safe_row_sku}\">🏢 {int(round(val)):,}社</span></td>")
             else:
                 cells.append(f"<td style='text-align:{align}; {w_style} {style_extra}'>{val_str}</td>")
         body_rows.append(f"<tr>{''.join(cells)}</tr>")
@@ -8543,6 +8556,63 @@ def show_product_inventory_dialog(sku_code, prod_name):
             st.info("現在、弥生で確保（受注残）されている明細はありません。")
     else:
         st.info("現在、弥生で確保（受注残）されている明細はありません。")
+
+
+@st.dialog("🏢 商品別 導入会社一覧（販売数・売上合計金額）", width="large")
+def show_product_customers_dialog(sku_code, prod_name, sub_df, period_str):
+    st.markdown(f"#### 📦 【{sku_code}】 {prod_name}")
+    st.caption(f"指定期間: {period_str}")
+    if sub_df is None or sub_df.empty:
+        st.info("該当期間の導入会社データはありません。")
+        return
+
+    agg_dict = {
+        "販売数": ("数量", "sum"),
+        "売上合計金額": ("金額", "sum"),
+    }
+    if "担当者" in sub_df.columns:
+        agg_dict["担当者"] = (
+            "担当者",
+            lambda s: next(
+                (str(x).strip() for x in reversed(list(s)) if pd.notna(x) and str(x).strip() not in ("", "nan", "None")),
+                "",
+            ),
+        )
+
+    cust_agg = sub_df.groupby("得意先名", as_index=False).agg(**agg_dict)
+    cust_agg = cust_agg.sort_values(by=["売上合計金額", "販売数"], ascending=[False, False]).reset_index(drop=True)
+
+    tot_cnt = len(cust_agg)
+    tot_q = int(cust_agg["販売数"].sum())
+    tot_s = int(cust_agg["売上合計金額"].sum())
+    cust_agg["構成比"] = (cust_agg["売上合計金額"] / tot_s * 100).round(1).map(lambda x: f"{x:.1f}%") if tot_s > 0 else "-"
+    cust_agg.insert(0, "順位", range(1, tot_cnt + 1))
+
+    disp_cols = [c for c in ["順位", "得意先名", "担当者", "販売数", "売上合計金額", "構成比"] if c in cust_agg.columns]
+    show_c_df = cust_agg[disp_cols].copy()
+
+    c_d1, c_d2 = st.columns([3.2, 1.5])
+    with c_d1:
+        st.markdown(
+            f"<div class='total-card' style='margin-bottom:0;'>"
+            f"<b>導入社数:</b> <span style='color:#0f766e; font-weight:bold;'>{tot_cnt:,} 社</span> &nbsp;|&nbsp; "
+            f"<b>販売数合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{tot_q:,} 個</span> &nbsp;|&nbsp; "
+            f"<b>売上合計金額:</b> <span style='color:#d93025; font-weight:bold;'>¥{tot_s:,}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    with c_d2:
+        safe_sku_fn = re.sub(r'[\\/:*?"<>|\[\]\s]+', '_', str(sku_code))[:24]
+        st.download_button(
+            label="📥 導入会社一覧をExcel保存",
+            data=generate_excel_bytes(show_c_df, f"{safe_sku_fn}_導入会社"),
+            file_name=f"商品別導入会社一覧_{safe_sku_fn}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key=f"dl_modal_prod_custs_{safe_sku_fn}",
+        )
+    st.write("")
+    render_universal_table(show_c_df, max_h=500)
 
 # ========================================================
 # ★ ⏳ 担当者別 未出荷注文残クリック対応テーブル ＆ 注文内容詳細POP
@@ -11712,8 +11782,16 @@ elif view_type == '📦 商品別売上ランキング':
 
     st.write("")
     if not show_df.empty:
-        st.caption("💡 表内の **「🔍 商品コード」** をクリック（またはタップ）すると、その商品の **「ロジザード現在庫・弥生確保数・発注検討ステータス詳細」** がポップアップ表示されます。")
-        clicked_prod = render_clickable_product_table(show_df, comp_key=f"prod_rank_clickable_tbl_{'sku' if is_sku_total_mode else 'det'}", max_h=600)
+        if is_sku_total_mode:
+            st.caption("💡 **「🔍 商品コード」** クリックで **在庫・確保数詳細**、**「🏢 導入社数」** クリックで **導入会社一覧（販売数・売上合計金額）** がポップアップ表示されます。")
+        else:
+            st.caption("💡 表内の **「🔍 商品コード」** をクリック（またはタップ）すると、その商品の **「ロジザード現在庫・弥生確保数・発注検討ステータス詳細」** がポップアップ表示されます。")
+        clicked_prod = render_clickable_product_table(
+            show_df,
+            comp_key=f"prod_rank_clickable_tbl_{'sku' if is_sku_total_mode else 'det'}",
+            max_h=600,
+            clickable_cust_count=is_sku_total_mode,
+        )
         if clicked_prod and isinstance(clicked_prod, dict) and clicked_prod.get("sku"):
             last_p_ts = st.session_state.get("_last_prod_click_ts", 0)
             cur_p_ts = clicked_prod.get("ts", 0)
@@ -11721,7 +11799,10 @@ elif view_type == '📦 商品別売上ランキング':
                 st.session_state["_last_prod_click_ts"] = cur_p_ts
                 c_sku = clicked_prod["sku"]
                 c_pname = code_to_name.get(c_sku, c_sku)
-                show_product_inventory_dialog(c_sku, c_pname)
+                if is_sku_total_mode and clicked_prod.get("action") == "customers":
+                    show_product_customers_dialog(c_sku, c_pname, filtered[filtered["商品コード"] == c_sku], period_text)
+                else:
+                    show_product_inventory_dialog(c_sku, c_pname)
     else:
         st.info("該当期間のデータがありません。")
     st.stop()
