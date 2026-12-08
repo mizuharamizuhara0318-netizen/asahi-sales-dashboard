@@ -11,3 +11,4 @@ smaregi_order_seq.json
 _gdrive_sync_cache/
 amazon_daily_csvs/
 _backups/
+__pycache__/
