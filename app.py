@@ -1164,13 +1164,12 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
         st.session_state["_gdrive_diag"] = "💻 ローカルGドライブ直結モード（PC側Googleドライブと常時連動）"
         return True
 
-    # スタッフモードは自動同期OFF（キャッシュが存在すれば即表示し、手動ボタン時のみ差分同期）
-    _has_server_cache = (
+    # スタッフモードは自動同期OFF（※ただしデプロイ直後でGoogleドライブから未同期の初回のみ必ず同期する）
+    _has_gdrive_synced_pq = (
         os.path.exists(sync_meta_file)
-        or os.path.exists(CACHE_FILE)
-        or os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet"))
+        and os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet"))
     )
-    if IS_STAFF_ROLE and (not force) and (not ignore_interval) and _has_server_cache:
+    if IS_STAFF_ROLE and (not force) and (not ignore_interval) and _has_gdrive_synced_pq:
         last_ts = float(auto_state.get("last_sync_ts", 0.0)) or now_ts
         last_jst = str(auto_state.get("last_sync_jst", "") or "")
         st.session_state["_last_gdrive_sync_ts"] = last_ts
@@ -1218,8 +1217,12 @@ def sync_all_from_gdrive(force=False, ignore_interval=False):
             st.session_state["_gdrive_diag"] = f"⚡ 自動同期待機中（前回同期: {last_jst} JST ｜ 次回自動確認まで約{rem_min}分 ｜ 間隔:{interval_min}分）"
             return True
 
-    # ★ 高速ログイン＆無停止化：すでにキャッシュがある場合の自動差分同期は裏スレッドで実行し、画面を1秒も止めない！
-    _has_sales_pq_fast = os.path.exists(CACHE_FILE) or os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet"))
+    # ★ 高速ログイン＆無停止化：すでにGoogleドライブから同期済みのキャッシュがある場合のみ裏スレッド同期
+    # （※デプロイ直後の初回にGitHubの古いCACHE_FILEだけで先に起動→Driveを上書きする事故を完全防止！）
+    _has_sales_pq_fast = (
+        os.path.exists(sync_meta_file)
+        and os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "sales_cache.parquet"))
+    )
     if (not force) and (not ignore_interval) and _has_sales_pq_fast:
         _bg_info, _bg_fid = _get_gdrive_creds_info()
         if _bg_info and _bg_fid:
@@ -1862,23 +1865,317 @@ def upload_file_to_gdrive(local_path, drive_filename=None, subfolder_parts=None)
     except Exception:
         return False
 
-def save_parquet_and_sync(target_df, local_path, drive_filename="sales_cache.parquet"):
+def _get_gdrive_file_size_safe(drive_filename):
+    """Googleドライブ上の既存ファイルサイズ(bytes)を取得（上書き破壊防止ガード用）"""
     try:
-        target_df.to_parquet(local_path, index=False)
+        service, folder_id = get_gdrive_service_and_folder(timeout_sec=15)
+        if not service or not folder_id:
+            return 0
+        esc_fn = drive_filename.replace("'", "\'")
+        q = f"'{folder_id}' in parents and name = '{esc_fn}' and trashed = false"
+        files = service.files().list(
+            q=q, fields="files(id, name, size)", supportsAllDrives=True, includeItemsFromAllDrives=True
+        ).execute().get("files", [])
+        if files and files[0].get("size"):
+            return int(files[0]["size"])
+    except Exception:
+        pass
+    return 0
+
+def save_parquet_and_sync(target_df, local_path, drive_filename="sales_cache.parquet", allow_shrink=False):
+    try:
+        if target_df is None or target_df.empty:
+            return False
         sync_copy = os.path.join(GDRIVE_SYNC_DIR, drive_filename)
+        meta_file = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
+
+        # 🛡️ 安全ガード①：クラウド環境でGoogleドライブ初回同期が完了する前は絶対にDriveへ上書きしない
+        if (not os.path.exists(BASE_SHARE)) and (not LOCAL_MEETING_MODE) and (not allow_shrink):
+            if not os.path.exists(meta_file):
+                return False
+
+        # 🛡️ 安全ガード②：既存の同期済みParquetより大幅に件数が減る場合は破損上書きを拒否
+        if (not allow_shrink) and os.path.exists(sync_copy):
+            try:
+                _prev_rows = len(pd.read_parquet(sync_copy, columns=["日付"]))
+                if _prev_rows > 10000 and len(target_df) < int(_prev_rows * 0.95):
+                    return False
+            except Exception:
+                pass
+
+        tmp_local = f"{local_path}.{os.getpid()}.tmp"
+        target_df.to_parquet(tmp_local, index=False)
+        new_size = os.path.getsize(tmp_local)
+
+        # 🛡️ 安全ガード③：クラウド環境でGoogleドライブ上の既存ファイルより5%以上小さくなる上書きを拒否
+        if (not os.path.exists(BASE_SHARE)) and (not LOCAL_MEETING_MODE) and (not allow_shrink):
+            drive_sz = _get_gdrive_file_size_safe(drive_filename)
+            if drive_sz > 500_000 and new_size < int(drive_sz * 0.95):
+                try:
+                    os.remove(tmp_local)
+                except Exception:
+                    pass
+                return False
+
+        os.replace(tmp_local, local_path)
         if os.path.abspath(sync_copy) != os.path.abspath(local_path):
-            target_df.to_parquet(sync_copy, index=False)
+            tmp_sc = f"{sync_copy}.{os.getpid()}.tmp"
+            shutil.copy2(local_path, tmp_sc)
+            os.replace(tmp_sc, sync_copy)
         if os.path.exists(BASE_SHARE):
             share_pq = os.path.join(BASE_SHARE, drive_filename)
             if os.path.abspath(share_pq) != os.path.abspath(local_path):
                 tmp_sp = f"{share_pq}.{os.getpid()}.tmp"
-                target_df.to_parquet(tmp_sp, index=False)
+                shutil.copy2(local_path, tmp_sp)
                 os.replace(tmp_sp, share_pq)
-            return
+            return True
         if not LOCAL_MEETING_MODE:
             upload_file_to_gdrive(local_path, drive_filename)
+        return True
     except Exception:
-        pass
+        return False
+
+def recover_missing_sales_from_gdrive_and_local(current_df, days_back=120):
+    """
+    欠損した売上データ（11月・12月等）を以下2系統から安全に自動復元・マージする：
+      ① Googleドライブの sales_cache.parquet 過去版（リビジョン履歴）のうち最大サイズ版
+      ② Googleドライブ全体（『済』フォルダ・年別サブフォルダ含む）＆ローカルの弥生CSV・アマゾン月次CSV
+    """
+    logs = []
+    before_rows = len(current_df) if current_df is not None else 0
+    merged_df = current_df.copy() if (current_df is not None and not current_df.empty) else pd.DataFrame()
+
+    def _merge_parquet_supplement(base_d, supp_d):
+        if supp_d is None or supp_d.empty:
+            return base_d, 0
+        if base_d is None or base_d.empty:
+            return supp_d.copy(), len(supp_d)
+        if all(c in base_d.columns and c in supp_d.columns for c in ("日付", "_source_file")):
+            b_keys = set(zip(base_d["日付"].fillna("").astype(str), base_d["_source_file"].fillna("").astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
+            s_keys = list(zip(supp_d["日付"].fillna("").astype(str), supp_d["_source_file"].fillna("").astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
+            b_amz_yms = set(base_d.loc[base_d["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str)) if ("得意先名" in base_d.columns and "年月" in base_d.columns) else set()
+            s_is_dup_amz = (
+                (supp_d["得意先名"].astype(str) == "アマゾンセラー") & (supp_d["年月"].astype(str).isin(b_amz_yms))
+                if ("得意先名" in supp_d.columns and "年月" in supp_d.columns) else pd.Series([False] * len(supp_d), index=supp_d.index)
+            )
+            add_mask = [(k not in b_keys) and (not da) for k, da in zip(s_keys, s_is_dup_amz.tolist())]
+            add_part = supp_d[add_mask]
+            if not add_part.empty:
+                return pd.concat([base_d, add_part], ignore_index=True), len(add_part)
+            return base_d, 0
+        return (supp_d.copy(), len(supp_d) - len(base_d)) if len(supp_d) > len(base_d) else (base_d, 0)
+
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=35)
+
+    # ① Googleドライブの sales_cache.parquet リビジョン履歴から最大版を補完
+    if service and folder_id:
+        try:
+            from googleapiclient.http import MediaIoBaseDownload
+            q_pq = f"'{folder_id}' in parents and name = 'sales_cache.parquet' and trashed = false"
+            pq_files = service.files().list(
+                q=q_pq, fields="files(id, name, size, modifiedTime)",
+                supportsAllDrives=True, includeItemsFromAllDrives=True
+            ).execute().get("files", [])
+            if pq_files:
+                pq_fid = pq_files[0]["id"]
+                revs = service.revisions().list(
+                    fileId=pq_fid, fields="revisions(id, modifiedTime, size)", pageSize=100
+                ).execute().get("revisions", [])
+                if revs:
+                    revs_sized = [rv for rv in revs if str(rv.get("size", "")).isdigit() and int(rv["size"]) > 0]
+                    if revs_sized:
+                        best_rev = max(revs_sized, key=lambda rv: (int(rv["size"]), rv.get("modifiedTime", "")))
+                        req_rv = service.revisions().get_media(fileId=pq_fid, revisionId=best_rev["id"])
+                        fh_rv = io.BytesIO()
+                        dl_rv = MediaIoBaseDownload(fh_rv, req_rv, chunksize=5 * 1024 * 1024)
+                        done_rv = False
+                        while not done_rv:
+                            _, done_rv = dl_rv.next_chunk()
+                        fh_rv.seek(0)
+                        rev_df = pd.read_parquet(fh_rv)
+                        merged_df, added_rv = _merge_parquet_supplement(merged_df, rev_df)
+                        logs.append(f"ドライブ過去版（{best_rev.get('modifiedTime', '')[:16]} / {len(rev_df):,}行）から **{added_rv:,}行** 復元")
+        except Exception as e_rev:
+            logs.append(f"過去版確認スキップ（{str(e_rev)[:60]}）→ 原本CSVから復元します")
+
+    # ② Googleドライブ全体（『済』フォルダ・年別サブフォルダ含む）から直近 days_back 日の弥生CSV＋アマゾン月次CSVを取得
+    cutoff_iso = (datetime.utcnow() - timedelta(days=int(days_back))).strftime("%Y-%m-%dT00:00:00Z")
+    rec_yayoi_parts = []
+    rec_amz_parts = []
+
+    if service and folder_id:
+        try:
+            from googleapiclient.http import MediaIoBaseDownload
+            y_items = []
+            page_tok = None
+            q_y = f"name contains 'yayoi_' and trashed = false and modifiedTime >= '{cutoff_iso}'"
+            while True:
+                kw = dict(
+                    q=q_y, fields="nextPageToken, files(id, name, modifiedTime)",
+                    orderBy="modifiedTime desc", pageSize=200,
+                    supportsAllDrives=True, includeItemsFromAllDrives=True,
+                )
+                if page_tok:
+                    kw["pageToken"] = page_tok
+                r_y = service.files().list(**kw).execute()
+                y_items.extend(r_y.get("files", []))
+                page_tok = r_y.get("nextPageToken")
+                if not page_tok or len(y_items) >= 400:
+                    break
+
+            existing_dt_src = set()
+            if not merged_df.empty and "日付" in merged_df.columns and "_source_file" in merged_df.columns:
+                existing_dt_src = set(zip(merged_df["日付"].fillna("").astype(str), merged_df["_source_file"].fillna("").astype(str)))
+
+            seen_fid = set()
+            dl_y_cnt = 0
+            for it in y_items:
+                fn = str(it.get("name", "")).strip()
+                fid = it.get("id", "")
+                if not fn.lower().endswith(".csv") or fid in seen_fid:
+                    continue
+                seen_fid.add(fid)
+                # すでに日付・ファイル名で存在しているならスキップ判定（ただしmodifiedTimeの年で照合）
+                m_y = re.search(r'yayoi_(\d{2})(\d{2})', fn, re.IGNORECASE)
+                mod_y = int(str(it.get("modifiedTime", ""))[:4]) if str(it.get("modifiedTime", ""))[:4].isdigit() else _now_jst_safe().year
+                if m_y:
+                    mm_s, dd_s = m_y.group(1), m_y.group(2)
+                    cand_dt = f"{mod_y}/{mm_s}/{dd_s}"
+                    if (cand_dt, fn) in existing_dt_src:
+                        continue
+                try:
+                    req_y = service.files().get_media(fileId=fid, supportsAllDrives=True)
+                    fh_y = io.BytesIO()
+                    dl_y = MediaIoBaseDownload(fh_y, req_y)
+                    done_y = False
+                    while not done_y:
+                        _, done_y = dl_y.next_chunk()
+                    fh_y.seek(0)
+                    raw_d = _read_single_csv(fh_y, explicit_name=f"{mod_y}年/{fn}")
+                    if raw_d is not None and not raw_d.empty:
+                        raw_d["_source_file"] = fn
+                        rec_yayoi_parts.append(_parse_raw_df_to_standard(raw_d))
+                        dl_y_cnt += 1
+                except Exception:
+                    continue
+            if dl_y_cnt > 0:
+                logs.append(f"Googleドライブ（済フォルダ含む）から欠損弥生CSV **{dl_y_cnt}ファイル** を復元")
+
+            # アマゾン売上（直下＋年フォルダ：2026年・2025年）から不足月のセラー売上CSVを復元
+            amz_existing_yms = set(merged_df.loc[merged_df["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str)) if (not merged_df.empty and "得意先名" in merged_df.columns and "年月" in merged_df.columns) else set()
+            amz_dl_cnt = 0
+            for amz_fid in _find_direct_subfolder_ids_global(service, folder_id, "アマゾン売上"):
+                amz_scan_fids = [(amz_fid, "")]
+                for ch in _list_drive_children_all_global(service, amz_fid):
+                    if ch.get("mimeType") == "application/vnd.google-apps.folder":
+                        cn = str(ch.get("name", "")).strip()
+                        if re.match(r'^20\d{2}年?$', cn):
+                            amz_scan_fids.append((ch["id"], cn))
+                for sfid, y_prefix in amz_scan_fids:
+                    for it in _list_drive_children_all_global(service, sfid):
+                        if it.get("mimeType") == "application/vnd.google-apps.folder":
+                            continue
+                        sfn = str(it.get("name", "")).strip()
+                        if not sfn.lower().endswith(".csv") or _is_amazon_ad_csv_name(sfn):
+                            continue
+                        if re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', sfn):
+                            continue
+                        virt_path = f"{y_prefix}/{sfn}" if y_prefix else sfn
+                        yi, mi = _parse_ym_from_filename_or_override(virt_path)
+                        ym_s = f"{yi}年{mi:02d}月"
+                        if ym_s in amz_existing_yms:
+                            continue
+                        try:
+                            req_a = service.files().get_media(fileId=it["id"], supportsAllDrives=True)
+                            fh_a = io.BytesIO()
+                            dl_a = MediaIoBaseDownload(fh_a, req_a)
+                            done_a = False
+                            while not done_a:
+                                _, done_a = dl_a.next_chunk()
+                            fh_a.seek(0)
+                            ad_df = _read_amazon_seller_csv(fh_a, explicit_name=virt_path)
+                            if ad_df is not None and not ad_df.empty:
+                                rec_amz_parts.append(ad_df)
+                                amz_existing_yms.add(ym_s)
+                                amz_dl_cnt += 1
+                        except Exception:
+                            continue
+            if amz_dl_cnt > 0:
+                logs.append(f"アマゾン売上フォルダ（年別フォルダ含む）から欠損月次CSV **{amz_dl_cnt}ファイル** を復元")
+        except Exception as e_csv:
+            logs.append(f"ドライブCSVスキャン一部エラー: {str(e_csv)[:80]}")
+
+    # ローカルGドライブ直結環境ならローカルのサブフォルダ（済など）からも補完
+    if os.path.exists(BASE_SHARE):
+        try:
+            existing_dt_src = set(zip(merged_df["日付"].fillna("").astype(str), merged_df["_source_file"].fillna("").astype(str))) if (not merged_df.empty and "日付" in merged_df.columns and "_source_file" in merged_df.columns) else set()
+            loc_cnt = 0
+            cutoff_ts = time.time() - int(days_back) * 86400
+            for lp in glob.glob(os.path.join(BASE_SHARE, "**", "yayoi_*.csv"), recursive=True):
+                try:
+                    if os.path.getmtime(lp) < cutoff_ts:
+                        continue
+                except Exception:
+                    pass
+                bn = os.path.basename(lp)
+                raw_d = _read_single_csv(lp)
+                if raw_d is not None and not raw_d.empty:
+                    std_d = _parse_raw_df_to_standard(raw_d)
+                    if not std_d.empty:
+                        dt_v = str(std_d["日付"].iloc[0])
+                        if (dt_v, bn) not in existing_dt_src:
+                            rec_yayoi_parts.append(std_d)
+                            existing_dt_src.add((dt_v, bn))
+                            loc_cnt += 1
+            if loc_cnt > 0:
+                logs.append(f"ローカルGドライブ配下から欠損弥生CSV **{loc_cnt}ファイル** を復元")
+        except Exception:
+            pass
+
+    if rec_yayoi_parts:
+        y_add = pd.concat(rec_yayoi_parts, ignore_index=True)
+        if not merged_df.empty:
+            new_k = set(zip(y_add["日付"].astype(str), y_add["_source_file"].astype(str)))
+            old_k = list(zip(merged_df["日付"].astype(str), merged_df["_source_file"].astype(str)))
+            merged_df = merged_df[[k not in new_k for k in old_k]].copy()
+        merged_df = pd.concat([merged_df, y_add], ignore_index=True)
+
+    if rec_amz_parts:
+        a_add = pd.concat(rec_amz_parts, ignore_index=True)
+        if not merged_df.empty:
+            a_yms = set(a_add["年月"].dropna().unique())
+            merged_df = merged_df[~((merged_df["得意先名"] == "アマゾンセラー") & (merged_df["年月"].isin(a_yms)))].copy()
+        merged_df = pd.concat([merged_df, a_add], ignore_index=True)
+
+    if merged_df.empty:
+        return False, "復元できるデータが見つかりませんでした。"
+
+    merged_df, _ = _dedupe_amazon_seller_monthly(merged_df)
+    ensure_cost_master()
+    ensure_jan_master()
+    name_lookup = dict(jan_title_dict or {})
+    valid_names = merged_df[(merged_df["商品名"].notna()) & (merged_df["商品名"].astype(str) != merged_df["商品コード"].astype(str)) & (merged_df["商品名"].astype(str).str.strip() != "")]
+    if not valid_names.empty:
+        name_lookup.update(valid_names.drop_duplicates("商品コード").set_index("商品コード")["商品名"].to_dict())
+    merged_df = finalize_sales_df(merged_df, cost_master_dict, name_lookup)
+
+    after_rows = len(merged_df)
+    if after_rows < before_rows:
+        return False, f"安全のため保存を中止しました（現在 {before_rows:,}行 ＞ 復元候補 {after_rows:,}行）。"
+
+    save_parquet_and_sync(merged_df, CACHE_FILE, "sales_cache.parquet", allow_shrink=True)
+    clear_all_app_caches()
+
+    # 2026年11月・12月の復元後の日付範囲を診断表示
+    ym_diag = []
+    for chk_ym in ("2026年11月", "2026年12月"):
+        sub_c = merged_df[(merged_df["年月"] == chk_ym) & (merged_df["得意先名"] != "アマゾンセラー")]
+        if not sub_c.empty:
+            ym_diag.append(f"{chk_ym}弥生: {sub_c['日付'].min()}〜{sub_c['日付'].max()} ({len(sub_c):,}行)")
+    summary = f"✅ 復旧完了：{before_rows:,}行 ➔ **{after_rows:,}行**（+{after_rows - before_rows:,}行）｜" + " ／ ".join(logs or ["変更なし"])
+    if ym_diag:
+        summary += " ｜ " + " / ".join(ym_diag)
+    return True, summary
 
 _gdrive_ok = sync_all_from_gdrive(force=False)
 
@@ -3721,21 +4018,20 @@ def load_and_prep_data(file_sig=""):
         cached_df = loaded_pqs[0]
     elif len(loaded_pqs) >= 2:
         loaded_pqs.sort(key=lambda x: len(x), reverse=True)
-        base_pq = loaded_pqs[0]
-        other_pq = loaded_pqs[1]
-        if "_source_file" in base_pq.columns and "_source_file" in other_pq.columns and "日付" in base_pq.columns and "日付" in other_pq.columns:
-            base_amz_yms = set(base_pq.loc[base_pq["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str)) if ("得意先名" in base_pq.columns and "年月" in base_pq.columns) else set()
-            base_keys = set(zip(base_pq["日付"].astype(str), base_pq["_source_file"].astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
-            other_keys = list(zip(other_pq["日付"].astype(str), other_pq["_source_file"].astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
-            other_is_dup_amz = (
-                (other_pq["得意先名"].astype(str) == "アマゾンセラー") & (other_pq["年月"].astype(str).isin(base_amz_yms))
-                if ("得意先名" in other_pq.columns and "年月" in other_pq.columns) else pd.Series([False] * len(other_pq), index=other_pq.index)
-            )
-            mask_missing = [(k not in base_keys) and (not is_da) for k, is_da in zip(other_keys, other_is_dup_amz.tolist())]
-            missing_part = other_pq[mask_missing]
-            cached_df = pd.concat([base_pq, missing_part], ignore_index=True) if not missing_part.empty else base_pq
-        else:
-            cached_df = base_pq
+        cached_df = loaded_pqs[0]
+        for other_pq in loaded_pqs[1:]:
+            if "_source_file" in cached_df.columns and "_source_file" in other_pq.columns and "日付" in cached_df.columns and "日付" in other_pq.columns:
+                base_amz_yms = set(cached_df.loc[cached_df["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str)) if ("得意先名" in cached_df.columns and "年月" in cached_df.columns) else set()
+                base_keys = set(zip(cached_df["日付"].astype(str), cached_df["_source_file"].astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
+                other_keys = list(zip(other_pq["日付"].astype(str), other_pq["_source_file"].astype(str).map(lambda s: re.sub(r'^amz_', '', s))))
+                other_is_dup_amz = (
+                    (other_pq["得意先名"].astype(str) == "アマゾンセラー") & (other_pq["年月"].astype(str).isin(base_amz_yms))
+                    if ("得意先名" in other_pq.columns and "年月" in other_pq.columns) else pd.Series([False] * len(other_pq), index=other_pq.index)
+                )
+                mask_missing = [(k not in base_keys) and (not is_da) for k, is_da in zip(other_keys, other_is_dup_amz.tolist())]
+                missing_part = other_pq[mask_missing]
+                if not missing_part.empty:
+                    cached_df = pd.concat([cached_df, missing_part], ignore_index=True)
 
     _purged_ad_rows = False
     if not cached_df.empty and "_source_file" in cached_df.columns:
@@ -3914,7 +4210,8 @@ def load_and_prep_data(file_sig=""):
             if not valid_names.empty:
                 name_lookup.update(valid_names.drop_duplicates("商品コード").set_index("商品コード")["商品名"].to_dict())
             df = finalize_sales_df(df, cost_master, name_lookup)
-            if has_new_csvs or cost_updated_after_pq:
+            _can_sync_back_pq = os.path.exists(BASE_SHARE) or os.path.exists(os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json"))
+            if (has_new_csvs or cost_updated_after_pq) and _can_sync_back_pq:
                 try:
                     save_parquet_and_sync(df, CACHE_FILE, "sales_cache.parquet")
                 except Exception:
@@ -6233,6 +6530,23 @@ if not _is_mtg_proj_clean:
                         st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
                         clear_all_app_caches()
                         st.rerun()
+
+                if st.button(
+                    "🛟 欠損売上データを自動復旧（ドライブ過去版＋済フォルダCSVから完全復元）",
+                    type="primary",
+                    use_container_width=True,
+                    key="admin_recover_missing_sales_btn",
+                    help="11月・12月などの欠損日をGoogleドライブの過去版履歴と『済』フォルダ内CSV・アマゾン年別フォルダから自動復元します。",
+                ):
+                    with st.spinner("Googleドライブの過去版履歴と『済』フォルダ等の売上CSVから欠損データを復元しています..."):
+                        _rec_ok, _rec_msg = recover_missing_sales_from_gdrive_and_local(df, days_back=120)
+                    st.session_state["_just_gdrive_sync_msg"] = _rec_msg
+                    if _rec_ok:
+                        st.success(_rec_msg)
+                        time.sleep(0.5)
+                        st.rerun()
+                    else:
+                        st.error(_rec_msg)
 
                 if st.button("🔄 全弥生CSVのM列(担当コード)から担当者を再読込・修復", use_container_width=True):
                     with st.spinner("Googleドライブ（『済』フォルダ含む）とローカルの弥生CSVからM列の担当コードを再読込しています..."):
