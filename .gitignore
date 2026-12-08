@@ -1,0 +1,13 @@
+.streamlit/secrets.toml
+*_config.json
+*token*.json
+*.parquet
+*.csv
+*.xlsx
+*.xls
+saved_*.json
+meeting_*.json
+smaregi_order_seq.json
+_gdrive_sync_cache/
+amazon_daily_csvs/
+_backups/
