@@ -470,57 +470,37 @@ LOCAL_QUOTES_FILE = os.path.join(BASE_DIR, "saved_estimates.json")
 SAVED_MEETING_FILE = os.path.join(BASE_SHARE, "saved_meeting_sheet.json")
 LOCAL_MEETING_FILE = os.path.join(BASE_DIR, "saved_meeting_sheet.json")
 
-STAFF_MAP = {
-    "1": "小泉", "2": "河端", "3": "安部", "4": "原",
-    "5": "西山", "6": "萩原", "7": "田中", "8": "水原",
-    "9": "川村", "10": "穴山", "11": "鈴木", "12": "松平"
-}
+from core.normalizers import (
+    STAFF_MAP,
+    DEFAULT_STAFF_TARGETS,
+    ORDER_CSV_COLUMNS,
+    LOTMEMBER_CSV_COLUMNS,
+    ALLOWED_EXACT_RANKS,
+    clean_cust_name,
+    _exclude_smilekids_cust,
+    clean_num,
+    clean_code_str,
+    convert_staff_name,
+    normalize_target_staff_name,
+    clean_product_name,
+    _is_amazon_ad_csv_name,
+    _is_rakuten_item_csv_name,
+    _now_jst_safe,
+    _infer_fiscal_year_for_month,
+)
+from core.sales_calc import (
+    _parse_ym_from_filename_or_override,
+    _parse_raw_df_to_standard,
+    finalize_sales_df,
+    _dedupe_amazon_seller_monthly,
+    _purge_future_amazon_seller_rows,
+    _purge_mismatched_year_amazon_seller_rows,
+    build_customer_all_products_df,
+    build_product_customers_df,
+    _extract_top5_and_other,
+    _build_meeting_inventory_alert_summary,
+)
 
-DEFAULT_STAFF_TARGETS = {
-    "小泉": {"monthly": {7: 8000000, 8: 8000000, 9: 7000000, 10: 7000000, 11: 7040000, 12: 8000000, 1: 6500000, 2: 6500000, 3: 6500000, 4: 5000000, 5: 5000000, 6: 5460000}, "h1": 45040000, "h2": 34960000, "annual": 80000000},
-    "水原": {"monthly": {7: 15500000, 8: 15000000, 9: 16000000, 10: 16000000, 11: 15500000, 12: 17710000, 1: 13000000, 2: 13000000, 3: 13000000, 4: 12000000, 5: 11290000, 6: 12000000}, "h1": 95710000, "h2": 74290000, "annual": 170000000},
-    "西山": {"monthly": {7: 14450000, 8: 15000000, 9: 15040000, 10: 15040000, 11: 15040000, 12: 15040000, 1: 11847000, 2: 11840000, 3: 12390000, 4: 11260000, 5: 11260000, 6: 11760000}, "h1": 89610000, "h2": 70357000, "annual": 159967000},
-    "松平": {"monthly": {7: 11000000, 8: 15000000, 9: 13160000, 10: 13160000, 11: 14160000, 12: 16090000, 1: 13388000, 2: 13360000, 3: 12360000, 4: 9040000, 5: 9040000, 6: 10110000}, "h1": 82570000, "h2": 67298000, "annual": 149868000},
-    "河端": {"monthly": {7: 5165000, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}, "h1": 5165000, "h2": 0, "annual": 5165000},
-    "原":   {"monthly": {7: 4800000, 8: 4550000, 9: 4800000, 10: 4600000, 11: 4800000, 12: 4600000, 1: 3800000, 2: 3750000, 3: 3800000, 4: 3500000, 5: 3500000, 6: 3500000}, "h1": 28150000, "h2": 21850000, "annual": 50000000},
-    "鈴木": {"monthly": {7: 12190000, 8: 12200000, 9: 12200000, 10: 12200000, 11: 12200000, 12: 12200000, 1: 10000000, 2: 10000000, 3: 9000000, 4: 9000000, 5: 8810000, 6: 10000000}, "h1": 73190000, "h2": 56810000, "annual": 130000000},
-    "穴山": {"monthly": {7: 5000000, 8: 7000000, 9: 7000000, 10: 8000000, 11: 8000000, 12: 40000000, 1: 12000000, 2: 13000000, 3: 15000000, 4: 5000000, 5: 5000000, 6: 5000000}, "h1": 75000000, "h2": 55000000, "annual": 130000000},
-    "川村": {"monthly": {7: 12190000, 8: 12200000, 9: 12200000, 10: 12200000, 11: 12200000, 12: 12200000, 1: 10000000, 2: 10000000, 3: 9000000, 4: 9000000, 5: 8810000, 6: 10000000}, "h1": 73190000, "h2": 56810000, "annual": 130000000},
-    "田中": {"monthly": {7: 5165000, 8: 5000000, 9: 5200000, 10: 5200000, 11: 5200000, 12: 5200000, 1: 4235000, 2: 4200000, 3: 4200000, 4: 3800000, 5: 3800000, 6: 3800000}, "h1": 30965000, "h2": 24035000, "annual": 55000000},
-    "安部": {"monthly": {m: 0 for m in range(1, 13)}, "h1": 0, "h2": 0, "annual": 0},
-    "萩原": {"monthly": {m: 0 for m in range(1, 13)}, "h1": 0, "h2": 0, "annual": 0}
-}
-
-ORDER_CSV_COLUMNS = [
-    '受注ID', '顧客ID', '要望等', '注文者お名前(姓)', '注文者お名前(名)', '注文者お名前(フリガナ・姓)', '注文者お名前(フリガナ名)',
-    '注文者会社名', '注文者メールアドレス', '注文者メールアドレスタイプ', '注文者電話番号', '注文者FAX', '注文者国', '注文者郵便番号',
-    '注文者都道府県', '注文者住所1', '注文者住所2', '注文者性別ID', '注文者性別', '注文者生年月日', '注文者職種ID', '注文者職種',
-    '商品合計', '調整額', '調整額備考', 'うち割引額１', 'うち割引額２', 'うち割引額３', 'うちその他調整額', '合計額', '送料（税別）',
-    '手数料（税別）', 'クーポンコード', 'クーポン名', 'クーポン利用', 'ポイント利用', '請求額', '消費税額', '加算ポイント', '入金額',
-    '配送コスト', 'EC種類', 'EC種類名', 'EC注文番号', 'EC注文番号枝番', 'EC店舗ID', 'EC店舗名', '販売ルートID', '受注ステータス',
-    '支払方法ID', '決済ステータス', '配送方法ID', '配送区分', '申込番号種類', '注文日時', '出荷予定日', '出荷日', 'ひとことメモ',
-    '伝達事項', '直接ＡＤコード', '初回ＡＤコード', '再計算フラグ', '送付先コード', '送付先お名前(姓)', '送付先お名前(名)',
-    '送付先お名前(フリガナ・姓)', '送付先お名前(フリガナ名)', '送付先会社名', '送付先電話番号', '送付先FAX', '送付先国',
-    '送付先郵便番号', '送付先都道府県', '送付先住所1', '送付先住所2', 'お届け日', 'お届け時間', 'マーク１', 'マーク２', 'マーク３',
-    '出力フラグ(受注伝票)', '出力フラグ(お手紙)', '出力フラグ(納品書)', '出力フラグ(領収書)', '出力フラグ(請求書)', '出力フラグ(EMS)',
-    '出力フラグ(送り状)', '出力済(受注伝票)', '出力済(お手紙)', '出力済(納品書)', '出力済(領収書)', '出力済(請求書)', '出力済(EMS)',
-    '出力済(送り状)', '出力済(後払い取引登録)', '出力済(後払い出荷登録)', '出力済(配送指示伝票)', '出力済(モール連携出荷)',
-    '出力済(モール連携処理済)', 'メール送信済(サンクス)', 'メール送信済(入金確認)', 'メール送信済(発送完了)', 'メール送信済(フォロー)',
-    'メール送信済(その他１)', 'メール送信済(その他２)', 'ご購入明細商品コード', 'ご購入明細商品名', 'ご購入明細消費税区分',
-    'ご購入明細規格名(横軸選択肢)', 'ご購入明細規格名(縦軸選択肢)', 'ご購入明細選択肢名', 'ご購入明細消費税課税規則', 'ご購入明細送料区分',
-    'ご購入明細手数料区分', 'ご購入明細税抜単価', 'ご購入明細税込単価', 'ご購入明細消費税', 'ご購入明細消費税率', 'ご購入明細数量',
-    'ご購入明細金額', 'ご購入明細定期区分', 'ご購入明細標準販売価格', 'ご購入明細JANコード', 'ご購入明細ロットNO', '消費税計算区分'
-]
-
-LOTMEMBER_CSV_COLUMNS = [
-    'コントロールカラム', '商品規格ID', '商品ID', '商品管理番号', '商品番号',
-    'グループ連番', '加盟店コード', '連番', 'ロット数', 'ロット単価'
-]
-
-ALLOWED_EXACT_RANKS = [
-    "1.1倍", "1.15倍", "1.2倍", "1.25倍", "1.3倍", "1.35倍",
-    "1.4倍", "1.45倍", "1.5倍", "0.9倍", "1.05倍", "1.07倍"
-]
 
 def generate_excel_bytes(data_df, title_str):
     output = io.BytesIO()
@@ -528,82 +508,10 @@ def generate_excel_bytes(data_df, title_str):
         data_df.to_excel(writer, index=False, sheet_name=str(title_str)[:30])
     return output.getvalue()
 
-def clean_cust_name(val):
-    if pd.isna(val) or not isinstance(val, str) or not val.strip(): return ""
-    raw = str(val).strip()
-    if raw.lower() == "nan": return ""
-    norm = re.sub(r'[\s\u3000\xa0]+', '', raw)
-    if "アマゾン" in norm:
-        if "セラー" in norm: return "アマゾンセラー"
-        elif "ホーム" in norm or "home" in norm.lower(): return "アマゾンベンダー（ホーム）"
-        elif "アクセ" in norm or "acc" in norm.lower(): return "アマゾンベンダー（アクセサリー）"
-        elif "ベンダー" in norm: return "アマゾンベンダー（ホーム）"
-        else: return "アマゾンセラー"
-    return norm
-
-def _exclude_smilekids_cust(df_in):
-    """自社拠点（スマイルキッズ株式会社：横浜営業所・大阪等）を会議実績から除外する"""
-    if df_in is None or df_in.empty or "得意先名" not in df_in.columns:
-        return df_in
-    mask_sk = df_in["得意先名"].fillna("").astype(str).str.contains(r"スマイルキッズ|ｽﾏｲﾙｷｯｽﾞ", regex=True, na=False)
-    return df_in[~mask_sk]
-
-def clean_num(val):
-    if pd.isna(val): return 0.0
-    s = re.sub(r'[^\d.-]', '', str(val))
-    try: return float(s) if s else 0.0
-    except Exception: return 0.0
-
-def clean_code_str(val):
-    if pd.isna(val): return ""
-    s = str(val).replace("_x000D_", "").strip()
-    s = re.sub(r'\.0$', '', s).strip()
-    return "" if s.lower() in ["nan", "none"] else s
-
-def convert_staff_name(val):
-    if pd.isna(val): return ""
-    v = str(val).strip().replace(".0", "")
-    if v.lower() == "nan": return ""
-    return STAFF_MAP.get(v, v)
-
-def normalize_target_staff_name(raw_name):
-    s = str(raw_name).strip()
-    for k in ["小泉", "水原", "西山", "松平", "河端", "鈴木", "穴山", "川村", "田中", "安部", "萩原"]:
-        if k in s: return k
-    if "社長" in s or s == "原": return "原"
-    return s
-
-def clean_product_name(val):
-    if pd.isna(val) or not isinstance(val, str) or not val.strip(): return ""
-    if "】" in val: val = val.split("】", 1)[-1]
-    return re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]', '', val).strip()
-
-def _is_amazon_ad_csv_name(fname):
-    s = str(fname or "").lower()
-    bn = os.path.basename(s)
-    return any(k in bn for k in ("広告", "amz_ad_", "campaign", "キャンペーン")) or ("広告済み" in s) or ("アマゾン広告" in s)
-
-
-def _is_rakuten_item_csv_name(fname):
-    s = str(fname or "").lower()
-    bn = os.path.basename(s)
-    return ("item_list" in bn) or ("楽天" in bn) or ("rakuten" in bn) or ("楽天売上" in s) or ("rakuten_data" in s)
 
 # ========================================================
 # ★ 🛡️ Phase 1 安全基盤（年度動的判定・原子的保存・3世代バックアップ・マージ保存）
 # ========================================================
-def _now_jst_safe():
-    return datetime.utcnow() + timedelta(hours=9)
-
-def _infer_fiscal_year_for_month(mm_int, ref_dt=None):
-    """7月始まりの会計年度に基づき、年表記のない月（MM）の西暦を動的に判定する"""
-    ref = ref_dt or _now_jst_safe()
-    fy_start = ref.year if ref.month >= 7 else (ref.year - 1)
-    try:
-        m = int(mm_int)
-    except Exception:
-        return ref.year
-    return fy_start if m >= 7 else (fy_start + 1)
 
 def _get_backup_dir():
     base = BASE_SHARE if os.path.exists(BASE_SHARE) else GDRIVE_SYNC_DIR
@@ -3757,22 +3665,7 @@ def _read_single_csv(f, explicit_name=None):
             continue
     return None
 
-def _parse_ym_from_filename_or_override(fname, override_ym=None):
-    if override_ym:
-        m_ov = re.search(r'(\d{4})\D+(\d{1,2})', str(override_ym))
-        if m_ov:
-            return int(m_ov.group(1)), int(m_ov.group(2))
-    norm_f = str(fname).replace(os.sep, '/')
-    m_full = re.search(r'(20\d{2})[年/\-_ ]*(\d{1,2})月?', norm_f)
-    if m_full:
-        y_i, m_i = int(m_full.group(1)), int(m_full.group(2))
-        if 1 <= m_i <= 12: return y_i, m_i
-    m_month_only = re.search(r'(?<!\d)(1[0-2]|0?[1-9])月', norm_f)
-    if m_month_only:
-        m_i = int(m_month_only.group(1))
-        return _infer_fiscal_year_for_month(m_i), m_i
-    now_dt = datetime.now()
-    return now_dt.year, now_dt.month
+# _parse_ym_from_filename_or_override は core.sales_calc からインポート済み
 
 def _read_amazon_seller_csv(f, explicit_name=None, override_ym=None):
     fname = explicit_name if explicit_name else str(f)
@@ -3819,83 +3712,7 @@ def _read_amazon_seller_csv(f, explicit_name=None, override_ym=None):
         except Exception: continue
     return None
 
-def _parse_raw_df_to_standard(df_all):
-    if df_all.empty: return pd.DataFrame()
-    def find_col(candidates, cols):
-        for cand in candidates:
-            for c in cols:
-                if cand == c or cand in c: return c
-        return None
-    all_cols = [str(c).strip() for c in df_all.columns]
-    c_date = find_col(["納品日", "伝票日付", "売上日", "日付"], all_cols)
-    c_pcode = find_col(["商品コード", "商品CD", "品番"], all_cols)
-    c_pname = find_col(["商品名/入金内容", "商品名", "商品名_摘要", "品名"], all_cols)
-    c_cname = find_col(["得意先名称", "得意先名", "納品先", "得意先"], all_cols)
-    c_staff = find_col(["担当者コード", "担当者CD", "担当者名", "担当者", "担当", "営業担当"], all_cols)
-
-    res = pd.DataFrame()
-    if c_pcode: res["商品コード"] = df_all[c_pcode].fillna("").astype(str).str.strip()
-    else: res["商品コード"] = ""
-    if c_pname:
-        res["元商品名"] = df_all[c_pname].fillna("").astype(str).str.strip()
-        res["商品名"] = df_all[c_pname].fillna("").astype(str).map(clean_product_name)
-    else:
-        res["元商品名"], res["商品名"] = "", ""
-    res["得意先名"] = df_all[c_cname].fillna("").astype(str).str.strip().map(clean_cust_name) if c_cname else ""
-
-    # ★修正：M列（_m_col_staff）または担当者コード列からそのまま変換し、得意先名での書き換えは一切行わない！
-    if "_m_col_staff" in df_all.columns:
-        res["担当者"] = df_all["_m_col_staff"].fillna("").astype(str).replace("nan", "")
-    elif c_staff:
-        res["担当者"] = df_all[c_staff].map(convert_staff_name).fillna("").astype(str).replace("nan", "")
-    else:
-        res["担当者"] = ""
-
-    res["数量"] = df_all["_auto_qty"].fillna(0).astype(int)
-    res["単価"] = df_all["_auto_price"].fillna(0).astype(int)
-    res["金額"] = df_all["_auto_amt"].fillna(res["数量"] * res["単価"]).astype(int)
-    if "_source_file" in df_all.columns: res["_source_file"] = df_all["_source_file"].fillna("").astype(str)
-
-    raw_s = df_all[c_date].fillna("").astype(str).str.strip() if c_date else pd.Series([""] * len(df_all))
-    clean_date = raw_s.str.replace(r'\.0$', '', regex=True).str.replace(r'[-/.\s年月日]', '', regex=True)
-    dt = pd.to_datetime(clean_date, format="%Y%m%d", errors="coerce").fillna(pd.to_datetime(raw_s, errors="coerce"))
-    if "_fallback_date" in df_all.columns:
-        fb_dt = pd.to_datetime(df_all["_fallback_date"].fillna("").astype(str), format="%Y%m%d", errors="coerce")
-        dt = dt.fillna(fb_dt)
-
-    res["日付_dt"] = dt
-    res["日付"] = dt.dt.strftime('%Y/%m/%d').fillna("")
-    res["年月"] = dt.dt.strftime('%Y年%m月').fillna("")
-    res = res[(res["商品コード"] != "") & ~res["商品コード"].isin(["nan", "None"])].copy()
-    if "商品名" in res.columns:
-        res = res[~res["商品名"].str.contains("送料", na=False)].copy()
-    return res
-
-def finalize_sales_df(df, cost_master, code_name_dict=None):
-    if df.empty: return df
-    df["日付_dt"] = pd.to_datetime(df["日付_dt"], errors="coerce")
-    for s_col in ["商品コード", "商品名", "元商品名", "得意先名", "担当者", "日付", "年月", "_source_file"]:
-        if s_col in df.columns:
-            df[s_col] = df[s_col].fillna("").astype(str).replace({"nan": "", "None": ""})
-        else:
-            df[s_col] = ""
-
-    if code_name_dict:
-        mask_same = (df["商品名"] == df["商品コード"]) | (df["商品名"] == "")
-        df.loc[mask_same, "商品名"] = df.loc[mask_same, "商品コード"].map(lambda c: code_name_dict.get(c, c))
-
-    if "担当者" in df.columns:
-        df["担当者"] = df["担当者"].map(convert_staff_name)
-
-    for n_col in ["数量", "単価", "金額"]:
-        if n_col in df.columns:
-            df[n_col] = df[n_col].apply(clean_num).round().astype(int)
-
-    if "商品コード" in df.columns:
-        df["単価原価"] = df["商品コード"].map(lambda c: cost_master.get(str(c).strip(), 0.0))
-        df["原価合計"] = (df["数量"] * df["単価原価"]).round().astype(int)
-        df["粗利額"] = df["金額"] - df["原価合計"]
-    return df
+# _parse_raw_df_to_standard / finalize_sales_df は core.sales_calc からインポート済み
 
 @st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False, max_entries=1)
 def _get_data_files_signature():
@@ -3919,66 +3736,7 @@ def _get_data_files_signature():
                         pass
     return "|".join(sig)
 
-def _dedupe_amazon_seller_monthly(df_in):
-    """
-    同一「年月」に複数のアマゾンセラー売上CSV（例: 手動DLの12月.csv と SP-API出力の2026年12月_アマゾンセラー売上.csv、
-    または amz_ プレフィックス有無の違い）が混在して二重計上されるのを自動検出し、最新・最優先の1ファイル分のみ残す。
-    """
-    if df_in is None or df_in.empty or "得意先名" not in df_in.columns or "年月" not in df_in.columns:
-        return df_in, False
-    mask_amz = df_in["得意先名"].astype(str).eq("アマゾンセラー")
-    if not mask_amz.any():
-        return df_in, False
-
-    amz_part = df_in[mask_amz].copy()
-    other_part = df_in[~mask_amz].copy()
-    changed = False
-    kept_groups = []
-
-    for ym, grp in amz_part.groupby("年月", sort=False):
-        if "_source_file" in grp.columns:
-            src_series = grp["_source_file"].fillna("").astype(str).str.strip()
-            uniq_srcs = [s for s in src_series.unique() if s]
-        else:
-            src_series = pd.Series([""] * len(grp), index=grp.index)
-            uniq_srcs = []
-
-        # 複数ソースファイルが同一月に混在している場合は最優先の1ファイルだけを残す
-        if len(uniq_srcs) > 1:
-            changed = True
-            best_src = None
-            best_score = None
-            for sf in uniq_srcs:
-                sub_g = grp[src_series == sf]
-                norm_sf = re.sub(r'^amz_', '', sf)
-                is_sp_api = 1 if ("アマゾンセラー売上" in norm_sf) else 0
-                tot_qty = int(sub_g["数量"].apply(clean_num).sum()) if "数量" in sub_g.columns else len(sub_g)
-                tot_amt = int(sub_g["金額"].apply(clean_num).sum()) if "金額" in sub_g.columns else 0
-                score = (tot_qty, tot_amt, len(sub_g), is_sp_api, norm_sf)
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_src = sf
-            grp = grp[src_series == best_src].copy()
-            src_series = grp["_source_file"].fillna("").astype(str).str.strip()
-
-        # _source_file の先頭 amz_ を正規化
-        if "_source_file" in grp.columns:
-            normed = src_series.map(lambda s: re.sub(r'^amz_', '', s))
-            if not normed.equals(src_series):
-                grp["_source_file"] = normed
-                changed = True
-
-        # 同一(年月, 商品コード)に重複行がある場合は最新/最大行のみ残す
-        if "商品コード" in grp.columns and grp["商品コード"].duplicated().any():
-            changed = True
-            grp = grp.sort_values(by=["数量", "金額"], ascending=[False, False]).drop_duplicates(subset=["商品コード"], keep="first")
-
-        kept_groups.append(grp)
-
-    if not changed:
-        return df_in, False
-    cleaned_amz = pd.concat(kept_groups, ignore_index=True) if kept_groups else amz_part.iloc[0:0]
-    return pd.concat([other_part, cleaned_amz], ignore_index=True), True
+# _dedupe_amazon_seller_monthly は core.sales_calc からインポート済み
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
@@ -4034,12 +3792,19 @@ def load_and_prep_data(file_sig=""):
                     cached_df = pd.concat([cached_df, missing_part], ignore_index=True)
 
     _purged_ad_rows = False
+    _purged_bad_amz_cached = False
+    existing_amz_yms = set()
     if not cached_df.empty and "_source_file" in cached_df.columns:
         _ad_src_mask = cached_df["_source_file"].fillna("").astype(str).map(_is_amazon_ad_csv_name)
         if _ad_src_mask.any():
             cached_df = cached_df[~_ad_src_mask].copy()
             _purged_ad_rows = True
+        cached_df, _purged_mis_c = _purge_mismatched_year_amazon_seller_rows(cached_df)
+        cached_df, _purged_fut_c = _purge_future_amazon_seller_rows(cached_df)
+        _purged_bad_amz_cached = bool(_purged_mis_c or _purged_fut_c)
         existing_sources = set(cached_df["_source_file"].dropna().astype(str).unique())
+        if "得意先名" in cached_df.columns and "年月" in cached_df.columns:
+            existing_amz_yms = set(cached_df.loc[cached_df["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str))
         if "日付" in cached_df.columns:
             # ★重要：「2025/11/11 の yayoi_1111.csv」と「2026/11/11 の yayoi_1111.csv」を明確に区別する！
             existing_date_sources = set(zip(cached_df["日付"].fillna("").astype(str), cached_df["_source_file"].fillna("").astype(str)))
@@ -4108,6 +3873,7 @@ def load_and_prep_data(file_sig=""):
             _cand_ym_s = f"{_fy_i}年{_fm_i:02d}月"
             if (
                 (bname not in existing_sources and norm_key not in existing_sources)
+                or (_cand_ym_s not in existing_amz_yms)
                 or (os.path.getmtime(f) > pq_mtime)
                 or (_cand_ym_s in (_cur_ym_s, _prev_ym_s))
             ):
@@ -4191,12 +3957,16 @@ def load_and_prep_data(file_sig=""):
     df = pd.concat(all_parts, ignore_index=True) if all_parts else pd.DataFrame()
 
     _purged_dup_amz_rows = False
+    _purged_future_amz_rows = False
     if not df.empty:
         df, _purged_dup_amz_rows = _dedupe_amazon_seller_monthly(df)
+        df, _purged_mis_post = _purge_mismatched_year_amazon_seller_rows(df)
+        df, _purged_fut_post = _purge_future_amazon_seller_rows(df)
+        _purged_future_amz_rows = bool(_purged_bad_amz_cached or _purged_mis_post or _purged_fut_post)
         _has_nan_cost_cols = any(
             df[c].isna().any() for c in ("単価原価", "原価合計", "粗利額") if c in df.columns
         )
-        has_new_csvs = (not new_yayoi_df.empty) or _amz_actually_changed or _purged_ad_rows or _purged_dup_amz_rows or _has_nan_cost_cols
+        has_new_csvs = (not new_yayoi_df.empty) or _amz_actually_changed or _purged_ad_rows or _purged_dup_amz_rows or _purged_future_amz_rows or _has_nan_cost_cols
         required_cols_ok = all(c in df.columns for c in ("日付_dt", "単価原価", "原価合計", "粗利額")) and (not _has_nan_cost_cols)
         cost_updated_after_pq = bool(cost_mtime and pq_mtime and (cost_mtime > pq_mtime + 1))
 
@@ -5281,17 +5051,7 @@ def show_customer_yoy_product_diff_dialog(cust_name, cur_sub_df, ly_sub_df, peri
 
     render_universal_table(out_df, max_h=460)
 
-def build_customer_all_products_df(sub_df):
-    if sub_df is None or sub_df.empty:
-        return pd.DataFrame()
-    p_agg = sub_df.groupby(["商品コード", "商品名"]).agg(
-        数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum"),
-        単価_min=("単価", "min"), 単価_max=("単価", "max")
-    ).reset_index().sort_values(by="販売金額", ascending=False)
-    p_agg["販売価格帯"] = p_agg.apply(lambda r: f"¥{int(r['単価_min']):,}" if r['単価_min'] == r['単価_max'] else f"¥{int(r['単価_min']):,}〜¥{int(r['単価_max']):,}", axis=1)
-    p_agg["粗利率"] = p_agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r['販売金額'] > 0 else "-", axis=1)
-    p_agg.insert(0, "順位", range(1, len(p_agg) + 1))
-    return p_agg[["順位", "商品コード", "商品名", "数量", "販売価格帯", "販売金額", "粗利額", "粗利率"]]
+# build_customer_all_products_df は core.sales_calc からインポート済み
 
 @st.dialog("🏢 得意先別 購入商品一覧（全件）", width="large")
 def show_customer_top10_dialog(cust_name, sub_df, period_str):
@@ -5319,21 +5079,7 @@ def show_customer_top10_dialog(cust_name, sub_df, period_str):
     st.write("")
     render_universal_table(show_p_df, max_h=500)
 
-def _extract_top5_and_other(sub_df):
-    if sub_df is None or sub_df.empty:
-        return [{"sku": "", "price": 0, "qty": 0, "amt": 0} for _ in range(5)], 0, 0
-    agg = sub_df.groupby("商品コード").agg(数量=("数量", "sum"), 金額=("金額", "sum")).reset_index().sort_values(by="金額", ascending=False)
-    total_amt = int(agg["金額"].sum())
-    top5_df = agg.head(5)
-    top5_sum = int(top5_df["金額"].sum())
-    other_amt = max(0, total_amt - top5_sum)
-    rows = []
-    for _, r in top5_df.iterrows():
-        q, a = int(r["数量"]), int(r["金額"])
-        rows.append({"sku": str(r["商品コード"]), "price": int(round(a / q)) if q > 0 else 0, "qty": q, "amt": a})
-    while len(rows) < 5:
-        rows.append({"sku": "", "price": 0, "qty": 0, "amt": 0})
-    return rows, other_amt, total_amt
+# _extract_top5_and_other は core.sales_calc からインポート済み
 
 def build_meeting_comparison_card_data(cust, cid, cur_m, ly_m, next_m, prev_fy, tgt_y, tgt_m, next_y, next_m_val, f_year, saved_dict=None):
     c_cur = cur_m[cur_m["得意先名"] == cust] if not cur_m.empty else pd.DataFrame()
@@ -5737,61 +5483,7 @@ def _get_b2b_unship_for_period(bl_start_str, bl_end_str, df_len, c2s_map):
     return by_staff, in_ord, in_det, ex_ord, is_past_closed, note
 
 
-def _build_meeting_inventory_alert_summary(logi_map, kakuho_map, hacchu_map, name_map):
-    """営業会議トピック＆PPTX用の在庫不足・要発注アラート集計表を生成する"""
-    all_skus = sorted(set(list((logi_map or {}).keys()) + list((kakuho_map or {}).keys()) + list((hacchu_map or {}).keys())))
-    rows = []
-    shortage_cnt = 0
-    reorder_cnt = 0
-    for sku in all_skus:
-        if not sku or sku in ("nan", "None"):
-            continue
-        l_i = (logi_map or {}).get(sku, {})
-        h_i = (hacchu_map or {}).get(sku, {})
-        if h_i.get("discontinued") == "処分品":
-            continue
-        y_res = (kakuho_map or {}).get(sku, h_i.get("sheet_yayoi_res", 0))
-        if sku in (logi_map or {}):
-            good_q = int(l_i.get("good_qty", 0))
-            uninsp_q = int(l_i.get("uninspected_qty", 0))
-            inc_q = max(int(l_i.get("incoming_qty", 0)), int(h_i.get("sheet_incoming", 0)))
-            wh_s = "/".join(sorted(list(l_i.get("wh_set", set())))) or h_i.get("center", "-")
-        else:
-            good_q = int(h_i.get("sheet_logi_stock", 0))
-            uninsp_q = 0
-            inc_q = int(h_i.get("sheet_incoming", 0))
-            wh_s = h_i.get("center", "-")
-        free_q = (good_q + uninsp_q + inc_q) - int(y_res)
-        ord_pt = int(round(h_i.get("order_point", 0)))
-        ord_diff = free_q - ord_pt
-
-        if free_q < 0:
-            shortage_cnt += 1
-            st_lbl = "🚨 確保割れ(不足)"
-        elif ord_pt > 0 and ord_diff < 0:
-            reorder_cnt += 1
-            st_lbl = "⚠️ 要発注検討"
-        else:
-            continue
-
-        pname = (name_map or {}).get(sku, h_i.get("category", clean_product_name(l_i.get("name", sku))))
-        rows.append({
-            "判定": st_lbl,
-            "倉庫": wh_s,
-            "商品コード": sku,
-            "商品名": str(pname)[:28],
-            "良品在庫": good_q,
-            "入荷予定": inc_q,
-            "弥生確保数": int(y_res),
-            "有効フリー在庫": free_q,
-            "発注点": ord_pt,
-            "発注検討差": ord_diff,
-            "入荷予定日": str(h_i.get("incoming_date", "") or ""),
-        })
-    alert_df = pd.DataFrame(rows)
-    if not alert_df.empty:
-        alert_df = alert_df.sort_values(by=["有効フリー在庫", "発注検討差"], ascending=[True, True]).reset_index(drop=True)
-    return alert_df, shortage_cnt, reorder_cnt
+# _build_meeting_inventory_alert_summary は core.sales_calc からインポート済み
 
 
 def generate_sales_meeting_pptx(
@@ -6718,7 +6410,9 @@ if df.empty:
     st.error("売上データが見つかりませんでした。右上の「📥 データ追加・在庫更新・バックアップ」から「☁️ Googleドライブの最新ファイルを今すぐ同期」を押すか、GitHubの `sales_cache.parquet` を確認してください。")
     st.stop()
 
-latest_ym = valid_ym[-1] if valid_ym else _now_jst_safe().strftime("%Y年%m月")
+_cur_ym_cap = _now_jst_safe().strftime("%Y年%m月")
+_non_future_valid_ym = [ym for ym in valid_ym if ym <= _cur_ym_cap]
+latest_ym = _non_future_valid_ym[-1] if _non_future_valid_ym else (valid_ym[-1] if valid_ym else _cur_ym_cap)
 
 curr_y = int(latest_ym[:4]) if len(latest_ym) >= 4 else _now_jst_safe().year
 curr_m = int(latest_ym[5:7]) if len(latest_ym) >= 7 else 1
@@ -8562,34 +8256,14 @@ def show_product_inventory_dialog(sku_code, prod_name):
 def show_product_customers_dialog(sku_code, prod_name, sub_df, period_str):
     st.markdown(f"#### 📦 【{sku_code}】 {prod_name}")
     st.caption(f"指定期間: {period_str}")
-    if sub_df is None or sub_df.empty:
+    show_c_df = build_product_customers_df(sub_df)
+    if show_c_df.empty:
         st.info("該当期間の導入会社データはありません。")
         return
 
-    agg_dict = {
-        "販売数": ("数量", "sum"),
-        "売上合計金額": ("金額", "sum"),
-    }
-    if "担当者" in sub_df.columns:
-        agg_dict["担当者"] = (
-            "担当者",
-            lambda s: next(
-                (str(x).strip() for x in reversed(list(s)) if pd.notna(x) and str(x).strip() not in ("", "nan", "None")),
-                "",
-            ),
-        )
-
-    cust_agg = sub_df.groupby("得意先名", as_index=False).agg(**agg_dict)
-    cust_agg = cust_agg.sort_values(by=["売上合計金額", "販売数"], ascending=[False, False]).reset_index(drop=True)
-
-    tot_cnt = len(cust_agg)
-    tot_q = int(cust_agg["販売数"].sum())
-    tot_s = int(cust_agg["売上合計金額"].sum())
-    cust_agg["構成比"] = (cust_agg["売上合計金額"] / tot_s * 100).round(1).map(lambda x: f"{x:.1f}%") if tot_s > 0 else "-"
-    cust_agg.insert(0, "順位", range(1, tot_cnt + 1))
-
-    disp_cols = [c for c in ["順位", "得意先名", "担当者", "販売数", "売上合計金額", "構成比"] if c in cust_agg.columns]
-    show_c_df = cust_agg[disp_cols].copy()
+    tot_cnt = len(show_c_df)
+    tot_q = int(show_c_df["販売数"].sum())
+    tot_s = int(show_c_df["売上合計金額"].sum())
 
     c_d1, c_d2 = st.columns([3.2, 1.5])
     with c_d1:
@@ -10501,8 +10175,12 @@ if _is_sales_analysis_view:
         date_mode = st.radio("指定単位", ["年月で指定", "日で指定"], horizontal=True, key="date_mode_radio_analysis")
     if date_mode == "年月で指定":
         with col_ym_area:
-            _ana_s_cur = st.session_state.get("analysis_ym_start_v3", desc_valid_ym[0])
-            _ana_e_cur = st.session_state.get("analysis_ym_end_v3", desc_valid_ym[0])
+            _ana_s_cur = st.session_state.get("analysis_ym_start_v3", latest_ym)
+            _ana_e_cur = st.session_state.get("analysis_ym_end_v3", latest_ym)
+            if desc_valid_ym and _ana_s_cur not in desc_valid_ym:
+                _ana_s_cur = latest_ym
+            if desc_valid_ym and _ana_e_cur not in desc_valid_ym:
+                _ana_e_cur = latest_ym
             ym_start, ym_end = render_month_calendar_picker(
                 "📅 対象期間（開始年月 〜 終了年月）",
                 desc_valid_ym,
@@ -10797,7 +10475,7 @@ def _compute_meeting_topics_cached(df_len, data_sig, m_s_ym, m_e_ym, m_ly_s_ym, 
     else:
         m_up_cust_df, m_down_cust_df = pd.DataFrame(), pd.DataFrame()
 
-    m_first_seen, _, _, _ = _build_sales_lookup_cache(df_len, max_date_str, jan_len)
+    m_first_seen, *_ = _build_sales_lookup_cache(df_len, max_date_str, jan_len)
     one_yr_ts = pd.Timestamp(one_year_ago_iso)
     _true_new_skus_m = {sk for sk, fdt in m_first_seen.items() if pd.notna(fdt) and fdt >= one_yr_ts}
     _np_sub_m = m_cur_df[m_cur_df["商品コード"].isin(_true_new_skus_m)] if not m_cur_df.empty else pd.DataFrame()
@@ -10818,7 +10496,7 @@ def _compute_meeting_topics_cached(df_len, data_sig, m_s_ym, m_e_ym, m_ly_s_ym, 
 @st.cache_data(show_spinner=False, max_entries=2, ttl=900)
 def _build_meeting_inventory_alert_cached(inv_sig, name_len, df_len, max_date_str, jan_len):
     """在庫不足・要発注アラート集計表をキャッシュ（毎回3,000SKUループしない）"""
-    _, m_code_to_name_c, _, _ = _build_sales_lookup_cache(df_len, max_date_str, jan_len)
+    _, m_code_to_name_c, *_ = _build_sales_lookup_cache(df_len, max_date_str, jan_len)
     return _build_meeting_inventory_alert_summary(
         logi_inv_map, yayoi_kakuho_map, hacchu_master_map, m_code_to_name_c
     )
@@ -11477,7 +11155,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
                         if clk_sp and isinstance(clk_sp, dict) and clk_sp.get("sku"):
                             if clk_sp.get("ts", 0) != st.session_state.get("_mtg_last_sp_clk_ts", 0):
                                 st.session_state["_mtg_last_sp_clk_ts"] = clk_sp.get("ts", 0)
-                                _, _c2n_cr, _, _ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
+                                _, _c2n_cr, *_ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
                                 show_product_inventory_dialog(clk_sp["sku"], _c2n_cr.get(clk_sp["sku"], clk_sp["sku"]))
                     else:
                         st.info("該当データがありません。")
@@ -11490,7 +11168,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     else:
         ensure_jan_master()
         ensure_inventory_masters()
-        _, m_code_to_name, _, _ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
+        _, m_code_to_name, *_ = _build_sales_lookup_cache(len(df), str(max_date), len(jan_title_dict or {}))
         m_up_cust_df, m_down_cust_df, m_new_prod_df = _compute_meeting_topics_cached(
             len(df), _data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym,
             cur_m_staff, one_year_ago_date.strftime("%Y-%m-%d"), str(max_date), len(jan_title_dict or {})

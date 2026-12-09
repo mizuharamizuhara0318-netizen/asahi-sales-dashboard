@@ -1,6 +1,6 @@
 # 作業計画メモ（会社PC引き継ぎ用）
 
-最終更新: 2026-12-08
+最終更新: 2026-12-09
 
 ## 1. 運用方針・前提ルール（決定事項）
 
@@ -41,3 +41,48 @@
 - [ ] 作業開始前に `PLAN.md` の最新決定事項を確認する。
 - [ ] `app.py` への変更は既存画面（特に `render_clickable_product_table` 共有先）を壊さない最小差分で行う。
 - [ ] コマンド実行前には内容と影響範囲を明確にしてから実行する。
+
+---
+
+## 4. 会話メモ履歴
+
+### 2026-12-08〜12-09：導入社数クリック機能実装・保守性向上計画・引き継ぎ運用ルール整備
+- **質問・相談内容**
+  1. `GEMINI.md` のルール確認、プロジェクト構成と `app.py` 主要機能の要約。
+  2. `📦 商品別売上ランキング（商品コード別・全取引先合算）` に「導入社数クリックで導入会社名・販売数・売上合計金額を確認できる機能」を追加する設計相談および実装。
+  3. 今後の保守性向上・バグ防止に向けた「① 重要計算の自動テスト（`pytest`）導入計画」「② `app.py`（約2.2万行）の安全な段階的ファイル分割計画」の策定。
+  4. 会社PC・自宅PCの引き継ぎ運用ルール（`PLAN.md` 読込・更新と git 同期手順）の `GEMINI.md` への追記。
+- **結論・実施済み事項**
+  - **導入社数クリック機能を実装・構文チェック完了**（`app.py` 3箇所の最小差分）：
+    - `clickable_prod_table_v2` / `render_clickable_product_table(..., clickable_cust_count=False)`（L8355–L8462）
+    - `show_product_customers_dialog`（L8561–L8615：導入社数・販売数合計・売上合計金額・構成比・Excel保存）
+    - 商品別売上ランキングのクリック分岐接続（L11785–L11805：既存の商品コード→在庫詳細POPや他モード・集計値・Excel出力は無変更）
+    - `ast.parse` による構文チェック `SYNTAX_OK` を確認済み。
+  - **自動テスト × 段階的ファイル分割の連携方針を整理**：
+    - `app.py` はトップレベルで認証ゲート（`st.stop()`）やGoogleドライブ同期が走るため直接 `import` 不可。まずは Streamlit 非依存の純粋関数を切り出し、`app.py` 側で同名再インポート（完全互換）した上でダミーデータのみの `pytest`（実データ・認証情報ゼロ、`requirements-dev.txt` 分離）を導入する方針。
+    - 分割ステップ案：**Step 1** `core/`（定数・正規化・`finalize_sales_df`・`_dedupe_amazon_seller_monthly`・`_parse_raw_df_to_standard`・在庫アラート集計）＋最優先 `pytest` → **Step 2** `exports/`（Excel/PPTX/AI用`.md`出力）→ **Step 3** `views/`（共通 `filtered` 非依存の楽天分析・Amazon売れ筋リサーチ等を1画面ずつ）。認証・Drive同期/キャッシュ・共通フィルタ周辺は高リスクのため Step 4 以降へ後回し。
+  - `GEMINI.md` に `PLAN.md` 読込・更新ルールを追記済み。
+- **次のアクション**
+  - [x] 会社PCで `📦 商品別売上ランキング`（商品コード別・全取引先合算）を起動し、画面動作を確認する。
+  - [x] 保守性向上 **Step 1（`core/` 純粋関数の切り出し＋自動テスト導入）** を実施する。
+  - [x] `PLAN.md` および `GEMINI.md` の更新を git でプッシュしてPC間同期する。
+
+### 2026-12-09：安全網整備・ログフォルダ整理・Step 1分割＋バグ2件修正（会社PC実装＆確認完了）
+- **実施・完了事項**
+  1. **二重バックアップ＆安全運用ルール整備**
+     - `_backups/app_20261209_before_step1.py` へ物理退避＋復元用タグ `backup/before-step1-20261209`・作業ブランチ `refactor/split-step1-core` を作成。
+     - `GEMINI.md` に大規模改修時の二重バックアップ、`git add .` 禁止（ファイル名明示）、コミット接頭辞統一、本番統合前3段階検証（構文→自動テスト→ローカル画面確認）、ロールバック手順を追記。
+  2. **Googleドライブ側のログテキスト整理**
+     - `G:\マイドライブ\売上ダッシュボード\テキスト\` を作成し、6本の `sync_*_log.txt` を移動。
+     - 出力元の定期同期スクリプト6本（`run_morning_sync.bat`, `run_b2b_daytime_sync.bat`, `sync_amazon_all.bat`, `sync_b2b_local.py`, `sync_amazon_sp_local.py`, `sync_amazon_ads_local.py`）のログ出力先を `テキスト\` へ統一。
+  3. **段階的分割 Step 1（`core/` 切り出し）＋自動テスト導入**
+     - `core/normalizers.py`・`core/sales_calc.py` を新設し、`app.py` からは同名再インポートで完全互換維持（約340行削減）。
+     - 実データ・認証情報を一切使わないダミーデータ専用テスト `tests/test_normalizers.py`・`tests/test_sales_calc.py`（全16ケース、`unittest` / `pytest` 両対応）および `requirements-dev.txt` を追加。
+  4. **ローカル画面確認で見つかった重大バグ2件を修正・確認OK**
+     - 営業会議ダッシュボードの `ValueError: too many values to unpack (expected 4, got 7)`（`_build_sales_lookup_cache` 呼び出し4箇所）を解消。
+     - `_parse_ym_from_filename_or_override` の正規表現誤マッチ（`2025年/2025年12月.csv` の親フォルダ年＋ファイル名年が誤結合し、`2027年1〜6月` 誤混入および `2025年12月` の `2026年12月` 上書きが発生していた不具合）を修正し、既存キャッシュの誤登録・未来月アマゾンセラー行を自動除去＋再取込する保護と回帰テストを追加。
+     - 構文チェック（全7ファイルOK）・自動テスト（16/16 OK）・ローカル `streamlit run app.py` 画面確認OK。
+- **次のアクション**
+  - [ ] 本番（Streamlit Cloud）の反映後、クラウド側でも当月（2026年12月）と営業会議ダッシュボード表示が正常であることを確認する。
+  - [ ] 次回の保守改修として **Step 2（`exports/`：Excel・会議比較シート・PPTX・AI用 `.md` 生成の切り出し）** に着手する（作業前に再度二重バックアップを作成）。
+  - [ ] 希望に応じて、平日17:15の `PLAN.md` 自動更新オートメーションを設定する。
