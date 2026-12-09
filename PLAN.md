@@ -123,5 +123,30 @@
   3. `tests/test_sales_calc.py`：ダミーデータのみの回帰テスト3件を追加。
   4. 構文チェック（`SYNTAX_OK`）・自動テスト（全24件 `OK`）合格。
 - **次のアクション**
-  - [ ] 本番（Streamlit Cloud）反映後、2026年11月の水原・アマゾンセラー売上が正常に維持されていることを確認する。
-  - [ ] 次回の保守改修として **Step 3（`views/` 分割）** を検討・実施する（着手前に二重バックアップを作成）。
+  - [x] 本番（Streamlit Cloud）反映後、2026年11月の水原・アマゾンセラー売上が正常に維持されていることを確認する（確認OK・Reboot app で即時反映確認済み）。
+  - [x] 次回の保守改修として **Step 3-1（`views/rakuten_view.py`：楽天分析画面の分離）** を実施する。
+
+### 2026-12-09（午後3）：Step 3-1 楽天分析画面の分離（`views/rakuten_view.py`）・2万行切り達成（会社PC実装＆確認完了）
+- **実施・完了事項**
+  1. **Step 3-1 前の二重バックアップ作成**
+     - 物理退避：`_backups/app_20261209_before_step3_rakuten.py`
+     - Git 安全ポイント：復元用タグ `backup/before-step3-rakuten-20261209` ／ 作業ブランチ `refactor/split-step3-rakuten`
+  2. **段階的分割 Step 3-1（`views/rakuten_view.py` 切り出し）＋ダミーテスト追加**
+     - `views/__init__.py`、`views/rakuten_view.py` を新設し、`🛍️ 楽天：商品分析＆売れない原因診断 (CSV)` の同期・CSV解析・原因診断・過去比較・AI用Markdown出力・5ビューUIを分離。
+     - `app.py` からは同名インポート＋`render_rakuten_analysis_view(...)` 呼び出しに差し替え（**21,349行 → 19,821行：1,528行削減、2万行切り達成**／既存関数名・`st.session_state` キー変更なし）。
+     - ダミーデータ専用テスト `tests/test_rakuten_view.py`（5ケース）を追加。
+  3. **ローカル画面確認で見つかった `matplotlib` 未記載を解消**
+     - 楽天画面の②年別重ねグラフ・④4象限マップで使用している `matplotlib` が `requirements.txt` に未記載だったため追記。
+  4. **3段階検証すべて合格 → `main` 統合**
+     - ① 構文チェック：全 14 ファイル OK（`SYNTAX_ALL_OK: 14`）
+     - ② 自動テスト：全 29 件 OK（`Ran 29 tests — OK`）
+     - ③ ローカル `streamlit run app.py` 画面確認：楽天5ビュー・Excel保存・Markdown出力・他画面すべて正常確認 OK。
+- **運用メモ（Streamlit Cloud 反映時の注意）**
+  - `core/`・`exports/`・`views/` などサブモジュールに新規ファイル・新規関数を追加した直後、Streamlit Cloud のホットリロードで `ImportError` が出た場合は、画面右下「**Manage app**」→ 右上「**⋮**」→「**Reboot app**」で Python プロセスを再起動すれば解消する。
+- **次のアクション（Step 3 続き）**
+  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Reboot app」を行い、楽天画面（5ビュー・グラフ2種・Excel/Markdown出力）が正常動作することを確認する。
+  - [ ] 次回の保守改修 **Step 3-2** 候補（安全・効果順）：
+    1. `🔍 Amazon売れ筋リサーチ`（`df` 非依存、約728〜955行削減）
+    2. `📢 Amazon広告ROAS・損益分岐分析`（約1,925行削減）
+    3. `📦 Amazon注文・FBA出荷実績（SP-API）`（約2,166行削減）
+    ※いずれも着手前に二重バックアップ（`_backups/` 物理退避＋復元用タグ＋作業ブランチ）を作成すること。
