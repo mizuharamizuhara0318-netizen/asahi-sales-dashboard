@@ -144,9 +144,22 @@
 - **運用メモ（Streamlit Cloud 反映時の注意）**
   - `core/`・`exports/`・`views/` などサブモジュールに新規ファイル・新規関数を追加した直後、Streamlit Cloud のホットリロードで `ImportError` が出た場合は、画面右下「**Manage app**」→ 右上「**⋮**」→「**Reboot app**」で Python プロセスを再起動すれば解消する。
 - **次のアクション（Step 3 続き）**
-  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Reboot app」を行い、楽天画面（5ビュー・グラフ2種・Excel/Markdown出力）が正常動作することを確認する。
-  - [ ] 次回の保守改修 **Step 3-2** 候補（安全・効果順）：
-    1. `🔍 Amazon売れ筋リサーチ`（`df` 非依存、約728〜955行削減）
-    2. `📢 Amazon広告ROAS・損益分岐分析`（約1,925行削減）
-    3. `📦 Amazon注文・FBA出荷実績（SP-API）`（約2,166行削減）
-    ※いずれも着手前に二重バックアップ（`_backups/` 物理退避＋復元用タグ＋作業ブランチ）を作成すること。
+  - [x] 本番（Streamlit Cloud）反映後、必要に応じて「Reboot app」を行い、楽天画面（5ビュー・グラフ2種・Excel/Markdown出力）が正常動作することを確認する（問題なし確認済み）。
+  - [x] **Step 3-2**：`🔍 Amazon売れ筋リサーチ` を `views/amazon_research_view.py` へ分離する。
+
+### 2026-12-09（午後4）：Step 3-2 Amazon売れ筋リサーチ分離（`views/amazon_research_view.py`）完了
+- **実施・完了事項**
+  1. **Step 3-2 前の二重バックアップ作成**
+     - 物理退避：`_backups/app_20261209_before_step3_amz_research.py`
+     - Git 安全ポイント：復元用タグ `backup/before-step3-amz-research-20261209` ／ 作業ブランチ `refactor/split-step3-amz-research`
+  2. **段階的分割 Step 3-2（`views/amazon_research_view.py` 切り出し）＋ダミーテスト追加**
+     - `views/amazon_research_view.py` を新設し、セラースプライト同期・Parquetキャッシュ・Excel高速読込・重複除去・Notebook用Markdown出力・3ビューUI一式を分離（暗黙グローバル `res_df` 参照・`globals()` 依存も安全に解消）。
+     - `app.py` は **19,821行 → 18,904行（917行削減）**。868行目のキャッシュクリア参照も含め既存関数名・`st.session_state` キー完全互換維持。
+     - ダミーデータ専用テスト `tests/test_amazon_research_view.py`（5ケース）を追加。
+  3. **3段階検証すべて合格 → `main` 統合**
+     - ① 構文チェック：全 16 ファイル OK（`SYNTAX_ALL_OK: 16`）
+     - ② 自動テスト：全 34 件 OK（`Ran 34 tests — OK`）
+     - ③ ローカル `streamlit run app.py` 画面確認：ページ・Amazonリンク・企画提案へ送る・Excel出力・Markdown出力すべて正常確認 OK。
+- **次のアクション**
+  - [ ] 機能追加：「💡 商品提案・進捗管理」で登録済み（誤クリック・不要分含む）の提案商品を安全に削除できる機能を追加する。
+  - [ ] 以降の保守改修 **Step 3-3** 候補：`📢 Amazon広告ROAS・損益分岐分析`（約1,925行削減）→ `📦 Amazon注文・FBA出荷実績（SP-API）`（約2,166行削減）。
