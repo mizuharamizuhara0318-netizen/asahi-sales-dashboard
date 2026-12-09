@@ -14014,8 +14014,10 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
     has_prev = cur_pos > 0
     has_next = cur_pos < len(nav_ids) - 1
 
+    _prop_del_key = f"_confirm_del_prop_{prop_id}"
+
     def _render_nav_bar(pos_suffix):
-        nb1, nb2, nb3, nb4, nb5 = st.columns([1.2, 1.0, 1.2, 1.5, 1.1])
+        nb1, nb2, nb3, nb4, nb5, nb6 = st.columns([1.1, 0.9, 1.1, 1.35, 0.95, 1.0])
         with nb1:
             if st.button("⬅️ 前の提案", disabled=not has_prev, use_container_width=True, key=f"nav_prev_{prop_id}_{pos_suffix}"):
                 st.session_state["selected_prop_id"] = nav_ids[cur_pos - 1]
@@ -14036,11 +14038,36 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                 merge_and_save_proposals(like_toggle=(prop_id, current_user))
                 st.rerun()
         with nb5:
-            if st.button("✖️ 詳細を閉じる", use_container_width=True, key=f"close_prop_{prop_id}_{pos_suffix}"):
+            if st.button("🗑️ 削除", use_container_width=True, key=f"req_del_prop_{prop_id}_{pos_suffix}", help="この提案を削除（確認画面が出ます）"):
+                st.session_state[_prop_del_key] = True
+                st.rerun()
+        with nb6:
+            if st.button("✖️ 閉じる", use_container_width=True, key=f"close_prop_{prop_id}_{pos_suffix}"):
                 st.session_state.pop("selected_prop_id", None)
                 st.rerun()
 
     _render_nav_bar("top")
+
+    if st.session_state.get(_prop_del_key):
+        st.warning(f"⚠️ 提案 **【{item['prop_id']}】{item['prod_name']}** を本当に削除しますか？（誤操作防止の確認）")
+        pd_c1, pd_c2 = st.columns([1.5, 1.5])
+        with pd_c1:
+            if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"cfm_del_prop_yes_{prop_id}"):
+                st.session_state.pop(_prop_del_key, None)
+                child_del_ids = [
+                    str(p.get("prop_id", "")).strip()
+                    for p in proposals
+                    if str(p.get("parent_id", "") or "").strip() == str(prop_id).strip()
+                ]
+                merge_and_save_proposals(delete_ids=[prop_id] + child_del_ids)
+                st.session_state.pop("selected_prop_id", None)
+                st.warning("🗑️ 削除しました。")
+                time.sleep(0.4)
+                st.rerun()
+        with pd_c2:
+            if st.button("キャンセル", use_container_width=True, key=f"cfm_del_prop_no_{prop_id}"):
+                st.session_state.pop(_prop_del_key, None)
+                st.rerun()
 
     like_members_txt = f" ｜ 👍 投票: {', '.join(likes_list)}" if likes_list else ""
     st.markdown(
@@ -14108,27 +14135,6 @@ def render_proposal_detail_panel(prop_id, filtered_ids=None, current_user="水�
                 st.success("✅ マージ保存しました！")
                 time.sleep(0.4)
                 st.rerun()
-
-        _prop_del_key = f"_confirm_del_prop_{prop_id}"
-        if not st.session_state.get(_prop_del_key):
-            if st.button("🗑️ この提案を削除", key=f"req_del_prop_{prop_id}"):
-                st.session_state[_prop_del_key] = True
-                st.rerun()
-        else:
-            st.warning(f"⚠️ 提案 **【{item['prop_id']}】{item['prod_name']}** を本当に削除しますか？（誤操作防止の確認）")
-            pd_c1, pd_c2 = st.columns([1.5, 1.5])
-            with pd_c1:
-                if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"cfm_del_prop_yes_{prop_id}"):
-                    st.session_state.pop(_prop_del_key, None)
-                    merge_and_save_proposals(delete_ids=[prop_id])
-                    st.session_state.pop("selected_prop_id", None)
-                    st.warning("🗑️ 削除しました。")
-                    time.sleep(0.4)
-                    st.rerun()
-            with pd_c2:
-                if st.button("キャンセル", use_container_width=True, key=f"cfm_del_prop_no_{prop_id}"):
-                    st.session_state.pop(_prop_del_key, None)
-                    st.rerun()
 
     with st.expander(f"💬 会議コメント・時系列メモ履歴（{len(comments_list)}件）", expanded=bool(comments_list)):
         if comments_list:
@@ -14730,6 +14736,49 @@ if view_type == '💡 商品提案・進捗管理':
                     else:
                         st.session_state["selected_prop_id"] = clicked_sku
                         st.rerun()
+
+        with st.expander("🗑️ 提案を選んで削除（複数一括OK・誤登録の取り消し）", expanded=False):
+            del_opts_map = {}
+            for p_it in proposals_list:
+                pid_d = str(p_it.get("prop_id", "")).strip()
+                if not pid_d:
+                    continue
+                lbl_d = f"【{pid_d}】{str(p_it.get('prod_name', ''))[:42]}（{p_it.get('staff', '')} / {p_it.get('status', '')} / {p_it.get('updated_at', '')}）"
+                del_opts_map[lbl_d] = pid_d
+            sel_del_lbls = st.multiselect(
+                "削除する提案を選択（新しく追加された提案が上に表示されます）",
+                options=list(del_opts_map.keys()),
+                key="prop_bulk_del_multiselect",
+            )
+            sel_del_ids = [del_opts_map[l] for l in sel_del_lbls if l in del_opts_map]
+            if not sel_del_ids:
+                st.session_state.pop("_confirm_bulk_del_props", None)
+            else:
+                if not st.session_state.get("_confirm_bulk_del_props"):
+                    if st.button(f"🗑️ 選択した {len(sel_del_ids)} 件を削除する", key="req_bulk_del_props_btn"):
+                        st.session_state["_confirm_bulk_del_props"] = True
+                        st.rerun()
+                else:
+                    st.warning(f"⚠️ 選択した **{len(sel_del_ids)} 件** の提案を本当に削除しますか？（誤操作防止の確認）")
+                    bd_c1, bd_c2 = st.columns([1.5, 1.5])
+                    with bd_c1:
+                        if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key="cfm_bulk_del_props_yes"):
+                            del_set_all = set(sel_del_ids)
+                            for p_it in proposals_list:
+                                if str(p_it.get("parent_id", "") or "").strip() in del_set_all:
+                                    del_set_all.add(str(p_it.get("prop_id", "")).strip())
+                            merge_and_save_proposals(delete_ids=list(del_set_all))
+                            if str(st.session_state.get("selected_prop_id", "")).strip() in del_set_all:
+                                st.session_state.pop("selected_prop_id", None)
+                            st.session_state.pop("_confirm_bulk_del_props", None)
+                            st.session_state.pop("prop_bulk_del_multiselect", None)
+                            st.success(f"🗑️ {len(sel_del_ids)} 件の提案を削除しました。")
+                            time.sleep(0.4)
+                            st.rerun()
+                    with bd_c2:
+                        if st.button("キャンセル", use_container_width=True, key="cfm_bulk_del_props_no"):
+                            st.session_state.pop("_confirm_bulk_del_props", None)
+                            st.rerun()
 
         sel_pid = st.session_state.get("selected_prop_id")
         if sel_pid:
