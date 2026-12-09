@@ -84,5 +84,28 @@
      - 構文チェック（全7ファイルOK）・自動テスト（16/16 OK）・ローカル `streamlit run app.py` 画面確認OK。
 - **次のアクション**
   - [ ] 本番（Streamlit Cloud）の反映後、クラウド側でも当月（2026年12月）と営業会議ダッシュボード表示が正常であることを確認する。
-  - [ ] 次回の保守改修として **Step 2（`exports/`：Excel・会議比較シート・PPTX・AI用 `.md` 生成の切り出し）** に着手する（作業前に再度二重バックアップを作成）。
-  - [ ] 希望に応じて、平日17:15の `PLAN.md` 自動更新オートメーションを設定する。
+  - [x] 次回の保守改修として **Step 2（`exports/`：Excel・会議比較シート・PPTX 生成の切り出し）** に着手する（作業前に再度二重バックアップを作成）。
+  - [x] 希望に応じて、平日17:15の `PLAN.md` 自動更新オートメーションを設定する。
+
+### 2026-12-09（午後）：平日17:15自動メモ更新設定・Step 2（`exports/`）分割・ローカル `st.secrets` 安全化（会社PC実装＆確認完了）
+- **実施・完了事項**
+  1. **平日 17:15 `PLAN.md` 自動引き継ぎ更新（方法A）を作成**
+     - オートメーション名：`平日17:15 PLAN.md 自動引き継ぎ更新`（毎週 月〜金 17:15 JST、当日の Git 変更履歴から `PLAN.md` のみを自動更新・プッシュ）。
+     - 自宅PCは引き続き相談・閲覧専用（コード編集なし）の運用で確定。
+  2. **Step 2 前の二重バックアップ作成**
+     - 物理退避：`_backups/app_20261209_before_step2.py`
+     - Git 安全ポイント：復元用タグ `backup/before-step2-20261209` ／ 作業ブランチ `refactor/split-step2-exports`
+  3. **段階的分割 Step 2（`exports/` 帳票出力モジュールの切り出し）＋ダミーテスト追加**
+     - `exports/__init__.py`、`exports/excel_export.py`（`generate_excel_bytes`, `build_meeting_comparison_card_data`, `render_meeting_card_html`, `generate_meeting_comparison_excel`, `generate_meeting_top_cust_excel`）、`exports/pptx_meeting.py`（`generate_sales_meeting_pptx`）を新設。
+     - `app.py` からは同名インポートに差し替え（約700行削減、既存関数名・引数・戻り値・`st.session_state` キー変更なし）。
+     - ダミーデータ専用テスト `tests/test_exports.py`（5ケース：Excel・比較シートHTML・PPTX 6スライド生成）を追加。
+  4. **ローカル確認で見つかった `StreamlitSecretNotFoundError` を修正**
+     - ローカル PC に `.streamlit/secrets.toml` が無い場合に `app.py` 12104行目付近（`B2B_CLIENT_ID` / `B2B_CLIENT_SECRET` / `load_b2b_token_info`）で例外が発生し、`商品提案・進捗管理`・`Amazon売れ筋リサーチ` 等が開けなかった不具合を `_safe_st_secret_get()` で安全化（Streamlit Cloud 本番の動作は不変）。
+  5. **3段階検証すべて合格 → `main` 統合**
+     - ① 構文チェック：全 11 ファイル OK（`SYNTAX_ALL_OK: 11`）
+     - ② 自動テスト：全 21 件 OK（`Ran 21 tests — OK`）
+     - ③ ローカル `streamlit run app.py` 画面確認：全 Excel / PowerPoint 出力、`商品提案・進捗管理`、`Amazon売れ筋リサーチ` すべて正常動作確認 OK。
+- **次のアクション**
+  - [ ] Automations ダッシュボードで `平日17:15 PLAN.md 自動引き継ぎ更新` を ON にする（未有効化の場合）。
+  - [ ] 本番（Streamlit Cloud）反映後、クラウド側でも営業会議ダッシュボードの比較シート・Excel/PPTX 出力が正常に動作するか確認する。
+  - [ ] 次回の保守改修として **Step 3（独立性の高い1画面単位の `views/` 分割、例：楽天分析・Amazon売れ筋リサーチなど）** を検討・実施する（着手前に二重バックアップを作成）。
