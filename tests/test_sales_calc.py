@@ -9,6 +9,9 @@ from core.sales_calc import (
     _dedupe_amazon_seller_monthly,
     _purge_future_amazon_seller_rows,
     _purge_mismatched_year_amazon_seller_rows,
+    _parse_amazon_seller_dataframe,
+    _is_amazon_monthly_csv_candidate,
+    _should_replace_amazon_monthly_cache,
     build_customer_all_products_df,
     build_product_customers_df,
     _extract_top5_and_other,
@@ -197,6 +200,92 @@ class TestSalesCalc(unittest.TestCase):
         self.assertEqual(reorder_cnt, 1)
         self.assertEqual(alert_df["商品コード"].tolist(), ["SKU-SHORT", "SKU-REORD"])
         self.assertEqual(alert_df["有効フリー在庫"].tolist(), [-5, 40])
+
+    def test_parse_amazon_seller_dataframe_rejects_yayoi_and_accepts_valid_csv(self):
+        # ヘッダ無し弥生CSV（4列目が売上日 20261102、15列目が商品コード、19列目が 13）が誤読されないこと
+        yayoi_headerless = pd.DataFrame([
+            [1, 100, 1, "20261102", 0, "テスト得意先", "", "", "", "", "", "", "8", "", "1", "商品A", "", "", "13", "10", "", "1000", "10000"],
+            [1, 101, 1, "20261102", 0, "テスト得意先", "", "", "", "", "", "", "8", "", "SKU-A", "商品B", "", "", "13", "5", "", "500", "2500"],
+        ])
+        self.assertIsNone(_parse_amazon_seller_dataframe(yayoi_headerless, "2026年11月.csv"))
+
+        # ヘッダあり弥生CSVも確実に拒否されること
+        yayoi_with_header = pd.DataFrame({
+            "伝票日付": ["20261102"],
+            "得意先名称": ["テスト商事"],
+            "数量": [10],
+            "金額": [10000],
+        })
+        self.assertIsNone(_parse_amazon_seller_dataframe(yayoi_with_header, "2026年11月.csv"))
+
+        # 正規の日本語アマゾンセラー売上CSV
+        amz_jp = pd.DataFrame({
+            "SKU": ["SKU-001", "SKU-002"],
+            "注文された商品点数": [10, 5],
+            "注文商品の売上額": ["¥11,000", "¥5,500"],
+        })
+        res_jp = _parse_amazon_seller_dataframe(amz_jp, "amz_2026年11月_アマゾンセラー売上.csv")
+        self.assertIsNotNone(res_jp)
+        self.assertEqual(len(res_jp), 2)
+        self.assertEqual(res_jp["得意先名"].tolist(), ["アマゾンセラー", "アマゾンセラー"])
+        self.assertEqual(res_jp["担当者"].tolist(), ["水原", "水原"])
+        self.assertEqual(res_jp["年月"].tolist(), ["2026年11月", "2026年11月"])
+        self.assertEqual(res_jp["金額"].tolist(), [10000, 5000])
+        self.assertEqual(res_jp["_source_file"].tolist(), ["2026年11月_アマゾンセラー売上.csv"] * 2)
+
+        # 正規の英語ヘッダ（ビジネスレポート）
+        amz_en = pd.DataFrame({
+            "SKU": ["SKU-EN1"],
+            "Units Ordered": [2],
+            "Ordered Product Sales": ["¥2,200"],
+        })
+        res_en = _parse_amazon_seller_dataframe(amz_en, "BusinessReport.csv", override_ym="2026年11月")
+        self.assertIsNotNone(res_en)
+        self.assertEqual(res_en["金額"].tolist(), [2000])
+        self.assertEqual(res_en["年月"].tolist(), ["2026年11月"])
+
+    def test_is_amazon_monthly_csv_candidate_avoids_plain_month_name(self):
+        # ルート直下の「月」を含む非Amazonファイルは誤判定しない
+        self.assertFalse(_is_amazon_monthly_csv_candidate(r"G:\マイドライブ\売上ダッシュボード\2026年11月.csv"))
+        self.assertFalse(_is_amazon_monthly_csv_candidate(r"G:\マイドライブ\売上ダッシュボード\11月売上.csv"))
+        self.assertFalse(_is_amazon_monthly_csv_candidate(r"G:\マイドライブ\売上ダッシュボード\yayoi_1102.csv"))
+        self.assertFalse(_is_amazon_monthly_csv_candidate(r"G:\マイドライブ\売上ダッシュボード\アマゾン売上\yayoi_1102.csv"))
+        # 正規のアマゾン月次CSVパスは True
+        self.assertTrue(_is_amazon_monthly_csv_candidate(r"G:\マイドライブ\売上ダッシュボード\アマゾン売上\2026年\11月.csv"))
+        self.assertTrue(_is_amazon_monthly_csv_candidate("amz_2026年_11月.csv"))
+        self.assertTrue(_is_amazon_monthly_csv_candidate("2026年11月_アマゾンセラー売上.csv"))
+        self.assertTrue(_is_amazon_monthly_csv_candidate("BusinessReport-2026-11.csv"))
+
+    def test_should_replace_amazon_monthly_cache_guards_catastrophic_drop(self):
+        healthy_old = pd.DataFrame({
+            "商品コード": [f"SKU-{i:03d}" for i in range(20)],
+            "数量": [10] * 20,
+            "金額": [100000] * 20,
+        })
+        corrupt_tiny = pd.DataFrame({
+            "商品コード": ["20261102"],
+            "数量": [1],
+            "金額": [12],
+        })
+        tiny_drop = pd.DataFrame({
+            "商品コード": ["SKU-001"],
+            "数量": [1],
+            "金額": [1000],
+        })
+        healthy_updated = pd.DataFrame({
+            "商品コード": [f"SKU-{i:03d}" for i in range(22)],
+            "数量": [10] * 22,
+            "金額": [100000] * 22,
+        })
+        # 健全データ → ゴミ1行(12円)や異常激減は上書きブロック
+        self.assertFalse(_should_replace_amazon_monthly_cache(healthy_old, corrupt_tiny))
+        self.assertFalse(_should_replace_amazon_monthly_cache(healthy_old, tiny_drop))
+        # 同一内容は再計算不要で False
+        self.assertFalse(_should_replace_amazon_monthly_cache(healthy_old, healthy_old.copy()))
+        # ゴミ1行(20261102) → 正常データは即復旧許可
+        self.assertTrue(_should_replace_amazon_monthly_cache(corrupt_tiny, healthy_old))
+        # 通常の確定版更新は許可
+        self.assertTrue(_should_replace_amazon_monthly_cache(healthy_old, healthy_updated))
 
 
 if __name__ == "__main__":

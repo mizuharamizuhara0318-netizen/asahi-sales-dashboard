@@ -495,6 +495,9 @@ from core.sales_calc import (
     _dedupe_amazon_seller_monthly,
     _purge_future_amazon_seller_rows,
     _purge_mismatched_year_amazon_seller_rows,
+    _parse_amazon_seller_dataframe,
+    _is_amazon_monthly_csv_candidate,
+    _should_replace_amazon_monthly_cache,
     build_customer_all_products_df,
     build_product_customers_df,
     _extract_top5_and_other,
@@ -1324,44 +1327,62 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
 
-        # ③ 「アマゾン売上」直下の月次売上CSVのみ同期
+        # ③ 「アマゾン売上」直下および年別フォルダ（2026年・2025年等）の月次売上CSVのみ同期
         # （※「日別（24ヶ月・数百ファイル）」「広告」「セラースプライト」は起動遅延・メモリ圧迫を防ぐため各画面でオンデマンド同期）
         for amz_fid in _find_direct_subfolder_ids_global(service, folder_id, "アマゾン売上"):
-            sub_items = _list_drive_children_all_global(service, amz_fid)
-            for sub_it in sub_items:
-                s_mtype = sub_it.get("mimeType", "")
-                s_name = sub_it.get("name", "")
-                s_fid = sub_it["id"]
-                s_mtime = sub_it.get("modifiedTime", "")
+            amz_scan_targets = [(amz_fid, "")]
+            top_items = _list_drive_children_all_global(service, amz_fid)
+            for top_it in top_items:
+                if top_it.get("mimeType") == "application/vnd.google-apps.folder":
+                    t_cname = str(top_it.get("name", "")).strip()
+                    if re.match(r'^20\d{2}年?$', t_cname):
+                        amz_scan_targets.append((top_it["id"], t_cname))
 
-                if s_mtype == "application/vnd.google-apps.folder":
-                    continue
-                if s_mtype == "application/vnd.google-apps.shortcut":
-                    sc_i = sub_it.get("shortcutDetails") or {}
-                    t_id = sc_i.get("targetId")
-                    if t_id:
-                        s_fid = t_id
-                        s_mtype = sc_i.get("targetMimeType", s_mtype)
-                        if s_mtype == "application/vnd.google-apps.folder":
-                            continue
-                        try:
-                            tm = service.files().get(
-                                fileId=s_fid, fields="name, mimeType, modifiedTime", supportsAllDrives=True
-                            ).execute()
-                            s_mtime = tm.get("modifiedTime", s_mtime)
-                            s_mtype = tm.get("mimeType", s_mtype)
-                        except Exception:
-                            pass
-                if s_mtype == "application/vnd.google-apps.folder":
-                    continue
-                if not s_name.lower().endswith(".csv") or _is_amazon_ad_csv_name(s_name):
-                    continue
-                save_amz_name = s_name if s_name.startswith("amz_") else f"amz_{s_name}"
-                t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
-                if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
-                    _download_gdrive_file_atomic(service, s_fid, t_amz_path, copy_to_base=False, is_gsheet=False)
-                    local_meta[s_fid] = s_mtime
-                    downloaded_files.append(save_amz_name)
+            for scan_fid, y_prefix in amz_scan_targets:
+                sub_items = top_items if scan_fid == amz_fid else _list_drive_children_all_global(service, scan_fid)
+                for sub_it in sub_items:
+                    s_mtype = sub_it.get("mimeType", "")
+                    s_name = sub_it.get("name", "")
+                    s_fid = sub_it["id"]
+                    s_mtime = sub_it.get("modifiedTime", "")
+
+                    if s_mtype == "application/vnd.google-apps.folder":
+                        continue
+                    if s_mtype == "application/vnd.google-apps.shortcut":
+                        sc_i = sub_it.get("shortcutDetails") or {}
+                        t_id = sc_i.get("targetId")
+                        if t_id:
+                            s_fid = t_id
+                            s_mtype = sc_i.get("targetMimeType", s_mtype)
+                            if s_mtype == "application/vnd.google-apps.folder":
+                                continue
+                            try:
+                                tm = service.files().get(
+                                    fileId=s_fid, fields="name, mimeType, modifiedTime", supportsAllDrives=True
+                                ).execute()
+                                s_mtime = tm.get("modifiedTime", s_mtime)
+                                s_mtype = tm.get("mimeType", s_mtype)
+                            except Exception:
+                                pass
+                    if s_mtype == "application/vnd.google-apps.folder":
+                        continue
+                    if (
+                        not s_name.lower().endswith(".csv")
+                        or _is_amazon_ad_csv_name(s_name)
+                        or "yayoi" in s_name.lower()
+                        or re.match(r'^\d{1,2}[-_]\d{1,2}\.csv$', s_name)
+                    ):
+                        continue
+                    if y_prefix and not re.search(r'20\d{2}', s_name):
+                        base_amz_name = f"{y_prefix}_{s_name}"
+                    else:
+                        base_amz_name = s_name
+                    save_amz_name = base_amz_name if base_amz_name.startswith("amz_") else f"amz_{base_amz_name}"
+                    t_amz_path = os.path.join(GDRIVE_SYNC_DIR, save_amz_name)
+                    if force or not os.path.exists(t_amz_path) or local_meta.get(s_fid) != s_mtime:
+                        _download_gdrive_file_atomic(service, s_fid, t_amz_path, copy_to_base=False, is_gsheet=False)
+                        local_meta[s_fid] = s_mtime
+                        downloaded_files.append(save_amz_name)
 
         # ④ 「アマゾン出荷」フォルダは直近2ヶ月＋手数料見積のみ軽量同期（過去月・全件はFBA画面でオンデマンド取得）
         os.makedirs(AMZ_SHIP_CACHE_DIR, exist_ok=True)
@@ -3675,47 +3696,26 @@ def _read_single_csv(f, explicit_name=None):
 
 def _read_amazon_seller_csv(f, explicit_name=None, override_ym=None):
     fname = explicit_name if explicit_name else str(f)
-    y_i, m_i = _parse_ym_from_filename_or_override(fname, override_ym)
-    target_ym = f"{y_i}年{m_i:02d}月"
-    try: dt_last = pd.Timestamp(year=y_i, month=m_i, day=1) + pd.offsets.MonthEnd(1)
-    except Exception: dt_last = pd.Timestamp(year=y_i, month=m_i, day=28)
-
     if _is_amazon_ad_csv_name(fname):
         return None
-    for enc in ["utf-8-sig", "utf-8", "cp932", "shift_jis"]:
-        try:
-            if hasattr(f, "seek"): f.seek(0)
-            d = pd.read_csv(f, encoding=enc, encoding_errors="replace", low_memory=False)
-            if d.empty: continue
-            _col_set = {str(c).strip() for c in d.columns}
-            if {"キャンペーン名", "キャンペーンID", "合計費用", "ROAS"} & _col_set:
-                return None
-            sku_series = next((d[c].astype(str).str.strip() for c in d.columns if str(c).strip().upper() == "SKU"), None)
-            if sku_series is None:
-                sku_series = d.iloc[:, 3].astype(str).str.strip() if len(d.columns) >= 4 else d.iloc[:, 0].astype(str).str.strip()
-            qty_series = next((d[c].apply(clean_num).astype(int) for c in d.columns if any(k in str(c) for k in ['点数', '数量', '個数'])), None)
-            if qty_series is None:
-                qty_series = d.iloc[:, 14].apply(clean_num).astype(int) if len(d.columns) >= 15 else (d.iloc[:, 2].apply(clean_num).astype(int) if len(d.columns) >= 3 else pd.Series([1] * len(d)))
-            amt_series = None
-            for c in d.columns:
-                if any(k in str(c) for k in ['売上額', '売上金額', '売上', '金額']):
-                    amt_series = (d[c].apply(clean_num) / 1.10).round().astype(int)
-                    break
-            if amt_series is None:
-                if len(d.columns) >= 19: amt_series = (d.iloc[:, 18].apply(clean_num) / 1.10).round().astype(int)
-                elif len(d.columns) >= 2: amt_series = (d.iloc[:, 1].apply(clean_num) / 1.10).round().astype(int)
-                else: continue
-            norm_src_name = re.sub(r'^amz_', '', os.path.basename(fname))
-            res = pd.DataFrame({
-                "商品コード": sku_series, "元商品名": sku_series, "商品名": sku_series,
-                "得意先名": "アマゾンセラー", "担当者": "水原", "数量": qty_series, "金額": amt_series,
-                "日付_dt": dt_last, "日付": dt_last.strftime('%Y/%m/%d'), "年月": target_ym,
-                "_source_file": norm_src_name
-            })
-            res = res[res["商品コード"].astype(str).str.strip().ne("") & ~res["商品コード"].astype(str).isin(["nan", "None"])].copy()
-            res["単価"] = (res["金額"] / res["数量"].replace(0, 1)).round().astype(int)
-            return res
-        except Exception: continue
+    for enc_err in ("strict", "replace"):
+        for enc in ["utf-8-sig", "utf-8", "cp932", "shift_jis"]:
+            try:
+                if hasattr(f, "seek"):
+                    f.seek(0)
+                d = pd.read_csv(f, encoding=enc, encoding_errors=enc_err, low_memory=False)
+                if d.empty:
+                    continue
+                parsed = _parse_amazon_seller_dataframe(d, fname, override_ym=override_ym)
+                if parsed is not None:
+                    return parsed
+                if enc_err == "strict":
+                    # 厳密デコード成功かつAmazonセラー形式でないCSV（弥生CSV等）は誤読防止のため即拒否
+                    return None
+            except UnicodeDecodeError:
+                continue
+            except Exception:
+                continue
     return None
 
 # _parse_raw_df_to_standard / finalize_sales_df は core.sales_calc からインポート済み
@@ -3778,6 +3778,24 @@ def load_and_prep_data(file_sig=""):
                     except Exception:
                         pass
 
+    _purged_ad_rows = False
+    _purged_bad_amz_cached = False
+    if loaded_pqs:
+        cleaned_pqs = []
+        for _pq_d in loaded_pqs:
+            if "_source_file" in _pq_d.columns:
+                _ad_m = _pq_d["_source_file"].fillna("").astype(str).map(_is_amazon_ad_csv_name)
+                if _ad_m.any():
+                    _pq_d = _pq_d[~_ad_m].copy()
+                    _purged_ad_rows = True
+            _pq_d, _pm = _purge_mismatched_year_amazon_seller_rows(_pq_d)
+            _pq_d, _pf = _purge_future_amazon_seller_rows(_pq_d)
+            if _pm or _pf:
+                _purged_bad_amz_cached = True
+            if not _pq_d.empty:
+                cleaned_pqs.append(_pq_d)
+        loaded_pqs = cleaned_pqs
+
     if len(loaded_pqs) == 1:
         cached_df = loaded_pqs[0]
     elif len(loaded_pqs) >= 2:
@@ -3797,17 +3815,8 @@ def load_and_prep_data(file_sig=""):
                 if not missing_part.empty:
                     cached_df = pd.concat([cached_df, missing_part], ignore_index=True)
 
-    _purged_ad_rows = False
-    _purged_bad_amz_cached = False
     existing_amz_yms = set()
     if not cached_df.empty and "_source_file" in cached_df.columns:
-        _ad_src_mask = cached_df["_source_file"].fillna("").astype(str).map(_is_amazon_ad_csv_name)
-        if _ad_src_mask.any():
-            cached_df = cached_df[~_ad_src_mask].copy()
-            _purged_ad_rows = True
-        cached_df, _purged_mis_c = _purge_mismatched_year_amazon_seller_rows(cached_df)
-        cached_df, _purged_fut_c = _purge_future_amazon_seller_rows(cached_df)
-        _purged_bad_amz_cached = bool(_purged_mis_c or _purged_fut_c)
         existing_sources = set(cached_df["_source_file"].dropna().astype(str).unique())
         if "得意先名" in cached_df.columns and "年月" in cached_df.columns:
             existing_amz_yms = set(cached_df.loc[cached_df["得意先名"].astype(str) == "アマゾンセラー", "年月"].dropna().astype(str))
@@ -3834,6 +3843,10 @@ def load_and_prep_data(file_sig=""):
     for f in raw_candidates:
         bname = os.path.basename(f)
         norm_key = re.sub(r'^amz_', '', bname)
+        if "アマゾン売上" in os.path.abspath(f) and not re.search(r'20\d{2}', norm_key):
+            parent_dir_name = os.path.basename(os.path.dirname(os.path.abspath(f)))
+            if re.match(r'^20\d{2}年?$', parent_dir_name):
+                norm_key = f"{parent_dir_name}_{norm_key}"
         if norm_key not in unique_by_name:
             unique_by_name[norm_key] = f
         else:
@@ -3894,11 +3907,7 @@ def load_and_prep_data(file_sig=""):
         yayoi_files = [f for f in csv_candidates if "yayoi" in os.path.basename(f).lower()]
         amz_files = [
             f for f in csv_candidates
-            if f not in yayoi_files and (
-                os.path.basename(f).startswith("amz_")
-                or "アマゾン売上" in os.path.abspath(f)
-                or any(k in f.lower() for k in ["アマゾン", "amazon", "businessreport", "月"])
-            )
+            if f not in yayoi_files and _is_amazon_monthly_csv_candidate(f)
         ]
         if not yayoi_files and not amz_files:
             yayoi_files = csv_candidates
@@ -3940,23 +3949,19 @@ def load_and_prep_data(file_sig=""):
         if cached_df.empty:
             _amz_actually_changed = True
         else:
-            amz_yms = set(new_amz_df["年月"].dropna().unique())
-            old_amz_sub = cached_df[(cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"].isin(amz_yms))]
-            old_sig = (
-                len(old_amz_sub),
-                int(old_amz_sub["数量"].apply(clean_num).sum()) if not old_amz_sub.empty else 0,
-                int(old_amz_sub["金額"].apply(clean_num).sum()) if not old_amz_sub.empty else 0,
-            )
-            new_sig = (
-                len(new_amz_df),
-                int(new_amz_df["数量"].apply(clean_num).sum()),
-                int(new_amz_df["金額"].apply(clean_num).sum()),
-            )
-            if old_sig != new_sig:
+            accepted_parts = []
+            replace_yms = set()
+            for ym_v, new_m in new_amz_df.groupby("年月", sort=False):
+                old_m = cached_df[(cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"] == ym_v)]
+                if _should_replace_amazon_monthly_cache(old_m, new_m):
+                    accepted_parts.append(new_m)
+                    replace_yms.add(ym_v)
+            if accepted_parts:
                 _amz_actually_changed = True
-                cached_df = cached_df[~((cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"].isin(amz_yms)))].copy()
+                cached_df = cached_df[~((cached_df["得意先名"] == "アマゾンセラー") & (cached_df["年月"].isin(replace_yms)))].copy()
+                new_amz_df = pd.concat(accepted_parts, ignore_index=True)
             else:
-                # 変更なし時は既存の確定済キャッシュ行（単価原価・粗利計算済）をそのまま維持する
+                # 変更なしまたは安全ガードで保護時は既存の確定済キャッシュ行（単価原価・粗利計算済）を維持する
                 new_amz_df = pd.DataFrame()
 
     all_parts = [d for d in [cached_df, new_yayoi_df, new_amz_df] if d is not None and not d.empty]
@@ -5624,6 +5629,8 @@ if not _is_mtg_proj_clean:
                                 amz_d = _read_amazon_seller_csv(uf, explicit_name=uf.name, override_ym=(None if has_m_in_name else amz_ym_input))
                                 if amz_d is not None and not amz_d.empty:
                                     added_amz.append(amz_d)
+                                else:
+                                    st.warning(f"⚠️ `{uf.name}` はアマゾンセラー売上CSVの形式ではないためスキップしました（種類が「弥生売上CSV」でないかご確認ください）。")
 
                         base_df = df.copy()
                         if added_amz:

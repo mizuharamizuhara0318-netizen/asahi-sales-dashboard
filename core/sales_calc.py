@@ -241,6 +241,152 @@ def _purge_mismatched_year_amazon_seller_rows(df_in):
     return df_in[~bad_mask].copy(), True
 
 
+def _is_date_like_sku_series(sku_series):
+    """商品コード列の過半数が YYYYMMDD / YYYY-MM-DD 等の日付文字列になっていないか判定する"""
+    if sku_series is None:
+        return False
+    vals = [
+        str(v).strip()
+        for v in sku_series
+        if pd.notna(v) and str(v).strip() not in ("", "nan", "None")
+    ]
+    if not vals:
+        return False
+    date_re = re.compile(
+        r'^(?:20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|20\d{2}[/-](?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01]))$'
+    )
+    date_hits = sum(1 for v in vals if date_re.match(v))
+    return (date_hits / len(vals)) >= 0.5
+
+
+def _parse_amazon_seller_dataframe(d, fname, override_ym=None):
+    """アマゾンセラー売上CSVのDataFrameを検証・整形する（弥生CSV等の誤読を拒否）"""
+    if d is None or d.empty:
+        return None
+    _col_set = {str(c).strip() for c in d.columns}
+    if {"キャンペーン名", "キャンペーンID", "合計費用", "ROAS"} & _col_set:
+        return None
+    if {"伝票日付", "伝票番号", "得意先コード", "得意先名称", "売上日", "納品日"} & _col_set:
+        return None
+
+    sku_col = next((c for c in d.columns if str(c).strip().upper() == "SKU"), None)
+    qty_col = next(
+        (
+            c for c in d.columns
+            if any(k in str(c) for k in ("点数", "数量", "個数"))
+            or any(k in str(c).lower() for k in ("units ordered", "unit ordered", "quantity"))
+        ),
+        None,
+    )
+    amt_col = next(
+        (
+            c for c in d.columns
+            if any(k in str(c) for k in ("売上額", "売上金額", "売上", "金額"))
+            or any(k in str(c).lower() for k in ("ordered product sales", "product sales"))
+        ),
+        None,
+    )
+    has_amz_hint_col = any(
+        any(k in str(c) for k in ("ASIN", "セッション", "タイトル", "ページビュー"))
+        or any(k in str(c).lower() for k in ("asin", "sessions", "title", "page views"))
+        for c in d.columns
+    )
+    if sku_col is None and qty_col is None and amt_col is None and not has_amz_hint_col:
+        return None
+
+    sku_series = (
+        d[sku_col].astype(str).str.strip()
+        if sku_col is not None
+        else (d.iloc[:, 3].astype(str).str.strip() if len(d.columns) >= 4 else d.iloc[:, 0].astype(str).str.strip())
+    )
+    if _is_date_like_sku_series(sku_series):
+        return None
+
+    if qty_col is not None:
+        qty_series = d[qty_col].apply(clean_num).astype(int)
+    elif len(d.columns) >= 15:
+        qty_series = d.iloc[:, 14].apply(clean_num).astype(int)
+    elif len(d.columns) >= 3:
+        qty_series = d.iloc[:, 2].apply(clean_num).astype(int)
+    else:
+        qty_series = pd.Series([1] * len(d), index=d.index)
+
+    if amt_col is not None:
+        amt_series = (d[amt_col].apply(clean_num) / 1.10).round().astype(int)
+    elif len(d.columns) >= 19:
+        amt_series = (d.iloc[:, 18].apply(clean_num) / 1.10).round().astype(int)
+    elif len(d.columns) >= 2:
+        amt_series = (d.iloc[:, 1].apply(clean_num) / 1.10).round().astype(int)
+    else:
+        return None
+
+    y_i, m_i = _parse_ym_from_filename_or_override(fname, override_ym)
+    target_ym = f"{y_i}年{m_i:02d}月"
+    try:
+        dt_last = pd.Timestamp(year=y_i, month=m_i, day=1) + pd.offsets.MonthEnd(1)
+    except Exception:
+        dt_last = pd.Timestamp(year=y_i, month=m_i, day=28)
+
+    norm_src_name = re.sub(r'^amz_', '', os.path.basename(str(fname)))
+    res = pd.DataFrame({
+        "商品コード": sku_series,
+        "元商品名": sku_series,
+        "商品名": sku_series,
+        "得意先名": "アマゾンセラー",
+        "担当者": "水原",
+        "数量": qty_series,
+        "金額": amt_series,
+        "日付_dt": dt_last,
+        "日付": dt_last.strftime('%Y/%m/%d'),
+        "年月": target_ym,
+        "_source_file": norm_src_name,
+    })
+    res = res[res["商品コード"].astype(str).str.strip().ne("") & ~res["商品コード"].astype(str).isin(["nan", "None"])].copy()
+    if res.empty or _is_date_like_sku_series(res["商品コード"]):
+        return None
+    res["単価"] = (res["金額"] / res["数量"].replace(0, 1)).round().astype(int)
+    return res
+
+
+def _is_amazon_monthly_csv_candidate(file_path):
+    """ファイルパスがアマゾンセラー月次売上CSV候補かを安全に判定する（'月'単体での弥生CSV誤判定を防止）"""
+    norm_p = str(file_path or "").replace("\\", "/")
+    bname = os.path.basename(norm_p)
+    bname_l = bname.lower()
+    if "yayoi" in bname_l:
+        return False
+    if bname_l.startswith("amz_"):
+        return True
+    if "アマゾン売上" in norm_p:
+        return True
+    return any(k in bname_l for k in ("アマゾン", "amazon", "businessreport"))
+
+
+def _should_replace_amazon_monthly_cache(old_m, new_m):
+    """同一月のアマゾンセラーキャッシュを新データで置換してよいか判定する（異常激減・日付誤読の上書きを防止）"""
+    if new_m is None or new_m.empty:
+        return False
+    if "商品コード" in new_m.columns and _is_date_like_sku_series(new_m["商品コード"]):
+        return False
+    if old_m is None or old_m.empty:
+        return True
+    if "商品コード" in old_m.columns and _is_date_like_sku_series(old_m["商品コード"]):
+        return True
+
+    old_cnt = len(old_m)
+    old_qty = int(old_m["数量"].apply(clean_num).sum()) if "数量" in old_m.columns else 0
+    old_amt = int(old_m["金額"].apply(clean_num).sum()) if "金額" in old_m.columns else 0
+    new_cnt = len(new_m)
+    new_qty = int(new_m["数量"].apply(clean_num).sum()) if "数量" in new_m.columns else 0
+    new_amt = int(new_m["金額"].apply(clean_num).sum()) if "金額" in new_m.columns else 0
+
+    if (old_cnt, old_qty, old_amt) == (new_cnt, new_qty, new_amt):
+        return False
+    if old_cnt >= 10 and old_amt >= 10000 and new_cnt < 5 and new_amt < int(old_amt * 0.1):
+        return False
+    return True
+
+
 def build_customer_all_products_df(sub_df):
     if sub_df is None or sub_df.empty:
         return pd.DataFrame()
