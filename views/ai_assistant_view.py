@@ -331,6 +331,7 @@ _QUERY_STOP_PHRASES = sorted([
     "その中で", "この中で", "そのうち", "このうち", "さらに", "続けて", "これの", "それを", "さっきの", "今の", "同じ条件", "追加で",
     "絞り込んで", "絞り込み", "絞って", "除外して", "詳しく", "深掘りして", "深掘り", "掘り下げて", "掘り下げ", "並べ替えて", "並べ替え", "並び替えて", "並び替え",
     "未導入", "横展開", "提案候補", "提案したらいい", "提案していない", "提案してない", "未提案", "まだ提案",
+    "提案してるけど", "提案しているけど", "提案済みなのに", "提案済なのに", "提案したのに", "提案済み", "提案してる", "提案している",
     "導入していない", "導入してない", "買っていない", "買ってない", "未採用", "何を提案", "提案すべき", "提案ネタ", "提案商品", "提案する", "提案",
     "新商品", "新製品", "新作", "新規商品", "売れていない", "売れてない", "動いていない", "動いてない", "売れない", "苦戦", "おすすめ", "オススメ",
     "在庫アラート", "確保割れ", "要発注", "フリー在庫", "入荷予定", "確保数", "発注点", "在庫", "確保", "発注", "欠品", "入荷",
@@ -782,11 +783,14 @@ def parse_sales_query(
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
     has_risk_kw = any(k in q for k in ("ヤバい", "やばい", "離脱", "未発注", "ご無沙汰", "挽回", "攻める", "どこを攻め", "危ない", "フォロー先"))
     has_unproposed_kw = any(k in q for k in ("提案してない", "提案していない", "未提案", "まだ提案", "未導入", "導入してない", "導入していない", "買ってない", "買っていない", "未採用"))
-    has_proposal_kw = has_unproposed_kw or any(k in q for k in ("何を提案", "提案したらいい", "提案すべき", "提案でき", "提案ネタ", "提案候補", "提案商品", "提案する", "おすすめ", "オススメ", "商談ネタ", "売り込む"))
+    has_proposed_slow_kw = any(k in q for k in ("提案してるけど", "提案しているけど", "提案済みなのに", "提案済なのに", "提案したのに", "提案済みで売れ")) or (
+        (not has_unproposed_kw) and any(k in q for k in ("提案してる", "提案している", "提案済", "ロット")) and any(k in q for k in ("売れてない", "売れていない", "動いてない", "動いていない", "売れない", "苦戦"))
+    )
+    has_proposal_kw = has_unproposed_kw or has_proposed_slow_kw or any(k in q for k in ("何を提案", "提案したらいい", "提案すべき", "提案でき", "提案ネタ", "提案候補", "提案商品", "提案する", "おすすめ", "オススメ", "商談ネタ", "売り込む"))
     has_new_prod_kw = any(k in q for k in ("新商品", "新作", "新製品", "新規商品", "最近出た"))
     has_slow_kw = any(k in q for k in ("売れてない", "売れていない", "動いてない", "動いていない", "苦戦", "伸び悩み", "売れない"))
     has_low_mgn_kw = any(k in q for k in ("赤字", "値上げ対象", "値上げすべき", "粗利改善", "低粗利チェック", "低粗利洗い出し", "薄利洗い出し"))
-    proposal_mode = "unproposed" if has_unproposed_kw else "recommend"
+    proposal_mode = "proposed_but_slow" if has_proposed_slow_kw else ("unproposed" if has_unproposed_kw else "recommend")
 
     # ==========================================================
     # マルチターン深掘り（前の分析コンテキストの自動引き継ぎ）
@@ -2128,39 +2132,118 @@ def execute_risk_recovery_query(
     }
 
 
+def _cust_base_key(name):
+    """括弧付き支店・口座区分を除いたベース社名キー（例：'アマゾンベンダー（アクセサリー）' -> 'アマゾンベンダー'）"""
+    s = unicodedata.normalize("NFKC", str(name or "")).strip()
+    no_p = re.sub(r'[（(][^）)]*[）)]', '', s)
+    return _strip_corp_suffix(_norm_text_for_match(no_p))
+
+
+def _resolve_target_customer_group(cand_customers, raw_query="", override_customer=""):
+    """
+    「アマゾンベンダー」等のように複数口座（ホーム／アクセサリー等）を持つ取引先を指定された場合、
+    個別口座の明示がなければ全口座合算リストを返し、別口座の売上（ASC-001等）の見落としを完全に防ぐ。
+    戻り値: (target_customers: list[str], display_label: str, alt_switch_list: list[str])
+    """
+    if override_customer:
+        return [override_customer], override_customer, []
+    cands = [str(c).strip() for c in (cand_customers or []) if str(c).strip()]
+    if not cands:
+        return [], "", []
+    if len(cands) == 1:
+        return [cands[0]], cands[0], []
+
+    q_norm = _norm_text_for_match(raw_query)
+    # ユーザーが特定口座のフル表記（例：「アマゾンベンダー（アクセサリー）」）を明示していたら単一口座
+    first_norm = _norm_text_for_match(cands[0])
+    if first_norm and first_norm in q_norm:
+        return [cands[0]], cands[0], cands[1:6]
+
+    base0 = _cust_base_key(cands[0])
+    siblings = [c for c in cands if _cust_base_key(c) == base0] if base0 else [cands[0]]
+    if len(siblings) >= 2:
+        disp_base = re.sub(r'[（(][^）)]*[）)]', '', unicodedata.normalize("NFKC", siblings[0])).strip()
+        return siblings, f"{disp_base}（全{len(siblings)}口座合算）", siblings[:6]
+    return [cands[0]], cands[0], cands[1:6]
+
+
+def _collect_registered_skus_for_group(target_customers, member_cust_sku_map, norm_comp_fn=None):
+    """対象取引先（複数口座合算対応）にロット単価が登録されている全SKUを {sku: price} で収集"""
+    if not target_customers or not member_cust_sku_map:
+        return {}
+    exact_keys = set()
+    base_keys = set()
+    for c in target_customers:
+        c_raw = str(c or "").strip()
+        if not c_raw:
+            continue
+        exact_keys.add(c_raw)
+        exact_keys.add(re.sub(r'[\s\u3000\xa0]+', '', c_raw))
+        exact_keys.add(_norm_text_for_match(c_raw))
+        exact_keys.add(_strip_corp_suffix(_norm_text_for_match(c_raw)))
+        if norm_comp_fn:
+            exact_keys.add(norm_comp_fn(c_raw))
+        bk = _cust_base_key(c_raw)
+        if bk and len(bk) >= 3:
+            base_keys.add(bk)
+
+    reg = {}
+    is_group = len(target_customers) >= 2
+    for (mc_k, sk_k), pr_v in (member_cust_sku_map or {}).items():
+        pv = int(clean_num(pr_v))
+        if pv <= 0:
+            continue
+        mc_str = str(mc_k or "").strip()
+        mc_norm = _norm_text_for_match(mc_str)
+        mc_core = _strip_corp_suffix(mc_norm)
+        mc_base = _cust_base_key(mc_str)
+        matched = (
+            mc_str in exact_keys
+            or mc_norm in exact_keys
+            or (mc_core and mc_core in exact_keys)
+            or (is_group and mc_base and mc_base in base_keys)
+            or (mc_base and mc_base in base_keys and mc_core == mc_base)
+        )
+        if matched:
+            sk = str(sk_k).strip()
+            if sk:
+                reg[sk] = max(reg.get(sk, 0), pv)
+    return reg
+
+
 def execute_customer_proposal_query(
     cust_name, df, s_ym, e_ym, period_label,
-    *, member_cust_sku_map=None, proposal_mode="recommend",
+    *, target_customers=None, member_cust_sku_map=None, proposal_mode="recommend",
     logi_inv_map=None, yayoi_kakuho_map=None, member_default_min_map=None,
     cost_master_dict=None, jan_title_dict=None, est_cust_rank_map=None, norm_comp_fn=None, top_n=None,
 ):
     """
-    💡 営業の困った解決②：
-    - proposal_mode='recommend'（「アマゾンベンダーで提案したらいい商品」）：未導入×在庫あり×全社売れ筋を厳選
-    - proposal_mode='unproposed'（「〇〇会社で提案してない商品」）：購入ゼロかつ価格登録もゼロの「完全未提案品」と、「価格登録済・未受注（提案済フォロー候補）」を明確に分離！
+    💡 営業の困った解決②（業務ルール厳密適用）：
+    - 「ロット単価にある商品は提案済み」「売れている商品は提案済み」
+    - 複数口座（アマゾンベンダー全口座等）を自動合算し、別口座で売れている商品の誤判定を完全防止！
+    - proposal_mode='recommend' / 'unproposed'：完全未提案（ロット未登録かつ全口座で売上0個）の在庫あり売れ筋を抽出
+    - proposal_mode='proposed_but_slow'（「提案してるけど売れてない」）：ロット単価登録済みなのに全口座合算で0〜30個以下の品目を抽出
     """
     c_raw = str(cust_name or "").strip()
-    if df is None or df.empty:
+    targets = [str(x).strip() for x in (target_customers or ([c_raw] if c_raw else [])) if str(x).strip()]
+    if df is None or df.empty or not targets:
         return {"title": f"{c_raw}_提案ネタ", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
 
+    target_norms = {_norm_text_for_match(t) for t in targets}
     scope = df[(df["年月"] >= s_ym) & (df["年月"] <= e_ym)]
-    c_norm_t = _norm_text_for_match(c_raw)
-    c_sub = scope[scope["得意先名"].map(lambda x: _norm_text_for_match(x) == c_norm_t)]
-    bought_skus = set(c_sub["商品コード"].dropna().astype(str).unique().tolist()) if not c_sub.empty else set()
-    # 全期間での購入実績も確認（未提案モードでは過去購入品も既導入とみなす）
-    c_all_hist = df[df["得意先名"].map(lambda x: _norm_text_for_match(x) == c_norm_t)]
+    c_sub = scope[scope["得意先名"].map(lambda x: _norm_text_for_match(x) in target_norms)]
+    c_all_hist = df[df["得意先名"].map(lambda x: _norm_text_for_match(x) in target_norms)]
+
+    period_qty_map = c_sub.groupby("商品コード")["数量"].sum().to_dict() if not c_sub.empty else {}
+    period_amt_map = c_sub.groupby("商品コード")["金額"].sum().to_dict() if not c_sub.empty else {}
+    bought_skus = {str(sk).strip() for sk, q in period_qty_map.items() if int(q) > 0}
     ever_bought_skus = set(c_all_hist["商品コード"].dropna().astype(str).unique().tolist()) if not c_all_hist.empty else set()
     c_tot_amt = int(c_sub["金額"].sum()) if not c_sub.empty else 0
 
-    # 社別個別価格登録マスタから「価格登録済み（＝提案・見積済み）」SKUを抽出
-    c_nosp = re.sub(r'[\s\u3000\xa0]+', '', c_raw)
-    c_norm_comp = norm_comp_fn(c_raw) if norm_comp_fn else c_nosp
-    key_cands = {k for k in (c_raw, c_nosp, c_norm_comp) if k}
-    registered_skus = {
-        str(sk_k).strip(): int(clean_num(pr_v))
-        for (mc_k, sk_k), pr_v in (member_cust_sku_map or {}).items()
-        if mc_k in key_cands and int(clean_num(pr_v)) > 0
-    }
+    # ロット単価登録済み（＝提案済み）SKUを全対象口座＋ベース社名で漏れなく収集
+    registered_skus = _collect_registered_skus_for_group(targets, member_cust_sku_map, norm_comp_fn=norm_comp_fn)
+    # 業務ルール：ロット単価にある商品 OR 過去に売れている商品 ＝ すべて「提案済み」
+    already_proposed_skus = ever_bought_skus | set(registered_skus.keys())
 
     all_p = scope.groupby("商品コード", as_index=False).agg(
         商品名=("商品名", "last"),
@@ -2169,14 +2252,16 @@ def execute_customer_proposal_query(
         全社粗利=("粗利額", "sum"),
         導入社数=("得意先名", "nunique"),
     )
-    exclude_skus = (ever_bought_skus | set(registered_skus.keys())) if proposal_mode == "unproposed" else bought_skus
-    cand = all_p[~all_p["商品コード"].isin(exclude_skus)].copy()
+    all_p_map = {str(r["商品コード"]).strip(): r for _, r in all_p.iterrows()}
+
+    # 1) 完全未提案・おすすめ商品（ロット未登録 AND 全期間売上0個 AND 在庫あり）
+    cand = all_p[~all_p["商品コード"].isin(already_proposed_skus)].copy()
     logi = logi_inv_map or {}
     yayoi = yayoi_kakuho_map or {}
     min_m = member_default_min_map or {}
 
     rows = []
-    for _, r in cand.sort_values(["導入社数", "全社売上"], ascending=[False, False]).head(150).iterrows():
+    for _, r in cand.sort_values(["導入社数", "全社売上"], ascending=[False, False]).head(160).iterrows():
         sk = str(r["商品コード"]).strip()
         li = logi.get(sk, {})
         good_q = int(li.get("good_qty", 0))
@@ -2191,9 +2276,7 @@ def execute_customer_proposal_query(
         mgn = (prof / amt * 100.0) if amt > 0 else 0.0
         avg_u = int(round(amt / max(qty, 1)))
         min_p = int(min_m.get(sk, 0) or 0)
-        reason = "完全未提案・全国定番" if (proposal_mode == "unproposed" and int(r["導入社数"]) >= 5) else (
-            "定番・高導入" if int(r["導入社数"]) >= 10 else ("高粗利売れ筋" if mgn >= 50 else "市場伸長中")
-        )
+        reason = "完全未提案・全国定番" if int(r["導入社数"]) >= 10 else ("完全未提案・高粗利" if mgn >= 50 else "完全未提案・売れ筋")
         rows.append({
             "商品コード": sk,
             "商品名": (jan_title_dict or {}).get(sk) or str(r["商品名"]),
@@ -2212,25 +2295,35 @@ def execute_customer_proposal_query(
         prop_df = prop_df.head(int(top_n) if top_n else 25).reset_index(drop=True)
         prop_df.insert(0, "順位", range(1, len(prop_df) + 1))
 
-    # 価格登録済み（提案・見積済み）なのに期間内未受注の「フォローすれば獲れる品目」
-    reg_unbought_rows = []
-    if registered_skus:
-        all_p_map = {str(r["商品コード"]).strip(): r for _, r in all_p.iterrows()}
-        for sk, reg_p in registered_skus.items():
-            if sk not in bought_skus:
-                rp = all_p_map.get(sk)
-                reg_unbought_rows.append({
-                    "商品コード": sk,
-                    "商品名": (jan_title_dict or {}).get(sk) or (str(rp["商品名"]) if rp is not None else sk),
-                    "登録済単価": reg_p,
-                    "全社販売数": int(rp["全社販売数"]) if rp is not None else 0,
-                    "導入社数": int(rp["導入社数"]) if rp is not None else 0,
-                    "フォロー状況": "🏷️ 価格登録済・期間未受注",
-                })
-    reg_unbought_df = pd.DataFrame(reg_unbought_rows)
-    if not reg_unbought_df.empty:
-        reg_unbought_df = reg_unbought_df.sort_values(["全社販売数", "導入社数"], ascending=[False, False]).reset_index(drop=True)
-        reg_unbought_df.insert(0, "順位", range(1, len(reg_unbought_df) + 1))
+    # 2) 「提案してるけど売れてない商品」（ロット単価登録済み なのに 全口座合算で 0〜30個以下）
+    slow_threshold = 30
+    prop_slow_rows = []
+    for sk, reg_p in registered_skus.items():
+        q_c = int(period_qty_map.get(sk, 0))
+        if q_c > slow_threshold:
+            continue  # 31個以上売れている好調品は絶対に含めない！
+        rp = all_p_map.get(sk)
+        all_q = int(rp["全社販売数"]) if rp is not None else 0
+        all_c = int(rp["導入社数"]) if rp is not None else 0
+        li = logi.get(sk, {})
+        free_q = (int(li.get("good_qty", 0)) + int(li.get("incoming_qty", 0)) - int(yayoi.get(sk, 0))) if logi else "-"
+        prop_slow_rows.append({
+            "商品コード": sk,
+            "商品名": (jan_title_dict or {}).get(sk) or (str(rp["商品名"]) if rp is not None else sk),
+            "登録済ロット単価": reg_p,
+            "対象社数量": q_c,
+            "対象社売上": int(period_amt_map.get(sk, 0)),
+            "全社販売数": all_q,
+            "導入社数": all_c,
+            "有効フリー在庫": free_q,
+            "判定": "🚨 提案済・未受注(0個)" if q_c == 0 else f"🐢 提案済・低稼働({q_c}個)",
+        })
+    prop_slow_df = pd.DataFrame(prop_slow_rows)
+    if not prop_slow_df.empty:
+        prop_slow_df = prop_slow_df.sort_values(["対象社数量", "全社販売数"], ascending=[True, False]).reset_index(drop=True)
+        if top_n:
+            prop_slow_df = prop_slow_df.head(int(top_n)).reset_index(drop=True)
+        prop_slow_df.insert(0, "順位", range(1, len(prop_slow_df) + 1))
 
     bought_df = c_sub.groupby("商品コード", as_index=False).agg(
         商品名=("商品名", "last"), 数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum")
@@ -2239,20 +2332,19 @@ def execute_customer_proposal_query(
         bought_df["粗利率"] = bought_df.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
         bought_df.insert(0, "順位", range(1, len(bought_df) + 1))
 
-    mode_title = "完全未提案・未導入の売れ筋発掘" if proposal_mode == "unproposed" else "おすすめ提案商品発掘"
+    is_slow_mode = (proposal_mode == "proposed_but_slow")
+    mode_title = "提案済み（ロット登録有）だが売れてない商品" if is_slow_mode else ("完全未提案商品の発掘" if proposal_mode == "unproposed" else "まだ提案していないおすすめ商品")
     insights = [
-        f"**取引＆提案状況**：{c_raw} 様は直近期間で **{len(bought_skus):,}品番**（合計 **¥{c_tot_amt:,}**）をお取引中（個別価格登録済み：**{len(registered_skus):,}品番**）。",
-        f"**{mode_title}**：他社でよく売れており即納在庫もある{'完全未提案（未購入＆価格未登録）' if proposal_mode == 'unproposed' else '未導入'}候補を **{len(prop_df):,}品番** 抽出しました（欠品品は自動除外）。",
+        f"**提案・取引状況（{c_raw}）**：稼働 **{len(bought_skus):,}品番**（売上 **¥{c_tot_amt:,}**）／ ロット単価登録済み（＝提案済み）**{len(registered_skus):,}品番**。",
+        f"**完全未提案のおすすめ**：ロット単価未登録 **かつ** 売上0個の完全未提案品から、全国売れ筋＆在庫ありの **{len(prop_df):,}品番** を厳選（提案済み・販売済み品は完全除外）。",
+        f"**提案済みだが売れてない商品**：ロット単価登録済みなのに期間販売が **0〜{slow_threshold}個** の品目が **{len(prop_slow_df):,}品番**（うち未受注0個：**{int((prop_slow_df['対象社数量']==0).sum()) if not prop_slow_df.empty else 0:,}品番**）。",
     ]
-    if not reg_unbought_df.empty:
-        insights.append(f"**即効フォロー候補**：すでに個別価格登録があるのに期間未受注の品目が **{len(reg_unbought_df):,}品番** あります（価格合意済みのため受注確度が高い！）。")
     proposal_points = [
-        f"{c_raw} 様の既存お取引ラインナップを補完する、全国導入実績の高い売れ筋未導入品番をご提案いたします。",
+        f"{c_raw} 様にまだご提案できていない全国定番・高回転ラインナップを厳選してご案内いたします。",
         "すべて現行在庫を確認済みの品番を厳選しており、初回導入・定番棚替えともにスムーズな出荷が可能です。",
     ]
     if not prop_df.empty:
         p1 = prop_df.iloc[0]
-        insights.append(f"**イチ押し提案1位**：**`{p1['商品コード']}` {p1['商品名']}**（全国 **{int(p1['導入社数']):,}社** 導入・販売数 **{int(p1['全社販売数']):,}個**・粗利率 {p1['粗利率']}）。")
         proposal_points.append(f"最優先おすすめは「{p1['商品コード']} {p1['商品名']}」（全国 {int(p1['導入社数']):,}社で導入実績あり・直近 {int(p1['全社販売数']):,}個出荷）。")
 
     top3_names = "\n".join([f"・{r['商品コード']} {r['商品名']}（参考下代 ¥{int(r['参考基準下代']):,}）" for _, r in prop_df.head(3).iterrows()]) if not prop_df.empty else ""
@@ -2260,60 +2352,62 @@ def execute_customer_proposal_query(
         f"件名：売れ筋定番商品のご提案（スマイルキッズ株式会社）\n\n"
         f"{c_raw}\nご担当者様\n\n"
         f"いつも大変お世話になっております。スマイルキッズ株式会社でございます。\n"
-        f"現在全国のお取引先様で特に動きの良い売れ筋商品のうち、貴社にてまだお取り扱いのない主力品をご案内申し上げます。\n\n"
+        f"現在全国のお取引先様で特に動きの良い売れ筋商品のうち、貴社にてまだご案内できていない主力品をご紹介申し上げます。\n\n"
         f"【おすすめ3品目】\n{top3_names}\n\n"
         f"いずれも即納可能な在庫を確保しております。商品資料（添付）をご覧のうえ、サンプルや個別お見積りのご要望がございましたらお気軽にお申し付けください。"
     )
 
     kpis = [
-        {"label": "完全未提案・おすすめ数" if proposal_mode == "unproposed" else "厳選おすすめ提案数", "value": f"{len(prop_df):,} 品番", "sub": "未導入×在庫あり×売れ筋"},
+        {"label": "完全未提案・おすすめ数", "value": f"{len(prop_df):,} 品番", "sub": "ロット未登録＆売上0個×在庫有"},
+        {"label": "提案済だが売れてない", "value": f"{len(prop_slow_df):,} 品番", "sub": f"ロット登録済×0〜{slow_threshold}個"},
         {"label": "対象社の稼働品目数", "value": f"{len(bought_skus):,} 品番", "sub": f"期間売上 ¥{c_tot_amt:,}"},
-        {"label": "価格登録済・未受注", "value": f"{len(reg_unbought_df):,} 品番", "sub": "フォロー確度が高い品目"},
-        {"label": "1位候補の全国実績", "value": f"{int(prop_df.iloc[0]['全社販売数']):,} 個" if not prop_df.empty else "-", "sub": f"{int(prop_df.iloc[0]['導入社数']):,}社導入 ({prop_df.iloc[0]['商品コード']})" if not prop_df.empty else "-"},
+        {"label": "ロット単価登録総数", "value": f"{len(registered_skus):,} 品番", "sub": "＝提案済み判定ベース"},
     ]
-    tab1_name = f"💡 おすすめ提案・完全未提案（{len(prop_df):,}品番）" if proposal_mode == "unproposed" else f"💡 おすすめ提案品番・未導入（{len(prop_df):,}品番）"
-    tabs = [
-        (tab1_name, prop_df),
-        (f"🏷️ 価格登録済・未受注（{len(reg_unbought_df):,}品番）", reg_unbought_df),
-        (f"📦 既存取引商品（{len(bought_df):,}品番）", bought_df),
-    ]
+    t_unprop = (f"💡 おすすめ提案・完全未提案（{len(prop_df):,}品番）", prop_df)
+    t_slow = (f"🚨 提案済（ロット登録済）だが売れてない（{len(prop_slow_df):,}品番）", prop_slow_df)
+    t_bought = (f"📦 既存取引・販売済み（{len(bought_df):,}品番）", bought_df)
+    tabs = [t_slow, t_unprop, t_bought] if is_slow_mode else [t_unprop, t_slow, t_bought]
     tabs = [(t, d) for t, d in tabs if not d.empty]
+    primary_df = prop_slow_df if (is_slow_mode and not prop_slow_df.empty) else prop_df
+
     return {
-        "title": f"{c_raw}_{'未提案商品発掘' if proposal_mode == 'unproposed' else 'おすすめ提案企画'}",
-        "pptx_title": f"{c_raw} 様向け 売れ筋未導入商品のご提案",
+        "title": f"{c_raw}_{'提案済売れてない' if is_slow_mode else ('未提案商品' if proposal_mode == 'unproposed' else 'おすすめ提案')}",
+        "pptx_title": f"{c_raw} 様向け {'提案済フォロー商品レビュー' if is_slow_mode else '売れ筋未提案商品のご提案'}",
         "period_label": period_label,
         "sort_by": "qty",
         "kpis": kpis,
         "insights": insights,
         "proposal_points": proposal_points,
-        "top_customers": [c_raw],
-        "top_skus": prop_df["商品コード"].head(10).tolist() if not prop_df.empty else [],
+        "top_customers": targets[:10],
+        "top_skus": primary_df["商品コード"].head(10).tolist() if not primary_df.empty else [],
         "next_actions": [],
-        "summary_md": f"### 💡 【{c_raw}】様向け {mode_title}（{period_label}）",
-        "summary_rows": [("提案先", c_raw), ("参照期間", period_label), ("既存導入品番数", len(bought_skus)), ("提案候補数", len(prop_df)), ("価格登録済・未受注", len(reg_unbought_df))],
-        "df": prop_df,
+        "summary_md": f"### 💡 【{c_raw}】{mode_title}（{period_label}）",
+        "summary_rows": [("対象", c_raw), ("参照期間", period_label), ("完全未提案候補", len(prop_df)), ("提案済だが売れてない", len(prop_slow_df)), ("ロット単価登録総数", len(registered_skus))],
+        "df": primary_df,
         "tabs": tabs,
         "draft_text": draft_mail,
-        "notebook_md": f"# 得意先提案企画：{c_raw}\n\n## おすすめ未導入品番\n{_df_to_simple_md(prop_df, max_rows=30)}\n\n## 価格登録済・未受注\n{_df_to_simple_md(reg_unbought_df, max_rows=20)}",
+        "notebook_md": f"# 得意先提案分析：{c_raw}\n\n## 完全未提案おすすめ\n{_df_to_simple_md(prop_df, max_rows=30)}\n\n## 提案済だが売れてない\n{_df_to_simple_md(prop_slow_df, max_rows=30)}",
     }
 
 
 def execute_new_product_query(
     cust_name, df, s_ym, e_ym, period_label, latest_ym,
-    *, has_slow_kw=True, logi_inv_map=None, yayoi_kakuho_map=None, member_default_min_map=None,
+    *, target_customers=None, member_cust_sku_map=None, proposal_mode="recommend", norm_comp_fn=None,
+    has_slow_kw=True, logi_inv_map=None, yayoi_kakuho_map=None, member_default_min_map=None,
     jan_title_dict=None, top_n=None,
 ):
     """
-    🆕 営業の困った解決④：「〇〇会社で新商品で売れてない商品」／「新商品で売れてない商品」
-    全売上履歴から各品番の初登場月（first_ym）を自動算出し、直近12ヶ月以内に登場した新商品のうち、
-    対象社で未導入（0個）または動きが鈍い新商品を他社売れ筋・在庫数つきで自動抽出する。
+    🆕 営業の困った解決④：「〇〇会社で新商品で売れてない商品」／「新商品で提案してるけど売れてない」
+    - 複数口座（アマゾンベンダー全口座等）を自動合算し、別口座で1000個売れている品（ASC-001等）を誤って0個・売れてない扱いしない！
+    - ロット単価マスタ（member_cust_sku_map）と突合し、「①提案済（ロット登録有）なのに売れてない新商品（0〜30個）」と
+      「②完全未提案（ロット未登録＆0個）の売れ筋新商品」「③導入済だが低稼働の新商品（1〜30個）」に厳密分類！
     """
     if df is None or df.empty:
         return {"title": "新商品分析", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
 
     c_raw = str(cust_name or "").strip()
+    targets = [str(x).strip() for x in (target_customers or ([c_raw] if c_raw else [])) if str(x).strip()]
     cutoff_ym = _shift_ym_years(latest_ym, -1) if latest_ym else s_ym
-    # 全履歴から各品番の「初登場月（first_ym）」を算出（これだけで正確に新商品を判定！）
     first_ym_map = df.groupby("商品コード")["年月"].min().to_dict()
     new_skus = {sk for sk, fym in first_ym_map.items() if str(fym) >= str(cutoff_ym)}
 
@@ -2348,63 +2442,71 @@ def execute_new_product_query(
     else:
         all_new_p["有効フリー在庫"] = "-"
 
-    if c_raw:
-        c_norm_t = _norm_text_for_match(c_raw)
-        c_new = new_scope[new_scope["得意先名"].map(lambda x: _norm_text_for_match(x) == c_norm_t)]
+    slow_threshold = 30
+    if targets:
+        target_norms = {_norm_text_for_match(t) for t in targets}
+        c_new = new_scope[new_scope["得意先名"].map(lambda x: _norm_text_for_match(x) in target_norms)]
         c_grp = c_new.groupby("商品コード", as_index=False).agg(対象社数量=("数量", "sum"), 対象社売上=("金額", "sum")) if not c_new.empty else pd.DataFrame(columns=["商品コード", "対象社数量", "対象社売上"])
+        registered_skus = _collect_registered_skus_for_group(targets, member_cust_sku_map, norm_comp_fn=norm_comp_fn)
+
         mrg = pd.merge(all_new_p, c_grp, on="商品コード", how="left").fillna({"対象社数量": 0, "対象社売上": 0})
         mrg["対象社数量"] = mrg["対象社数量"].astype(int)
         mrg["対象社売上"] = mrg["対象社売上"].astype(int)
+        mrg["登録済ロット単価"] = mrg["商品コード"].map(lambda sk: int(registered_skus.get(sk, 0)))
+        mrg["_is_reg"] = mrg["登録済ロット単価"] > 0
 
-        # Tab 1: 対象社で未導入（0個）なのに他社で売れている新商品！
-        unadopted = mrg[mrg["対象社数量"] == 0].sort_values(["全社販売数", "導入社数"], ascending=[False, False]).reset_index(drop=True)
+        # 1) 🚨 提案済（ロット単価登録有）なのに売れてない新商品（全口座合算で 0〜30個以下！1000個売れた品は完全除外！）
+        prop_slow = mrg[mrg["_is_reg"] & (mrg["対象社数量"] <= slow_threshold)].sort_values(["対象社数量", "全社販売数"], ascending=[True, False]).reset_index(drop=True)
         if top_n:
-            unadopted = unadopted.head(int(top_n)).reset_index(drop=True)
-        if not unadopted.empty:
-            unadopted["提案ポイント"] = unadopted["初登場月"].map(lambda m: f"🆕 {m}登場・他社売れ筋")
-            unadopted.insert(0, "順位", range(1, len(unadopted) + 1))
-            unadopted = unadopted[["順位", "商品コード", "商品名", "初登場月", "導入社数", "全社販売数", "平均単価", "参考基準下代", "粗利率", "有効フリー在庫", "提案ポイント"]]
+            prop_slow = prop_slow.head(int(top_n)).reset_index(drop=True)
+        if not prop_slow.empty:
+            prop_slow["判定"] = prop_slow["対象社数量"].map(lambda q: "🚨 提案済・未受注(0個)" if q == 0 else f"🐢 提案済・低稼働({q}個)")
+            prop_slow.insert(0, "順位", range(1, len(prop_slow) + 1))
+            prop_slow = prop_slow[["順位", "商品コード", "商品名", "初登場月", "登録済ロット単価", "対象社数量", "対象社売上", "全社販売数", "導入社数", "有効フリー在庫", "判定"]]
 
-        # Tab 2: 対象社で導入済みだが動きが鈍い新商品（対象社数量が少ない順）
-        slow_in_cust = mrg[mrg["対象社数量"] > 0].sort_values(["対象社数量", "全社販売数"], ascending=[True, False]).reset_index(drop=True)
+        # 2) 💡 完全未提案（ロット未登録 AND 全口座0個）の売れ筋新商品
+        unproposed = mrg[(~mrg["_is_reg"]) & (mrg["対象社数量"] == 0)].sort_values(["全社販売数", "導入社数"], ascending=[False, False]).reset_index(drop=True)
+        if top_n:
+            unproposed = unproposed.head(int(top_n)).reset_index(drop=True)
+        if not unproposed.empty:
+            unproposed["提案ポイント"] = unproposed["初登場月"].map(lambda m: f"🆕 {m}登場・未提案売れ筋")
+            unproposed.insert(0, "順位", range(1, len(unproposed) + 1))
+            unproposed = unproposed[["順位", "商品コード", "商品名", "初登場月", "導入社数", "全社販売数", "平均単価", "参考基準下代", "粗利率", "有効フリー在庫", "提案ポイント"]]
+
+        # 3) 🐢 導入済だが低稼働の新商品（全口座合算で 1〜30個のみ！31個以上の好調品は完全除外！）
+        slow_in_cust = mrg[(mrg["対象社数量"] > 0) & (mrg["対象社数量"] <= slow_threshold)].sort_values(["対象社数量", "全社販売数"], ascending=[True, False]).reset_index(drop=True)
         if top_n:
             slow_in_cust = slow_in_cust.head(int(top_n)).reset_index(drop=True)
         if not slow_in_cust.empty:
             slow_in_cust.insert(0, "順位", range(1, len(slow_in_cust) + 1))
             slow_in_cust = slow_in_cust[["順位", "商品コード", "商品名", "初登場月", "対象社数量", "対象社売上", "全社販売数", "導入社数", "粗利率", "有効フリー在庫"]]
 
+        good_cnt = int((mrg["対象社数量"] > slow_threshold).sum())
         insights = [
-            f"**新商品ステータス（{cutoff_ym}以降に初登場）**：直近1年の新商品は全社で **{len(all_new_p):,}品番**。うち **{c_raw}** 様では **未導入（0個）が {len(unadopted):,}品番**・**導入済みが {len(slow_in_cust):,}品番**。",
+            f"**新商品ステータス（{c_raw} ／ {cutoff_ym}以降初登場）**：全社新商品 **{len(all_new_p):,}品番** のうち、対象社で好調（{slow_threshold + 1}個以上販売済）が **{good_cnt:,}品番**（除外済み）。",
+            f"**提案済なのに売れてない新商品**：ロット単価登録あり（提案済）なのに **0〜{slow_threshold}個** の新商品が **{len(prop_slow):,}品番**。",
+            f"**完全未提案の新商品**：ロット単価未登録 **かつ** 全口座0個の新商品が **{len(unproposed):,}品番**（低稼働1〜{slow_threshold}個は **{len(slow_in_cust):,}品番**）。",
         ]
-        if not unadopted.empty:
-            u1 = unadopted.iloc[0]
-            insights.append(
-                f"**最優先の新商品提案**：**`{u1['商品コード']}` {u1['商品名']}**（{u1['初登場月']}登場 ／ 他社で **{int(u1['全社販売数']):,}個・{int(u1['導入社数']):,}社** 実績あるのに {c_raw} 様は未導入！）。"
-            )
-        if not slow_in_cust.empty:
-            s1 = slow_in_cust.iloc[0]
-            insights.append(
-                f"**導入済みで苦戦中の新商品**：**`{s1['商品コード']}` {s1['商品名']}** は {c_raw} 様で **{int(s1['対象社数量']):,}個** 止まり（全社では {int(s1['全社販売数']):,}個出荷）。売り場展開・販促フォローの余地あり。"
-            )
-
         kpis = [
-            {"label": "新商品（直近1年登場）", "value": f"{len(all_new_p):,} 品番", "sub": f"{cutoff_ym}〜初売上"},
-            {"label": f"{c_raw[:8]} 未導入(0個)", "value": f"{len(unadopted):,} 品番", "sub": "他社売れ筋から即提案可"},
-            {"label": f"{c_raw[:8]} 導入済・稼働", "value": f"{len(slow_in_cust):,} 品番", "sub": "苦戦品のテコ入れ確認"},
-            {"label": "未導入1位の他社出荷", "value": f"{int(unadopted.iloc[0]['全社販売数']):,} 個" if not unadopted.empty else "-", "sub": str(unadopted.iloc[0]["商品コード"]) if not unadopted.empty else "-"},
+            {"label": "提案済・売れてない新商品", "value": f"{len(prop_slow):,} 品番", "sub": f"ロット登録済×0〜{slow_threshold}個"},
+            {"label": "完全未提案の新商品", "value": f"{len(unproposed):,} 品番", "sub": "ロット未登録＆全口座0個"},
+            {"label": f"低稼働の新商品(1〜{slow_threshold}個)", "value": f"{len(slow_in_cust):,} 品番", "sub": f"好調{good_cnt}品番は自動除外"},
+            {"label": "直近1年 新商品総数", "value": f"{len(all_new_p):,} 品番", "sub": f"{cutoff_ym}〜初登場"},
         ]
-        tabs = [
-            (f"💡 おすすめ提案・新商品未導入（{len(unadopted):,}品番）", unadopted),
-            (f"🐢 導入済だが苦戦中の新商品（{len(slow_in_cust):,}品番）", slow_in_cust),
-        ]
+        t_ps = (f"🚨 提案済（ロット登録済）なのに売れてない新商品（{len(prop_slow):,}品番）", prop_slow)
+        t_up = (f"💡 おすすめ提案・完全未提案の新商品（{len(unproposed):,}品番）", unproposed)
+        t_sl = (f"🐢 導入済だが低稼働の新商品 1〜{slow_threshold}個（{len(slow_in_cust):,}品番）", slow_in_cust)
+        if proposal_mode == "unproposed":
+            tabs = [t_up, t_ps, t_sl]
+        else:
+            tabs = [t_ps, t_sl, t_up] if not prop_slow.empty else [t_sl, t_up, t_ps]
         tabs = [(t, d) for t, d in tabs if not d.empty]
-        title_s = f"{c_raw}_新商品未導入・苦戦分析"
-        pptx_t = f"{c_raw} 様向け 新商品導入・拡販のご提案"
-        top_custs = [c_raw]
-        top_skus = unadopted["商品コード"].head(10).tolist() if not unadopted.empty else []
-        primary_df = unadopted if not unadopted.empty else slow_in_cust
+        title_s = f"{c_raw}_新商品売れてない診断"
+        pptx_t = f"{c_raw} 様向け 新商品フォロー・未提案のご提案"
+        top_custs = targets[:10]
+        primary_df = tabs[0][1] if tabs else pd.DataFrame()
+        top_skus = primary_df["商品コード"].head(10).tolist() if not primary_df.empty else []
     else:
-        # 会社指定なし：「新商品で売れてない商品」→ 初動が鈍い新商品を少ない順で洗い出し
         out = all_new_p.sort_values("全社販売数", ascending=bool(has_slow_kw)).reset_index(drop=True)
         if top_n:
             out = out.head(int(top_n)).reset_index(drop=True)
@@ -2443,7 +2545,7 @@ def execute_new_product_query(
         "top_customers": top_custs,
         "top_skus": top_skus,
         "next_actions": [],
-        "summary_md": f"### 🆕 【{c_raw or '全社'}】新商品{'・未導入＆売れてない商品' if has_slow_kw else '売れ筋'}診断（{period_label}）",
+        "summary_md": f"### 🆕 【{c_raw or '全社'}】新商品{'・提案済未稼働＆未提案' if has_slow_kw else '売れ筋'}診断（{period_label}）",
         "summary_rows": [("対象", c_raw or "全社"), ("新商品判定基準", f"{cutoff_ym}以降に初登場"), ("新商品合計品番数", len(all_new_p))],
         "df": primary_df,
         "tabs": tabs,
@@ -3144,9 +3246,14 @@ def render_ai_assistant_view(ctx):
                 exclude_smilekids=parsed["exclude_smilekids"],
             )
         elif intent == "new_product_analysis":
+            grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust)
             result = execute_new_product_query(
-                cand_customers[0] if cand_customers else "", df,
+                grp_disp, df,
                 parsed["s_ym"], parsed["e_ym"], parsed["period_label"], latest_ym,
+                target_customers=grp_targets,
+                member_cust_sku_map=member_cust_sku_map,
+                proposal_mode=parsed.get("proposal_mode", "recommend"),
+                norm_comp_fn=_norm_comp_key_strict,
                 has_slow_kw=parsed.get("has_slow_kw", True),
                 logi_inv_map=logi_inv_map,
                 yayoi_kakuho_map=yayoi_kakuho_map,
@@ -3154,13 +3261,15 @@ def render_ai_assistant_view(ctx):
                 jan_title_dict=jan_title_dict,
                 top_n=parsed.get("top_n"),
             )
-            if cand_customers:
-                result["alt_customers"] = cand_customers[1:6]
+            if grp_alts:
+                result["alt_customers"] = grp_alts
         elif intent == "customer_proposal":
-            if cand_customers:
+            grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust)
+            if grp_targets:
                 result = execute_customer_proposal_query(
-                    cand_customers[0], df,
+                    grp_disp, df,
                     parsed["s_ym"], parsed["e_ym"], parsed["period_label"],
+                    target_customers=grp_targets,
                     member_cust_sku_map=member_cust_sku_map,
                     proposal_mode=parsed.get("proposal_mode", "recommend"),
                     logi_inv_map=logi_inv_map,
@@ -3172,7 +3281,7 @@ def render_ai_assistant_view(ctx):
                     norm_comp_fn=_norm_comp_key_strict,
                     top_n=parsed.get("top_n"),
                 )
-                result["alt_customers"] = cand_customers[1:6]
+                result["alt_customers"] = grp_alts
             else:
                 result = {
                     "title": "提案先未特定",
@@ -3596,27 +3705,28 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with cb_b:
-                if st.button("🏷️ 価格＆値上げ", key=f"ai_solo_c_pr_{act_idx}", use_container_width=True, disabled=not solo_cust):
+                if st.button("🚨 提案済だが売れてない", key=f"ai_solo_c_ps_{act_idx}", use_container_width=True, disabled=not solo_cust):
                     st.session_state["_ai_override_cust"] = solo_cust
-                    r_txt = f"（{solo_raise}%値上げ試算）" if solo_raise > 0 else ""
-                    st.session_state["_ai_pending_prompt"] = f"{solo_cust} の現状の価格登録データを出して{r_txt}"
+                    st.session_state["_ai_pending_prompt"] = f"{solo_cust} で提案してるけど売れてない商品"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with cb_c:
-                if st.button("📋 未提案商品", key=f"ai_solo_c_unp_{act_idx}", use_container_width=True, disabled=not solo_cust):
+                if st.button("📋 完全未提案商品", key=f"ai_solo_c_unp_{act_idx}", use_container_width=True, disabled=not solo_cust):
                     st.session_state["_ai_override_cust"] = solo_cust
                     st.session_state["_ai_pending_prompt"] = f"{solo_cust} で提案してない商品"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with cb_d:
-                if st.button("🆕 新商品未導入/苦戦", key=f"ai_solo_c_new_{act_idx}", use_container_width=True, disabled=not solo_cust):
+                if st.button("🆕 新商品売れてない", key=f"ai_solo_c_new_{act_idx}", use_container_width=True, disabled=not solo_cust):
                     st.session_state["_ai_override_cust"] = solo_cust
                     st.session_state["_ai_pending_prompt"] = f"{solo_cust} で新商品で売れてない商品"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with cb_e:
-                if st.button("📉 前年比80%以下社", key=f"ai_solo_c_yoy_{act_idx}", use_container_width=True):
-                    st.session_state["_ai_pending_prompt"] = "今期で前年比が80%以下の得意先"
+                if st.button("🏷️ 価格＆値上げ", key=f"ai_solo_c_pr_{act_idx}", use_container_width=True, disabled=not solo_cust):
+                    st.session_state["_ai_override_cust"] = solo_cust
+                    r_txt = f"（{solo_raise}%値上げ試算）" if solo_raise > 0 else ""
+                    st.session_state["_ai_pending_prompt"] = f"{solo_cust} の現状の価格登録データを出して{r_txt}"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
 
