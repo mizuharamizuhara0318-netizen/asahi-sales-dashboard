@@ -197,5 +197,26 @@
      - `discover_amz_order_files` を拡張し、`アマゾン売上\20XX年\` の年別サブフォルダおよびクラウド同期キャッシュ（`amz_...csv`）をフォールバック対象に追加（`日別`・広告・弥生・楽天CSVは除外）。
      - 構文チェック全 20 ファイル `SYNTAX_ALL_OK`・自動テスト全 **45件 OK**・ローカル画面確認 OK。
 - **次のアクション**
-  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Manage app → ⋮ → Reboot app」を実施し、Amazon広告ROAS・Amazon注文/FBA出荷（過去月カレンダー含む）が正常動作することを確認する。
-  - [ ] 次回の保守改修 **Step 3-5** 候補：`💡 商品提案・進捗管理` → `views/proposals_view.py`（約1,340行削減）。
+  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Manage app → ⋮ → Reboot app」を実施し、Amazon広告ROAS・Amazon注文/FBA出荷（過去月カレンダー含む）・商品提案/進捗管理が正常動作することを確認する。
+  - [x] **Step 3-5**：`💡 商品提案・進捗管理` を `views/proposals_view.py` へ分離する。
+
+### 2026-12-10（午前2）：Step 3-5 商品提案・進捗管理分離（`views/proposals_view.py`）＆ `fitz` ローカル安全化完了
+- **実施・完了事項**
+  1. **Step 3-5 前の二重バックアップ作成**
+     - 物理退避：`_backups/app_20261210_before_step3_proposals.py`
+     - Git 安全ポイント：復元用タグ `backup/before-step3-proposals-20261210` ／ 作業ブランチ `refactor/split-step3-proposals`
+  2. **段階的分割 Step 3-5（`views/proposals_view.py` 切り出し）＋ダミーテスト追加**
+     - `views/proposals_view.py` を新設し、Drive抽出キャッシュ・同時編集マージ/削除ロジック（純粋関数 `apply_proposals_mutations`）・Excel 1ページPNG変換・ツリーテーブル・詳細パネル・Notebook用Markdown出力・画面UI一式を分離。
+     - `app.py` は **14,933行 → 13,446行（1,487行削減）**。Amazon売れ筋リサーチ連携用の互換ラッパー（`load_saved_proposals` / `merge_and_save_proposals`）を維持。
+     - ローカルPCで `pymupdf`（`fitz`）未導入時にクラッシュしないよう `render_excel_sheet_as_1page_png` に `try/except ModuleNotFoundError` ガードを追加（本番動作不変）。
+     - ダミーデータ専用テスト `tests/test_proposals_view.py`（4ケース）を追加。
+  3. **3段階検証すべて合格 → `main` 統合**
+     - ① 構文チェック：全 22 ファイル OK（`SYNTAX_ALL_OK: 22`）
+     - ② 自動テスト：全 **49件 OK**（`Ran 49 tests — OK`）
+     - ③ ローカル `streamlit run app.py` 画面確認：商品提案・詳細パネル・削除UI・Amazon売れ筋リサーチすべて正常確認 OK。
+- **次のアクション（Step 3 後半候補）**
+  - [ ] 本番（Streamlit Cloud）で新規5画面（楽天・Amazon売れ筋リサーチ・Amazon広告ROAS・Amazon注文/FBA出荷・商品提案）の反映確認（必要に応じ `Reboot app`）。
+  - [ ] 次回分割候補：
+    1. **Step 3-6**：`🚀 次回値上げ・価格改定シミュレーター`（`df` 非依存、約500〜550行削減、安全度高）
+    2. **Step 3-7**：`🏛️ 営業会議ダッシュボード（統合版）`（約860行削減）または `🧮 簡易見積＆利益シミュレーター`（約940行削減）
+    3. **Step 3-8**：`⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)`（約1,455行削減）
