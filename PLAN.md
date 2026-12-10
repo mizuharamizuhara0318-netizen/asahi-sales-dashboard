@@ -1,6 +1,6 @@
 # 作業計画メモ（会社PC引き継ぎ用）
 
-最終更新: 2026-12-09
+最終更新: 2026-12-10
 
 ## 1. 運用方針・前提ルール（決定事項）
 
@@ -183,4 +183,19 @@
 - **次のアクション（自宅PCでの相談ポイント）**
   - [ ] 社内営業スタッフの IT スキル・運用負荷・見せたい資料範囲を踏まえ、案①・②・③のどれ（または組み合わせ）で始めるか設計を詰める。
   - [ ] 共有してよい資料と非公開資料の仕分けルール・フォルダ構成・Notebook の分け方を決める。
-  - [ ] 会社PC側では `refactor/split-step3-amz-ads` のローカル画面確認が完了次第、`main` へ統合する。
+  - [x] 会社PC側では `refactor/split-step3-amz-ads` のローカル画面確認が完了次第、`main` へ統合する。
+
+### 2026-12-10（午前）：Step 3-3統合・Step 3-4 Amazon注文/FBA出荷分離（`views/amazon_orders_view.py`）・過去月カレンダー対応完了
+- **実施・完了事項**
+  1. **Step 3-3（`📢 Amazon広告ROAS・損益分岐分析` → `views/amazon_ads_view.py`）のローカル確認OK → `main` 統合（`d7f5a91`）**
+     - `app.py` 18,953行 → 17,065行（1,888行削減）。
+  2. **Step 3-4（`📦 Amazon注文・FBA出荷実績（SP-API）` → `views/amazon_orders_view.py`）実施＆ `main` 統合（`8005ce8`）**
+     - 二重バックアップ：`_backups/app_20261210_before_step3_amz_orders.py` ／ タグ `backup/before-step3-amz-orders-20261210` ／ ブランチ `refactor/split-step3-amz-orders`。
+     - `views/amazon_orders_view.py`・`tests/test_amazon_orders_view.py` を新設。キャッシュクリア対象の6関数を `app.py` 冒頭で同名再インポートして完全互換維持。
+     - `app.py` は **17,065行 → 14,933行（2,132行削減・ついに1万4千行台達成！）**。
+  3. **機能改善：Amazon注文・FBA出荷実績で過去月セラー売上CSVをカレンダー自動検出（方法A）**
+     - `discover_amz_order_files` を拡張し、`アマゾン売上\20XX年\` の年別サブフォルダおよびクラウド同期キャッシュ（`amz_...csv`）をフォールバック対象に追加（`日別`・広告・弥生・楽天CSVは除外）。
+     - 構文チェック全 20 ファイル `SYNTAX_ALL_OK`・自動テスト全 **45件 OK**・ローカル画面確認 OK。
+- **次のアクション**
+  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Manage app → ⋮ → Reboot app」を実施し、Amazon広告ROAS・Amazon注文/FBA出荷（過去月カレンダー含む）が正常動作することを確認する。
+  - [ ] 次回の保守改修 **Step 3-5** 候補：`💡 商品提案・進捗管理` → `views/proposals_view.py`（約1,340行削減）。

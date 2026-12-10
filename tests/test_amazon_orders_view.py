@@ -1,8 +1,12 @@
+import os
+import tempfile
 import unittest
 import pandas as pd
 
 from views.amazon_orders_view import (
     _parse_fba_ym_from_filename,
+    discover_amz_order_files,
+    load_amz_order_summary_df,
     build_fba_sku_summary_from_detail,
     build_amz_order_summary_from_detail,
     compute_sku_fee_and_profit,
@@ -131,6 +135,57 @@ class TestAmazonOrdersView(unittest.TestCase):
         e_fba = enrich_fba_summary_table(fba_sum, sku_name_map={}, code_to_name={})
         self.assertEqual(e_fba["社内商品名"].tolist(), ["元名1"])
         self.assertEqual(e_fba["構成比"].tolist(), ["100.0%"])
+
+    def test_discover_amz_order_files_includes_past_year_subfolders(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            base_share = os.path.join(tmpd, "share")
+            ship_dir = os.path.join(base_share, "アマゾン出荷")
+            sales_2026 = os.path.join(base_share, "アマゾン売上", "2026年")
+            sales_2025 = os.path.join(base_share, "アマゾン売上", "2025年")
+            daily_dir = os.path.join(base_share, "アマゾン売上", "日別", "2026年", "11月")
+            sync_dir = os.path.join(tmpd, "sync")
+            cache_dir = os.path.join(tmpd, "ship_cache")
+            base_dir = os.path.join(tmpd, "base")
+            for d in (ship_dir, sales_2026, sales_2025, daily_dir, sync_dir, cache_dir, base_dir):
+                os.makedirs(d, exist_ok=True)
+
+            # 2026年12月: SP-API 注文明細
+            open(os.path.join(ship_dir, "2026年12月_Amazon注文明細.csv"), "w", encoding="utf-8-sig").close()
+            # 2026年11月: アマゾン売上/2026年/11月.csv（過去月フォールバック対象）
+            p_nov = os.path.join(sales_2026, "11月.csv")
+            with open(p_nov, "w", encoding="utf-8-sig") as fp:
+                fp.write('SKU,タイトル,注文された商品点数,注文商品の売上額\nSKU-1,テスト商品,10,"¥11,000"\n')
+            # 2025年12月: アマゾン売上/2025年/2025年12月.csv
+            open(os.path.join(sales_2025, "2025年12月.csv"), "w", encoding="utf-8-sig").close()
+            # クラウド同期キャッシュの amz_2026年_10月.csv
+            open(os.path.join(sync_dir, "amz_2026年_10月.csv"), "w", encoding="utf-8-sig").close()
+            # 除外すべきファイル（日別・広告・弥生）
+            open(os.path.join(daily_dir, "11-01.csv"), "w", encoding="utf-8-sig").close()
+            open(os.path.join(sales_2026, "11月セラー広告.csv"), "w", encoding="utf-8-sig").close()
+            open(os.path.join(sync_dir, "yayoi_1102.csv"), "w", encoding="utf-8-sig").close()
+
+            ctx = {
+                "BASE_SHARE": base_share,
+                "AMZ_SHIP_CACHE_DIR": cache_dir,
+                "GDRIVE_SYNC_DIR": sync_dir,
+                "BASE_DIR": base_dir,
+            }
+            m = discover_amz_order_files(ctx)
+            self.assertIn("2026年12月", m)
+            self.assertIsNotNone(m["2026年12月"]["detail"])
+            self.assertIn("2026年11月", m)
+            self.assertEqual(m["2026年11月"]["sales_fallback"], p_nov)
+            self.assertIn("2026年10月", m)
+            self.assertIn("2025年12月", m)
+
+            # フォールバックCSVが load_amz_order_summary_df で正しく読めること
+            load_amz_order_summary_df.clear()
+            df_nov = load_amz_order_summary_df(p_nov, os.path.getmtime(p_nov))
+            self.assertEqual(len(df_nov), 1)
+            self.assertEqual(df_nov.iloc[0]["SKU"], "SKU-1")
+            self.assertEqual(int(df_nov.iloc[0]["注文数量合計"]), 10)
+            self.assertEqual(int(df_nov.iloc[0]["商品金額合計(税込)"]), 11000)
+            self.assertEqual(int(df_nov.iloc[0]["商品金額合計(税抜)"]), 10000)
 
 
 if __name__ == "__main__":

@@ -154,10 +154,14 @@ def _sync_fba_shipments_from_gdrive_light(ctx, force=False):
 
 
 def _parse_fba_ym_from_filename(fname):
-    bn = os.path.basename(str(fname or ""))
-    m = re.search(r"(20\d{2})[年\-_/](\d{1,2})月?", bn)
+    s = str(fname or "").replace("\\", "/")
+    bn = os.path.basename(s)
+    m = re.search(r"(20\d{2})[年\-_/\s]+(1[0-2]|0?[1-9])(?:月|(?!\d))", bn)
     if m:
         return f"{int(m.group(1)):04d}年{int(m.group(2)):02d}月"
+    m_full = re.search(r"(20\d{2})[年\-_/\s]+(1[0-2]|0?[1-9])(?:月|(?!\d))", s)
+    if m_full:
+        return f"{int(m_full.group(1)):04d}年{int(m_full.group(2)):02d}月"
     return None
 
 
@@ -251,36 +255,60 @@ def discover_amz_order_files(ctx):
         if mt > rec["mtime"]:
             rec["mtime"] = mt
 
-    # フォールバック：アマゾン売上フォルダ／同期キャッシュにある月次セラー売上CSVも検出
-    sales_scan_dirs = [
-        os.path.join(BASE_SHARE, "アマゾン売上"),
-        GDRIVE_SYNC_DIR,
-        BASE_DIR,
-    ]
-    for sd in sales_scan_dirs:
-        if not os.path.exists(sd):
-            continue
+    # フォールバック：アマゾン売上フォルダ（直下＋年別サブフォルダ 20XX年）／同期キャッシュにある月次セラー売上CSVも検出
+    sales_scan_targets = []
+    amz_sales_root = os.path.join(BASE_SHARE, "アマゾン売上") if BASE_SHARE else ""
+    if amz_sales_root and os.path.exists(amz_sales_root):
+        sales_scan_targets.append((amz_sales_root, True, ""))
+        try:
+            for ent in sorted(os.listdir(amz_sales_root)):
+                ent_p = os.path.join(amz_sales_root, ent)
+                if os.path.isdir(ent_p) and re.match(r"^20\d{2}年?$", ent.strip()):
+                    sales_scan_targets.append((ent_p, True, ent.strip()))
+        except Exception:
+            pass
+    for flat_sd in (GDRIVE_SYNC_DIR, BASE_DIR):
+        if flat_sd and os.path.exists(flat_sd):
+            sales_scan_targets.append((flat_sd, False, ""))
+
+    fb_rank_by_ym = {}
+    for sd, is_amz_folder, parent_yr in sales_scan_targets:
         for fp in glob.glob(os.path.join(sd, "*.csv")):
             if not os.path.isfile(fp):
                 continue
             bn = os.path.basename(fp)
-            if _is_amazon_ad_csv_name(fp) or "FBA出荷" in bn or "Amazon注文" in bn:
+            bn_l = bn.lower()
+            if (
+                _is_amazon_ad_csv_name(fp)
+                or "yayoi" in bn_l
+                or "FBA出荷" in bn
+                or "Amazon注文" in bn
+                or "アマゾン注文" in bn
+                or "Amazon手数料" in bn
+                or "アマゾン手数料" in bn
+                or bn_l.startswith(("order_", "item_class_lotmember"))
+                or any(ng in bn for ng in ("ロジザード", "在庫", "ランク", "楽天"))
+                or "item_list" in bn_l
+            ):
                 continue
             norm_bn = re.sub(r"^amz_", "", bn)
             if re.match(r"^\d{1,2}[-_]\d{1,2}\.csv$", norm_bn):
                 continue
-            if "アマゾンセラー売上" not in norm_bn:
+            if not (is_amz_folder or bn.startswith("amz_") or ("アマゾンセラー売上" in norm_bn)):
                 continue
             ym = _parse_fba_ym_from_filename(norm_bn)
+            if (not ym) and parent_yr:
+                ym = _parse_fba_ym_from_filename(f"{parent_yr}/{norm_bn}")
             if not ym:
                 continue
             try:
                 mt = os.path.getmtime(fp)
             except Exception:
                 mt = 0.0
+            cand_rank = (1 if "アマゾンセラー売上" in norm_bn else 0, mt)
             rec = monthly_map.setdefault(ym, {"detail": None, "summary": None, "sales_fallback": None, "mtime": 0.0})
-            prev_fb = rec.get("sales_fallback")
-            if not prev_fb or mt > (os.path.getmtime(prev_fb) if os.path.exists(prev_fb) else 0.0):
+            if ym not in fb_rank_by_ym or cand_rank > fb_rank_by_ym[ym]:
+                fb_rank_by_ym[ym] = cand_rank
                 rec["sales_fallback"] = fp
             if (not rec["detail"]) and (not rec["summary"]) and mt > rec["mtime"]:
                 rec["mtime"] = mt
