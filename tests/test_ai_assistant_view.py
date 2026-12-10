@@ -25,6 +25,7 @@ from views.ai_assistant_view import (
     execute_customer_proposal_query,
     execute_low_margin_audit_query,
     execute_metric_filter_query,
+    execute_new_product_query,
     build_sales_document_kit,
     generate_multisheet_excel_bytes,
 )
@@ -444,6 +445,67 @@ class TestAIAssistantView(unittest.TestCase):
             p_m35["s_ym"], p_m35["e_ym"], p_m35["ly_s_ym"], p_m35["ly_e_ym"], p_m35["period_label"],
         )
         self.assertEqual(res_m35["df"]["商品コード"].tolist(), ["ABO-200100"])
+
+    def test_amazon_vendor_proposal_unproposed_and_new_products(self):
+        # 2024年の定番品 vs 2026年秋に初登場した新商品2点（1点は未導入、1点は3個のみ苦戦）
+        df = pd.DataFrame([
+            # 2024年からの定番品（新商品ではない）
+            {"年月": "2024年05月", "担当者": "水原", "得意先名": "株式会社ダミー産業", "商品コード": "OLD-01", "商品名": "定番ライト", "数量": 500, "金額": 500000, "粗利額": 250000},
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社ダミー産業", "商品コード": "OLD-01", "商品名": "定番ライト", "数量": 400, "金額": 400000, "粗利額": 200000},
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "アマゾンベンダー（アクセサリー）", "商品コード": "OLD-01", "商品名": "定番ライト", "数量": 100, "金額": 100000, "粗利額": 50000},
+            # 2026年09月初登場の新商品A（他社で500個売れ、アマゾンベンダーは未導入0個）
+            {"年月": "2026年09月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "NEW-A", "商品名": "新型防災ランタン", "数量": 300, "金額": 600000, "粗利額": 300000},
+            {"年月": "2026年11月", "担当者": "松平", "得意先名": "株式会社くらしダミー", "商品コード": "NEW-A", "商品名": "新型防災ランタン", "数量": 200, "金額": 400000, "粗利額": 200000},
+            # 2026年10月初登場の新商品B（他社で400個売れ、アマゾンベンダーは3個だけ苦戦）
+            {"年月": "2026年10月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "NEW-B", "商品名": "新型緊急トイレDX", "数量": 400, "金額": 400000, "粗利額": 200000},
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "アマゾンベンダー（アクセサリー）", "商品コード": "NEW-B", "商品名": "新型緊急トイレDX", "数量": 3, "金額": 3000, "粗利額": 1500},
+            # 価格登録済みだが未受注の品目（提案済フォロー候補）
+            {"年月": "2026年11月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "REG-01", "商品名": "登録済未受注ライト", "数量": 250, "金額": 250000, "粗利額": 125000},
+        ])
+        common = dict(
+            all_customers=["アマゾンベンダー（アクセサリー）", "アマゾンベンダー（ホーム）", "株式会社ダミー産業", "株式会社くらしダミー"],
+            all_skus=["OLD-01", "NEW-A", "NEW-B", "REG-01"],
+            all_staffs=["水原", "川村", "松平"],
+            valid_ym=["2024年05月", "2026年09月", "2026年10月", "2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+
+        # 1) 「アマゾンベンダー で 提案したらいい商品」
+        p1 = parse_sales_query("アマゾンベンダー で 提案したらいい商品", **common)
+        self.assertEqual(p1["intent"], "customer_proposal")
+        self.assertEqual(p1["proposal_mode"], "recommend")
+        self.assertIn("アマゾンベンダー（アクセサリー）", p1["customers"])
+        self.assertIn("アマゾンベンダー（ホーム）", p1["customers"])
+
+        # 2) 「アマゾンベンダーで提案してない商品」（価格登録済の REG-01 は完全未提案から除外され、別タブ「価格登録済・未受注」に出る！）
+        p2 = parse_sales_query("アマゾンベンダーで提案してない商品", **common)
+        self.assertEqual(p2["intent"], "customer_proposal")
+        self.assertEqual(p2["proposal_mode"], "unproposed")
+        r2 = execute_customer_proposal_query(
+            p2["customers"][0], df, p2["s_ym"], p2["e_ym"], p2["period_label"],
+            member_cust_sku_map={("アマゾンベンダー（アクセサリー）", "REG-01"): 850},
+            proposal_mode=p2["proposal_mode"],
+            norm_comp_fn=_dummy_norm_comp,
+        )
+        self.assertIn("NEW-A", r2["df"]["商品コード"].tolist())
+        self.assertNotIn("REG-01", r2["df"]["商品コード"].tolist())
+        self.assertTrue(any("価格登録済・未受注" in t[0] for t in r2["tabs"]))
+
+        # 3) 「アマゾンベンダーで新商品で売れてない商品」（OLD-01は除外、NEW-Aは未導入0個タブ、NEW-Bは苦戦中タブ！）
+        p3 = parse_sales_query("アマゾンベンダーで新商品で売れてない商品", **common)
+        self.assertEqual(p3["intent"], "new_product_analysis")
+        self.assertEqual(p3["customers"][0], "アマゾンベンダー（アクセサリー）")
+        r3 = execute_new_product_query(
+            p3["customers"][0], df, p3["s_ym"], p3["e_ym"], p3["period_label"], "2026年12月",
+            has_slow_kw=p3["has_slow_kw"],
+        )
+        unadopted_skus = r3["tabs"][0][1]["商品コード"].tolist()
+        slow_skus = r3["tabs"][1][1]["商品コード"].tolist()
+        self.assertIn("NEW-A", unadopted_skus)
+        self.assertNotIn("OLD-01", unadopted_skus)
+        self.assertEqual(slow_skus, ["NEW-B"])
 
 
 if __name__ == "__main__":
