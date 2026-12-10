@@ -13,6 +13,11 @@ import pandas as pd
 from pptx import Presentation
 
 from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
+from views.ai_deepdive_panel import (
+    build_single_sku_dossier,
+    build_multi_sku_comparison,
+    build_multi_customer_comparison,
+)
 from views.ai_assistant_view import (
     _norm_search_text,
     parse_sales_query,
@@ -596,6 +601,83 @@ class TestAIAssistantView(unittest.TestCase):
         )
         self.assertGreaterEqual(len(r_br["tabs"]), 2)
         self.assertGreaterEqual(len(r_br["insights"]), 2)
+
+    def test_single_sku_dossier_and_multi_sku_customer_comparison(self):
+        df = pd.DataFrame([
+            {"年月": "2026年10月", "担当者": "川村", "得意先名": "和気産業ダミー", "商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 1000, "金額": 1900000, "粗利額": 950000},
+            {"年月": "2026年11月", "担当者": "川村", "得意先名": "和気産業ダミー", "商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 2000, "金額": 3800000, "粗利額": 1900000},
+            {"年月": "2026年11月", "担当者": "川村", "得意先名": "和気産業ダミー", "商品コード": "ABO-2710A", "商品名": "抗菌消臭 緊急トイレ10回分", "数量": 300, "金額": 140000, "粗利額": 70000},
+            {"年月": "2026年11月", "担当者": "川村", "得意先名": "和気産業ダミー", "商品コード": "ABO-20050", "商品名": "緊急トイレ50回分", "数量": 1200, "金額": 2000000, "粗利額": 1200000},
+            # くらしダミーは ABO-2830A のみ購入（ABO-2710A と ABO-20050 は未導入0個！）
+            {"年月": "2026年11月", "担当者": "松平", "得意先名": "くらしダミー", "商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 800, "金額": 1520000, "粗利額": 760000},
+            # サイボウダミーは ABO-2710A のみ購入（ABO-2830A 未導入！）
+            {"年月": "2026年11月", "担当者": "穴山", "得意先名": "サイボウダミー", "商品コード": "ABO-2710A", "商品名": "抗菌消臭 緊急トイレ10回分", "数量": 500, "金額": 240000, "粗利額": 120000},
+        ])
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=["ABO-2830A", "ABO-2710A", "ABO-20050"],
+            all_staffs=["川村", "松平", "穴山"],
+            valid_ym=["2026年10月", "2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+
+        # 1) 防災トイレ分析の直後に「ABO-2830Aだけを深掘りしたい」→ 前のカテゴリ語を消し、ABO-2830A単体＋前月を維持！
+        p_parent = parse_sales_query("先月の防災トイレの売れ数を出して", **common)
+        p_solo = parse_sales_query("ABO-2830Aだけを深掘りしたい", prev_context={"parsed": p_parent, "top_customers": [], "top_skus": ["ABO-2830A"]}, **common)
+        self.assertEqual(p_solo["exact_skus"], ["ABO-2830A"])
+        self.assertEqual(p_solo["product_keywords"], [])
+        self.assertEqual(p_solo["s_ym"], "2026年11月")
+        self.assertEqual(p_solo["sort_by"], "qty")
+
+        # 2) 「ABO-2830AとABO-2710AとABO-20050を比較して」→ intent == sku_compare
+        p_cmp = parse_sales_query("先月のABO-2830AとABO-2710AとABO-20050を比較して", **common)
+        self.assertEqual(p_cmp["intent"], "sku_compare")
+        self.assertEqual(p_cmp["exact_skus"], ["ABO-2830A", "ABO-2710A", "ABO-20050"])
+
+        # 3) 単体360°カルテ（ABO-2830A：購入2社＋同カテゴリ未導入の「サイボウダミー」を自動検出！）
+        parent_cust_df = pd.DataFrame([
+            {"得意先名": "和気産業ダミー", "担当者": "川村", "数量": 3500, "販売金額": 5940000},
+            {"得意先名": "くらしダミー", "担当者": "松平", "数量": 800, "販売金額": 1520000},
+            {"得意先名": "サイボウダミー", "担当者": "穴山", "数量": 500, "販売金額": 240000},
+        ])
+        dos = build_single_sku_dossier(
+            "ABO-2830A", df, "2026年11月", "2026年11月", "2025年11月", "2025年11月", "2026年11月（前月）",
+            parent_cust_pool=parent_cust_df,
+            cost_master_dict={"ABO-2830A": 950},
+            member_default_min_map={"ABO-2830A": 1800},
+            member_cust_sku_map={("和気産業ダミー", "ABO-2830A"): 1880},
+            logi_inv_map={"ABO-2830A": {"good_qty": 4000, "aoyama_good": 2500, "nagoya_good": 1500, "incoming_qty": 1000}},
+            yayoi_kakuho_map={"ABO-2830A": 500},
+        )
+        self.assertEqual(len(dos["buyers_df"]), 2)
+        self.assertEqual(int(dos["buyers_df"].iloc[0]["登録ロット単価"]), 1880)
+        self.assertEqual(dos["unadopted_df"]["得意先名"].tolist(), ["サイボウダミー"])
+        self.assertEqual(dos["inv"]["free_qty"], 4500)
+
+        # 4) 複数品番徹底比較（ABO-2830A vs ABO-2710A vs ABO-20050 ＋ 導入マトリクス＆PPTX！）
+        cmp_res = build_multi_sku_comparison(
+            ["ABO-2830A", "ABO-2710A", "ABO-20050"], df,
+            "2026年11月", "2026年11月", "2025年11月", "2025年11月", "2026年11月（前月）",
+        )
+        self.assertEqual(len(cmp_res["summary_df"]), 3)
+        self.assertEqual(cmp_res["summary_df"].iloc[0]["商品コード"], "ABO-2830A")
+        # マトリクスで「くらしダミー」の提案チャンスに ABO-2710A と ABO-20050 が出ること
+        kr_row = cmp_res["matrix_df"][cmp_res["matrix_df"]["得意先名"] == "くらしダミー"].iloc[0]
+        self.assertIn("ABO-2710A", kr_row["提案チャンス（未導入品番）"])
+        self.assertIn("ABO-20050", kr_row["提案チャンス（未導入品番）"])
+        pptx_cmp = generate_sales_assistant_pptx_bytes(cmp_res, query_text="3品番比較", created_date="2026/12/10")
+        self.assertGreaterEqual(len(Presentation(io.BytesIO(pptx_cmp)).slides), 3)
+
+        # 5) 複数会社比較（和気産業ダミー vs くらしダミー → ABO-20050はくらしダミー未導入と検出）
+        c_cmp = build_multi_customer_comparison(
+            ["和気産業ダミー", "くらしダミー"], df,
+            "2026年11月", "2026年11月", "2025年11月", "2025年11月", "2026年11月（前月）",
+        )
+        self.assertEqual(len(c_cmp["summary_df"]), 2)
+        gap_20050 = c_cmp["gap_df"][c_cmp["gap_df"]["商品コード"] == "ABO-20050"].iloc[0]
+        self.assertIn("くらしダミー", gap_20050["未導入の会社"])
 
 
 if __name__ == "__main__":

@@ -27,6 +27,10 @@ from core.normalizers import (
     normalize_target_staff_name,
 )
 from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
+from views.ai_deepdive_panel import (
+    build_multi_sku_comparison,
+    render_inline_sku_and_cust_inspector,
+)
 
 
 AI_ASSISTANT_VIEW_NAME = "🤖 AI営業アシスタント（チャット抽出）"
@@ -332,7 +336,7 @@ _QUERY_STOP_PHRASES = sorted([
     "今日の作戦", "営業作戦", "ブリーフィング", "朝会", "御用聞き", "リピート切れ", "注文が止まってる", "止まってる", "買い忘れ", "定期発注",
     "その中で", "この中で", "そのうち", "このうち", "さらに", "続けて", "これの", "それを", "さっきの", "今の", "同じ条件", "追加で",
     "絞り込んで", "絞り込み", "絞って", "除外して", "詳しく", "深掘りして", "深掘り", "掘り下げて", "掘り下げ", "並べ替えて", "並べ替え", "並び替えて", "並び替え",
-    "未導入", "横展開", "提案候補", "提案したらいい", "提案していない", "提案してない", "未提案", "まだ提案",
+    "未導入", "横展開", "提案候補", "見比べて", "見比べ", "比べて", "比較して", "比較", "並べて", "カルテ", "提案したらいい", "提案していない", "提案してない", "未提案", "まだ提案",
     "提案してるけど", "提案しているけど", "提案済みなのに", "提案済なのに", "提案したのに", "提案済み", "提案してる", "提案している",
     "導入していない", "導入してない", "買っていない", "買ってない", "未採用", "何を提案", "提案すべき", "提案ネタ", "提案商品", "提案する", "提案",
     "新商品", "新製品", "新作", "新規商品", "売れていない", "売れてない", "動いていない", "動いてない", "売れない", "苦戦", "おすすめ", "オススメ",
@@ -848,8 +852,11 @@ def parse_sales_query(
 
     if is_followup:
         # 1) 商品条件の引き継ぎ・追加絞り込み
+        # 重要：ユーザーが具体的な品番（例：「ABO-2830Aだけ深掘り」）を明示した場合は、前のカテゴリ語を残さずその品番のみに絞る！
         if prev_had_prod and not has_price_kw:
-            if not has_new_prod:
+            if exact_skus or prefix_skus:
+                pass  # 明示品番を優先し、前の広い product_keywords は引き継がない（期間・並び順だけ引き継ぐ）
+            elif not has_new_prod:
                 exact_skus = list(prev_p.get("exact_skus") or [])
                 prefix_skus = list(prev_p.get("prefix_skus") or [])
                 product_keywords = list(prev_p.get("product_keywords") or [])
@@ -884,9 +891,13 @@ def parse_sales_query(
         inherited_note = "前の分析条件を引き継いで深掘りしました"
 
     has_prod_target = bool(exact_skus or prefix_skus or product_keywords)
+    has_compare_kw = any(k in q for k in ("比較", "見比べ", "比べ", "並べ", "vs", "VS"))
 
-    # 意図の決定（ブリーフィング・リピート切れ・売れ数急落/急伸・新商品・提案/未提案・数値条件を優先）
-    if has_briefing_kw:
+    # 意図の決定（複数品番比較・ブリーフィング・リピート切れ・売れ数急落/急伸・新商品・提案/未提案・数値条件を優先）
+    if len(exact_skus) >= 2 and (has_compare_kw or not has_inv_kw):
+        intent = "sku_compare"
+        def_p = "fy"
+    elif has_briefing_kw:
         intent = "morning_briefing"
         def_p = "month"
     elif has_repeat_kw:
@@ -3570,6 +3581,17 @@ def render_ai_assistant_view(ctx):
                 "draft_text": "",
                 "notebook_md": "",
             }
+        elif intent == "sku_compare":
+            result = build_multi_sku_comparison(
+                parsed["exact_skus"], df,
+                parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
+                cost_master_dict=cost_master_dict,
+                jan_title_dict=jan_title_dict,
+                member_default_min_map=member_default_min_map,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                hacchu_master_map=hacchu_master_map,
+            )
         elif intent == "morning_briefing":
             result = execute_morning_briefing_query(
                 parsed["staff"], df,
@@ -4192,6 +4214,28 @@ def render_ai_assistant_view(ctx):
 
         # 5) 📈 ビジュアル分析チャート（Plotly）
         _render_cockpit_charts(res)
+
+        # 5.5) 🔬 エース深掘り＆見比べボード（親リストを消さずに ABO-2830A / ABO-2710A / ABO-20050 を1クリック切替＆徹底比較！）
+        render_inline_sku_and_cust_inspector(
+            act_idx=act_idx,
+            cur_parsed=cur_parsed,
+            res=res,
+            tabs_data=tabs_data,
+            df=df,
+            all_skus=all_skus,
+            all_customers=all_customers,
+            cost_master_dict=cost_master_dict,
+            jan_title_dict=jan_title_dict,
+            jan_master_dict=jan_master_dict,
+            member_default_min_map=member_default_min_map,
+            member_cust_sku_map=member_cust_sku_map,
+            logi_inv_map=logi_inv_map,
+            yayoi_kakuho_map=yayoi_kakuho_map,
+            hacchu_master_map=hacchu_master_map,
+            norm_comp_fn=_norm_comp_key_strict,
+            render_universal_table=render_universal_table,
+            generate_multisheet_excel_bytes_fn=generate_multisheet_excel_bytes,
+        )
 
         # 6) 📋 詳細データテーブル（タブ切替）
         if len(tabs_data) == 1:
