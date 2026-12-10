@@ -658,6 +658,16 @@ from views.sales_analysis_view import (
     build_yoy_customer_comparison_df,
     render_sales_analysis_views,
 )
+from views.ai_assistant_view import (
+    AI_ASSISTANT_VIEW_NAME,
+    parse_sales_query,
+    execute_customer_price_query,
+    execute_product_sales_query,
+    execute_customer_sales_query,
+    execute_staff_summary_query,
+    execute_inventory_query,
+    render_ai_assistant_view,
+)
 
 
 # generate_excel_bytes は exports.excel_export からインポート済み
@@ -5705,6 +5715,9 @@ VIEW_CATEGORIES = {
     "🏛️ 営業会議": [
         '🏛️ 営業会議ダッシュボード（統合版）',
     ],
+    "🤖 AIアシスタント": [
+        AI_ASSISTANT_VIEW_NAME,
+    ],
     "📊 売上分析": [
         '🏢 得意先別ランキング',
         '📦 商品別売上ランキング',
@@ -5967,6 +5980,13 @@ elif view_type == '📢 Amazon広告ROAS・損益分岐分析':
     ensure_jan_master()
 elif view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     ensure_target_master()
+elif view_type == AI_ASSISTANT_VIEW_NAME:
+    ensure_cost_master()
+    ensure_member_price_master()
+    ensure_jan_master()
+    ensure_customer_master()
+    ensure_target_master()
+    ensure_inventory_masters()
 
 try:
     if _qp_view != view_type:
@@ -6076,6 +6096,32 @@ def load_amazon_sku_and_profit_masters():
         except Exception: pass
 
     return asin_to_sku, sku_to_clean_name, seller_prof_map, vendor_prof_map
+
+# ========================================================
+# ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
+# ========================================================
+if view_type == AI_ASSISTANT_VIEW_NAME:
+    render_ai_assistant_view({
+        "df": df,
+        "valid_ym": valid_ym,
+        "latest_ym": latest_ym,
+        "fiscal_year": fiscal_year,
+        "cached_staff_list": cached_staff_list,
+        "active_bookmark_staff": active_bookmark_staff,
+        "staff_target_master": staff_target_master,
+        "cost_master_dict": cost_master_dict,
+        "jan_master_dict": jan_master_dict,
+        "jan_title_dict": jan_title_dict,
+        "member_cust_sku_map": member_cust_sku_map,
+        "member_default_min_map": member_default_min_map,
+        "rank_price_master_map": rank_price_master_map,
+        "est_cust_rank_map": est_cust_rank_map,
+        "logi_inv_map": logi_inv_map,
+        "yayoi_kakuho_map": yayoi_kakuho_map,
+        "hacchu_master_map": hacchu_master_map,
+        "_norm_comp_key_strict": _norm_comp_key_strict,
+        "render_universal_table": render_universal_table,
+    })
 
 # parse_month_day_from_csv_name 〜 画面本体は views/amazon_daily_view.py へ分離済み
 if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
