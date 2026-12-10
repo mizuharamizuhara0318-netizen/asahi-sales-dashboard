@@ -1,0 +1,1119 @@
+# -*- coding: utf-8 -*-
+"""
+簡易見積＆利益シミュレーター（＋加盟店価格登録CSV作成）ビュー
+(app.py から Step 3-8 として分離)
+"""
+import base64
+from datetime import datetime, timedelta
+import io
+import json
+import math
+import re
+
+import openpyxl
+from openpyxl.drawing.image import Image as OpenpyxlImage
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+from core.normalizers import STAFF_MAP, _now_jst_safe, clean_num
+
+
+EST_UNREGISTERED_LABEL = "登録無し"
+EST_UNREGISTERED_PRICE = 99999
+EST_MANUAL_LABEL = "手動入力"
+EST_AUTO_BULK_LABEL = "🔄 自動判定（ロット＞ランク）"
+STANDARD_RANKS = [
+    "ロット単価", EST_UNREGISTERED_LABEL, EST_MANUAL_LABEL,
+    "1.05倍", "1.07倍", "1.1倍", "1.15倍", "1.2倍", "1.25倍",
+    "1.3倍", "1.35倍", "1.4倍", "1.45倍", "1.5倍", "0.9倍",
+]
+BULK_RANK_OPTIONS = [EST_AUTO_BULK_LABEL] + [r for r in STANDARD_RANKS if r != EST_MANUAL_LABEL]
+
+
+def build_simulator_master_maps(
+    df,
+    jan_title_dict,
+    cost_master_dict,
+    jan_master_dict,
+    member_default_min_map,
+    lotmember_sku_meta_dict,
+):
+    """見積シミュレーター用の商品名マップと候補SKU一覧（親品番候補除外）を構築する純粋関数"""
+    code_to_name_map = (
+        df.dropna(subset=["商品コード", "商品名"])
+        .drop_duplicates(subset=["商品コード"])
+        .set_index("商品コード")["商品名"]
+        .to_dict()
+        if (df is not None and not df.empty) else {}
+    )
+    for k_t, v_t in (jan_title_dict or {}).items():
+        sk_trim = str(k_t).strip()
+        if v_t and str(v_t).strip() not in ("", "nan"):
+            code_to_name_map[sk_trim] = str(v_t).strip()
+
+    all_code_set = set()
+    for d_src in (code_to_name_map, cost_master_dict, jan_master_dict, jan_title_dict, member_default_min_map, lotmember_sku_meta_dict):
+        if d_src:
+            for c in d_src.keys():
+                s = str(c).strip()
+                if s:
+                    all_code_set.add(s)
+    all_code_set.discard("ABA-40")
+    all_code_set.discard("")
+    raw_calc_codes = sorted(all_code_set)
+
+    valid_real_skus = (
+        set((jan_master_dict or {}).keys())
+        | set((cost_master_dict or {}).keys())
+        | set((member_default_min_map or {}).keys())
+        | set((lotmember_sku_meta_dict or {}).keys())
+    )
+    all_calc_codes = []
+    n_rc = len(raw_calc_codes)
+    for idx_c, c in enumerate(raw_calc_codes):
+        if c not in valid_real_skus and idx_c + 1 < n_rc and raw_calc_codes[idx_c + 1].startswith(c):
+            continue
+        all_calc_codes.append(c)
+    return code_to_name_map, all_calc_codes
+
+
+@st.cache_resource(show_spinner=False, max_entries=1)
+def _build_simulator_master_cache(
+    df_len, master_mtime, _df, _jan_title_dict, _cost_master_dict, _jan_master_dict, _member_default_min_map, _lotmember_sku_meta_dict
+):
+    return build_simulator_master_maps(
+        _df, _jan_title_dict, _cost_master_dict, _jan_master_dict, _member_default_min_map, _lotmember_sku_meta_dict
+    )
+
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def _encode_hanko_b64_cached(h_bytes):
+    return base64.b64encode(h_bytes).decode("utf-8") if h_bytes else ""
+
+
+def resolve_customer_rank_for_comp(cust_comp_name, est_cust_rank_map, norm_comp_fn):
+    c_raw = str(cust_comp_name or "").strip()
+    if not c_raw:
+        return ""
+    if c_raw in est_cust_rank_map:
+        return est_cust_rank_map[c_raw]
+    c_norm = norm_comp_fn(c_raw)
+    if c_norm and c_norm in est_cust_rank_map:
+        return est_cust_rank_map[c_norm]
+    return ""
+
+
+def resolve_lot_price_for_comp_sku(cust_comp_name, sku, member_cust_sku_map, norm_comp_fn):
+    c_raw = str(cust_comp_name or "").strip()
+    if not c_raw or not sku:
+        return 0
+    p = member_cust_sku_map.get((c_raw, sku), 0)
+    if p > 0:
+        return int(p)
+    c_nosp = re.sub(r'[\s\u3000\xa0]+', '', c_raw)
+    if c_nosp:
+        p = member_cust_sku_map.get((c_nosp, sku), 0)
+        if p > 0:
+            return int(p)
+    c_nfkc = norm_comp_fn(c_raw)
+    if c_nfkc:
+        p = member_cust_sku_map.get((c_nfkc, sku), 0)
+        if p > 0:
+            return int(p)
+    return 0
+
+
+def resolve_rank_price_for_sku(sku, rank_label, min_p, rank_price_master_map, rank_multipliers, normalize_rank_fn):
+    rk = normalize_rank_fn(rank_label)
+    if not rk:
+        return 0
+    reg_p = int(rank_price_master_map.get((sku, rk), 0) or 0)
+    if reg_p > 0:
+        return reg_p
+    mult = rank_multipliers.get(rk)
+    if mult and min_p > 0:
+        return int(round(min_p * mult))
+    return 0
+
+
+def resolve_sku_details(
+    sku_code,
+    rank_selection="AUTO",
+    cust_comp_name="",
+    *,
+    jan_title_dict,
+    code_to_name_map,
+    jan_master_dict,
+    cost_master_dict,
+    member_default_min_map,
+    member_cust_sku_map,
+    est_cust_rank_map,
+    rank_price_master_map,
+    rank_multipliers,
+    norm_comp_fn,
+    normalize_rank_fn,
+):
+    """
+    価格優先ルール：
+      1) order_r（マスター）.xlsx『加盟店価格』のロット単価（最優先）
+      2) 『注文者会社名』の加盟店ランクに基づくランク価格
+      3) どちらも登録がない場合は 適用ランク='登録無し'・見積単価=99,999
+    """
+    s_trim = str(sku_code).strip()
+    matched_key = s_trim
+    if s_trim not in jan_title_dict and s_trim not in cost_master_dict and s_trim not in member_default_min_map:
+        for k in jan_title_dict.keys():
+            ks = str(k).strip()
+            if ks.startswith(s_trim) or s_trim in ks:
+                matched_key = ks
+                break
+    p_name = jan_title_dict.get(matched_key, "")
+    if not p_name or p_name in ("nan", matched_key):
+        p_name = code_to_name_map.get(matched_key, s_trim)
+    p_jan = jan_master_dict.get(matched_key, "")
+    p_cost = int(cost_master_dict.get(matched_key, 0.0))
+    min_p = int(member_default_min_map.get(matched_key, 0) or 0)
+    comp_lot_p = resolve_lot_price_for_comp_sku(cust_comp_name, matched_key, member_cust_sku_map, norm_comp_fn)
+    cust_rank = resolve_customer_rank_for_comp(cust_comp_name, est_cust_rank_map, norm_comp_fn)
+
+    clean_r = str(rank_selection).strip() if rank_selection is not None else ""
+    if clean_r in ("", "None", "AUTO", EST_AUTO_BULK_LABEL):
+        if comp_lot_p > 0:
+            return p_name, p_jan, comp_lot_p, p_cost, min_p, "ロット単価"
+        if cust_rank:
+            rk_p = resolve_rank_price_for_sku(matched_key, cust_rank, min_p, rank_price_master_map, rank_multipliers, normalize_rank_fn)
+            if rk_p > 0:
+                return p_name, p_jan, rk_p, p_cost, min_p, cust_rank
+        return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+    if clean_r == "ロット単価":
+        if comp_lot_p > 0:
+            return p_name, p_jan, comp_lot_p, p_cost, min_p, "ロット単価"
+        return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+    if clean_r == EST_UNREGISTERED_LABEL:
+        return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+    if clean_r == EST_MANUAL_LABEL:
+        return p_name, p_jan, 0, p_cost, min_p, EST_MANUAL_LABEL
+
+    if clean_r in rank_multipliers:
+        rk_p = resolve_rank_price_for_sku(matched_key, clean_r, min_p, rank_price_master_map, rank_multipliers, normalize_rank_fn)
+        if rk_p > 0:
+            return p_name, p_jan, rk_p, p_cost, min_p, clean_r
+        return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+    return p_name, p_jan, EST_UNREGISTERED_PRICE, p_cost, min_p, EST_UNREGISTERED_LABEL
+
+
+def generate_quote_excel_bytes(df_calc, quote_meta, hanko_bytes=None):
+    """角印付き御見積書Excel (.xlsx) を生成する純粋関数"""
+    q_cust_post = quote_meta.get("q_cust_post", "")
+    q_cust_addr = quote_meta.get("q_cust_addr", "")
+    q_cust_comp = quote_meta.get("q_cust_comp", "")
+    q_cust_person = quote_meta.get("q_cust_person", "")
+    q_grand_total = int(quote_meta.get("q_grand_total", 0))
+    q_payment = quote_meta.get("q_payment", "")
+    ship_cust_post = quote_meta.get("ship_cust_post", "")
+    ship_cust_addr = quote_meta.get("ship_cust_addr", "")
+    ship_cust_comp = quote_meta.get("ship_cust_comp", "")
+    ship_cust_person = quote_meta.get("ship_cust_person", "")
+    ship_cust_tel = quote_meta.get("ship_cust_tel", "")
+    q_date = quote_meta["q_date"]
+    q_no = quote_meta.get("q_no", "")
+    q_exp_date = quote_meta["q_exp_date"]
+    q_tot_qty = int(quote_meta.get("q_tot_qty", 0))
+    q_tot_unit_price = int(quote_meta.get("q_tot_unit_price", 0))
+    q_tot_sales = int(quote_meta.get("q_tot_sales", 0))
+    q_shipping_fee = int(quote_meta.get("q_shipping_fee", 0))
+    q_tax = int(quote_meta.get("q_tax", 0))
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "見積書"
+    font_title, font_section, font_main, font_bold = (
+        Font(name="Yu Gothic", size=18, bold=True),
+        Font(name="Yu Gothic", size=11, bold=True),
+        Font(name="Yu Gothic", size=9),
+        Font(name="Yu Gothic", size=9, bold=True),
+    )
+    thin, thick = Side(style='thin', color='A0A0A0'), Side(style='medium', color='000000')
+    border_cell, border_header = (
+        Border(left=thin, right=thin, top=thin, bottom=thin),
+        Border(left=thin, right=thin, top=thick, bottom=thick),
+    )
+    fill_gray = PatternFill(start_color="E9ECEF", end_color="E9ECEF", fill_type="solid")
+
+    ws.merge_cells("A2:F2")
+    ws["A2"] = "見 積 書"; ws["A2"].font = font_title; ws["A2"].alignment = Alignment(horizontal="center", vertical="center")
+    for col_i in range(1, 7): ws.cell(row=3, column=col_i).border = Border(bottom=thick)
+
+    ws["A5"] = f"〒 {q_cust_post}" if q_cust_post else ""; ws["A6"] = q_cust_addr; ws["A7"] = q_cust_comp; ws["A8"] = q_cust_person
+    ws["A5"].font = ws["A6"].font = font_main; ws["A7"].font = ws["A8"].font = font_section
+    ws["D7"] = "スマイルキッズ株式会社"; ws["D7"].font = font_bold
+    ws["D8"] = "スマイルキッズ法人卸サイト"; ws["D9"] = "住所: 〒537-0003 大阪市東成区神路4丁目3番18号"
+    ws["D10"] = "TEL: 06-6976-1371  FAX: 06-6976-8940"; ws["D11"] = "Mail: smilekids-company@smile-asahi.co.jp"; ws["D12"] = "登録番号: T8120001247513"
+    for r_i in range(8, 13): ws[f"D{r_i}"].font = font_main
+
+    if hanko_bytes:
+        try:
+            img = OpenpyxlImage(io.BytesIO(hanko_bytes))
+            img.width = img.height = 65
+            ws.add_image(img, "F7")
+        except Exception:
+            pass
+
+    ws.merge_cells("A14:F14")
+    ws["A14"] = " 見積内容"; ws["A14"].font = font_section; ws["A14"].fill = fill_gray; ws["A14"].border = border_cell
+    ws["A15"] = "■見積金額"; ws["B15"] = f":  {q_grand_total:,} 円 (税込)"; ws["A15"].font = ws["B15"].font = font_bold
+    ws["A16"] = "■お支払い方法"; ws["B16"] = f":  {q_payment}"; ws["A16"].font = font_bold; ws["B16"].font = font_main
+
+    ws.merge_cells("A18:F18")
+    ws["A18"] = " お見積り明細"; ws["A18"].font = font_section; ws["A18"].fill = fill_gray; ws["A18"].border = border_cell
+    ws["A19"] = "■お届け先:"; ws["B19"] = f"〒 {ship_cust_post}" if ship_cust_post else ""
+    ws["B20"] = ship_cust_addr; ws["B21"] = ship_cust_comp; ws["B22"] = ship_cust_person; ws["B23"] = f"TEL: {ship_cust_tel}" if ship_cust_tel else ""
+    ws["A19"].font = font_bold
+    for r_i in range(19, 24): ws.cell(row=r_i, column=2).font = font_main
+
+    ws["D19"] = "■お見積日"; ws["E19"] = f": {q_date.strftime('%Y/%m/%d')}"
+    ws["D20"] = "■見積番号"; ws["E20"] = f": {q_no}"
+    ws["D21"] = "■見積有効期限"; ws["E21"] = f": {q_exp_date.strftime('%Y/%m/%d')}"
+    for r_i in range(19, 22):
+        ws.cell(row=r_i, column=4).font = font_bold
+        ws.cell(row=r_i, column=5).font = font_main
+
+    start_row = 25
+    for c_idx, h in enumerate(["No.", "品名・規格", "JANコード", "数量", "単価", "金額"], 1):
+        cell = ws.cell(row=start_row, column=c_idx, value=h)
+        cell.font = font_bold; cell.fill = fill_gray; cell.border = border_header; cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    cur_r = start_row + 1
+    for idx_c, (_, r) in enumerate(df_calc.iterrows()):
+        ws.cell(row=cur_r, column=1, value=idx_c + 1).alignment = Alignment(horizontal="center")
+        ws.cell(row=cur_r, column=2, value=f"{r['商品名']} ({r['商品コード']})").alignment = Alignment(horizontal="left")
+        ws.cell(row=cur_r, column=3, value=str(r['JANコード'])).alignment = Alignment(horizontal="center")
+        ws.cell(row=cur_r, column=4, value=r['数量']).number_format = '#,##0'
+        ws.cell(row=cur_r, column=5, value=r['見積単価']).number_format = '#,##0'
+        ws.cell(row=cur_r, column=6, value=r['合計金額']).number_format = '#,##0'
+        for c_i in range(1, 7):
+            c = ws.cell(row=cur_r, column=c_i); c.font = font_main; c.border = border_cell
+        cur_r += 1
+
+    ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=3)
+    tot_sub_lbl = ws.cell(row=cur_r, column=1, value="小計 / 合計")
+    tot_sub_lbl.alignment = Alignment(horizontal="center", vertical="center"); tot_sub_lbl.font = font_bold; tot_sub_lbl.fill = fill_gray
+    for col_i, v_num in [(4, q_tot_qty), (5, q_tot_unit_price), (6, q_tot_sales)]:
+        c_t = ws.cell(row=cur_r, column=col_i, value=v_num)
+        c_t.number_format = '#,##0'; c_t.font = font_bold; c_t.fill = fill_gray
+    for c_i in range(1, 7): ws.cell(row=cur_r, column=c_i).border = border_cell
+    cur_r += 1
+
+    for s_lbl, s_val in [("税抜金額合計", q_tot_sales), ("送料 (税抜)", q_shipping_fee), ("消費税 (10%)", q_tax), ("税込合計金額", q_grand_total)]:
+        ws.merge_cells(start_row=cur_r, start_column=4, end_row=cur_r, end_column=5)
+        lbl_c = ws.cell(row=cur_r, column=4, value=s_lbl)
+        lbl_c.alignment = Alignment(horizontal="center", vertical="center"); lbl_c.font = font_bold; lbl_c.fill = fill_gray; lbl_c.border = border_cell
+        ws.cell(row=cur_r, column=5).border = border_cell
+        val_c = ws.cell(row=cur_r, column=6, value=s_val)
+        val_c.number_format = '#,##0'; val_c.font = font_bold; val_c.border = border_cell
+        cur_r += 1
+
+    for col_l, w_v in [('A', 6), ('B', 38), ('C', 16), ('D', 12), ('E', 13), ('F', 15)]:
+        ws.column_dimensions[col_l].width = w_v
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def render_quotation_view(ctx):
+    """🧮 簡易見積＆利益シミュレーター（＋加盟店価格登録CSV作成）画面を描画"""
+    EST_RANK_MULTIPLIERS = ctx["EST_RANK_MULTIPLIERS"]
+    active_bookmark_staff = ctx["active_bookmark_staff"]
+    member_p_mtime = ctx["member_p_mtime"]
+    hanko_bytes = ctx["hanko_bytes"]
+    df = ctx["df"]
+    cost_master_dict = ctx["cost_master_dict"]
+    jan_master_dict = ctx["jan_master_dict"]
+    jan_title_dict = ctx["jan_title_dict"]
+    jan_std_price_dict = ctx["jan_std_price_dict"]
+    member_cust_sku_map = ctx["member_cust_sku_map"]
+    member_default_min_map = ctx["member_default_min_map"]
+    member_cust_sku_counts = ctx["member_cust_sku_counts"]
+    rank_price_master_map = ctx["rank_price_master_map"]
+    lotmember_sku_meta_dict = ctx["lotmember_sku_meta_dict"]
+    member_group_master_dict = ctx["member_group_master_dict"]
+    est_cust_options = ctx["est_cust_options"]
+    est_cust_lookup = ctx["est_cust_lookup"]
+    est_cust_lookup_norm = ctx["est_cust_lookup_norm"]
+    est_cust_rank_map = ctx["est_cust_rank_map"]
+    raw_prod_title_map = ctx["raw_prod_title_map"]
+
+    _norm_comp_key_strict = ctx["_norm_comp_key_strict"]
+    _normalize_cust_rank_label = ctx["_normalize_cust_rank_label"]
+    lookup_group_info_by_comp = ctx["lookup_group_info_by_comp"]
+    load_saved_quotes = ctx["load_saved_quotes"]
+    upsert_saved_quote = ctx["upsert_saved_quote"]
+    delete_saved_quote = ctx["delete_saved_quote"]
+    create_lotmember_csv_bytes = ctx["create_lotmember_csv_bytes"]
+    get_next_smaregi_order_id = ctx["get_next_smaregi_order_id"]
+    _consume_smaregi_order_id = ctx["_consume_smaregi_order_id"]
+    create_smaregi_order_csv_bytes = ctx["create_smaregi_order_csv_bytes"]
+
+    code_to_name_map, all_calc_codes = _build_simulator_master_cache(
+        len(df), member_p_mtime, df, jan_title_dict, cost_master_dict, jan_master_dict, member_default_min_map, lotmember_sku_meta_dict
+    )
+    RANK_MULTIPLIERS = dict(EST_RANK_MULTIPLIERS)
+
+    def get_customer_rank_for_comp(cust_comp_name):
+        return resolve_customer_rank_for_comp(cust_comp_name, est_cust_rank_map, _norm_comp_key_strict)
+
+    def get_lot_price_for_comp_sku(cust_comp_name, sku):
+        return resolve_lot_price_for_comp_sku(cust_comp_name, sku, member_cust_sku_map, _norm_comp_key_strict)
+
+    def get_rank_price_for_sku(sku, rank_label, min_p):
+        return resolve_rank_price_for_sku(
+            sku, rank_label, min_p, rank_price_master_map, RANK_MULTIPLIERS, _normalize_cust_rank_label
+        )
+
+    def get_sku_details(sku_code, rank_selection="AUTO", cust_comp_name=""):
+        return resolve_sku_details(
+            sku_code,
+            rank_selection=rank_selection,
+            cust_comp_name=cust_comp_name,
+            jan_title_dict=jan_title_dict,
+            code_to_name_map=code_to_name_map,
+            jan_master_dict=jan_master_dict,
+            cost_master_dict=cost_master_dict,
+            member_default_min_map=member_default_min_map,
+            member_cust_sku_map=member_cust_sku_map,
+            est_cust_rank_map=est_cust_rank_map,
+            rank_price_master_map=rank_price_master_map,
+            rank_multipliers=RANK_MULTIPLIERS,
+            norm_comp_fn=_norm_comp_key_strict,
+            normalize_rank_fn=_normalize_cust_rank_label,
+        )
+
+    if "saved_estimates" not in st.session_state:
+        st.session_state.saved_estimates = load_saved_quotes()
+
+    est_staff_list = list(STAFF_MAP.values()) + ["（すべて表示）"]
+    col_menu_left, col_menu_right = st.columns([2.3, 1.3])
+    with col_menu_right:
+        _est_def_staff = active_bookmark_staff if active_bookmark_staff in est_staff_list else ("水原" if "水原" in est_staff_list else est_staff_list[0])
+        if st.session_state.get("est_staff_selector_box_v3") not in est_staff_list:
+            st.session_state["est_staff_selector_box_v3"] = _est_def_staff
+        est_staff = st.selectbox("👤 担当者（バッティング防止）", est_staff_list, key="est_staff_selector_box_v3")
+
+    s_key = est_staff
+    k_items, k_ver = f"quotation_items_{s_key}", f"editor_version_{s_key}"
+    k_comp, k_person, k_post, k_addr = f"in_cust_comp_{s_key}", f"in_cust_person_{s_key}", f"in_cust_post_{s_key}", f"in_cust_addr_{s_key}"
+    k_s_comp, k_s_person, k_s_post, k_s_addr, k_s_tel = f"in_ship_comp_{s_key}", f"in_ship_person_{s_key}", f"in_ship_post_{s_key}", f"in_ship_addr_{s_key}", f"in_ship_tel_{s_key}"
+    k_sel_c = f"sel_cust_choice_{s_key}"
+
+    if k_items not in st.session_state: st.session_state[k_items] = []
+    if k_ver not in st.session_state: st.session_state[k_ver] = 0
+    for k_f in [k_comp, k_person, k_post, k_addr, k_s_comp, k_s_person, k_s_post, k_s_addr, k_s_tel]:
+        if k_f not in st.session_state: st.session_state[k_f] = ""
+
+    if "load_target_estimate" in st.session_state and st.session_state["load_target_estimate"]:
+        loaded_est = st.session_state.pop("load_target_estimate")
+        st.session_state[k_comp] = loaded_est.get("cust_comp", "")
+        st.session_state[k_person] = loaded_est.get("cust_person", "")
+        st.session_state[k_post] = loaded_est.get("cust_post", "")
+        st.session_state[k_addr] = loaded_est.get("cust_addr", "")
+        st.session_state[k_s_comp] = loaded_est.get("ship_comp", "")
+        st.session_state[k_s_person] = loaded_est.get("ship_person", "")
+        st.session_state[k_s_post] = loaded_est.get("ship_post", "")
+        st.session_state[k_s_addr] = loaded_est.get("ship_addr", "")
+        st.session_state[k_s_tel] = loaded_est.get("ship_tel", "")
+        st.session_state[k_sel_c] = loaded_est.get("cust_comp", "（手動入力）") if loaded_est.get("cust_comp") else "（手動入力）"
+        st.session_state[f"q_no_{s_key}"] = loaded_est.get("q_no", f"{datetime.now().strftime('%Y%m%d')}-01")
+        st.session_state[f"q_memo_{s_key}"] = loaded_est.get("memo", "")
+        st.session_state[f"q_smemo_{s_key}"] = loaded_est.get("hitokoto", f"営業担当：{est_staff}")
+        st.session_state[f"q_ship_{s_key}"] = int(clean_num(loaded_est.get("shipping_fee", 0)))
+        st.session_state[k_items] = loaded_est.get("items", [])
+        st.session_state[k_ver] += 1
+        st.session_state["est_active_tab_v3"] = "📝 新規見積作成・シミュレーター"
+
+    staff_Filter_list = [e for e in st.session_state.saved_estimates if est_staff == "（すべて表示）" or e.get("staff", "") == est_staff or (est_staff in str(e.get("hitokoto", "")))]
+    tab_opt_new = "📝 新規見積作成・シミュレーター"
+    tab_opt_lot = "🏷️ 加盟店価格登録CSV作成（item_class_lotmember）"
+    tab_opt_list = f"📋 保存済み見積一覧・スマレジ注文CSV出力（{len(staff_Filter_list)}件）"
+    if "est_active_tab_v3" in st.session_state and st.session_state["est_active_tab_v3"] not in [tab_opt_new, tab_opt_lot, tab_opt_list]:
+        if str(st.session_state["est_active_tab_v3"]).startswith("📋"):
+            st.session_state["est_active_tab_v3"] = tab_opt_list
+        elif str(st.session_state["est_active_tab_v3"]).startswith("🏷️"):
+            st.session_state["est_active_tab_v3"] = tab_opt_lot
+        else:
+            st.session_state["est_active_tab_v3"] = tab_opt_new
+
+    with col_menu_left:
+        tab_choice = st.radio("機能メニュー", [tab_opt_new, tab_opt_lot, tab_opt_list], horizontal=True, key="est_active_tab_v3")
+
+    if tab_choice == tab_opt_lot:
+        st.markdown(f"##### 🏷️ 加盟店価格登録用CSV作成（`item_class_lotmember.csv`） &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
+        lot_items_key = f"lotmember_items_{s_key}"
+        lot_ver_key = f"lotmember_ver_{s_key}"
+        if lot_items_key not in st.session_state: st.session_state[lot_items_key] = []
+        if lot_ver_key not in st.session_state: st.session_state[lot_ver_key] = 0
+
+        grp_comp_list = [k for k in member_group_master_dict.keys() if not re.search(r'^\s*$', str(k))]
+        default_nascom_idx = grp_comp_list.index("株式会社ナスコム") if "株式会社ナスコム" in grp_comp_list else 0
+        c_lot1, c_lot2, c_lot3 = st.columns([2.2, 1.0, 1.0])
+        with c_lot1:
+            sel_lot_comp = st.selectbox("🏢 登録対象の会社名（加盟店グループ管理マスタ）", grp_comp_list if grp_comp_list else ["株式会社ナスコム"], index=default_nascom_idx, key=f"lot_comp_sel_{s_key}")
+        grp_info = lookup_group_info_by_comp(sel_lot_comp, member_group_master_dict)
+        with c_lot2:
+            in_grp_no = st.text_input("F列：グループ連番（自動反映）", value=grp_info.get("group_no", ""), key=f"lot_grp_no_{sel_lot_comp}_{s_key}")
+        with c_lot3:
+            in_mem_cd = st.text_input("G列：加盟店コード（自動反映）", value=grp_info.get("member_code", ""), key=f"lot_mem_cd_{sel_lot_comp}_{s_key}")
+
+        REG_TYPE_OPTIONS = ["新規 (n)", "更新 (u)"]
+
+        def apply_rank_to_lot_items(target_rank, current_cust=""):
+            if st.session_state[lot_items_key]:
+                for item in st.session_state[lot_items_key]:
+                    _, _, new_p, _, _, applied_lbl = get_sku_details(item["商品コード"], target_rank, current_cust)
+                    item["適用ランク"] = applied_lbl
+                    item["登録単価"] = int(new_p)
+                    item["粗利額"] = int(new_p) - int(item["単価原価"])
+                    item["粗利率"] = f"{(item['粗利額'] / int(new_p) * 100):.1f}%" if int(new_p) > 0 else "-"
+                st.session_state[lot_ver_key] += 1
+
+        def apply_regtype_to_lot_items(target_reg):
+            if st.session_state[lot_items_key]:
+                for item in st.session_state[lot_items_key]:
+                    item["登録区分"] = target_reg
+                st.session_state[lot_ver_key] += 1
+
+        lc_del, lc_clr, lc_reg_all, lc_rk_all = st.columns([1.4, 1.0, 1.6, 1.8])
+        trigger_lot_del = False
+        with lc_del:
+            if st.button("🗑️ 選択した行を削除", key=f"lot_btn_del_{s_key}"): trigger_lot_del = True
+        with lc_clr:
+            if st.button("全クリア", key=f"lot_btn_clr_{s_key}"):
+                st.session_state[lot_items_key] = []
+                st.session_state[lot_ver_key] += 1
+                st.rerun()
+        with lc_reg_all:
+            reg_all_k = f"lot_reg_all_{s_key}"
+            st.selectbox("🔄 登録区分一括変更", REG_TYPE_OPTIONS, index=1, key=reg_all_k, on_change=lambda: apply_regtype_to_lot_items(st.session_state[reg_all_k]))
+        with lc_rk_all:
+            rk_all_k = f"lot_rk_all_{s_key}"
+            st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_all_k, on_change=lambda: apply_rank_to_lot_items(st.session_state[rk_all_k], sel_lot_comp))
+
+        lot_cols_order = ["選択", "登録区分", "商品コード", "商品名", "最低下代", "適用ランク", "登録単価", "単価原価", "粗利額", "粗利率"]
+        if st.session_state[lot_items_key]:
+            raw_lot_df = pd.DataFrame(st.session_state[lot_items_key])
+            for c in lot_cols_order:
+                if c not in raw_lot_df.columns:
+                    raw_lot_df[c] = False if c == "選択" else ("更新 (u)" if c == "登録区分" else ("ロット単価" if c == "適用ランク" else ("-" if c == "粗利率" else 0)))
+            raw_lot_df["最低下代"] = raw_lot_df["最低下代"].apply(lambda x: int(clean_num(x)))
+            raw_lot_df["登録単価"] = raw_lot_df["登録単価"].apply(lambda x: int(clean_num(x)))
+            raw_lot_df["単価原価"] = raw_lot_df["単価原価"].apply(lambda x: int(clean_num(x)))
+            raw_lot_df["粗利額"] = raw_lot_df["登録単価"] - raw_lot_df["単価原価"]
+            raw_lot_df["粗利率"] = raw_lot_df.apply(lambda r: f"{(r['粗利額'] / r['登録単価'] * 100):.1f}%" if r['登録単価'] > 0 else "-", axis=1)
+            raw_lot_df = raw_lot_df[lot_cols_order]
+        else:
+            raw_lot_df = pd.DataFrame([{"選択": False, "登録区分": "更新 (u)", "商品コード": "", "商品名": "", "最低下代": 0, "適用ランク": "ロット単価", "登録単価": 0, "単価原価": 0, "粗利額": 0, "粗利率": "-"}], columns=lot_cols_order)
+
+        edited_lot_df = st.data_editor(
+            raw_lot_df,
+            column_config={
+                "選択": st.column_config.CheckboxColumn("選択", default=False, width="small"),
+                "登録区分": st.column_config.SelectboxColumn("A列：登録区分 (▼)", options=REG_TYPE_OPTIONS, required=True, width="small"),
+                "商品コード": st.column_config.SelectboxColumn("商品コード（検索・選択）", options=all_calc_codes, required=True, width="medium"),
+                "商品名": st.column_config.TextColumn("商品名", width="large"),
+                "最低下代": st.column_config.NumberColumn("最低下代", disabled=True, format="¥%d"),
+                "適用ランク": st.column_config.SelectboxColumn("適用ランク (▼)", options=STANDARD_RANKS, width="medium"),
+                "登録単価": st.column_config.NumberColumn("J列：登録単価（円）", min_value=0, step=1, format="¥%d"),
+                "単価原価": st.column_config.NumberColumn("単価原価", format="¥%d"),
+                "粗利額": st.column_config.NumberColumn("1個あたり粗利額", disabled=True, format="¥%d"),
+                "粗利率": st.column_config.TextColumn("粗利率", disabled=True)
+            },
+            num_rows="dynamic", use_container_width=True, hide_index=True, key=f"lot_editor_{s_key}_{st.session_state[lot_ver_key]}"
+        )
+
+        updated_lot_records, lot_needs_rerun = [], False
+        for idx_l, row_l in edited_lot_df.iterrows():
+            is_sel = bool(row_l.get("選択", False))
+            if trigger_lot_del and is_sel:
+                lot_needs_rerun = True
+                continue
+            c_code = str(row_l.get("商品コード", "")).strip() if pd.notna(row_l.get("商品コード")) else ""
+            if not c_code or c_code in ["None", "ABA-40"]: continue
+
+            prev_rec = st.session_state[lot_items_key][idx_l] if idx_l < len(st.session_state[lot_items_key]) else {}
+            prev_code = str(prev_rec.get("商品コード", "")).strip()
+            prev_rank = str(prev_rec.get("適用ランク", "ロット単価")).strip()
+            prev_price = int(clean_num(prev_rec.get("登録単価", 0)))
+            prev_reg = str(prev_rec.get("登録区分", "更新 (u)")).strip()
+
+            cur_reg = str(row_l.get("登録区分", "更新 (u)")).strip() if pd.notna(row_l.get("登録区分")) else "更新 (u)"
+            if cur_reg not in REG_TYPE_OPTIONS: cur_reg = "更新 (u)"
+            cur_rank = str(row_l.get("適用ランク", "ロット単価")).strip() if pd.notna(row_l.get("適用ランク")) else "ロット単価"
+            cur_price = int(clean_num(row_l.get("登録単価", 0)))
+            cur_cost = int(clean_num(row_l.get("単価原価", 0)))
+            cur_name = str(row_l.get("商品名", "")).strip() if pd.notna(row_l.get("商品名")) else ""
+            cur_min = int(clean_num(row_l.get("最低下代", 0)))
+
+            if c_code != prev_code or cur_price == 0:
+                auto_name_chk, _, auto_price_chk, auto_cost_chk, auto_min_chk, applied_lbl_chk = get_sku_details(c_code, "AUTO", sel_lot_comp)
+                cur_name, cur_price, cur_cost, cur_min, cur_rank = auto_name_chk, int(auto_price_chk), int(auto_cost_chk), int(auto_min_chk), applied_lbl_chk
+                lot_needs_rerun = True
+            else:
+                if cur_rank != prev_rank:
+                    if cur_rank != EST_MANUAL_LABEL:
+                        _, _, auto_price_chk, _, _, applied_lbl_chk = get_sku_details(c_code, cur_rank, sel_lot_comp)
+                        cur_price, cur_rank = int(auto_price_chk), applied_lbl_chk
+                    lot_needs_rerun = True
+                elif cur_price != prev_price:
+                    if cur_rank == EST_UNREGISTERED_LABEL and cur_price != EST_UNREGISTERED_PRICE and cur_price > 0:
+                        cur_rank = EST_MANUAL_LABEL
+                    lot_needs_rerun = True
+                elif cur_reg != prev_reg:
+                    lot_needs_rerun = True
+
+            unit_profit = cur_price - cur_cost
+            updated_lot_records.append({
+                "選択": False if trigger_lot_del else is_sel,
+                "登録区分": cur_reg,
+                "商品コード": c_code,
+                "商品名": cur_name,
+                "最低下代": cur_min,
+                "適用ランク": cur_rank,
+                "登録単価": cur_price,
+                "単価原価": cur_cost,
+                "粗利額": unit_profit,
+                "粗利率": f"{(unit_profit / cur_price * 100):.1f}%" if cur_price > 0 else "-"
+            })
+
+        if trigger_lot_del or lot_needs_rerun or len(updated_lot_records) != len(st.session_state[lot_items_key]):
+            st.session_state[lot_items_key] = updated_lot_records
+            st.session_state[lot_ver_key] += 1
+            st.rerun()
+        else:
+            st.session_state[lot_items_key] = updated_lot_records
+
+        if updated_lot_records:
+            l_df = pd.DataFrame(updated_lot_records)
+            avg_margin = (l_df["粗利額"].sum() / l_df["登録単価"].sum() * 100) if l_df["登録単価"].sum() > 0 else 0.0
+            st.markdown(f"""
+            <div class="total-card" style="margin-top:10px;">
+                <b>対象会社:</b> <span style="color:#1a73e8; font-weight:bold;">{sel_lot_comp}</span> (F列: <b>{in_grp_no}</b> / G列: <b>{in_mem_cd}</b>) &nbsp;|&nbsp;
+                <b>登録商品数:</b> <span style="font-size:16px; font-weight:bold; color:#d93025;">{len(l_df):,} 品目</span> (CSV出力: {len(l_df)*2:,} 行) &nbsp;|&nbsp;
+                <b>平均粗利率:</b> <span style="color:#188038; font-size:16px; font-weight:bold;">{avg_margin:.1f}%</span>
+            </div>
+            """, unsafe_allow_html=True)
+
+            csv_bytes_lot = create_lotmember_csv_bytes(updated_lot_records, in_grp_no, in_mem_cd, lotmember_sku_meta_dict)
+            st.download_button(
+                label="📥 item_class_lotmember.csv をダウンロード",
+                data=csv_bytes_lot,
+                file_name="item_class_lotmember.csv",
+                mime="text/csv",
+                type="primary",
+                use_container_width=True,
+                key=f"dl_lotmember_csv_{s_key}"
+            )
+
+    elif tab_choice.startswith("📝"):
+        st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
+        cust_options = est_cust_options
+        cust_lookup = est_cust_lookup
+
+        def _recalc_items_for_customer(target_comp_name):
+            if st.session_state[k_items]:
+                for itm in st.session_state[k_items]:
+                    sk_i = str(itm.get("商品コード", "")).strip()
+                    if not sk_i:
+                        continue
+                    _, _, new_p, new_cost, new_min, applied_lbl = get_sku_details(sk_i, "AUTO", target_comp_name)
+                    q_i = max(1, int(clean_num(itm.get("数量", 1))))
+                    c_i = int(new_cost) if int(new_cost) > 0 else int(clean_num(itm.get("単価原価", 0)))
+                    tot_i = q_i * int(new_p)
+                    prof_i = tot_i - (q_i * c_i)
+                    itm["適用ランク"] = applied_lbl
+                    itm["見積単価"] = int(new_p)
+                    itm["最低下代"] = int(new_min)
+                    itm["単価原価"] = c_i
+                    itm["合計金額"] = tot_i
+                    itm["粗利額"] = prof_i
+                    itm["粗利率"] = f"{(prof_i / tot_i * 100):.1f}%" if tot_i > 0 else "-"
+                st.session_state[k_ver] += 1
+
+        def on_customer_change():
+            selected = st.session_state.get(k_sel_c, "（手動入力）")
+            if selected == "（手動入力）" or selected not in cust_lookup:
+                for k_f in [k_comp, k_person, k_post, k_addr, k_s_comp, k_s_person, k_s_post, k_s_addr, k_s_tel]: st.session_state[k_f] = ""
+                _recalc_items_for_customer("")
+            else:
+                row_c = cust_lookup[selected]
+                def _gv(col_nm):
+                    v = row_c.get(col_nm, "")
+                    if v is None or (isinstance(v, float) and math.isnan(v)): return ""
+                    s = str(v).strip()
+                    return "" if s.lower() == "nan" else s
+                sei, mei = _gv("責任者姓"), _gv("責任者名")
+                p_name = f"{sei} {mei}".strip()
+                if p_name and "様" not in p_name: p_name += " 様"
+                p_code = _gv("郵便番号").replace(".0", "")
+                pref, a1, a2 = _gv("都道府県"), _gv("住所１"), _gv("住所２")
+                full_addr = f"{pref}{a1} {a2}".strip()
+                tel = _gv("電話番号")
+                st.session_state[k_comp] = st.session_state[k_s_comp] = selected
+                st.session_state[k_person] = st.session_state[k_s_person] = p_name
+                st.session_state[k_post] = st.session_state[k_s_post] = p_code
+                st.session_state[k_addr] = st.session_state[k_s_addr] = full_addr
+                st.session_state[k_s_tel] = tel
+                _recalc_items_for_customer(selected)
+
+        if st.session_state.get(k_sel_c) not in cust_options:
+            st.session_state[k_sel_c] = "（手動入力）"
+        st.selectbox("🔍 加盟店・取引先を選択（検索可能）", cust_options, key=k_sel_c, on_change=on_customer_change)
+        _sel_comp_preview = st.session_state.get(k_comp, "") or ("" if st.session_state.get(k_sel_c) == "（手動入力）" else st.session_state.get(k_sel_c, ""))
+        if _sel_comp_preview:
+            _c_rk_disp = get_customer_rank_for_comp(_sel_comp_preview)
+            _c_lot_cnt = int(member_cust_sku_counts.get(_norm_comp_key_strict(_sel_comp_preview), 0))
+            if _c_rk_disp:
+                st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク **`{_c_rk_disp}`** ＞ 未登録は **`登録無し (¥99,999)`**")
+            else:
+                st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク：**未設定**（ロット単価が無い商品は **`登録無し (¥99,999)`** を表示）")
+
+        col_addr1, col_addr2 = st.columns(2)
+        with col_addr1:
+            st.markdown("###### 📄 宛先情報（見積書 表面）")
+            q_cust_comp = st.text_input("宛先 会社名", key=k_comp)
+            q_cust_person = st.text_input("宛先 担当者名", key=k_person)
+            q_cust_post = st.text_input("宛先 郵便番号", key=k_post)
+            q_cust_addr = st.text_input("宛先 住所", key=k_addr)
+        with col_addr2:
+            st.markdown("###### 🚚 お届け先情報（送り先）")
+            ship_cust_comp = st.text_input("お届け先 会社名", key=k_s_comp)
+            ship_cust_person = st.text_input("お届け先 担当者名", key=k_s_person)
+            ship_cust_post = st.text_input("お届け先 郵便番号", key=k_s_post)
+            ship_cust_addr = st.text_input("お届け先 住所", key=k_s_addr)
+            ship_cust_tel = st.text_input("お届け先 TEL", key=k_s_tel)
+
+        hq1, hq2, hq3, hq4 = st.columns(4)
+        with hq1: q_no = st.text_input("見積番号", value=f"{datetime.now().strftime('%Y%m%d')}-01", key=f"q_no_{s_key}")
+        with hq2: q_date = st.date_input("お見積日", value=datetime.now().date(), key=f"q_date_{s_key}")
+        with hq3: q_exp_date = st.date_input("見積有効期限", value=(datetime.now() + timedelta(days=30)).date(), key=f"q_exp_{s_key}")
+        with hq4: q_payment = st.selectbox("お支払い方法", ["銀行振込", "代金引換", "現行通り", "掛け払い（月末締め翌月末払い）"], index=0, key=f"q_pay_{s_key}")
+
+        hq5, hq6, hq7 = st.columns([2, 2, 1])
+        with hq5: q_memo = st.text_input("伝達事項 / 発注NO等（CSV要望欄に連動）", placeholder="例: 発注NO.2352640", key=f"q_memo_{s_key}")
+        with hq6: q_staff_memo = st.text_input("営業担当・社内備考", value=f"営業担当：{est_staff}", key=f"q_smemo_{s_key}")
+        with hq7: q_shipping_fee = st.number_input("送料(税抜)", min_value=0, value=0, step=100, key=f"q_ship_{s_key}")
+
+        st.markdown("---")
+        st.markdown("##### 📑 複数品目のまとめ見積リスト（見積書作成）")
+
+        def apply_rank_to_all_items(target_rank, current_cust=""):
+            if st.session_state[k_items]:
+                for item in st.session_state[k_items]:
+                    _, _, new_p, _, _, applied_lbl = get_sku_details(item["商品コード"], target_rank, current_cust)
+                    item["適用ランク"], item["見積単価"] = applied_lbl, int(new_p)
+                    item["合計金額"] = int(item["数量"]) * int(new_p)
+                    item["粗利額"] = item["合計金額"] - (int(item["数量"]) * int(item["単価原価"]))
+                    item["粗利率"] = f"{(item['粗利額'] / item['合計金額'] * 100):.1f}%" if item["合計金額"] > 0 else "-"
+                st.session_state[k_ver] += 1
+
+        c_btn_del, c_btn_clear, c_rank_box, c_btn_recalc = st.columns([1.4, 1.0, 2.1, 1.5])
+        trigger_delete_selected = False
+        with c_btn_del:
+            if st.button("🗑️ 選択した行を削除", key=f"btn_del_{s_key}"): trigger_delete_selected = True
+        with c_btn_clear:
+            if st.button("全クリア", key=f"btn_clr_{s_key}"):
+                st.session_state[k_items] = []
+                st.session_state[k_ver] += 1
+                st.rerun()
+        with c_rank_box:
+            rk_key = f"in_cust_rank_{s_key}"
+            if st.session_state.get(rk_key) not in BULK_RANK_OPTIONS:
+                st.session_state[rk_key] = EST_AUTO_BULK_LABEL
+            st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_key, on_change=lambda: apply_rank_to_all_items(st.session_state[rk_key], q_cust_comp), label_visibility="collapsed")
+        with c_btn_recalc:
+            if st.button("🔄 優先順で再判定", key=f"btn_recalc_auto_{s_key}", use_container_width=True, help="全行を『加盟店価格ロット単価 ＞ 得意先ランク ＞ 登録無し(¥99,999)』で再計算します"):
+                _recalc_items_for_customer(q_cust_comp)
+                st.rerun()
+
+        cols_order = ["選択", "商品コード", "商品名", "JANコード", "最低下代", "適用ランク", "数量", "見積単価", "合計金額", "単価原価", "粗利額", "粗利率"]
+        if st.session_state[k_items]:
+            raw_items_df = pd.DataFrame(st.session_state[k_items])
+            for c in cols_order:
+                if c not in raw_items_df.columns:
+                    raw_items_df[c] = False if c == "選択" else ("ロット単価" if c == "適用ランク" else ("-" if c == "粗利率" else 0))
+            raw_items_df["数量"] = raw_items_df["数量"].apply(lambda x: max(1, int(clean_num(x))))
+            raw_items_df["最低下代"] = raw_items_df["最低下代"].apply(lambda x: int(clean_num(x)))
+            raw_items_df["見積単価"] = raw_items_df["見積単価"].apply(lambda x: int(clean_num(x)))
+            raw_items_df["単価原価"] = raw_items_df["単価原価"].apply(lambda x: int(clean_num(x)))
+            raw_items_df["合計金額"] = raw_items_df["数量"] * raw_items_df["見積単価"]
+            raw_items_df["粗利額"] = raw_items_df["合計金額"] - (raw_items_df["数量"] * raw_items_df["単価原価"])
+            raw_items_df["粗利率"] = raw_items_df.apply(lambda r: f"{(r['粗利額'] / r['合計金額'] * 100):.1f}%" if r['合計金額'] > 0 else "-", axis=1)
+            raw_items_df = raw_items_df[cols_order]
+        else:
+            raw_items_df = pd.DataFrame([{"選択": False, "商品コード": "", "商品名": "", "JANコード": "", "最低下代": 0, "適用ランク": "ロット単価", "数量": 1, "見積単価": 0, "合計金額": 0, "単価原価": 0, "粗利額": 0, "粗利率": "-"}], columns=cols_order)
+
+        edited_df = st.data_editor(
+            raw_items_df,
+            column_config={
+                "選択": st.column_config.CheckboxColumn("選択", default=False, width="small"),
+                "商品コード": st.column_config.SelectboxColumn("商品コード（検索・選択）", options=all_calc_codes, required=True, width="medium"),
+                "商品名": st.column_config.TextColumn("商品名", width="large"),
+                "JANコード": st.column_config.TextColumn("JANコード"),
+                "最低下代": st.column_config.NumberColumn("最低下代", disabled=True, format="¥%d"),
+                "適用ランク": st.column_config.SelectboxColumn("適用ランク (▼)", options=STANDARD_RANKS, width="medium"),
+                "数量": st.column_config.NumberColumn("数量", min_value=1, step=1),
+                "見積単価": st.column_config.NumberColumn("見積単価（円）", min_value=0, step=10, format="¥%d"),
+                "合計金額": st.column_config.NumberColumn("合計金額", disabled=True, format="¥%d"),
+                "単価原価": st.column_config.NumberColumn("単価原価", format="¥%d"),
+                "粗利額": st.column_config.NumberColumn("粗利額", disabled=True, format="¥%d"),
+                "粗利率": st.column_config.TextColumn("粗利率", disabled=True)
+            },
+            num_rows="dynamic", use_container_width=True, hide_index=True, key=f"quote_editor_{s_key}_{st.session_state[k_ver]}"
+        )
+
+        updated_records, needs_rerun = [], False
+        for idx_e, row_e in edited_df.iterrows():
+            is_selected = bool(row_e.get("選択", False))
+            if trigger_delete_selected and is_selected:
+                needs_rerun = True
+                continue
+            c_code = str(row_e["商品コード"]).strip() if pd.notna(row_e["商品コード"]) else ""
+            if not c_code or c_code in ["None", "ABA-40"]: continue
+
+            prev_rec = st.session_state[k_items][idx_e] if idx_e < len(st.session_state[k_items]) else {}
+            prev_code = str(prev_rec.get("商品コード", "")).strip()
+            prev_rank = str(prev_rec.get("適用ランク", "ロット単価")).strip()
+            prev_qty = int(clean_num(prev_rec.get("数量", 1)))
+            prev_price = int(clean_num(prev_rec.get("見積単価", 0)))
+
+            cur_qty = max(1, int(clean_num(row_e.get("数量", 1))))
+            cur_rank = str(row_e.get("適用ランク", "ロット単価")).strip() if pd.notna(row_e.get("適用ランク")) else "ロット単価"
+            cur_price = int(clean_num(row_e.get("見積単価", 0)))
+            cur_cost = int(clean_num(row_e.get("単価原価", 0)))
+            cur_name = str(row_e.get("商品名", "")).strip() if pd.notna(row_e.get("商品名")) else ""
+            cur_jan = str(row_e.get("JANコード", "")).strip() if pd.notna(row_e.get("JANコード")) else ""
+            cur_min = int(clean_num(row_e.get("最低下代", 0)))
+
+            if c_code != prev_code or cur_price == 0:
+                auto_name, auto_jan, auto_price, auto_cost, auto_min, applied_lbl = get_sku_details(c_code, "AUTO", q_cust_comp)
+                cur_name, cur_jan, cur_price, cur_cost, cur_min, cur_rank = auto_name, str(auto_jan), int(auto_price), int(auto_cost), int(auto_min), applied_lbl
+                needs_rerun = True
+            else:
+                if cur_rank != prev_rank:
+                    if cur_rank != EST_MANUAL_LABEL:
+                        _, _, auto_price, _, _, applied_lbl = get_sku_details(c_code, cur_rank, q_cust_comp)
+                        cur_price, cur_rank = int(auto_price), applied_lbl
+                    needs_rerun = True
+                elif cur_price != prev_price:
+                    if cur_rank == EST_UNREGISTERED_LABEL and cur_price != EST_UNREGISTERED_PRICE and cur_price > 0:
+                        cur_rank = EST_MANUAL_LABEL
+                    needs_rerun = True
+                elif cur_qty != prev_qty:
+                    needs_rerun = True
+                if (not cur_name or cur_name in ("None", "nan", c_code)) or (not cur_jan or cur_jan in ("None", "nan")) or (cur_min == 0):
+                    auto_name, auto_jan, _, auto_cost, auto_min, _ = get_sku_details(c_code, "AUTO", q_cust_comp)
+                    if (not cur_name or cur_name in ("None", "nan", c_code)) and auto_name and auto_name != cur_name:
+                        cur_name = auto_name
+                        needs_rerun = True
+                    if (not cur_jan or cur_jan in ("None", "nan")) and auto_jan and str(auto_jan) != cur_jan:
+                        cur_jan = str(auto_jan)
+                        needs_rerun = True
+                    if int(auto_cost) > 0 and cur_cost == 0:
+                        cur_cost = int(auto_cost)
+                        needs_rerun = True
+                    if cur_min == 0 and int(auto_min) > 0:
+                        cur_min = int(auto_min)
+                        needs_rerun = True
+
+            new_total = cur_qty * cur_price
+            new_profit = new_total - (cur_qty * cur_cost)
+            updated_records.append({
+                "選択": False if trigger_delete_selected else is_selected, "商品コード": c_code, "商品名": cur_name,
+                "JANコード": cur_jan, "最低下代": cur_min, "適用ランク": cur_rank, "数量": cur_qty,
+                "見積単価": cur_price, "合計金額": new_total, "単価原価": cur_cost, "粗利額": new_profit,
+                "粗利率": f"{(new_profit / new_total * 100):.1f}%" if new_total > 0 else "-"
+            })
+
+        if trigger_delete_selected or needs_rerun or len(updated_records) != len(st.session_state[k_items]):
+            st.session_state[k_items] = updated_records
+            st.session_state[k_ver] += 1
+            st.rerun()
+        else:
+            st.session_state[k_items] = updated_records
+
+        if updated_records:
+            calc_df = pd.DataFrame(updated_records)
+            q_tot_qty, q_tot_unit_price, q_tot_sales, q_tot_profit = int(calc_df["数量"].sum()), int(calc_df["見積単価"].sum()), int(calc_df["合計金額"].sum()), int(calc_df["粗利額"].sum())
+            q_tot_margin = (q_tot_profit / q_tot_sales * 100) if q_tot_sales > 0 else 0.0
+            q_tax = int(round((q_tot_sales + q_shipping_fee) * 0.10))
+            q_grand_total = q_tot_sales + q_shipping_fee + q_tax
+
+            _unreg_skus = [
+                str(r["商品コード"]) for r in updated_records
+                if r.get("適用ランク") == EST_UNREGISTERED_LABEL or int(clean_num(r.get("見積単価", 0))) == EST_UNREGISTERED_PRICE
+            ]
+            if _unreg_skus:
+                st.warning(
+                    f"⚠️ **価格未登録（`登録無し` / `¥99,999`）の商品が {len(_unreg_skus)} 品目あります：** `{', '.join(_unreg_skus)}`  \n"
+                    f"表の **「適用ランク」** を選ぶか、**「見積単価」** を直接入力してください（入力すると自動で手動入力へ切り替わります）。"
+                )
+
+            st.markdown(f"""
+            <div class="total-card" style="margin-top:10px;">
+                <b>数量合計:</b> <span style="font-size:16px; font-weight:bold; color:#1a73e8;">{q_tot_qty:,} 個</span> &nbsp;|&nbsp;
+                <b>税抜商品計:</b> <span style="font-size:16px; font-weight:bold;">¥{q_tot_sales:,}</span> &nbsp;|&nbsp;
+                <b>送料(税抜):</b> ¥{q_shipping_fee:,} &nbsp;|&nbsp;
+                <b>消費税:</b> ¥{q_tax:,} &nbsp;|&nbsp;
+                <b>税込合計額:</b> <span style="color:#d93025; font-size:18px; font-weight:bold;">¥{q_grand_total:,}</span> &nbsp;|&nbsp;
+                <b>粗利額:</b> <span style="color:#188038; font-size:16px; font-weight:bold;">¥{q_tot_profit:,}</span> (粗利率: <b>{q_tot_margin:.1f}%</b>)
+            </div>
+            """, unsafe_allow_html=True)
+
+            row_cust_master = cust_lookup.get(q_cust_comp) or est_cust_lookup_norm.get(_norm_comp_key_strict(q_cust_comp)) or {}
+            def _cm_str(k_col, default_v=""):
+                v = row_cust_master.get(k_col, None) if isinstance(row_cust_master, (dict, pd.Series)) else None
+                if v is None or (isinstance(v, float) and math.isnan(v)):
+                    return default_v
+                s = str(v).strip()
+                return default_v if (not s or s.lower() == "nan") else s
+            _raw_cid = _cm_str("加盟店ID", _cm_str("顧客ID", ""))
+            cust_id_val = _raw_cid.replace(".0", "") if _raw_cid else -1
+            cust_sei_val = _cm_str("責任者姓", "ご担当者")
+            cust_mei_val = _cm_str("責任者名", "様")
+            cust_k_sei = _cm_str("責任者姓カナ", "")
+            cust_k_mei = _cm_str("責任者名カナ", "")
+            cust_email_val = _cm_str("メールアドレス", "")
+            cust_fax_val = _cm_str("FAX番号", "")
+            cust_pref_val = _cm_str("都道府県", "")
+            cust_addr1_val = _cm_str("住所１", q_cust_addr)
+            cust_addr2_val = _cm_str("住所２", "")
+            cust_rank_label = _cm_str("加盟店ランク", "登録無し")
+
+            current_estimate_obj = {
+                "id": len(st.session_state.saved_estimates) + 840, "q_no": q_no, "staff": est_staff,
+                "created_at": datetime.now().strftime("%Y/%m/%d %H:%M"), "q_date": q_date.strftime("%Y/%m/%d"),
+                "q_exp_date": q_exp_date.strftime("%Y/%m/%d"), "payment": q_payment, "cust_id": cust_id_val,
+                "cust_comp": q_cust_comp, "cust_person": q_cust_person, "cust_sei": cust_sei_val, "cust_mei": cust_mei_val,
+                "cust_kana_sei": cust_k_sei, "cust_kana_mei": cust_k_mei, "cust_post": q_cust_post, "cust_pref": cust_pref_val,
+                "cust_addr": q_cust_addr, "cust_addr1": cust_addr1_val, "cust_addr2": cust_addr2_val, "cust_tel": ship_cust_tel,
+                "cust_fax": cust_fax_val, "cust_email": cust_email_val, "rank_name": cust_rank_label, "ship_comp": ship_cust_comp,
+                "ship_person": ship_cust_person, "ship_sei": cust_sei_val, "ship_mei": cust_mei_val, "ship_post": ship_cust_post,
+                "ship_pref": cust_pref_val, "ship_addr": ship_cust_addr, "ship_addr1": ship_cust_addr, "ship_addr2": "",
+                "ship_tel": ship_cust_tel, "shipping_fee": q_shipping_fee, "cod_fee": 0, "sub_total": q_tot_sales,
+                "tax": q_tax, "grand_total": q_grand_total, "memo": q_memo, "hitokoto": q_staff_memo, "items": updated_records
+            }
+
+            def generate_quote_excel_exact_style(df_calc):
+                return generate_quote_excel_bytes(
+                    df_calc,
+                    {
+                        "q_cust_post": q_cust_post,
+                        "q_cust_addr": q_cust_addr,
+                        "q_cust_comp": q_cust_comp,
+                        "q_cust_person": q_cust_person,
+                        "q_grand_total": q_grand_total,
+                        "q_payment": q_payment,
+                        "ship_cust_post": ship_cust_post,
+                        "ship_cust_addr": ship_cust_addr,
+                        "ship_cust_comp": ship_cust_comp,
+                        "ship_cust_person": ship_cust_person,
+                        "ship_cust_tel": ship_cust_tel,
+                        "q_date": q_date,
+                        "q_no": q_no,
+                        "q_exp_date": q_exp_date,
+                        "q_tot_qty": q_tot_qty,
+                        "q_tot_unit_price": q_tot_unit_price,
+                        "q_tot_sales": q_tot_sales,
+                        "q_shipping_fee": q_shipping_fee,
+                        "q_tax": q_tax,
+                    },
+                    hanko_bytes=hanko_bytes,
+                )
+
+            hanko_base64 = _encode_hanko_b64_cached(hanko_bytes)
+            pdf_rows_html = "".join([
+                f"<tr><td style='text-align:center;'>{idx + 1}</td><td style='text-align:left;'>{r['商品名']} ({r['商品コード']})</td>"
+                f"<td style='text-align:center;'>{r['JANコード']}</td><td style='text-align:right;'>{r['数量']:,}</td>"
+                f"<td style='text-align:right;'>¥{r['見積単価']:,}</td><td style='text-align:right;'>¥{r['合計金額']:,}</td></tr>"
+                for idx, r in calc_df.iterrows()
+            ])
+            hanko_img_tag = f'<img src="data:image/png;base64,{hanko_base64}" style="position:absolute; right:15px; top:5px; width:75px; height:75px; opacity:0.92;" />' if hanko_bytes else ''
+
+            pdf_template_html = f"""
+            <!DOCTYPE html><html><head><meta charset="utf-8"><title>御見積書_{q_cust_comp}</title>
+            <style>
+                @media print {{ @page {{ size: A4 portrait; margin: 12mm; }} body {{ -webkit-print-color-adjust: exact; }} .no-print {{ display: none !important; }} }}
+                body {{ font-family: "Yu Gothic", "Meiryo", sans-serif; color: #111827; padding: 10px; max-width: 800px; margin: 0 auto; }}
+                .title {{ text-align: center; font-size: 26px; font-weight: bold; letter-spacing: 12px; padding-bottom: 6px; border-bottom: 2px solid #111; margin-bottom: 20px; }}
+                .header-flex {{ display: flex; justify-content: space-between; margin-bottom: 15px; }}
+                .cust-area {{ font-size: 14px; line-height: 1.6; width: 55%; }}
+                .cust-comp, .cust-person {{ font-size: 17px; font-weight: bold; margin-top: 2px; }}
+                .company-area {{ position: relative; font-size: 12px; line-height: 1.5; width: 45%; padding-left: 20px; }}
+                .company-name {{ font-size: 15px; font-weight: bold; }}
+                .section-header {{ background: #e5e7eb; border: 1px solid #9ca3af; padding: 4px 10px; font-weight: bold; font-size: 14px; margin-top: 15px; margin-bottom: 10px; }}
+                .content-box {{ font-size: 14px; line-height: 1.8; margin-left: 10px; }}
+                .quote-table {{ width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }}
+                .quote-table th {{ background: #f3f4f6; border: 1px solid #9ca3af; padding: 7px 6px; }}
+                .quote-table td {{ border: 1px solid #d1d5db; padding: 7px 8px; font-variant-numeric: tabular-nums; }}
+                .summary-table {{ width: 340px; margin-left: auto; margin-top: 10px; border-collapse: collapse; font-size: 13px; }}
+                .summary-table td {{ border: 1px solid #9ca3af; padding: 6px 10px; }}
+                .btn-print {{ background: #2563eb; color: #fff; padding: 10px 22px; border: none; border-radius: 6px; font-size: 15px; font-weight: bold; cursor: pointer; }}
+            </style></head><body>
+                <div class="no-print" style="text-align:right; margin-bottom:12px;"><button class="btn-print" onclick="window.print();">🖨️ PDFとして保存 / 印刷する</button></div>
+                <div class="title">見積書</div>
+                <div class="header-flex">
+                    <div class="cust-area"><div>{'〒 ' + q_cust_post if q_cust_post else ''}</div><div>{q_cust_addr}</div><div class="cust-comp">{q_cust_comp}</div><div class="cust-person">{q_cust_person}</div></div>
+                    <div class="company-area">{hanko_img_tag}<div class="company-name">スマイルキッズ株式会社</div><div>住所: 〒537-0003 大阪市東成区神路4丁目3番18号</div><div>TEL : 06-6976-1371 &nbsp; FAX : 06-6976-8940</div></div>
+                </div>
+                <div class="section-header">見積内容</div>
+                <div class="content-box"><div>■見積金額 : <b>{q_grand_total:,} 円</b> (税込)</div><div>■お支払い方法 : {q_payment}</div></div>
+                <table class="quote-table"><thead><tr><th style="width:35px;">No.</th><th>品名・規格</th><th style="width:140px;">JANコード</th><th style="width:75px;">数量</th><th style="width:90px;">単価</th><th style="width:105px;">金額</th></tr></thead>
+                <tbody>{pdf_rows_html}<tr style="background:#f9fafb; font-weight:bold; border-top:2px solid #9ca3af;"><td colspan="3" style="text-align:center;">小計 / 合計</td><td style="text-align:right;">{q_tot_qty:,}</td><td style="text-align:right;">¥{q_tot_unit_price:,}</td><td style="text-align:right;">¥{q_tot_sales:,}</td></tr></tbody></table>
+                <table class="summary-table">
+                    <tr><td style="background:#f3f4f6; text-align:center; font-weight:bold;">税抜金額合計</td><td style="text-align:right; font-weight:bold;">¥{q_tot_sales:,}</td></tr>
+                    <tr><td style="background:#f3f4f6; text-align:center; font-weight:bold;">送料 (税抜)</td><td style="text-align:right; font-weight:bold;">¥{q_shipping_fee:,}</td></tr>
+                    <tr><td style="background:#f3f4f6; text-align:center; font-weight:bold;">消費税 (10%)</td><td style="text-align:right; font-weight:bold;">¥{q_tax:,}</td></tr>
+                    <tr style="background:#f9fafb;"><td style="background:#e5e7eb; text-align:center; font-weight:bold; font-size:14px;">税込合計金額</td><td style="text-align:right; font-weight:bold; font-size:15px; color:#d93025;">¥{q_grand_total:,}</td></tr>
+                </table>
+            </body></html>
+            """
+
+            next_smaregi_id = get_next_smaregi_order_id()
+            csv_bytes_ready = create_smaregi_order_csv_bytes(
+                current_estimate_obj, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=next_smaregi_id
+            )
+
+            st.caption(f"🔢 **スマレジ注文番号（AR列）自動採番中**：今回の出力番号 **`{next_smaregi_id}`**（ルール：`西暦下1桁`＋`月日`＋`800番台連番`／CSV出力のたびに 800 ➔ 801 ➔ 802… と自動で＋1カウントアップし、翌日は 800 からリセットされます）")
+
+            file_prefix = q_cust_comp.replace(' ', '_') if q_cust_comp else "御見積書"
+            btn_c1, btn_c2, btn_c3 = st.columns([1.4, 1.4, 1.8])
+            with btn_c1:
+                if st.button("💾 この見積を保存して一覧へ登録", use_container_width=True, key=f"save_btn_{s_key}"):
+                    st.session_state.saved_estimates = upsert_saved_quote(current_estimate_obj)
+                    st.success("✅ 保存済み見積一覧に登録しました！（同時編集マージ保存＆バックアップ済）")
+            with btn_c2:
+                st.download_button(
+                    label="📥 御見積書（Excel・角印付き）",
+                    data=generate_quote_excel_exact_style(calc_df),
+                    file_name=f"御見積書_{file_prefix}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True, key=f"dl_excel_{s_key}"
+                )
+            with btn_c3:
+                st.download_button(
+                    label=f"🛒 注文確定：スマレジCSV出力 (注文番号:{next_smaregi_id})",
+                    data=csv_bytes_ready,
+                    file_name=f"order_{next_smaregi_id}_{_now_jst_safe().strftime('%Y%m%d_%H%M')}.csv",
+                    mime="text/csv", type="primary", use_container_width=True,
+                    key=f"dl_csv_{s_key}_{next_smaregi_id}",
+                    on_click=_consume_smaregi_order_id,
+                    args=(next_smaregi_id,)
+                )
+            st.write("")
+            with st.expander("👁️ PDFプレビュー表示＆ワンクリックPDF保存（クリックして開く）", expanded=False):
+                components.html(pdf_template_html, height=720, scrolling=True)
+
+    elif tab_choice.startswith("📋"):
+        st.markdown(f"##### 📋 保存済み見積一覧（担当: {est_staff}）")
+        if not staff_Filter_list:
+            st.info(f"担当「{est_staff}」の保存された見積もりはありません。")
+        else:
+            saved_next_smaregi_id = get_next_smaregi_order_id()
+            st.caption(f"🔢 **つぎのスマレジCSV注文番号（AR列）：** **`{saved_next_smaregi_id}`**（出力するたびに 800 ➔ 801 ➔ 802… と自動で＋1カウントアップします）")
+            search_est_kw = st.text_input("🔍 見積番号・会社名・商品名で絞り込み", placeholder="例: アーネスト, ナスコム, ABA-105...")
+            for idx_q, est in enumerate(st.session_state.saved_estimates):
+                if est_staff != "（すべて表示）" and est.get("staff", "") != est_staff and (est_staff not in str(est.get("hitokoto", ""))):
+                    continue
+                if search_est_kw.strip() and search_est_kw.strip() not in json.dumps(est, ensure_ascii=False):
+                    continue
+
+                est_comp_name = est.get("cust_comp", "") or est.get("ship_comp", "")
+                matched_grp = lookup_group_info_by_comp(est_comp_name, member_group_master_dict)
+                g_no_est = matched_grp.get("group_no", "")
+                m_cd_est = matched_grp.get("member_code", "")
+                grp_badge_str = f" &nbsp;|&nbsp; <span style='color:#1d4ed8; font-size:12px;'>[グループ連番: <b>{g_no_est or '未検出'}</b> / 加盟店コード: <b>{m_cd_est or '未検出'}</b>]</span>"
+
+                st.markdown(f"""
+                <div class="est-card"><div class="est-header">
+                    <div><span class="badge-green">店</span> &nbsp;<b>見積番号: {est.get('q_no', '')}</b> &nbsp;|&nbsp; <b>担当:</b> {est.get('staff', est_staff)} &nbsp;|&nbsp; <b>見積日時:</b> {est.get('created_at', '')}{grp_badge_str}</div>
+                    <div><b>税込見積総額:</b> <span style="color:#d93025; font-size:16px; font-weight:bold;">¥{int(est.get('grand_total', 0)):,}</span></div>
+                </div></div>
+                """, unsafe_allow_html=True)
+
+                c_info1, c_info2, c_items = st.columns([1.5, 1.5, 2.5])
+                with c_info1:
+                    st.markdown("**【宛先情報】**")
+                    st.write(f"🏢 **{est.get('cust_comp', '')}** / 👤 {est.get('cust_person', '')}")
+                    st.write(f"〒{est.get('cust_post', '')} {est.get('cust_addr', '')}")
+                with c_info2:
+                    st.markdown("**【お届け先・備考】**")
+                    st.write(f"🏢 {est.get('ship_comp', '')}")
+                    if est.get('memo'): st.info(f"伝達事項: {est.get('memo')}")
+                with c_items:
+                    items_df = pd.DataFrame(est.get("items", []))
+                    if not items_df.empty:
+                        st.dataframe(items_df[[c for c in ["商品コード", "商品名", "数量", "見積単価", "合計金額", "粗利額", "粗利率"] if c in items_df.columns]], use_container_width=True, hide_index=True)
+
+                b_col1, b_col_lot_mode, b_col_lot_dl, b_col2, b_col3 = st.columns([1.8, 0.9, 1.9, 1.3, 0.8])
+                with b_col1:
+                    st.download_button(
+                        label=f"🛒 注文確定：スマレジCSV出力 ({saved_next_smaregi_id})",
+                        data=create_smaregi_order_csv_bytes(
+                            est, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=saved_next_smaregi_id
+                        ),
+                        file_name=f"order_{saved_next_smaregi_id}_{_now_jst_safe().strftime('%Y%m%d_%H%M')}.csv",
+                        mime="text/csv", use_container_width=True,
+                        key=f"dl_saved_csv_{idx_q}_{est.get('q_no')}_{saved_next_smaregi_id}",
+                        on_click=_consume_smaregi_order_id,
+                        args=(saved_next_smaregi_id,)
+                    )
+                with b_col_lot_mode:
+                    sel_est_ctrl = st.selectbox(
+                        "A列区分",
+                        ["更新 (u)", "新規 (n)"],
+                        index=0,
+                        key=f"est_lot_ctrl_{idx_q}_{est.get('q_no')}",
+                        label_visibility="collapsed"
+                    )
+                with b_col_lot_dl:
+                    ctrl_code = "n" if "n" in sel_est_ctrl else "u"
+                    st.download_button(
+                        label="🏷️ 価格登録CSV出力 (lotmember)",
+                        data=create_lotmember_csv_bytes(est.get("items", []), g_no_est, m_cd_est, lotmember_sku_meta_dict, default_ctrl=ctrl_code),
+                        file_name="item_class_lotmember.csv",
+                        mime="text/csv",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"dl_saved_lotcsv_{idx_q}_{est.get('q_no')}"
+                    )
+                with b_col2:
+                    if st.button("✏️ 編集画面に読込", use_container_width=True, key=f"load_est_{idx_q}"):
+                        st.session_state["load_target_estimate"] = est
+                        st.rerun()
+                _est_del_key = f"_confirm_del_est_{idx_q}_{est.get('q_no', '')}"
+                with b_col3:
+                    if st.button("🗑️ 削除", use_container_width=True, key=f"del_est_{idx_q}"):
+                        st.session_state[_est_del_key] = True
+                        st.rerun()
+                if st.session_state.get(_est_del_key):
+                    dc_warn, dc_yes, dc_no = st.columns([3.4, 1.3, 1.0])
+                    with dc_warn:
+                        st.warning(f"⚠️ 見積番号 **{est.get('q_no', '')}**（{est.get('cust_comp', '')}）を本当に削除しますか？")
+                    with dc_yes:
+                        st.write("")
+                        if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"del_est_yes_{idx_q}"):
+                            st.session_state.pop(_est_del_key, None)
+                            st.session_state.saved_estimates = delete_saved_quote(est)
+                            st.rerun()
+                    with dc_no:
+                        st.write("")
+                        if st.button("キャンセル", use_container_width=True, key=f"del_est_no_{idx_q}"):
+                            st.session_state.pop(_est_del_key, None)
+                            st.rerun()
+                st.markdown("<hr style='margin:12px 0; border:0; border-top:1px dashed #cbd5e1;'>", unsafe_allow_html=True)
+
+    st.stop()

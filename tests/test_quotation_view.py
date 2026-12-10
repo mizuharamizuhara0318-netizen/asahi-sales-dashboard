@@ -1,0 +1,180 @@
+# -*- coding: utf-8 -*-
+"""
+views/quotation_view.py のダミーデータ単体テスト（Step 3-8）
+※実データCSV/Parquet・認証情報は一切読み取らない
+"""
+from datetime import date
+import io
+import re
+import unicodedata
+import unittest
+
+import openpyxl
+import pandas as pd
+
+from views.quotation_view import (
+    EST_MANUAL_LABEL,
+    EST_UNREGISTERED_LABEL,
+    EST_UNREGISTERED_PRICE,
+    build_simulator_master_maps,
+    resolve_customer_rank_for_comp,
+    resolve_lot_price_for_comp_sku,
+    resolve_rank_price_for_sku,
+    resolve_sku_details,
+    generate_quote_excel_bytes,
+)
+
+
+def _dummy_norm_comp(s):
+    return re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", str(s or "")))
+
+
+def _dummy_norm_rank(s):
+    t = str(s or "").strip()
+    return t if t in ("1.05倍", "1.1倍", "1.2倍") else ""
+
+
+class TestQuotationView(unittest.TestCase):
+    def test_build_simulator_master_maps_excludes_parent_and_aba40(self):
+        df = pd.DataFrame([
+            {"商品コード": "AAA-10", "商品名": "旧名A"},
+            {"商品コード": "AAA-100", "商品名": "子品番A"},
+            {"商品コード": "ABA-40", "商品名": "除外対象"},
+            {"商品コード": "BBB-1", "商品名": "実SKU親"},
+            {"商品コード": "BBB-10", "商品名": "実SKU子"},
+        ])
+        jan_title = {"AAA-100": "正規タイトルA100", "EMPTY-1": "nan"}
+        cost = {"AAA-100": 300, "BBB-1": 200, "BBB-10": 250}
+        jan = {"AAA-100": "4962644000001"}
+        min_map = {"BBB-1": 400}
+        lot_meta = {}
+
+        name_map, calc_codes = build_simulator_master_maps(df, jan_title, cost, jan, min_map, lot_meta)
+        self.assertEqual(name_map["AAA-100"], "正規タイトルA100")
+        self.assertNotIn("ABA-40", calc_codes)
+        # AAA-10 は valid_real_skus になく AAA-100 の接頭辞なので除外される
+        self.assertNotIn("AAA-10", calc_codes)
+        self.assertIn("AAA-100", calc_codes)
+        # BBB-1 は valid_real_skus にあるので残る
+        self.assertIn("BBB-1", calc_codes)
+        self.assertIn("BBB-10", calc_codes)
+
+        # 空DFでも安全動作
+        n_empty, c_empty = build_simulator_master_maps(pd.DataFrame(), {"X-1": "商品X"}, {"X-1": 100}, {}, {}, {})
+        self.assertEqual(n_empty["X-1"], "商品X")
+        self.assertEqual(c_empty, ["X-1"])
+
+    def test_resolve_rank_price_for_sku(self):
+        mults = {"1.05倍": 1.05, "1.1倍": 1.10, "1.2倍": 1.20}
+        rank_master = {("SKU-1", "1.1倍"): 580}
+
+        # マスタ登録優先
+        self.assertEqual(
+            resolve_rank_price_for_sku("SKU-1", "1.1倍", 500, rank_master, mults, _dummy_norm_rank),
+            580,
+        )
+        # 未登録は min_p * mult
+        self.assertEqual(
+            resolve_rank_price_for_sku("SKU-1", "1.2倍", 500, rank_master, mults, _dummy_norm_rank),
+            600,
+        )
+        # 無効ランク・min_p=0 は 0
+        self.assertEqual(
+            resolve_rank_price_for_sku("SKU-1", "不明ランク", 500, rank_master, mults, _dummy_norm_rank),
+            0,
+        )
+        self.assertEqual(
+            resolve_rank_price_for_sku("SKU-2", "1.2倍", 0, rank_master, mults, _dummy_norm_rank),
+            0,
+        )
+
+    def test_resolve_sku_details_priority_and_modes(self):
+        mults = {"1.05倍": 1.05, "1.1倍": 1.10, "1.2倍": 1.20}
+        common_kw = dict(
+            jan_title_dict={"SKU-100": "防災ライト", "SKU-200": "電池セット"},
+            code_to_name_map={"SKU-100": "防災ライト(売)"},
+            jan_master_dict={"SKU-100": "4962644111111"},
+            cost_master_dict={"SKU-100": 250, "SKU-200": 150},
+            member_default_min_map={"SKU-100": 500},
+            member_cust_sku_map={("テスト商事", "SKU-100"): 480},
+            est_cust_rank_map={"テスト商事": "1.1倍", "ランク社": "1.2倍"},
+            rank_price_master_map={("SKU-100", "1.1倍"): 560},
+            rank_multipliers=mults,
+            norm_comp_fn=_dummy_norm_comp,
+            normalize_rank_fn=_dummy_norm_rank,
+        )
+
+        # 1) AUTO: ロット単価が最優先（空白揺れ含む会社名でもヒット）
+        self.assertEqual(resolve_lot_price_for_comp_sku("テスト　商事", "SKU-100", common_kw["member_cust_sku_map"], _dummy_norm_comp), 480)
+        self.assertEqual(resolve_customer_rank_for_comp("ランク 社", common_kw["est_cust_rank_map"], _dummy_norm_comp), "1.2倍")
+        nm, jn, prc, cst, mp, rk = resolve_sku_details("SKU-100", "AUTO", "テスト 商事", **common_kw)
+        self.assertEqual((nm, jn, prc, cst, mp, rk), ("防災ライト", "4962644111111", 480, 250, 500, "ロット単価"))
+
+        # 2) AUTO: ロット無しの会社はランク価格（1.2倍 × 500 = 600）
+        _, _, prc2, _, _, rk2 = resolve_sku_details("SKU-100", "AUTO", "ランク社", **common_kw)
+        self.assertEqual((prc2, rk2), (600, "1.2倍"))
+
+        # 3) AUTO: どちらも未登録 -> 99999 / 登録無し
+        _, _, prc3, _, _, rk3 = resolve_sku_details("SKU-200", "AUTO", "新規社", **common_kw)
+        self.assertEqual((prc3, rk3), (EST_UNREGISTERED_PRICE, EST_UNREGISTERED_LABEL))
+
+        # 4) 手動入力モード -> 0 / 手動入力
+        _, _, prc4, _, _, rk4 = resolve_sku_details("SKU-100", EST_MANUAL_LABEL, "テスト商事", **common_kw)
+        self.assertEqual((prc4, rk4), (0, EST_MANUAL_LABEL))
+
+        # 5) ロット単価指定だが未登録の会社 -> 99999 / 登録無し
+        _, _, prc5, _, _, rk5 = resolve_sku_details("SKU-100", "ロット単価", "ランク社", **common_kw)
+        self.assertEqual((prc5, rk5), (EST_UNREGISTERED_PRICE, EST_UNREGISTERED_LABEL))
+
+        # 6) 明示ランク指定（マスタ優先）
+        _, _, prc6, _, _, rk6 = resolve_sku_details("SKU-100", "1.1倍", "", **common_kw)
+        self.assertEqual((prc6, rk6), (560, "1.1倍"))
+
+    def test_generate_quote_excel_bytes(self):
+        df_calc = pd.DataFrame([
+            {"商品コード": "SKU-100", "商品名": "防災ライト", "JANコード": "4962644111111", "数量": 10, "見積単価": 500, "合計金額": 5000},
+            {"商品コード": "SKU-200", "商品名": "電池セット", "JANコード": "4962644222222", "数量": 5, "見積単価": 200, "合計金額": 1000},
+        ])
+        meta = {
+            "q_cust_post": "530-0001",
+            "q_cust_addr": "大阪府大阪市北区1-1-1",
+            "q_cust_comp": "テスト商事株式会社 御中",
+            "q_cust_person": "山田 様",
+            "q_grand_total": 7260,
+            "q_payment": "掛売",
+            "ship_cust_post": "530-0001",
+            "ship_cust_addr": "大阪府大阪市北区1-1-1",
+            "ship_cust_comp": "テスト商事倉庫",
+            "ship_cust_person": "配送担当 様",
+            "ship_cust_tel": "06-0000-0000",
+            "q_date": date(2026, 12, 10),
+            "q_no": "Q-20261210-01",
+            "q_exp_date": date(2027, 1, 9),
+            "q_tot_qty": 15,
+            "q_tot_unit_price": 700,
+            "q_tot_sales": 6000,
+            "q_shipping_fee": 600,
+            "q_tax": 660,
+        }
+        xlsx_bytes = generate_quote_excel_bytes(df_calc, meta, hanko_bytes=None)
+        self.assertTrue(len(xlsx_bytes) > 1000)
+
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+        self.assertIn("見積書", wb.sheetnames)
+        ws = wb["見積書"]
+        self.assertEqual(ws["A2"].value, "見 積 書")
+        self.assertEqual(ws["A7"].value, "テスト商事株式会社 御中")
+        self.assertEqual(ws["E20"].value, ": Q-20261210-01")
+        self.assertEqual(ws["B26"].value, "防災ライト (SKU-100)")
+        self.assertEqual(ws["F26"].value, 5000)
+        self.assertEqual(ws["F27"].value, 1000)
+        # 小計行 (row 28)
+        self.assertEqual(ws["D28"].value, 15)
+        self.assertEqual(ws["F28"].value, 6000)
+        # 税込合計金額行 (row 32)
+        self.assertEqual(ws["D32"].value, "税込合計金額")
+        self.assertEqual(ws["F32"].value, 7260)
+
+
+if __name__ == "__main__":
+    unittest.main()
