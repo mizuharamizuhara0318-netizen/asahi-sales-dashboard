@@ -312,36 +312,43 @@ def _add_insight_box(slide, title_text, bullets, left, top, width, height, fill_
         pb.space_before = Pt(6)
 
 
-def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date=""):
+def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date="", mode="meeting"):
     """
     AI営業アシスタントの抽出結果（result_dict）から、
-    そのまま営業会議・商談に貼れる 16:9 PowerPoint (.pptx) バイト列を生成する純粋関数。
+    そのまま営業会議（mode='meeting'）または 得意先商談・提案書（mode='proposal'）に使える
+    16:9 PowerPoint (.pptx) バイト列を生成する純粋関数。
     """
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     blank_layout = prs.slide_layouts[6]
+    is_prop = (mode == "proposal")
 
-    title = str(result_dict.get("pptx_title") or result_dict.get("title") or "営業分析レポート")
+    base_title = str(result_dict.get("pptx_title") or result_dict.get("title") or "営業分析レポート")
+    title = f"ご提案資料：{base_title}" if is_prop else base_title
     period_label = str(result_dict.get("period_label") or "")
     kpis = result_dict.get("kpis") or []
-    insights = result_dict.get("insights") or []
+    insights = result_dict.get("proposal_points") if (is_prop and result_dict.get("proposal_points")) else (result_dict.get("insights") or [])
     sort_by = result_dict.get("sort_by", "sales")
     tabs = result_dict.get("tabs") or []
-    subtitle_hdr = f"対象期間：{period_label}　｜　作成日：{created_date}　｜　指示：「{query_text[:36]}」" if query_text else f"対象期間：{period_label}　｜　作成日：{created_date}"
+    if is_prop:
+        subtitle_hdr = f"スマイルキッズ株式会社　｜　対象期間：{period_label}　｜　作成日：{created_date}"
+    else:
+        subtitle_hdr = f"対象期間：{period_label}　｜　作成日：{created_date}　｜　指示：「{query_text[:36]}」" if query_text else f"対象期間：{period_label}　｜　作成日：{created_date}"
 
     page_no = 1
 
     # ==========================================================
-    # Slide 1: エグゼクティブサマリー（KPIカード＋営業アシスタント所見）
+    # Slide 1: エグゼクティブサマリー（KPIカード＋所見／提案ポイント）
     # ==========================================================
     s1 = prs.slides.add_slide(blank_layout)
-    _add_slide_header(s1, f"📊 {title}", subtitle_hdr, page_no)
+    _add_slide_header(s1, f"🤝 {title}" if is_prop else f"📊 {title}", subtitle_hdr, page_no)
 
-    accents = [COL_ACCENT, COL_TEAL, COL_AMBER, COL_BLUE]
-    kpi_list = kpis[:4]
+    accents = [COL_TEAL, COL_ACCENT, COL_BLUE, COL_AMBER] if is_prop else [COL_ACCENT, COL_TEAL, COL_AMBER, COL_BLUE]
+    # 商談提案書モードでは「粗利」カードをお客様向けに出さない安全ガード
+    kpi_list = [k for k in kpis if not (is_prop and ("粗利" in str(k.get("label", "")) or "原価" in str(k.get("label", ""))))][:4]
     if kpi_list:
-        card_w = Inches(2.96)
+        card_w = Inches(2.96) if len(kpi_list) >= 4 else Inches(3.96)
         gap = Inches(0.20)
         start_x = Inches(0.45)
         for idx, kp in enumerate(kpi_list):
@@ -357,21 +364,41 @@ def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date
                 accents[idx % len(accents)],
             )
 
-    summary_bullets = insights[:6] if insights else [
-        "本スライドは売上分析ダッシュボードの確定実績（1円・1個単位）から自動生成されています。",
-        "次ページ以降に、商品別・会社別の売れ筋グラフと詳細ランキング表を掲載しています。",
-    ]
-    _add_insight_box(
-        s1,
-        "💡 営業アシスタントの分析所見・会議共有ポイント",
-        summary_bullets,
-        Inches(0.45),
-        Inches(2.95),
-        Inches(12.43),
-        Inches(3.95),
-        fill_rgb=COL_CARD,
-        border_rgb=COL_ACCENT,
-    )
+    if is_prop:
+        prop_bullets = [b for b in insights if not any(sec in str(b) for sec in ("粗利", "原価", "上位3社シェア"))][:5]
+        if not prop_bullets:
+            prop_bullets = [
+                "直近の市場売れ筋実績（確定データ）に基づき、導入効果の高い主力ラインナップをご提案いたします。",
+                "在庫確保済みの即納可能品番を中心に、売れ筋サイズ・定番品目を優先ピックアップしております。",
+                "貴社のお取引条件・ロットに応じた個別お見積り・サンプル手配も即日対応可能です。",
+            ]
+        _add_insight_box(
+            s1,
+            "🤝 ご提案のハイライト・おすすめポイント",
+            prop_bullets,
+            Inches(0.45),
+            Inches(2.95),
+            Inches(12.43),
+            Inches(3.95),
+            fill_rgb=COL_LIGHT_BLUE,
+            border_rgb=COL_TEAL,
+        )
+    else:
+        summary_bullets = insights[:6] if insights else [
+            "本スライドは売上分析ダッシュボードの確定実績（1円・1個単位）から自動生成されています。",
+            "次ページ以降に、商品別・会社別の売れ筋グラフと詳細ランキング表を掲載しています。",
+        ]
+        _add_insight_box(
+            s1,
+            "💡 営業参謀の分析所見・会議共有ポイント",
+            summary_bullets,
+            Inches(0.45),
+            Inches(2.95),
+            Inches(12.43),
+            Inches(3.95),
+            fill_rgb=COL_CARD,
+            border_rgb=COL_ACCENT,
+        )
 
     # ==========================================================
     # Slide 2〜: 各タブ（商品別・会社別・クロス・月別推移・価格一覧等）を自動スライド化
@@ -381,35 +408,51 @@ def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date
             continue
         clean_lbl = re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', str(tab_lbl)).strip()
 
-        # 1) 商品別スライド（グラフ＋TOP10表）
-        if "商品別" in clean_lbl and "クロス" not in clean_lbl:
+        # 1) 商品別・おすすめ提案品番スライド（グラフ＋TOP10表）
+        if ("商品別" in clean_lbl or "おすすめ提案" in clean_lbl) and "クロス" not in clean_lbl:
             page_no += 1
             sl = prs.slides.add_slide(blank_layout)
             val_col = "数量" if (sort_by == "qty" and "数量" in tab_df.columns) else (
-                "販売金額" if "販売金額" in tab_df.columns else ("当年売上" if "当年売上" in tab_df.columns else tab_df.columns[-1])
+                "全社販売数" if "全社販売数" in tab_df.columns else (
+                    "販売金額" if "販売金額" in tab_df.columns else ("当年売上" if "当年売上" in tab_df.columns else tab_df.columns[-1])
+                )
             )
-            _add_slide_header(sl, f"📦 {clean_lbl}（上位ランキング＆構成）", subtitle_hdr, page_no)
+            _add_slide_header(sl, f"📦 {clean_lbl}（売れ筋ラインナップ）" if is_prop else f"📦 {clean_lbl}（上位ランキング＆構成）", subtitle_hdr, page_no)
             _add_bar_chart(
                 sl, tab_df, "商品名" if "商品名" in tab_df.columns else "商品コード", val_col,
-                f"TOP8 商品別 {val_col}", Inches(0.40), Inches(1.18), Inches(5.35), Inches(5.75),
-                max_bars=8, bar_rgb=COL_ACCENT,
+                f"TOP8 {val_col}", Inches(0.40), Inches(1.18), Inches(5.35), Inches(5.75),
+                max_bars=8, bar_rgb=COL_TEAL if is_prop else COL_ACCENT,
             )
             cols_spec = [
                 ("順位", "順", 0.55, PP_ALIGN.CENTER),
                 ("商品コード", "品番", 1.35, PP_ALIGN.LEFT),
-                ("商品名", "商品名", 2.55, PP_ALIGN.LEFT),
+                ("商品名", "商品名", 2.65, PP_ALIGN.LEFT),
                 ("数量", "数量", 0.90, PP_ALIGN.RIGHT),
+                ("全社販売数", "市場数量", 0.95, PP_ALIGN.RIGHT),
                 ("当年数量", "数量", 0.90, PP_ALIGN.RIGHT),
-                ("販売金額", "販売金額", 1.25, PP_ALIGN.RIGHT),
-                ("当年売上", "当年売上", 1.25, PP_ALIGN.RIGHT),
-                ("粗利率", "粗利率", 0.85, PP_ALIGN.RIGHT),
-                ("構成比", "構成比", 0.85, PP_ALIGN.RIGHT),
-                ("前年比", "前年比", 0.85, PP_ALIGN.RIGHT),
+                ("導入社数", "導入社数", 0.85, PP_ALIGN.RIGHT),
+                ("有効フリー在庫", "在庫数", 0.90, PP_ALIGN.RIGHT),
             ]
+            if not is_prop:
+                cols_spec.extend([
+                    ("販売金額", "販売金額", 1.25, PP_ALIGN.RIGHT),
+                    ("当年売上", "当年売上", 1.25, PP_ALIGN.RIGHT),
+                    ("粗利率", "粗利率", 0.85, PP_ALIGN.RIGHT),
+                    ("構成比", "構成比", 0.85, PP_ALIGN.RIGHT),
+                    ("前年比", "前年比", 0.85, PP_ALIGN.RIGHT),
+                ])
+            else:
+                cols_spec.extend([
+                    ("参考基準下代", "参考単価", 1.05, PP_ALIGN.RIGHT),
+                    ("平均単価", "参考単価", 1.05, PP_ALIGN.RIGHT),
+                    ("前年比", "市場伸長", 0.90, PP_ALIGN.RIGHT),
+                ])
             _add_styled_table(sl, tab_df, cols_spec, Inches(5.90), Inches(1.22), Inches(7.00), Inches(5.65), max_rows=10)
 
-        # 2) 会社別スライド（グラフ＋TOP10表）
+        # 2) 会社別スライド（商談提案書モードでは他社情報を絶対に載せない安全ガード！）
         elif "会社別" in clean_lbl and "クロス" not in clean_lbl:
+            if is_prop:
+                continue
             page_no += 1
             sl = prs.slides.add_slide(blank_layout)
             val_col = "数量" if (sort_by == "qty" and "数量" in tab_df.columns) else (
@@ -436,6 +479,8 @@ def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date
 
         # 3) クロスセル／未導入チャンス／会社×商品クロス
         elif "未導入" in clean_lbl or "クロス" in clean_lbl:
+            if is_prop and "得意先名" in tab_df.columns:
+                continue
             page_no += 1
             sl = prs.slides.add_slide(blank_layout)
             _add_slide_header(sl, f"🎯 {clean_lbl}", subtitle_hdr, page_no)
@@ -485,17 +530,22 @@ def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date
                 ("商品名", "商品名", 2.65, PP_ALIGN.LEFT),
                 ("単価区分", "区分", 1.55, PP_ALIGN.LEFT),
                 ("現状登録単価", "現行単価", 1.05, PP_ALIGN.RIGHT),
-                ("現行粗利率", "現行粗利", 0.90, PP_ALIGN.RIGHT),
+            ]
+            if not is_prop:
+                cols_spec.append(("現行粗利率", "現行粗利", 0.90, PP_ALIGN.RIGHT))
+            cols_spec.extend([
                 ("期間販売数", "販売数", 0.90, PP_ALIGN.RIGHT),
                 ("期間販売金額", "販売金額", 1.20, PP_ALIGN.RIGHT),
-            ]
+            ])
             for c_nm in tab_df.columns:
-                if str(c_nm).startswith("試算単価") or c_nm in ("改定後粗利率", "年間増収試算"):
+                if str(c_nm).startswith("試算単価"):
+                    cols_spec.append((c_nm, str(c_nm), 1.05, PP_ALIGN.RIGHT))
+                elif (not is_prop) and c_nm in ("改定後粗利率", "年間増収試算"):
                     cols_spec.append((c_nm, str(c_nm), 1.05, PP_ALIGN.RIGHT))
             _add_styled_table(sl, tab_df, cols_spec, Inches(0.45), Inches(1.22), Inches(12.43), Inches(5.65), max_rows=12)
 
-        # 6) 在庫・確保状況
-        elif "在庫" in clean_lbl:
+        # 6) 在庫・確保状況／代替品候補
+        elif "在庫" in clean_lbl or "代替" in clean_lbl:
             page_no += 1
             sl = prs.slides.add_slide(blank_layout)
             _add_slide_header(sl, f"🏭 {clean_lbl}", subtitle_hdr, page_no)
@@ -512,6 +562,24 @@ def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date
                 ("入荷予定日", "入荷予定日", 1.20, PP_ALIGN.CENTER),
             ]
             _add_styled_table(sl, tab_df, cols_spec, Inches(0.45), Inches(1.22), Inches(12.43), Inches(5.65), max_rows=12)
+
+        # 7) 離脱リスク・挽回ターゲット・低粗利アラート等の汎用問題解決スライド
+        else:
+            if is_prop and "得意先名" in tab_df.columns:
+                continue
+            page_no += 1
+            sl = prs.slides.add_slide(blank_layout)
+            _add_slide_header(sl, f"🚨 {clean_lbl}", subtitle_hdr, page_no)
+            gen_cols = []
+            for cn in list(tab_df.columns)[:9]:
+                if is_prop and any(sec in str(cn) for sec in ("粗利", "原価")):
+                    continue
+                align = PP_ALIGN.CENTER if cn in ("順位", "番号", "担当者", "判定") else (
+                    PP_ALIGN.RIGHT if pd.api.types.is_numeric_dtype(tab_df[cn]) or "率" in str(cn) or "比" in str(cn) else PP_ALIGN.LEFT
+                )
+                ratio = 0.55 if cn in ("順位", "番号") else (2.4 if cn in ("得意先名", "商品名", "アクション提案") else 1.1)
+                gen_cols.append((cn, str(cn), ratio, align))
+            _add_styled_table(sl, tab_df, gen_cols, Inches(0.45), Inches(1.22), Inches(12.43), Inches(5.65), max_rows=12)
 
     buf = io.BytesIO()
     prs.save(buf)

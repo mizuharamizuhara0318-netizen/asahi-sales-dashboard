@@ -14,6 +14,10 @@ import openpyxl
 from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import pandas as pd
+try:
+    import plotly.graph_objects as go
+except Exception:
+    go = None
 import streamlit as st
 
 from core.normalizers import (
@@ -682,6 +686,9 @@ def parse_sales_query(
     has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表"))
     has_inv_kw = any(k in q for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー"))
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
+    has_risk_kw = any(k in q for k in ("ヤバい", "やばい", "離脱", "未発注", "ご無沙汰", "挽回", "攻める", "どこを攻め", "危ない", "フォロー先"))
+    has_proposal_kw = any(k in q for k in ("何を提案", "提案ネタ", "おすすめ", "オススメ", "未導入提案", "商談ネタ", "提案商品", "売り込む"))
+    has_low_mgn_kw = any(k in q for k in ("赤字", "値上げ対象", "値上げすべき", "粗利改善", "低粗利チェック", "低粗利洗い出し", "薄利洗い出し"))
 
     # ==========================================================
     # マルチターン深掘り（前の分析コンテキストの自動引き継ぎ）
@@ -760,7 +767,16 @@ def parse_sales_query(
     has_prod_target = bool(exact_skus or prefix_skus or product_keywords)
 
     # 意図の決定（未知の商品語があるのに全社へ誤フォールバックしない！）
-    if has_price_kw and matched_customers:
+    if has_proposal_kw and matched_customers:
+        intent = "customer_proposal"
+        def_p = "1y"
+    elif has_risk_kw and not has_prod_target:
+        intent = "risk_recovery"
+        def_p = "month"
+    elif has_low_mgn_kw and not has_prod_target:
+        intent = "low_margin_audit"
+        def_p = "fy"
+    elif has_price_kw and matched_customers:
         intent = "customer_price"
         def_p = "1y"
     elif has_inv_kw and has_prod_target:
@@ -1877,6 +1893,388 @@ def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, l
     }
 
 
+def execute_risk_recovery_query(
+    staff_name, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+    *, staff_target_master=None, valid_ym=None, top_n=None, exclude_smilekids=False,
+):
+    """🚨 営業の困った解決①：離脱リスク（前年大口→当期未発注）＆大幅減少フォロー先＆目標挽回逆算"""
+    base_df = _exclude_smilekids_cust(df) if (exclude_smilekids and df is not None and not df.empty) else df
+    if base_df is None or base_df.empty:
+        return {"title": "離脱リスク・挽回診断", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    cur_all = base_df[(base_df["年月"] >= s_ym) & (base_df["年月"] <= e_ym)]
+    ly_all = base_df[(base_df["年月"] >= ly_s_ym) & (base_df["年月"] <= ly_e_ym)]
+    cur_df = cur_all[cur_all["担当者"] == staff_name] if staff_name else cur_all
+    ly_df = ly_all[ly_all["担当者"] == staff_name] if staff_name else ly_all
+
+    tot_amt = int(cur_df["金額"].sum()) if not cur_df.empty else 0
+    ly_amt = int(ly_df["金額"].sum()) if not ly_df.empty else 0
+    act_months = [int(ym[5:7]) for ym in (valid_ym or []) if s_ym <= ym <= e_ym] or [int(e_ym[5:7])]
+    tgt_master = staff_target_master or {}
+    if staff_name:
+        t_info = tgt_master.get(normalize_target_staff_name(staff_name), {})
+        tgt_amt = int(sum(t_info.get("monthly", {}).get(m, 0) for m in act_months))
+    else:
+        tgt_amt = int(sum(sum(ti.get("monthly", {}).get(m, 0) for m in act_months) for ti in tgt_master.values()))
+    gap_amt = max(0, tgt_amt - tot_amt)
+
+    c_cur = cur_df.groupby("得意先名", as_index=False).agg(当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum")) if not cur_df.empty else pd.DataFrame(columns=["得意先名", "当年売上", "当年粗利"])
+    if not ly_df.empty:
+        ly_top_sku = ly_df.sort_values("金額", ascending=False).groupby("得意先名", as_index=False).first()[["得意先名", "商品コード", "商品名"]]
+        ly_top_sku["前年主力商品"] = ly_top_sku["商品コード"].astype(str) + " " + ly_top_sku["商品名"].astype(str).str[:16]
+        c_ly = ly_df.groupby("得意先名", as_index=False).agg(担当者=("担当者", "last"), 前年売上=("金額", "sum"), 前年数量=("数量", "sum"))
+        c_ly = pd.merge(c_ly, ly_top_sku[["得意先名", "前年主力商品"]], on="得意先名", how="left")
+    else:
+        c_ly = pd.DataFrame(columns=["得意先名", "担当者", "前年売上", "前年数量", "前年主力商品"])
+
+    mrg = pd.merge(c_ly, c_cur, on="得意先名", how="left").fillna({"当年売上": 0, "当年粗利": 0})
+    if not mrg.empty:
+        for ci in ("前年売上", "前年数量", "当年売上", "当年粗利"):
+            mrg[ci] = mrg[ci].astype(int)
+        mrg["増減額"] = mrg["当年売上"] - mrg["前年売上"]
+        mrg["前年比"] = mrg.apply(lambda r: f"{(r['当年売上']/r['前年売上']*100):.0f}%" if r["前年売上"] > 0 else "-", axis=1)
+
+    # 1) 離脱リスク（前年購入あり → 当期 0円）
+    churn_df = mrg[(mrg["前年売上"] > 0) & (mrg["当年売上"] == 0)].sort_values("前年売上", ascending=False).reset_index(drop=True)
+    if not churn_df.empty:
+        churn_df["アクション提案"] = churn_df["前年主力商品"].map(lambda x: f"「{str(x)[:14]}」のリピート・在庫案内で即連絡")
+        if top_n:
+            churn_df = churn_df.head(int(top_n)).reset_index(drop=True)
+        churn_df.insert(0, "順位", range(1, len(churn_df) + 1))
+        churn_df = churn_df[["順位", "得意先名", "担当者", "前年売上", "前年数量", "前年主力商品", "アクション提案"]]
+
+    # 2) 大幅減少フォロー先（当期実績はあるが前年割れ）
+    drop_df = mrg[(mrg["当年売上"] > 0) & (mrg["増減額"] < 0)].sort_values("増減額", ascending=True).reset_index(drop=True)
+    if not drop_df.empty:
+        if top_n:
+            drop_df = drop_df.head(int(top_n)).reset_index(drop=True)
+        drop_df.insert(0, "順位", range(1, len(drop_df) + 1))
+        drop_df = drop_df[["順位", "得意先名", "担当者", "当年売上", "前年売上", "増減額", "前年比", "前年主力商品"]]
+
+    churn_tot = int(churn_df["前年売上"].sum()) if not churn_df.empty else 0
+    drop_tot = int(abs(drop_df["増減額"].sum())) if not drop_df.empty else 0
+    st_lbl = f"{staff_name} 担当" if staff_name else "全社"
+
+    insights = [
+        f"**離脱リスク診断**：前年実績があるのに当期未発注の得意先が **{len(churn_df):,}社**（前年売上合計 **¥{churn_tot:,}**）。",
+        f"**前年割れフォロー**：稼働中ながら前年より落としている得意先が **{len(drop_df):,}社**（減少合計 **-¥{drop_tot:,}**）。",
+    ]
+    if gap_amt > 0:
+        top5_rec = int(churn_df.head(5)["前年売上"].sum()) if not churn_df.empty else 0
+        insights.append(
+            f"**目標挽回シミュレーション**：期間目標まであと **¥{gap_amt:,}**。未発注上位5社（前年規模 **¥{top5_rec:,}**）への即フォローで挽回インパクト大！"
+        )
+    if not churn_df.empty:
+        c1 = churn_df.iloc[0]
+        insights.append(
+            f"**最優先コール先**：1位は **{c1['得意先名']}**（担当：{c1['担当者']} ／ 前年 ¥{int(c1['前年売上']):,} ／ 主力：{c1['前年主力商品']}）。"
+        )
+
+    kpis = [
+        {"label": "離脱リスク先（未発注）", "value": f"{len(churn_df):,} 社", "sub": f"前年売上 ¥{churn_tot:,}"},
+        {"label": "大幅減少先（前年割れ）", "value": f"{len(drop_df):,} 社", "sub": f"減少額 -¥{drop_tot:,}"},
+        {"label": "当期確定売上", "value": f"¥{tot_amt:,}", "sub": f"前年比 {(tot_amt/ly_amt*100):.1f}%" if ly_amt > 0 else "-"},
+        {"label": "目標達成までの残額", "value": f"¥{gap_amt:,}", "sub": f"期間目標 ¥{tgt_amt:,}"},
+    ]
+
+    first_c = churn_df.iloc[0]["得意先名"] if not churn_df.empty else "貴社"
+    first_prod = churn_df.iloc[0]["前年主力商品"] if not churn_df.empty else "ご好評いただいております定番商品"
+    draft_mail = (
+        f"件名：季節需要・在庫確保のご案内（スマイルキッズ株式会社）\n\n"
+        f"{first_c}\nご担当者様\n\n"
+        f"いつも大変お世話になっております。スマイルキッズ株式会社でございます。\n"
+        f"昨年この時期にご好評いただきました「{first_prod}」をはじめ、主力商品の最新在庫・納期状況のご案内でお連絡いたしました。\n\n"
+        f"現在、繁忙期に向けて一部売れ筋品目の動きが活発になっております。\n"
+        f"ご入用のタイミングに合わせて在庫確保・お見積りのご用意が可能ですので、ぜひご状況をお聞かせください。\n\n"
+        f"引き続きよろしくお願い申し上げます。"
+    )
+    tabs = [
+        (f"🚨 離脱リスク先・未発注（{len(churn_df):,}社）", churn_df),
+        (f"📉 前年割れフォロー先（{len(drop_df):,}社）", drop_df),
+    ]
+    tabs = [(t, d) for t, d in tabs if not d.empty]
+    top_custs = (churn_df["得意先名"].head(5).tolist() if not churn_df.empty else []) + (drop_df["得意先名"].head(5).tolist() if not drop_df.empty else [])
+    return {
+        "title": f"{st_lbl}_離脱リスク挽回診断",
+        "pptx_title": f"{st_lbl} 離脱リスク・目標挽回アクションプラン",
+        "period_label": period_label,
+        "sort_by": "sales",
+        "kpis": kpis,
+        "insights": insights,
+        "top_customers": list(dict.fromkeys(top_custs))[:10],
+        "top_skus": [],
+        "next_actions": [
+            (f"💡 1位「{str(first_c)[:10]}」への提案ネタを作る", f"{first_c} に何を提案すればいい？") if not churn_df.empty else ("📦 全社売れ筋を見る", "今月の売上を商品別と会社別で出して"),
+            (f"🏷️ 1位「{str(first_c)[:10]}」の現状価格を見る", f"{first_c} の現状の価格登録データを出して") if not churn_df.empty else ("⚠️ 低粗利チェック", "低粗利チェックをして"),
+        ],
+        "summary_md": f"### 🚨 【{st_lbl}】離脱リスク ＆ 目標挽回診断（{period_label}）",
+        "summary_rows": [("対象", st_lbl), ("期間", period_label), ("離脱リスク社数", len(churn_df)), ("離脱前年規模", churn_tot), ("目標残額", gap_amt)],
+        "df": tabs[0][1] if tabs else pd.DataFrame(),
+        "tabs": tabs,
+        "draft_text": draft_mail,
+        "notebook_md": f"# 離脱リスク・挽回診断：{st_lbl}（{period_label}）\n\n## 離脱リスク先\n{_df_to_simple_md(churn_df, max_rows=30)}\n\n## 前年割れ先\n{_df_to_simple_md(drop_df, max_rows=30)}",
+    }
+
+
+def execute_customer_proposal_query(
+    cust_name, df, s_ym, e_ym, period_label,
+    *, logi_inv_map=None, yayoi_kakuho_map=None, member_default_min_map=None,
+    cost_master_dict=None, jan_title_dict=None, est_cust_rank_map=None, norm_comp_fn=None, top_n=None,
+):
+    """💡 営業の困った解決②：指定得意先に「今何を提案すればいいか？」を在庫あり×全社売れ筋×未導入から自動発掘"""
+    c_raw = str(cust_name or "").strip()
+    if df is None or df.empty:
+        return {"title": f"{c_raw}_提案ネタ", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    scope = df[(df["年月"] >= s_ym) & (df["年月"] <= e_ym)]
+    c_norm_t = _norm_text_for_match(c_raw)
+    c_sub = scope[scope["得意先名"].map(lambda x: _norm_text_for_match(x) == c_norm_t)]
+    bought_skus = set(c_sub["商品コード"].dropna().astype(str).unique().tolist()) if not c_sub.empty else set()
+    c_tot_amt = int(c_sub["金額"].sum()) if not c_sub.empty else 0
+
+    # 全社売れ筋集計（未導入品から、導入社数が多い＆在庫ありの鉄板提案品を抽出）
+    all_p = scope.groupby("商品コード", as_index=False).agg(
+        商品名=("商品名", "last"),
+        全社販売数=("数量", "sum"),
+        全社売上=("金額", "sum"),
+        全社粗利=("粗利額", "sum"),
+        導入社数=("得意先名", "nunique"),
+    )
+    cand = all_p[~all_p["商品コード"].isin(bought_skus)].copy()
+    logi = logi_inv_map or {}
+    yayoi = yayoi_kakuho_map or {}
+    min_m = member_default_min_map or {}
+
+    rows = []
+    for _, r in cand.sort_values(["導入社数", "全社売上"], ascending=[False, False]).head(120).iterrows():
+        sk = str(r["商品コード"]).strip()
+        li = logi.get(sk, {})
+        good_q = int(li.get("good_qty", 0))
+        inc_q = int(li.get("incoming_qty", 0))
+        y_res = int(yayoi.get(sk, 0))
+        free_q = good_q + inc_q - y_res
+        # 在庫マスタがある場合、確保割れ・在庫ゼロ品は提案から除外（現場事故防止！）
+        if logi and free_q <= 0:
+            continue
+        amt = int(r["全社売上"])
+        qty = int(r["全社販売数"])
+        prof = int(r["全社粗利"])
+        mgn = (prof / amt * 100.0) if amt > 0 else 0.0
+        avg_u = int(round(amt / max(qty, 1)))
+        min_p = int(min_m.get(sk, 0) or 0)
+        reason = "定番・高導入" if int(r["導入社数"]) >= 10 else ("高粗利売れ筋" if mgn >= 50 else "市場伸長中")
+        rows.append({
+            "商品コード": sk,
+            "商品名": (jan_title_dict or {}).get(sk) or str(r["商品名"]),
+            "導入社数": int(r["導入社数"]),
+            "全社販売数": qty,
+            "全社売上": amt,
+            "平均単価": avg_u,
+            "参考基準下代": min_p if min_p > 0 else avg_u,
+            "粗利率": f"{mgn:.1f}%",
+            "有効フリー在庫": free_q if logi else "-",
+            "提案ポイント": reason,
+        })
+
+    prop_df = pd.DataFrame(rows)
+    if not prop_df.empty:
+        prop_df = prop_df.head(int(top_n) if top_n else 20).reset_index(drop=True)
+        prop_df.insert(0, "順位", range(1, len(prop_df) + 1))
+
+    bought_df = c_sub.groupby("商品コード", as_index=False).agg(
+        商品名=("商品名", "last"), 数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum")
+    ).sort_values("販売金額", ascending=False).reset_index(drop=True) if not c_sub.empty else pd.DataFrame()
+    if not bought_df.empty:
+        bought_df["粗利率"] = bought_df.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
+        bought_df.insert(0, "順位", range(1, len(bought_df) + 1))
+
+    insights = [
+        f"**取引現状**：{c_raw} 様は直近期間で **{len(bought_skus):,}品番**（合計 **¥{c_tot_amt:,}**）をお取引中。",
+        f"**未導入チャンス発掘**：他社でよく売れており即納在庫もある未導入候補を **{len(prop_df):,}品番** ピックアップしました（欠品・確保割れ品は自動除外済み）。",
+    ]
+    proposal_points = [
+        f"{c_raw} 様の既存お取引ラインナップを補完する、全国導入実績の高い売れ筋未導入品番をご提案いたします。",
+        "すべて現行在庫を確認済みの品番を厳選しており、初回導入・定番棚替えともにスムーズな出荷が可能です。",
+    ]
+    if not prop_df.empty:
+        p1 = prop_df.iloc[0]
+        insights.append(f"**イチ押し提案1位**：**`{p1['商品コード']}` {p1['商品名']}**（全国 **{int(p1['導入社数']):,}社** 導入・販売数 **{int(p1['全社販売数']):,}個**・粗利率 {p1['粗利率']}）。")
+        proposal_points.append(f"最優先おすすめは「{p1['商品コード']} {p1['商品名']}」（全国 {int(p1['導入社数']):,}社で導入実績あり・直近 {int(p1['全社販売数']):,}個出荷）。")
+
+    top3_names = "\n".join([f"・{r['商品コード']} {r['商品名']}（参考下代 ¥{int(r['参考基準下代']):,}）" for _, r in prop_df.head(3).iterrows()]) if not prop_df.empty else ""
+    draft_mail = (
+        f"件名：売れ筋定番商品のご提案（スマイルキッズ株式会社）\n\n"
+        f"{c_raw}\nご担当者様\n\n"
+        f"いつも大変お世話になっております。スマイルキッズ株式会社でございます。\n"
+        f"現在全国のお取引先様で特に動きの良い売れ筋商品のうち、貴社にてまだお取り扱いのない主力品をご案内申し上げます。\n\n"
+        f"【おすすめ3品目】\n{top3_names}\n\n"
+        f"いずれも即納可能な在庫を確保しております。商品資料（添付）をご覧のうえ、サンプルや個別お見積りのご要望がございましたらお気軽にお申し付けください。"
+    )
+
+    kpis = [
+        {"label": "厳選おすすめ提案数", "value": f"{len(prop_df):,} 品番", "sub": "未導入×在庫あり×売れ筋"},
+        {"label": "対象社の既存導入数", "value": f"{len(bought_skus):,} 品番", "sub": f"期間売上 ¥{c_tot_amt:,}"},
+        {"label": "1位候補の導入社数", "value": f"{int(prop_df.iloc[0]['導入社数']):,} 社" if not prop_df.empty else "-", "sub": str(prop_df.iloc[0]["商品コード"]) if not prop_df.empty else "-"},
+        {"label": "1位候補の市場出荷数", "value": f"{int(prop_df.iloc[0]['全社販売数']):,} 個" if not prop_df.empty else "-", "sub": "全国売れ筋実績"},
+    ]
+    tabs = [
+        (f"💡 おすすめ提案品番・未導入（{len(prop_df):,}品番）", prop_df),
+        (f"📦 既存取引商品（{len(bought_df):,}品番）", bought_df),
+    ]
+    tabs = [(t, d) for t, d in tabs if not d.empty]
+    return {
+        "title": f"{c_raw}_おすすめ提案企画",
+        "pptx_title": f"{c_raw} 様向け 売れ筋未導入商品のご提案",
+        "period_label": period_label,
+        "sort_by": "qty",
+        "kpis": kpis,
+        "insights": insights,
+        "proposal_points": proposal_points,
+        "top_customers": [c_raw],
+        "top_skus": prop_df["商品コード"].head(10).tolist() if not prop_df.empty else [],
+        "next_actions": [
+            (f"🏷️ {c_raw[:10]} の現状登録価格を見る", f"{c_raw} の現状の価格登録データを出して"),
+            (f"🏢 {c_raw[:10]} の売上と前年比を見る", f"{c_raw} の今年度売上と前年比を出して"),
+        ],
+        "summary_md": f"### 💡 【{c_raw}】様向け おすすめ提案ネタ発掘（{period_label}）",
+        "summary_rows": [("提案先", c_raw), ("参照期間", period_label), ("既存導入品番数", len(bought_skus)), ("おすすめ提案品番数", len(prop_df))],
+        "df": prop_df,
+        "tabs": tabs,
+        "draft_text": draft_mail,
+        "notebook_md": f"# 得意先提案企画：{c_raw}\n\n## おすすめ未導入品番\n{_df_to_simple_md(prop_df, max_rows=30)}",
+    }
+
+
+def execute_low_margin_audit_query(
+    staff_name, df, s_ym, e_ym, period_label,
+    *, customer_filter="", threshold_pct=35.0, top_n=None, exclude_smilekids=False,
+):
+    """⚠️ 営業の困った解決③：粗利率35%未満の低粗利商品・得意先を洗い出し、値上げ・原価改善インパクトを可視化"""
+    base_df = _exclude_smilekids_cust(df) if (exclude_smilekids and df is not None and not df.empty) else df
+    if base_df is None or base_df.empty:
+        return {"title": "低粗利・価格防衛診断", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    cur_df = base_df[(base_df["年月"] >= s_ym) & (base_df["年月"] <= e_ym)]
+    if staff_name:
+        cur_df = cur_df[cur_df["担当者"] == staff_name]
+    if customer_filter:
+        c_n = _norm_text_for_match(customer_filter)
+        cur_df = cur_df[cur_df["得意先名"].map(lambda x: _norm_text_for_match(x) == c_n)]
+
+    if cur_df.empty:
+        return {"title": "低粗利診断", "summary_md": "対象期間のデータがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    p_grp = cur_df.groupby("商品コード", as_index=False).agg(
+        商品名=("商品名", "last"), 数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum"), 導入社数=("得意先名", "nunique")
+    )
+    p_grp["_mgn"] = p_grp.apply(lambda r: (r["粗利額"] / r["販売金額"] * 100.0) if r["販売金額"] > 0 else 100.0, axis=1)
+    low_p = p_grp[(p_grp["販売金額"] > 0) & (p_grp["_mgn"] < threshold_pct)].sort_values("販売金額", ascending=False).reset_index(drop=True)
+    if not low_p.empty:
+        low_p["粗利率"] = low_p["_mgn"].map(lambda x: f"{x:.1f}%")
+        low_p["+10%値上げ増収試算"] = (low_p["販売金額"] * 0.10).round().astype(int)
+        if top_n:
+            low_p = low_p.head(int(top_n)).reset_index(drop=True)
+        low_p.insert(0, "順位", range(1, len(low_p) + 1))
+        low_p = low_p[["順位", "商品コード", "商品名", "数量", "販売金額", "粗利額", "粗利率", "導入社数", "+10%値上げ増収試算"]]
+
+    c_grp = cur_df.groupby("得意先名", as_index=False).agg(
+        担当者=("担当者", "last"), 数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum"), 取扱品目数=("商品コード", "nunique")
+    )
+    c_grp["_mgn"] = c_grp.apply(lambda r: (r["粗利額"] / r["販売金額"] * 100.0) if r["販売金額"] > 0 else 100.0, axis=1)
+    low_c = c_grp[(c_grp["販売金額"] > 0) & (c_grp["_mgn"] < threshold_pct)].sort_values("販売金額", ascending=False).reset_index(drop=True)
+    if not low_c.empty:
+        low_c["粗利率"] = low_c["_mgn"].map(lambda x: f"{x:.1f}%")
+        low_c["+10%値上げ増収試算"] = (low_c["販売金額"] * 0.10).round().astype(int)
+        if top_n:
+            low_c = low_c.head(int(top_n)).reset_index(drop=True)
+        low_c.insert(0, "順位", range(1, len(low_c) + 1))
+        low_c = low_c[["順位", "得意先名", "担当者", "数量", "販売金額", "粗利額", "粗利率", "取扱品目数", "+10%値上げ増収試算"]]
+
+    low_p_amt = int(low_p["販売金額"].sum()) if not low_p.empty else 0
+    inc_10 = int(low_p["+10%値上げ増収試算"].sum()) if not low_p.empty else 0
+    scope_lbl = customer_filter or (f"{staff_name}担当" if staff_name else "全社")
+    insights = [
+        f"**低粗利アラート**：粗利率 **{threshold_pct:g}%未満** の商品が **{len(low_p):,}品番**（対象売上 **¥{low_p_amt:,}**）、該当得意先が **{len(low_c):,}社** 検出されました。",
+        f"**値上げ改善インパクト**：これら低粗利品番を平均 +10% 改定できれば、期間ベースで **+¥{inc_10:,}** の粗利直結インパクトが見込めます。",
+    ]
+    if not low_c.empty:
+        c1 = low_c.iloc[0]
+        insights.append(f"**最優先交渉先**：低粗利×売上規模が最大の得意先は **{c1['得意先名']}**（担当：{c1['担当者']} ／ 売上 ¥{int(c1['販売金額']):,} ／ 粗利率 {c1['粗利率']}）。")
+
+    kpis = [
+        {"label": f"粗利{threshold_pct:g}%未満 品番数", "value": f"{len(low_p):,} 品番", "sub": f"対象売上 ¥{low_p_amt:,}"},
+        {"label": f"粗利{threshold_pct:g}%未満 得意先", "value": f"{len(low_c):,} 社", "sub": "価格交渉優先リスト"},
+        {"label": "+10%改定 粗利改善試算", "value": f"+¥{inc_10:,}", "sub": "低粗利品番ベース"},
+        {"label": "対象スコープ", "value": scope_lbl[:12], "sub": period_label[:16]},
+    ]
+    tabs = [
+        (f"⚠️ 低粗利・値上げ優先品番（{len(low_p):,}品番）", low_p),
+        (f"🏢 低粗利・要交渉得意先（{len(low_c):,}社）", low_c),
+    ]
+    tabs = [(t, d) for t, d in tabs if not d.empty]
+    return {
+        "title": f"{scope_lbl}_低粗利価格防衛診断",
+        "pptx_title": f"{scope_lbl} 低粗利アラート・価格改定優先リスト",
+        "period_label": period_label,
+        "sort_by": "sales",
+        "kpis": kpis,
+        "insights": insights,
+        "top_customers": low_c["得意先名"].head(10).tolist() if not low_c.empty else [],
+        "top_skus": low_p["商品コード"].head(10).tolist() if not low_p.empty else [],
+        "next_actions": [
+            (f"🏷️ 1位「{str(low_c.iloc[0]['得意先名'])[:10]}」の10%値上げ試算", f"{low_c.iloc[0]['得意先名']} の現状の価格登録データを出して（10%値上げ試算）") if not low_c.empty else ("📦 商品別分析", "今月の売上を商品別で出して"),
+        ],
+        "summary_md": f"### ⚠️ 【{scope_lbl}】低粗利・価格防衛アラート（粗利率 {threshold_pct:g}% 未満 ／ {period_label}）",
+        "summary_rows": [("対象", scope_lbl), ("期間", period_label), ("低粗利品番数", len(low_p)), ("対象売上", low_p_amt), ("+10%改定試算", inc_10)],
+        "df": low_p,
+        "tabs": tabs,
+        "draft_text": "",
+        "notebook_md": f"# 低粗利・価格防衛診断：{scope_lbl}\n\n## 低粗利品番\n{_df_to_simple_md(low_p, max_rows=40)}\n\n## 低粗利得意先\n{_df_to_simple_md(low_c, max_rows=30)}",
+    }
+
+
+def build_sales_document_kit(res, query_text=""):
+    """📝 資料作成フォロー：会議報告用30秒サマリー・商談トーク台本・営業メールを一括生成する純粋関数"""
+    title = str(res.get("pptx_title") or res.get("title") or "営業レポート")
+    period = str(res.get("period_label") or "")
+    kpis = res.get("kpis") or []
+    insights = [re.sub(r'\*\*(.+?)\*\*', r'\1', str(x)).replace("`", "") for x in (res.get("insights") or [])]
+
+    kpi_lines = "\n".join([f"・{k.get('label', '')}：{k.get('value', '')}（{k.get('sub', '')}）" for k in kpis[:4]])
+    ins_lines = "\n".join([f"・{x}" for x in insights[:4]])
+    meeting_brief = (
+        f"【営業会議・日報 共有サマリー】{title}（{period}）\n"
+        f"{kpi_lines}\n\n"
+        f"■ 主なポイント・ネクストアクション\n"
+        f"{ins_lines or '・確定実績ベースで集計完了。詳細表およびPowerPoint参照。'}"
+    )
+
+    top_c = (res.get("top_customers") or ["お取引先"])[0]
+    top_s = (res.get("top_skus") or ["主力品番"])[0]
+    talk_script = (
+        f"【商談トーク台本（3ステップ）】\n"
+        f"① 導入（ファクト提示）：\n"
+        f"  「{period}の最新実績データを確認したところ、{insights[0] if insights else title + 'について顕著な動きが出ております。'}」\n\n"
+        f"② 提案の切り口：\n"
+        f"  「特に {top_s} を中心に動きが活発なため、{top_c} 様の売り場・定番構成に合わせた追加導入／在庫確保をご提案したくお持ちしました。」\n\n"
+        f"③ クロージング：\n"
+        f"  「添付の提案スライド・お見積りをご確認いただき、まずは初回ロット・サンプル手配から進めさせていただけますでしょうか？」"
+    )
+    mail_text = res.get("draft_text") or (
+        f"件名：{title}のご案内（スマイルキッズ株式会社）\n\n"
+        f"ご担当者様\n\n"
+        f"いつも大変お世話になっております。スマイルキッズ株式会社でございます。\n"
+        f"最新の売れ筋・ご提案資料を取りまとめましたのでお送りいたします。\n\n"
+        f"{ins_lines}\n\n"
+        f"詳細は添付の資料をご確認いただき、ご不明点やお見積りのご要望がございましたらお気軽にご連絡ください。"
+    )
+    return {
+        "meeting_brief": meeting_brief,
+        "talk_script": talk_script,
+        "mail_text": mail_text,
+    }
+
+
 def _suggest_similar_product_terms(unresolved_terms, df):
     """見つからなかった語に対して、実データから頻出の近い商品名キーワード候補を最大5件提案"""
     if df is None or df.empty or "商品名" not in df.columns:
@@ -1922,8 +2320,99 @@ def _build_ai_search_index_cached(df_len, jan_len, _df, _jan_title_dict):
     return sku_norm_pairs, pname_norm_pairs, all_norms
 
 
+def _render_cockpit_charts(res):
+    """現在の分析結果からPlotlyのインタラクティブ棒グラフ／推移グラフを最大2枚横並び描画する"""
+    if go is None:
+        return
+    tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
+    if not tabs_data:
+        return
+    sort_by = res.get("sort_by", "sales")
+    charts = []
+
+    for tl, td in tabs_data:
+        clean_l = re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', str(tl)).strip()
+        # 月別推移（2ヶ月以上）
+        if "月別推移" in clean_l and len(td) >= 2 and "年月" in td.columns:
+            v_col = "数量" if (sort_by == "qty" and "数量" in td.columns) else "販売金額"
+            if v_col in td.columns:
+                sub = td.tail(12)
+                fig = go.Figure(go.Bar(
+                    x=sub["年月"].astype(str), y=sub[v_col],
+                    marker_color="#2563eb",
+                    text=sub[v_col].map(lambda v: f"{int(v):,}"),
+                    textposition="outside",
+                ))
+                fig.update_layout(
+                    title=dict(text=f"📅 月別 {v_col} 推移", font=dict(size=14)),
+                    height=300, margin=dict(l=16, r=16, t=40, b=24),
+                    plot_bgcolor="#ffffff", paper_bgcolor="#ffffff",
+                    yaxis=dict(gridcolor="#e2e8f0"),
+                )
+                charts.append(fig)
+        # 横棒グラフ（商品別・会社別・離脱リスク・おすすめ提案・低粗利）
+        elif any(k in clean_l for k in ("商品別", "会社別", "離脱リスク", "おすすめ提案", "低粗利")) and "クロス" not in clean_l:
+            lbl_col = "商品名" if "商品名" in td.columns else ("得意先名" if "得意先名" in td.columns else None)
+            cand_vals = (["数量", "全社販売数", "当年数量", "販売金額", "当年売上", "前年売上"] if sort_by == "qty"
+                         else ["販売金額", "当年売上", "前年売上", "全社売上", "数量"])
+            v_col = next((c for c in cand_vals if c in td.columns), None)
+            if lbl_col and v_col and len(td) >= 2:
+                sub = td.head(8).iloc[::-1]
+                labels = [
+                    (f"{r['商品コード']} {str(r[lbl_col])[:12]}" if ("商品コード" in sub.columns and lbl_col == "商品名") else str(r[lbl_col]).replace("株式会社", "㈱")[:16])
+                    for _, r in sub.iterrows()
+                ]
+                color_bar = "#0d9488" if ("会社別" in clean_l or "おすすめ" in clean_l) else ("#dc2626" if ("離脱" in clean_l or "低粗利" in clean_l) else "#2563eb")
+                fig = go.Figure(go.Bar(
+                    x=sub[v_col], y=labels, orientation="h",
+                    marker_color=color_bar,
+                    text=sub[v_col].map(lambda v: f"¥{int(v):,}" if any(k in v_col for k in ("金額", "売上")) else f"{int(v):,}"),
+                    textposition="outside",
+                ))
+                fig.update_layout(
+                    title=dict(text=f"📊 {clean_l.split('（')[0]} TOP{len(sub)}（{v_col}）", font=dict(size=14)),
+                    height=300, margin=dict(l=10, r=50, t=40, b=20),
+                    plot_bgcolor="#ffffff", paper_bgcolor="#ffffff",
+                    xaxis=dict(gridcolor="#e2e8f0"),
+                )
+                charts.append(fig)
+        if len(charts) >= 2:
+            break
+
+    if len(charts) == 1:
+        st.plotly_chart(charts[0], use_container_width=True, config={"displayModeBar": False})
+    elif len(charts) >= 2:
+        g1, g2 = st.columns(2)
+        with g1:
+            st.plotly_chart(charts[0], use_container_width=True, config={"displayModeBar": False})
+        with g2:
+            st.plotly_chart(charts[1], use_container_width=True, config={"displayModeBar": False})
+
+
+def _render_kpi_cards_html(kpis):
+    if not kpis:
+        return
+    colors = ["#2563eb", "#0d9488", "#d97706", "#1e3a8a"]
+    cards_html = []
+    for idx, kp in enumerate(kpis[:4]):
+        ac = colors[idx % len(colors)]
+        cards_html.append(
+            f"""
+            <div style="flex:1; min-width:170px; background:#ffffff; border:1px solid #cbd5e1; border-left:5px solid {ac}; border-radius:10px; padding:12px 14px; box-shadow:0 1px 3px rgba(15,23,42,0.06);">
+                <div style="font-size:11.5px; font-weight:700; color:#64748b;">{kp.get('label', '')}</div>
+                <div style="font-size:21px; font-weight:800; color:#0f172a; margin-top:3px;">{kp.get('value', '-')}</div>
+                <div style="font-size:11.5px; font-weight:600; color:{ac}; margin-top:2px;">{kp.get('sub', '')}</div>
+            </div>
+            """
+        )
+    st.markdown(
+        f"<div style='display:flex; flex-wrap:wrap; gap:10px; margin:6px 0 12px 0;'>{''.join(cards_html)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def render_ai_assistant_view(ctx):
-    """🤖 AI営業アシスタント（完全無料・営業会議用PowerPoint＆所見分析チャット画面）を描画"""
+    """🤖 AI営業参謀（1画面コックピット・選択式深掘り・問題解決・資料作成フォロー）を描画"""
     df = ctx["df"]
     valid_ym = ctx["valid_ym"]
     latest_ym = ctx["latest_ym"]
@@ -1946,10 +2435,10 @@ def render_ai_assistant_view(ctx):
 
     st.markdown(
         """
-        <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a); color:#fff; padding:12px 16px; border-radius:10px; margin-bottom:10px;">
-            <div style="font-size:18px; font-weight:800;">🤖 AI営業アシスタント（会議用パワポ資料・営業所見・多シートExcel即作成）</div>
-            <div style="font-size:12px; color:#bfdbfe; margin-top:2px;">
-                🆓 完全無料・🔒 社外送信ゼロ ｜ 「防災トイレ」等の言い換え対応・<b>営業所見＆未導入横展開リスト</b>・<b>そのまま会議に使えるPowerPoint(.pptx)</b>を1クリック作成
+        <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a,#0369a1); color:#fff; padding:14px 18px; border-radius:12px; margin-bottom:10px;">
+            <div style="font-size:19px; font-weight:800;">🤖 AI営業参謀コックピット（問題解決・選択式深掘り・資料自動作成）</div>
+            <div style="font-size:12px; color:#e0f2fe; margin-top:3px;">
+                🆓 完全無料・🔒 社外送信ゼロ ｜ <b>離脱リスク挽回・得意先提案ネタ発掘・低粗利防衛・会議用＆商談用PowerPoint(.pptx)・トーク台本</b>を1画面で完結
             </div>
         </div>
         """,
@@ -1973,103 +2462,87 @@ def render_ai_assistant_view(ctx):
 
     if "ai_ast_history" not in st.session_state:
         st.session_state["ai_ast_history"] = []
-    if "_ai_ctx_reset" not in st.session_state:
-        st.session_state["_ai_ctx_reset"] = False
+    if "ai_ast_active_idx" not in st.session_state:
+        st.session_state["ai_ast_active_idx"] = -1
 
-    st.caption("💡 日本語で指示したあと、続けて **「その中から10回分だけ」「1位の会社を詳しく」「粗利率が低い順で上位10件」「直近12ヶ月の推移」** のように深掘り会話ができます！")
-    qc1, qc2, qc3, qc4, qc5 = st.columns(5)
+    hist = st.session_state["ai_ast_history"]
+    if hist:
+        if st.session_state["ai_ast_active_idx"] < 0 or st.session_state["ai_ast_active_idx"] >= len(hist):
+            st.session_state["ai_ast_active_idx"] = len(hist) - 1
+
+    active_item_pre = hist[st.session_state["ai_ast_active_idx"]] if hist else None
+    prev_ctx_obj = None
+    if active_item_pre and (active_item_pre.get("parsed") or {}).get("intent") not in (None, "not_found"):
+        prev_ctx_obj = {
+            "parsed": active_item_pre["parsed"],
+            "top_customers": (active_item_pre.get("result") or {}).get("top_customers") or [],
+            "top_skus": (active_item_pre.get("result") or {}).get("top_skus") or [],
+        }
+
+    # ==========================================================
+    # 上部コマンドバー（下に溜まらない！常に画面最上段から即指示）
+    # ==========================================================
     quick_trigger = None
     force_fresh_query = False
+    with st.form("ai_cockpit_cmd_form", clear_on_submit=True):
+        fc1, fc2, fc3 = st.columns([4.4, 1.35, 1.15])
+        with fc1:
+            typed_q = st.text_input(
+                "質問・指示",
+                placeholder="例：先月の防災トイレの売れ数 ／ 今月ヤバい得意先は？ ／ 〇〇社に何を提案すればいい？ ／ 10回分だけ",
+                label_visibility="collapsed",
+            )
+        with fc2:
+            keep_ctx_chk = st.checkbox(
+                "🔗 今の結果を深掘り",
+                value=bool(prev_ctx_obj),
+                disabled=not bool(prev_ctx_obj),
+                help="ONにすると、現在表示中の分析条件を引き継いで絞り込み・並べ替えします。別テーマを調べる時はOFFにしてください。",
+            )
+        with fc3:
+            submitted_q = st.form_submit_button("🚀 分析・作成", type="primary", use_container_width=True)
+        if submitted_q and typed_q and typed_q.strip():
+            quick_trigger = typed_q.strip()
+            force_fresh_query = not keep_ctx_chk
+
+    # 5つの「営業の困った！一発解決」シナリオボタン
+    qc1, qc2, qc3, qc4, qc5 = st.columns(5)
+    st_who = active_bookmark_staff or (cached_staff_list[0] if cached_staff_list else "")
     with qc1:
-        if st.button("🚽 先月の防災トイレ（会議資料）", use_container_width=True, key="ai_q_toilet"):
-            quick_trigger = "先月の防災トイレの売れ数を商品別と会社別で出して"
+        if st.button("🚨 今月の離脱・挽回診断", use_container_width=True, key="ai_q_risk"):
+            quick_trigger = f"{st_who}の今月ヤバい離脱リスク先と挽回プランを教えて" if st_who else "今月ヤバい離脱リスク先と挽回プランを教えて"
             force_fresh_query = True
     with qc2:
-        if st.button("🏷️ 値上げ用・社別現状価格", use_container_width=True, key="ai_q_price"):
-            sample_c = next((k[0] for k in (member_cust_sku_map or {}).keys() if k and k[0]), all_customers[0] if all_customers else "")
-            if sample_c:
-                quick_trigger = f"{sample_c} の現状の価格登録データを出して（10%値上げ試算付き）"
-                force_fresh_query = True
-    with qc3:
-        if st.button("👤 自分の今月業績レビュー", use_container_width=True, key="ai_q_staff"):
-            st_who = active_bookmark_staff or (cached_staff_list[0] if cached_staff_list else "")
-            quick_trigger = f"{st_who} の今月の達成率と売上を会社別と商品別で出して" if st_who else "今月の全社売上を会社別と商品別で出して"
+        if st.button("🚽 先月の防災トイレ分析", use_container_width=True, key="ai_q_toilet"):
+            quick_trigger = "先月の防災トイレの売れ数を商品別と会社別で出して"
             force_fresh_query = True
+    with qc3:
+        if st.button("💡 得意先への提案ネタ発掘", use_container_width=True, key="ai_q_prop"):
+            top_c_sample = (prev_ctx_obj["top_customers"][0] if (prev_ctx_obj and prev_ctx_obj["top_customers"]) else (all_customers[0] if all_customers else ""))
+            if top_c_sample:
+                quick_trigger = f"{top_c_sample} に何を提案すればいい？"
+                st.session_state["_ai_override_cust"] = top_c_sample
+                force_fresh_query = True
     with qc4:
-        if st.button("🏭 在庫アラート一覧", use_container_width=True, key="ai_q_inv"):
-            quick_trigger = "確保割れ・要発注の在庫アラートを一覧で出して"
+        if st.button("⚠️ 低粗利・値上げ対象診断", use_container_width=True, key="ai_q_lowmgn"):
+            quick_trigger = "今年度の低粗利チェックをして値上げ対象を洗い出して"
             force_fresh_query = True
     with qc5:
-        if st.button("🧹 履歴クリア", use_container_width=True, key="ai_q_clear"):
-            st.session_state["ai_ast_history"] = []
-            st.session_state["_ai_ctx_reset"] = False
-            st.rerun()
+        if st.button("🏭 在庫・確保割れアラート", use_container_width=True, key="ai_q_inv"):
+            quick_trigger = "確保割れ・要発注の在庫アラートを一覧で出して"
+            force_fresh_query = True
 
-    with st.expander("🎯 会社名・品番をプルダウンから選んで一発作成する", expanded=False):
-        hc1, hc2, hc3, hc4 = st.columns([2.0, 1.4, 1.2, 1.2])
-        with hc1:
-            pick_cust = st.selectbox("🏢 取引先を選択", ["（指定なし）"] + all_customers, key="ai_pick_cust")
-        with hc2:
-            pick_sku = st.selectbox("📦 商品コードを選択", ["（指定なし）"] + all_skus, key="ai_pick_sku")
-        with hc3:
-            pick_action = st.selectbox(
-                "📌 作成メニュー",
-                ["🏷️ 現状登録価格（値上げ用）", "📦 商品全体の販売金額", "🏢 得意先の売上＆前年比", "🏭 在庫・確保状況"],
-                key="ai_pick_action",
-            )
-        with hc4:
-            pick_raise = st.number_input("値上げ試算(%)", min_value=0, max_value=100, value=0, step=5, key="ai_pick_raise")
-        if st.button("🚀 この条件で資料を作成", type="primary", key="ai_pick_run_btn"):
-            if pick_action.startswith("🏷️") and pick_cust != "（指定なし）":
-                r_txt = f"（{pick_raise}%値上げ試算）" if pick_raise > 0 else ""
-                quick_trigger = f"{pick_cust} の現状の価格登録データを出して{r_txt}"
-                st.session_state["_ai_override_cust"] = pick_cust
-            elif pick_action.startswith("📦") and pick_sku != "（指定なし）":
-                quick_trigger = f"{pick_sku} の今年度の全体販売金額を商品別と会社別で出して"
-                st.session_state["_ai_override_sku"] = pick_sku
-            elif pick_action.startswith("🏢") and pick_cust != "（指定なし）":
-                quick_trigger = f"{pick_cust} の今年度売上と前年比を出して"
-                st.session_state["_ai_override_cust"] = pick_cust
-            elif pick_action.startswith("🏭"):
-                quick_trigger = f"{pick_sku} の在庫・確保状況を教えて" if pick_sku != "（指定なし）" else "在庫アラートを一覧で出して"
-                if pick_sku != "（指定なし）":
-                    st.session_state["_ai_override_sku"] = pick_sku
-            else:
-                st.warning("作成メニューに合わせて「取引先」または「商品コード」を選択してください。")
-
-    # 現在の深掘りコンテキスト表示バー（直前の分析条件を可視化＆1クリックリセット）
-    prev_ctx_obj = None
-    if st.session_state["ai_ast_history"] and not st.session_state.get("_ai_ctx_reset", False):
-        last_it = st.session_state["ai_ast_history"][-1]
-        lp = last_it.get("parsed") or {}
-        lr = last_it.get("result") or {}
-        if lp.get("intent") not in (None, "not_found"):
-            prev_ctx_obj = {
-                "parsed": lp,
-                "top_customers": lr.get("top_customers") or [],
-                "top_skus": lr.get("top_skus") or [],
-            }
-            ctx_col1, ctx_col2 = st.columns([4.2, 1.0])
-            with ctx_col1:
-                st.caption(
-                    f"📌 **深掘り会話中**：`{lr.get('title', '直前の抽出')}`（期間：`{lp.get('period_label', '')}`）"
-                    f" — このまま「`10回分だけ`」「`1位の会社を詳しく`」「`粗利率が低い順で上位10件`」と続けて入力できます"
-                )
-            with ctx_col2:
-                if st.button("🔄 条件リセット", key="ai_ctx_reset_btn", use_container_width=True):
-                    st.session_state["_ai_ctx_reset"] = True
-                    st.rerun()
-
-    user_prompt = st.chat_input("日本語で指示／続けて深掘り（例：その中から10回分だけ／1位の会社を詳しく／粗利率低い順で上位10件）")
+    # ==========================================================
+    # クエリ実行＆履歴追加（追加後は最新をアクティブ表示）
+    # ==========================================================
     pending_prompt = st.session_state.pop("_ai_pending_prompt", None)
     pending_fresh = st.session_state.pop("_ai_pending_fresh", False)
-    active_prompt = user_prompt or quick_trigger or pending_prompt
+    active_prompt = quick_trigger or pending_prompt
 
     if active_prompt:
         ov_cust = st.session_state.pop("_ai_override_cust", "")
         ov_sku = st.session_state.pop("_ai_override_sku", "")
-        use_prev_ctx = None if (force_fresh_query or pending_fresh or ov_cust or ov_sku or st.session_state.get("_ai_ctx_reset", False)) else prev_ctx_obj
-        st.session_state["_ai_ctx_reset"] = False
+        use_prev_ctx = None if (force_fresh_query or pending_fresh or ov_cust or ov_sku) else prev_ctx_obj
         parsed = parse_sales_query(
             active_prompt,
             all_customers=all_customers,
@@ -2097,7 +2570,7 @@ def render_ai_assistant_view(ctx):
                 "summary_md": (
                     f"### ⚠️ 「{' / '.join(unres)}」に一致する商品が見つかりませんでした\n"
                     f"- 無関係な商品が混ざるのを防ぐため、全社データへの自動切替は行っていません。\n"
-                    f"- カタログの正式な呼び方に近いキーワード（下の候補ボタン）を選ぶか、品番の一部を入れて再指示してください。"
+                    f"- 下のキーワード候補から選ぶか、品番・別の言い方で再検索してください。"
                 ),
                 "df": pd.DataFrame(),
                 "tabs": [],
@@ -2105,6 +2578,47 @@ def render_ai_assistant_view(ctx):
                 "draft_text": "",
                 "notebook_md": "",
             }
+        elif intent == "risk_recovery":
+            result = execute_risk_recovery_query(
+                parsed["staff"], df,
+                parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
+                staff_target_master=staff_target_master,
+                valid_ym=valid_ym,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+        elif intent == "customer_proposal":
+            if cand_customers:
+                result = execute_customer_proposal_query(
+                    cand_customers[0], df,
+                    parsed["s_ym"], parsed["e_ym"], parsed["period_label"],
+                    logi_inv_map=logi_inv_map,
+                    yayoi_kakuho_map=yayoi_kakuho_map,
+                    member_default_min_map=member_default_min_map,
+                    cost_master_dict=cost_master_dict,
+                    jan_title_dict=jan_title_dict,
+                    est_cust_rank_map=est_cust_rank_map,
+                    norm_comp_fn=_norm_comp_key_strict,
+                    top_n=parsed.get("top_n"),
+                )
+                result["alt_customers"] = cand_customers[1:6]
+            else:
+                result = {
+                    "title": "提案先未特定",
+                    "summary_md": "⚠️ 提案先の会社名を特定できませんでした。下の **「🎛️ 選択式・深掘りスタジオ」** から会社を選んで「💡 未導入提案ネタ」を押してください！",
+                    "df": pd.DataFrame(),
+                    "tabs": [],
+                    "draft_text": "",
+                    "notebook_md": "",
+                }
+        elif intent == "low_margin_audit":
+            result = execute_low_margin_audit_query(
+                parsed["staff"], df,
+                parsed["s_ym"], parsed["e_ym"], parsed["period_label"],
+                customer_filter=cand_customers[0] if cand_customers else "",
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
         elif intent == "customer_price":
             if cand_customers:
                 result = execute_customer_price_query(
@@ -2124,7 +2638,7 @@ def render_ai_assistant_view(ctx):
             else:
                 result = {
                     "title": "会社名未特定",
-                    "summary_md": "⚠️ 会社名を特定できませんでした。会社名の一部を含めて入力するか、上の **「🎯 会社名・品番をプルダウンから選んで一発作成」** から選んでみてください！",
+                    "summary_md": "⚠️ 会社名を特定できませんでした。下の深掘りスタジオから会社を選んで「🏷️ 現状価格」を押してください！",
                     "df": pd.DataFrame(),
                     "tabs": [],
                     "draft_text": "",
@@ -2188,130 +2702,323 @@ def render_ai_assistant_view(ctx):
         })
         if len(st.session_state["ai_ast_history"]) > 8:
             st.session_state["ai_ast_history"] = st.session_state["ai_ast_history"][-8:]
+        st.session_state["ai_ast_active_idx"] = len(st.session_state["ai_ast_history"]) - 1
+        hist = st.session_state["ai_ast_history"]
 
-    if not st.session_state["ai_ast_history"]:
-        st.info("👆 上の「🚽 先月の防災トイレ（会議資料）」などを押すか、下のチャット欄に自由に指示してみてください！")
-    else:
-        today_s = _now_jst_safe().strftime("%Y/%m/%d")
-        today_fn = _now_jst_safe().strftime("%Y%m%d")
-        for h_idx, item in enumerate(st.session_state["ai_ast_history"]):
-            with st.chat_message("user"):
-                st.markdown(f"**{item['query']}**  `({item['ts']})`")
-            res = item["result"]
-            with st.chat_message("assistant"):
-                if (item.get("parsed") or {}).get("inherited_note"):
-                    st.caption(f"🔗 {(item.get('parsed') or {}).get('inherited_note')}")
-                st.markdown(res.get("summary_md", ""))
-
-                # 言い換え自動解決の透明通知＆絞り替えボタン
-                for rn in (res.get("resolution_notes") or []):
-                    st.info(f"💡 {rn}")
-                alt_kws = res.get("alt_keywords") or []
-                if alt_kws:
-                    st.caption("🔍 別のキーワード条件で再集計：")
-                    ak_cols = st.columns(min(len(alt_kws), 5))
-                    for aki, akw in enumerate(alt_kws[:5]):
-                        with ak_cols[aki]:
-                            if st.button(f"🔎 「{akw}」で再抽出", key=f"ai_akw_{h_idx}_{aki}", use_container_width=True):
-                                p_info = item.get("parsed") or {}
-                                p_str = (p_info.get("period_label") or "").split("（")[0]
-                                st.session_state["_ai_pending_prompt"] = f"{p_str}の{akw}の売れ数を商品別と会社別で出して"
-                                st.session_state["_ai_pending_fresh"] = True
-                                st.rerun()
-
-                # 営業アシスタントの所見・分析メモカード
-                insights = res.get("insights") or []
-                if insights:
-                    ins_items = []
-                    for x in insights:
-                        html_x = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(x)).replace('`', '')
-                        ins_items.append(f"<li style='margin-bottom:4px;'>{html_x}</li>")
-                    ins_html = "".join(ins_items)
-                    st.markdown(
-                        f"""
-                        <div style="background:#fffbeb; border:1px solid #f59e0b; border-left:5px solid #d97706; border-radius:8px; padding:10px 14px; margin:6px 0 10px 0;">
-                            <div style="font-weight:800; color:#92400e; font-size:13.5px; margin-bottom:4px;">💡 営業アシスタントの分析所見・会議共有ポイント</div>
-                            <ul style="margin:0; padding-left:18px; font-size:13px; color:#1e293b; line-height:1.55;">{ins_html}</ul>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
-
-                alt_custs = res.get("alt_customers") or []
-                if alt_custs:
-                    st.caption("🔍 別拠点・関連会社へ切替：")
-                    ac_cols = st.columns(min(len(alt_custs), 5))
-                    for ai, ac_nm in enumerate(alt_custs[:5]):
-                        with ac_cols[ai]:
-                            if st.button(f"🏢 {ac_nm[:14]}", key=f"ai_alt_{h_idx}_{ai}", use_container_width=True):
-                                st.session_state["_ai_override_cust"] = ac_nm
-                                st.session_state["_ai_pending_prompt"] = item["query"]
-                                st.rerun()
-
-                tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
-                if tabs_data:
-                    pptx_bytes = generate_sales_assistant_pptx_bytes(res, query_text=item["query"], created_date=today_s)
-                    excel_bytes = generate_multisheet_excel_bytes(
-                        [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
-                        summary_rows=res.get("summary_rows"),
-                        insights=insights,
-                        sort_by=res.get("sort_by", "sales"),
-                    )
-                    safe_fn_title = re.sub(r'[\\/*?:"<>|]', '_', str(res.get('title', '営業会議資料')))[:60]
-                    b_c1, b_c2, b_c3 = st.columns([1.8, 1.8, 1.4])
-                    with b_c1:
-                        st.download_button(
-                            "📊 営業会議用 PowerPoint (.pptx) を保存",
-                            data=pptx_bytes,
-                            file_name=f"{safe_fn_title}_{today_fn}.pptx",
-                            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                            type="primary",
-                            use_container_width=True,
-                            key=f"ai_dl_pptx_{h_idx}",
-                        )
-                    with b_c2:
-                        st.download_button(
-                            f"📥 グラフ付Excel（全{len(tabs_data)}シート＋サマリー）",
-                            data=excel_bytes,
-                            file_name=f"{safe_fn_title}_{today_fn}.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True,
-                            key=f"ai_dl_xlsx_{h_idx}",
-                        )
-                    with b_c3:
-                        if res.get("notebook_md"):
-                            st.download_button(
-                                "📘 AI/Notebook用 (.md)",
-                                data=res["notebook_md"].encode("utf-8"),
-                                file_name=f"{safe_fn_title}_{today_fn}.md",
-                                mime="text/markdown",
-                                use_container_width=True,
-                                key=f"ai_dl_md_top_{h_idx}",
-                            )
-
-                    if len(tabs_data) == 1:
-                        render_universal_table(tabs_data[0][1].head(300), max_h=400)
+    # ==========================================================
+    # 初期ウェルカム画面（履歴が空のとき：選択スタートもすぐできる）
+    # ==========================================================
+    if not hist:
+        st.markdown(
+            """
+            <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:12px; padding:16px 20px; margin-top:8px;">
+                <div style="font-size:15px; font-weight:800; color:#0f172a; margin-bottom:8px;">✨ 営業の「困った！」を1画面で解決できます</div>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; font-size:12.5px; color:#334155;">
+                    <div style="background:#fff; border:1px solid #e2e8f0; border-radius:8px; padding:10px;"><b>🚨 売上挽回・離脱防止</b><br>「今月ヤバい得意先は？」「目標達成するにはどこを攻める？」</div>
+                    <div style="background:#fff; border:1px solid #e2e8f0; border-radius:8px; padding:10px;"><b>💡 商談の提案ネタ発掘</b><br>「〇〇社に何を提案すればいい？」→ 在庫あり×未導入の売れ筋を即提案</div>
+                    <div style="background:#fff; border:1px solid #e2e8f0; border-radius:8px; padding:10px;"><b>📊 会議資料・提案書を1クリック</b><br>「先月の防災トイレの売れ数」→ グラフ付きPPTX・Excel・トーク台本を即作成</div>
+                    <div style="background:#fff; border:1px solid #e2e8f0; border-radius:8px; padding:10px;"><b>🏷️ 値上げ・粗利防衛</b><br>「〇〇社に10%値上げ試算」「低粗利チェック」→ 根拠資料と案内メール一括出力</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        # 初期状態でも会社・品番をプルダウン選択してすぐ開始できるパネル
+        with st.container(border=True):
+            st.markdown("**🎯 会社名・品番を選んで一発スタート**")
+            sc1, sc2, sc3, sc4 = st.columns([2.2, 1.5, 1.4, 1.0])
+            with sc1:
+                init_c = st.selectbox("🏢 得意先を選択", ["（選択してください）"] + all_customers, key="ai_init_c")
+            with sc2:
+                init_s = st.selectbox("📦 品番を選択", ["（選択してください）"] + all_skus, key="ai_init_s")
+            with sc3:
+                init_m = st.selectbox("📌 やりたいこと", ["💡 未導入おすすめ提案ネタ", "🏷️ 現状価格＆10%値上げ試算", "🏢 得意先の売上＆前年比", "📦 商品全体の売れ筋分析", "🏭 在庫・確保確認"], key="ai_init_m")
+            with sc4:
+                st.write("")
+                if st.button("🚀 実行", type="primary", use_container_width=True, key="ai_init_go"):
+                    if init_m.startswith("💡") and init_c != "（選択してください）":
+                        st.session_state["_ai_override_cust"] = init_c
+                        st.session_state["_ai_pending_prompt"] = f"{init_c} に何を提案すればいい？"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+                    elif init_m.startswith("🏷️") and init_c != "（選択してください）":
+                        st.session_state["_ai_override_cust"] = init_c
+                        st.session_state["_ai_pending_prompt"] = f"{init_c} の現状の価格登録データを出して（10%値上げ試算）"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+                    elif init_m.startswith("🏢") and init_c != "（選択してください）":
+                        st.session_state["_ai_override_cust"] = init_c
+                        st.session_state["_ai_pending_prompt"] = f"{init_c} の今年度の売上と前年比を出して"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+                    elif init_m.startswith("📦") and init_s != "（選択してください）":
+                        st.session_state["_ai_override_sku"] = init_s
+                        st.session_state["_ai_pending_prompt"] = f"{init_s} の今年度の全体販売金額を商品別と会社別で出して"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+                    elif init_m.startswith("🏭"):
+                        if init_s != "（選択してください）":
+                            st.session_state["_ai_override_sku"] = init_s
+                            st.session_state["_ai_pending_prompt"] = f"{init_s} の在庫と確保数を教えて"
+                        else:
+                            st.session_state["_ai_pending_prompt"] = "確保割れ・要発注の在庫アラートを一覧で出して"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
                     else:
-                        ui_tabs = st.tabs([tl for tl, _ in tabs_data])
-                        for ti, (_, t_df) in enumerate(tabs_data):
-                            with ui_tabs[ti]:
-                                render_universal_table(t_df.head(300), max_h=400)
+                        st.warning("メニューに合わせて得意先または品番を選択してください。")
+        st.stop()
 
-                # ワンクリック深掘り「次のアクション」ボタン（2段×4列まで見やすく表示）
-                next_acts = res.get("next_actions") or []
-                if next_acts:
-                    st.caption("🤖 アシスタント提案（クリックでこのまま深掘り・下のチャット欄からも自由に追加質問OK）：")
-                    for row_start in range(0, min(len(next_acts), 8), 4):
-                        row_items = next_acts[row_start: row_start + 4]
-                        na_cols = st.columns(len(row_items))
-                        for ci_n, (na_lbl, na_prompt) in enumerate(row_items):
-                            with na_cols[ci_n]:
-                                if st.button(na_lbl, key=f"ai_na_{h_idx}_{row_start + ci_n}", use_container_width=True):
-                                    st.session_state["_ai_pending_prompt"] = na_prompt
-                                    st.rerun()
+    # ==========================================================
+    # 🧭 パンくず履歴バー（横に並んで1クリック切替・下に溜まらない！）
+    # ==========================================================
+    act_idx = st.session_state["ai_ast_active_idx"]
+    bc_cols = st.columns([1.0] * len(hist) + [0.75])
+    for hi, h_it in enumerate(hist):
+        h_title = str((h_it.get("result") or {}).get("title") or h_it["query"])
+        short_t = h_title.split("_")[0][:11]
+        is_cur = (hi == act_idx)
+        with bc_cols[hi]:
+            if st.button(
+                f"{'▶ ' if is_cur else ''}{hi + 1}. {short_t}",
+                key=f"ai_bc_{hi}",
+                type="primary" if is_cur else "secondary",
+                use_container_width=True,
+                help=f"質問: {h_it['query']} ({h_it['ts']})",
+            ):
+                st.session_state["ai_ast_active_idx"] = hi
+                st.rerun()
+    with bc_cols[-1]:
+        if st.button("🧹 クリア", key="ai_bc_clear", use_container_width=True):
+            st.session_state["ai_ast_history"] = []
+            st.session_state["ai_ast_active_idx"] = -1
+            st.rerun()
 
-                if res.get("draft_text"):
-                    with st.expander("✉️ 値上げ案内メール下書き（コピーしてそのまま使用可）", expanded=False):
-                        st.code(res["draft_text"], language="text")
+    # ==========================================================
+    # メインステージ（選択中の1件のみを集中表示！）
+    # ==========================================================
+    cur_item = hist[act_idx]
+    cur_parsed = cur_item.get("parsed") or {}
+    res = cur_item.get("result") or {}
+    today_s = _now_jst_safe().strftime("%Y/%m/%d")
+    today_fn = _now_jst_safe().strftime("%Y%m%d")
+
+    st.markdown(f"#### 🎯 分析テーマ：`{cur_item['query']}`　`({cur_item['ts']})`")
+    if cur_parsed.get("inherited_note"):
+        st.caption(f"🔗 {cur_parsed['inherited_note']}（期間：{cur_parsed.get('period_label', '')}）")
+
+    # 1) 4つのKPIカード
+    _render_kpi_cards_html(res.get("kpis") or [])
+
+    # 言い換え通知＆キーワード切替
+    for rn in (res.get("resolution_notes") or []):
+        st.info(f"💡 {rn}")
+    alt_kws = res.get("alt_keywords") or []
+    if alt_kws:
+        ak_cols = st.columns([1.4] + [1.2] * min(len(alt_kws), 4))
+        with ak_cols[0]:
+            st.caption("🔍 検索ワードを切り替え：")
+        for aki, akw in enumerate(alt_kws[:4]):
+            with ak_cols[aki + 1]:
+                if st.button(f"🔎 「{akw}」のみ", key=f"ai_akw_cur_{act_idx}_{aki}", use_container_width=True):
+                    p_str = (cur_parsed.get("period_label") or "").split("（")[0]
+                    st.session_state["_ai_pending_prompt"] = f"{p_str}の{akw}の売れ数を商品別と会社別で出して"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+
+    # 2) 営業参謀の診断・所見カード
+    insights = res.get("insights") or []
+    if insights:
+        ins_items = []
+        for x in insights:
+            html_x = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(x)).replace('`', '')
+            ins_items.append(f"<li style='margin-bottom:4px;'>{html_x}</li>")
+        st.markdown(
+            f"""
+            <div style="background:#fffbeb; border:1px solid #f59e0b; border-left:5px solid #d97706; border-radius:10px; padding:11px 16px; margin:4px 0 12px 0;">
+                <div style="font-weight:800; color:#92400e; font-size:13.5px; margin-bottom:5px;">💡 営業参謀の診断・会議共有ポイント</div>
+                <ul style="margin:0; padding-left:18px; font-size:13px; color:#1e293b; line-height:1.58;">{''.join(ins_items)}</ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    elif res.get("summary_md"):
+        st.markdown(res["summary_md"])
+
+    # 3) 🎛️ 選択式・深掘りスタジオ（ユーザー選択で好きな会社・品番・切り口へ1クリック！）
+    tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
+    res_custs = []
+    res_skus = []
+    for _, td in tabs_data:
+        if "得意先名" in td.columns:
+            for c_v in td["得意先名"].dropna().astype(str).tolist():
+                if c_v not in res_custs:
+                    res_custs.append(c_v)
+        if "商品コード" in td.columns:
+            for s_v in td["商品コード"].dropna().astype(str).tolist():
+                if s_v not in res_skus:
+                    res_skus.append(s_v)
+    pick_cust_pool = res_custs[:60] if res_custs else all_customers[:100]
+    pick_sku_pool = res_skus[:60] if res_skus else all_skus[:100]
+
+    with st.container(border=True):
+        st.markdown("**🎛️ 選択式・深掘りスタジオ（気になる会社・品番・条件を選んで即掘り下げ）**")
+        d_col1, d_col2 = st.columns(2)
+        with d_col1:
+            sel_c = st.selectbox(
+                "🏢 この結果から得意先を選択して深掘り",
+                pick_cust_pool,
+                key=f"ai_dd_c_{act_idx}",
+                help="今回の結果に出た得意先が上位順に並んでいます",
+            ) if pick_cust_pool else ""
+            cb1, cb2, cb3 = st.columns(3)
+            with cb1:
+                if st.button("🔍 売上内訳", key=f"ai_dd_c_sales_{act_idx}", use_container_width=True, disabled=not sel_c):
+                    st.session_state["_ai_override_cust"] = sel_c
+                    st.session_state["_ai_pending_prompt"] = f"{sel_c} の売上と前年比を詳しく見せて"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+            with cb2:
+                if st.button("🏷️ 価格＆値上げ", key=f"ai_dd_c_price_{act_idx}", use_container_width=True, disabled=not sel_c):
+                    st.session_state["_ai_override_cust"] = sel_c
+                    st.session_state["_ai_pending_prompt"] = f"{sel_c} の現状の価格登録データを出して（10%値上げ試算）"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+            with cb3:
+                if st.button("💡 提案ネタ作成", key=f"ai_dd_c_prop_{act_idx}", use_container_width=True, disabled=not sel_c):
+                    st.session_state["_ai_override_cust"] = sel_c
+                    st.session_state["_ai_pending_prompt"] = f"{sel_c} に何を提案すればいい？"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+
+        with d_col2:
+            sel_s = st.selectbox(
+                "📦 この結果から品番を選択して深掘り",
+                pick_sku_pool,
+                format_func=lambda sk: f"{sk} ｜ {(jan_title_dict or {}).get(sk, '')[:18]}",
+                key=f"ai_dd_s_{act_idx}",
+                help="今回の結果に出た品番が上位順に並んでいます",
+            ) if pick_sku_pool else ""
+            sb1, sb2, sb3 = st.columns(3)
+            with sb1:
+                if st.button("🏢 購入社一覧", key=f"ai_dd_s_cust_{act_idx}", use_container_width=True, disabled=not sel_s):
+                    st.session_state["_ai_override_sku"] = sel_s
+                    p_str = (cur_parsed.get("period_label") or "").split("（")[0]
+                    st.session_state["_ai_pending_prompt"] = f"{p_str}の{sel_s}を会社別と商品別で出して"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+            with sb2:
+                if st.button("🏭 在庫・確保", key=f"ai_dd_s_inv_{act_idx}", use_container_width=True, disabled=not sel_s):
+                    st.session_state["_ai_override_sku"] = sel_s
+                    st.session_state["_ai_pending_prompt"] = f"{sel_s} の在庫と確保数を教えて"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+            with sb3:
+                if st.button("📅 12ヶ月推移", key=f"ai_dd_s_tr_{act_idx}", use_container_width=True, disabled=not sel_s):
+                    st.session_state["_ai_override_sku"] = sel_s
+                    st.session_state["_ai_pending_prompt"] = f"直近12ヶ月の{sel_s}の売上推移を月別で出して"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+
+        # 切り口その場切替（期間・並び順・TOP件数・自社除外）
+        f1, f2, f3, f4, f5 = st.columns([1.3, 1.4, 1.0, 1.1, 1.1])
+        with f1:
+            dd_period = st.selectbox("期間切替", ["（現在のまま）", "今月", "先月", "今年度", "直近6ヶ月", "直近12ヶ月", "昨年度"], key=f"ai_dd_p_{act_idx}")
+        with f2:
+            dd_sort = st.selectbox("並び順切替", ["（現在のまま）", "売れ数（数量）順", "販売金額順", "粗利額順", "粗利率低い順", "粗利率高い順", "前年比ダウン順"], key=f"ai_dd_so_{act_idx}")
+        with f3:
+            dd_topn = st.selectbox("件数制限", ["全件", "上位10件", "上位20件", "上位30件"], key=f"ai_dd_tn_{act_idx}")
+        with f4:
+            dd_exsk = st.checkbox("自社除外", value=bool(cur_parsed.get("exclude_smilekids")), key=f"ai_dd_sk_{act_idx}")
+        with f5:
+            st.write("")
+            if st.button("⚡ 条件を再反映", key=f"ai_dd_apply_{act_idx}", use_container_width=True):
+                parts = ["同じ条件で"]
+                if dd_period != "（現在のまま）":
+                    parts.append(dd_period)
+                if dd_sort != "（現在のまま）":
+                    parts.append(dd_sort)
+                if dd_topn != "全件":
+                    parts.append(dd_topn)
+                if dd_exsk:
+                    parts.append("スマイルキッズ除外")
+                st.session_state["_ai_pending_prompt"] = " ".join(parts) + "にして"
+                st.rerun()
+
+    # 4) 📑 資料作成フォローセンター（会議用PPTX・商談提案書PPTX・グラフ付Excel・コピー用ドキュメント）
+    if tabs_data:
+        pptx_meeting = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
+        pptx_proposal = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="proposal")
+        excel_bytes = generate_multisheet_excel_bytes(
+            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
+            summary_rows=res.get("summary_rows"),
+            insights=insights,
+            sort_by=res.get("sort_by", "sales"),
+        )
+        safe_fn = re.sub(r'[\\/*?:"<>|]', '_', str(res.get("title", "営業資料")))[:55]
+
+        dl1, dl2, dl3 = st.columns(3)
+        with dl1:
+            st.download_button(
+                "📊 営業会議用 PowerPoint (.pptx)",
+                data=pptx_meeting,
+                file_name=f"{safe_fn}_会議資料_{today_fn}.pptx",
+                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                type="primary",
+                use_container_width=True,
+                key=f"ai_dl_pptx_m_{act_idx}",
+                help="社内会議向け：KPIカード・編集可能グラフ・粗利・得意先シェア・所見つき",
+            )
+        with dl2:
+            st.download_button(
+                "🤝 商談・提案書 PowerPoint (.pptx)",
+                data=pptx_proposal,
+                file_name=f"{safe_fn}_ご提案資料_{today_fn}.pptx",
+                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                use_container_width=True,
+                key=f"ai_dl_pptx_p_{act_idx}",
+                help="お客様提出向け：粗利・原価・他社名を自動非表示にした安全な提案スライド",
+            )
+        with dl3:
+            st.download_button(
+                f"📥 グラフ付Excel（全{len(tabs_data)}シート）",
+                data=excel_bytes,
+                file_name=f"{safe_fn}_{today_fn}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key=f"ai_dl_xlsx_{act_idx}",
+            )
+
+        doc_kit = build_sales_document_kit(res, query_text=cur_item["query"])
+        with st.expander("📝 資料作成フォロー（会議報告文・商談トーク台本・営業メール・AI/Notebook用.md を即コピー）", expanded=False):
+            dt1, dt2, dt3, dt4 = st.tabs(["📋 会議・日報30秒報告", "🗣️ 商談トーク台本", "✉️ 営業メール文面", "📘 AI/Notebook用(.md)"])
+            with dt1:
+                st.code(doc_kit["meeting_brief"], language="text")
+            with dt2:
+                st.code(doc_kit["talk_script"], language="text")
+            with dt3:
+                st.code(doc_kit["mail_text"], language="text")
+            with dt4:
+                nb_txt = res.get("notebook_md") or ""
+                if nb_txt:
+                    st.download_button(
+                        "💾 .mdファイル保存",
+                        data=nb_txt.encode("utf-8"),
+                        file_name=f"{safe_fn}_{today_fn}.md",
+                        mime="text/markdown",
+                        key=f"ai_dl_md_{act_idx}",
+                    )
+                    st.code(nb_txt[:12000], language="markdown")
+
+        # 5) 📈 ビジュアル分析チャート（Plotly）
+        _render_cockpit_charts(res)
+
+        # 6) 📋 詳細データテーブル（タブ切替）
+        if len(tabs_data) == 1:
+            render_universal_table(tabs_data[0][1].head(300), max_h=420)
+        else:
+            ui_tabs = st.tabs([tl for tl, _ in tabs_data])
+            for ti, (_, t_df) in enumerate(tabs_data):
+                with ui_tabs[ti]:
+                    render_universal_table(t_df.head(300), max_h=420)
 
     st.stop()

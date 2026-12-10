@@ -21,6 +21,10 @@ from views.ai_assistant_view import (
     execute_customer_sales_query,
     execute_staff_summary_query,
     execute_inventory_query,
+    execute_risk_recovery_query,
+    execute_customer_proposal_query,
+    execute_low_margin_audit_query,
+    build_sales_document_kit,
     generate_multisheet_excel_bytes,
 )
 
@@ -325,6 +329,64 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertEqual(len(res_i["df"]), 1)
         self.assertEqual(res_i["df"].iloc[0]["判定"], "🚨 確保割れ")
         self.assertEqual(int(res_i["df"].iloc[0]["有効フリー在庫"]), -5)
+
+    def test_problem_solving_engines_and_client_safe_proposal_pptx(self):
+        df = _make_dummy_df()
+        # 離脱リスク用の前年のみ購入ダミー行を追加
+        df_ext = pd.concat([df, pd.DataFrame([
+            {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社ご無沙汰商事", "商品コード": "ABO-20010", "商品名": "防臭・抗菌・消臭 緊急トイレ10回分", "数量": 400, "金額": 300000, "粗利額": 150000},
+        ])], ignore_index=True)
+
+        # 意図判定（3つの問題解決モード）
+        common = dict(
+            all_customers=df_ext["得意先名"].unique().tolist(),
+            all_skus=df_ext["商品コード"].unique().tolist(),
+            all_staffs=df_ext["担当者"].unique().tolist(),
+            valid_ym=["2025年11月", "2026年08月", "2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df_ext["商品名"].unique()],
+        )
+        self.assertEqual(parse_sales_query("先月のヤバい離脱リスク先を教えて", **common)["intent"], "risk_recovery")
+        self.assertEqual(parse_sales_query("テスト商事に何を提案すればいい？", **common)["intent"], "customer_proposal")
+        self.assertEqual(parse_sales_query("低粗利チェックをして値上げ対象を出して", **common)["intent"], "low_margin_audit")
+
+        # 1) 離脱リスク＆挽回診断
+        res_r = execute_risk_recovery_query(
+            "", df_ext, "2026年11月", "2026年11月", "2025年11月", "2025年11月", "2026年11月（前月）",
+            staff_target_master={"水原": {"monthly": {11: 5000000}, "annual": 60000000}},
+            valid_ym=["2026年11月"],
+        )
+        self.assertEqual(res_r["tabs"][0][1].iloc[0]["得意先名"], "株式会社ご無沙汰商事")
+        self.assertIn("季節需要・在庫確保のご案内", res_r["draft_text"])
+
+        # 2) 得意先別・未導入提案ネタ発掘（在庫切れの CON-01 は自動除外され、在庫ありの ABO-20010 が提案されること）
+        res_p = execute_customer_proposal_query(
+            "株式会社テスト商事", df_ext, "2026年01月", "2026年12月", "直近12ヶ月",
+            logi_inv_map={"ABO-20010": {"good_qty": 500, "incoming_qty": 0}, "ABO-200100": {"good_qty": 0, "incoming_qty": 0}},
+            yayoi_kakuho_map={"ABO-20010": 50},
+            member_default_min_map={"ABO-20010": 480},
+        )
+        prop_skus = res_p["df"]["商品コード"].tolist()
+        self.assertIn("ABO-20010", prop_skus)
+        self.assertNotIn("ABO-200100", prop_skus)  # 在庫0品は自動除外！
+
+        # 商談・提案書 PowerPoint (.pptx, mode='proposal') に社内機密（粗利率）が載らないこと
+        pptx_prop = generate_sales_assistant_pptx_bytes(res_p, query_text="テスト商事に何を提案すればいい？", created_date="2026/12/10", mode="proposal")
+        prs_p = Presentation(io.BytesIO(pptx_prop))
+        self.assertGreaterEqual(len(prs_p.slides), 2)
+        all_slide_text = "\n".join([sh.text for sl in prs_p.slides for sh in sl.shapes if sh.has_text_frame])
+        self.assertNotIn("粗利率", all_slide_text)
+
+        # 3) 低粗利・価格防衛診断（ABO-200100 は粗利率 30.0% < 35% なので必ず検出！）
+        res_lm = execute_low_margin_audit_query("", df_ext, "2026年11月", "2026年11月", "2026年11月（前月）")
+        self.assertIn("ABO-200100", res_lm["df"]["商品コード"].tolist())
+
+        # 4) 資料作成フォローキット（会議報告・商談トーク台本・営業メール）
+        kit = build_sales_document_kit(res_p, query_text="テスト商事に何を提案すればいい？")
+        self.assertIn("営業会議・日報", kit["meeting_brief"])
+        self.assertIn("商談トーク台本", kit["talk_script"])
+        self.assertIn("スマイルキッズ株式会社", kit["mail_text"])
 
 
 if __name__ == "__main__":
