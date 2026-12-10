@@ -312,12 +312,422 @@ def _add_insight_box(slide, title_text, bullets, left, top, width, height, fill_
         pb.space_before = Pt(6)
 
 
+COL_EMERALD_DARK = RGBColor(0x06, 0x4E, 0x3B)
+COL_EMERALD = RGBColor(0x05, 0x96, 0x69)
+COL_EMERALD_SOFT = RGBColor(0xEC, 0xFD, 0xF5)
+COL_GOLD = RGBColor(0xB4, 0x53, 0x09)
+COL_CREAM = RGBColor(0xFA, 0xFA, 0xF9)
+
+
+def _add_proposal_header(slide, title_text, subtitle_text, page_no):
+    """商談・提案書専用の清潔感あるエメラルド×ホワイトヘッダー"""
+    bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
+    bg.fill.solid()
+    bg.fill.fore_color.rgb = COL_CREAM
+    bg.line.fill.background()
+
+    # 左端アクセント帯＋上部白ヘッダー
+    top_bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(0.95))
+    top_bar.fill.solid()
+    top_bar.fill.fore_color.rgb = COL_WHITE
+    top_bar.line.fill.background()
+
+    left_tag = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(0.18), Inches(0.95))
+    left_tag.fill.solid()
+    left_tag.fill.fore_color.rgb = COL_EMERALD
+    left_tag.line.fill.background()
+
+    divider = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0.95), Inches(13.333), Inches(0.04))
+    divider.fill.solid()
+    divider.fill.fore_color.rgb = COL_EMERALD
+    divider.line.fill.background()
+
+    tb = slide.shapes.add_textbox(Inches(0.42), Inches(0.12), Inches(11.8), Inches(0.48))
+    p = tb.text_frame.paragraphs[0]
+    p.text = title_text
+    p.font.name = FONT_JP
+    p.font.size = Pt(20)
+    p.font.bold = True
+    p.font.color.rgb = COL_EMERALD_DARK
+
+    sb = slide.shapes.add_textbox(Inches(0.42), Inches(0.58), Inches(11.8), Inches(0.28))
+    sp = sb.text_frame.paragraphs[0]
+    sp.text = subtitle_text
+    sp.font.name = FONT_JP
+    sp.font.size = Pt(10.5)
+    sp.font.color.rgb = COL_MUTED
+
+    ft = slide.shapes.add_textbox(Inches(0.42), Inches(7.16), Inches(10.5), Inches(0.25))
+    fp = ft.text_frame.paragraphs[0]
+    fp.text = "スマイルキッズ株式会社 営業部 ｜ ご提案資料（お取引先様向け）"
+    fp.font.name = FONT_JP
+    fp.font.size = Pt(8.5)
+    fp.font.color.rgb = COL_MUTED
+
+    pg = slide.shapes.add_textbox(Inches(12.1), Inches(7.16), Inches(0.8), Inches(0.25))
+    pgp = pg.text_frame.paragraphs[0]
+    pgp.text = f"{page_no}"
+    pgp.alignment = PP_ALIGN.RIGHT
+    pgp.font.name = FONT_JP
+    pgp.font.size = Pt(9.5)
+    pgp.font.bold = True
+    pgp.font.color.rgb = COL_EMERALD_DARK
+
+
+def _generate_client_proposal_pptx_bytes(result_dict, created_date=""):
+    """
+    お客様へそのまま提示できる 5枚構成の商談・提案書 PowerPoint (.pptx) を生成する。
+    社内会議用（ダークネイビー）と一目で区別できるエメラルド×ホワイトデザイン＆粗利・原価・他社名は完全非表示。
+    """
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+
+    raw_title = str(result_dict.get("pptx_title") or result_dict.get("title") or "売れ筋商品ラインナップのご提案")
+    period_label = str(result_dict.get("period_label") or "")
+    top_custs = result_dict.get("top_customers") or []
+    # 単一得意先向けのときは社名を宛名に自動挿入
+    target_client = top_custs[0] if (len(top_custs) == 1) else "お取引先様"
+    tabs = result_dict.get("tabs") or []
+
+    # 提案対象の商品テーブルを特定（商品別・おすすめ提案・価格一覧を優先）
+    prod_df = pd.DataFrame()
+    for tl, td in tabs:
+        if td is None or td.empty:
+            continue
+        if any(k in str(tl) for k in ("おすすめ提案", "商品別", "価格", "低粗利")) and "クロス" not in str(tl):
+            prod_df = td.copy()
+            break
+    if prod_df.empty and tabs:
+        for _, td in tabs:
+            if td is not None and not td.empty and "商品コード" in td.columns:
+                prod_df = td.copy()
+                break
+
+    # ==========================================================
+    # Slide 1: 正式な表紙（カバーページ）
+    # ==========================================================
+    s1 = prs.slides.add_slide(blank)
+    bg1 = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(13.333), Inches(7.5))
+    bg1.fill.solid()
+    bg1.fill.fore_color.rgb = COL_WHITE
+    bg1.line.fill.background()
+
+    # 左側エメラルド縦帯
+    band = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), Inches(3.75), Inches(7.5))
+    band.fill.solid()
+    band.fill.fore_color.rgb = COL_EMERALD_DARK
+    band.line.fill.background()
+
+    band_acc = s1.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(3.75), Inches(0), Inches(0.14), Inches(7.5))
+    band_acc.fill.solid()
+    band_acc.fill.fore_color.rgb = COL_EMERALD
+    band_acc.line.fill.background()
+
+    # 左帯内ブランド表記
+    bt = s1.shapes.add_textbox(Inches(0.42), Inches(1.10), Inches(3.0), Inches(2.2))
+    btf = bt.text_frame
+    btf.word_wrap = True
+    bp0 = btf.paragraphs[0]
+    bp0.text = "SALES PROPOSAL"
+    bp0.font.name = FONT_JP
+    bp0.font.size = Pt(12)
+    bp0.font.bold = True
+    bp0.font.color.rgb = RGBColor(0xA7, 0xF3, 0xD0)
+    bp1 = btf.add_paragraph()
+    bp1.text = "スマイルキッズ\n株式会社"
+    bp1.font.name = FONT_JP
+    bp1.font.size = Pt(24)
+    bp1.font.bold = True
+    bp1.font.color.rgb = COL_WHITE
+    bp1.space_before = Pt(14)
+
+    bt_foot = s1.shapes.add_textbox(Inches(0.42), Inches(6.05), Inches(3.0), Inches(1.0))
+    bfp = bt_foot.text_frame.paragraphs[0]
+    bfp.text = f"作成日：{created_date}\n対象データ：{period_label}"
+    bfp.font.name = FONT_JP
+    bfp.font.size = Pt(10.5)
+    bfp.font.color.rgb = RGBColor(0xD1, 0xFA, 0xE5)
+
+    # 右側メインタイトル
+    rc = s1.shapes.add_textbox(Inches(4.45), Inches(1.65), Inches(8.2), Inches(4.5))
+    rtf = rc.text_frame
+    rtf.word_wrap = True
+    rp_to = rtf.paragraphs[0]
+    rp_to.text = f"{target_client} 御中"
+    rp_to.font.name = FONT_JP
+    rp_to.font.size = Pt(18)
+    rp_to.font.bold = True
+    rp_to.font.color.rgb = COL_EMERALD
+
+    rp_title = rtf.add_paragraph()
+    rp_title.text = raw_title
+    rp_title.font.name = FONT_JP
+    rp_title.font.size = Pt(30)
+    rp_title.font.bold = True
+    rp_title.font.color.rgb = COL_NAVY
+    rp_title.space_before = Pt(18)
+
+    rp_sub = rtf.add_paragraph()
+    rp_sub.text = "最新市場データに基づく売れ筋ラインナップ＆導入のご提案"
+    rp_sub.font.name = FONT_JP
+    rp_sub.font.size = Pt(14)
+    rp_sub.font.color.rgb = COL_MUTED
+    rp_sub.space_before = Pt(14)
+
+    # ==========================================================
+    # Slide 2: ご提案の背景 ＆ 3つの導入メリット（3カラムカード）
+    # ==========================================================
+    s2 = prs.slides.add_slide(blank)
+    _add_proposal_header(s2, "1. ご提案のハイライト ＆ 3つの導入メリット", f"{target_client} 様向けご提案 ｜ {period_label}", 2)
+
+    prop_pts = result_dict.get("proposal_points") or []
+    n_items = len(prod_df) if not prod_df.empty else 0
+    qty_col_p = next((c for c in ("数量", "全社販売数", "期間販売数", "当年数量") if not prod_df.empty and c in prod_df.columns), None)
+    tot_q_p = int(prod_df[qty_col_p].sum()) if qty_col_p else 0
+
+    pillars = [
+        (
+            "01 ｜ 確かな市場実績",
+            f"直近実績 {tot_q_p:,}個出荷" if tot_q_p > 0 else "全国定番の売れ筋厳選",
+            prop_pts[0] if len(prop_pts) > 0 else f"全国のお取引先様で回転率の高い定番・伸長品（計{n_items:,}品目）から、売り場効果の高い主力品番を厳選してご提案します。",
+            COL_EMERALD,
+        ),
+        (
+            "02 ｜ 安定供給・即納体制",
+            "在庫確認済み・短納期対応",
+            prop_pts[1] if len(prop_pts) > 1 else "現行在庫・入荷予定を確認済みの品番を中心にピックアップしているため、初回導入から定番リピートまで欠品リスクを抑えた供給が可能です。",
+            COL_ACCENT,
+        ),
+        (
+            "03 ｜ 柔軟な導入サポート",
+            "小ロット・サンプル即対応",
+            prop_pts[2] if len(prop_pts) > 2 else "貴社の売り場スペース・客層に合わせた品揃え選定、サンプルご提供、ロット別の個別お見積りまで専任担当がスピーディに伴走します。",
+            COL_GOLD,
+        ),
+    ]
+    cw = Inches(3.92)
+    gap = Inches(0.32)
+    for idx, (hd, kpi_s, body_s, col_c) in enumerate(pillars):
+        lx = Inches(0.45) + idx * (cw + gap)
+        card = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, lx, Inches(1.40), cw, Inches(5.30))
+        card.fill.solid()
+        card.fill.fore_color.rgb = COL_WHITE
+        card.line.color.rgb = COL_BORDER
+        card.line.width = Pt(1)
+
+        top_st = s2.shapes.add_shape(MSO_SHAPE.RECTANGLE, lx, Inches(1.40), cw, Inches(0.16))
+        top_st.fill.solid()
+        top_st.fill.fore_color.rgb = col_c
+        top_st.line.fill.background()
+
+        tb = s2.shapes.add_textbox(lx + Inches(0.24), Inches(1.78), cw - Inches(0.48), Inches(4.65))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        p1 = tf.paragraphs[0]
+        p1.text = hd
+        p1.font.name = FONT_JP
+        p1.font.size = Pt(13)
+        p1.font.bold = True
+        p1.font.color.rgb = col_c
+
+        p2 = tf.add_paragraph()
+        p2.text = kpi_s
+        p2.font.name = FONT_JP
+        p2.font.size = Pt(19)
+        p2.font.bold = True
+        p2.font.color.rgb = COL_NAVY
+        p2.space_before = Pt(12)
+
+        p3 = tf.add_paragraph()
+        p3.text = body_s
+        p3.font.name = FONT_JP
+        p3.font.size = Pt(12)
+        p3.font.color.rgb = COL_TEXT
+        p3.space_before = Pt(16)
+
+    # ==========================================================
+    # Slide 3: おすすめ主力TOP3 ピックアップカード（視覚重視）
+    # ==========================================================
+    if not prod_df.empty:
+        s3 = prs.slides.add_slide(blank)
+        _add_proposal_header(s3, "2. 特におすすめの主力ピックアップ商品（TOP3）", "市場で特に反響・回転率が高いおすすめ品番のご紹介", 3)
+
+        top3 = prod_df.head(3).reset_index(drop=True)
+        card_h = Inches(1.65)
+        for ri, (_, r) in enumerate(top3.iterrows()):
+            ty = Inches(1.30) + ri * Inches(1.88)
+            box = s3.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.45), ty, Inches(12.43), card_h)
+            box.fill.solid()
+            box.fill.fore_color.rgb = COL_WHITE
+            box.line.color.rgb = COL_EMERALD if ri == 0 else COL_BORDER
+            box.line.width = Pt(1.8 if ri == 0 else 1.0)
+
+            badge = s3.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.65), ty + Inches(0.28), Inches(1.35), Inches(1.08))
+            badge.fill.solid()
+            badge.fill.fore_color.rgb = COL_EMERALD_DARK if ri == 0 else COL_EMERALD
+            badge.line.fill.background()
+            bp = badge.text_frame.paragraphs[0]
+            bp.text = f"おすすめ\nNo.{ri + 1}"
+            bp.alignment = PP_ALIGN.CENTER
+            bp.font.name = FONT_JP
+            bp.font.size = Pt(14)
+            bp.font.bold = True
+            bp.font.color.rgb = COL_WHITE
+
+            sk = str(r.get("商品コード", ""))
+            nm = str(r.get("商品名", ""))
+            q_val = r.get("数量", r.get("全社販売数", r.get("期間販売数", r.get("当年数量", 0))))
+            u_val = r.get("参考基準下代", r.get("現状登録単価", r.get("平均単価", 0)))
+            c_cnt = r.get("導入社数", "")
+            reason_s = r.get("提案ポイント", "定番売れ筋・高回転アイテム")
+
+            tb = s3.shapes.add_textbox(Inches(2.22), ty + Inches(0.18), Inches(10.4), Inches(1.32))
+            tf = tb.text_frame
+            tf.word_wrap = True
+            p_nm = tf.paragraphs[0]
+            p_nm.text = f"【{sk}】 {nm}"
+            p_nm.font.name = FONT_JP
+            p_nm.font.size = Pt(16)
+            p_nm.font.bold = True
+            p_nm.font.color.rgb = COL_NAVY
+
+            meta_parts = []
+            if pd.notna(q_val) and int(q_val or 0) > 0:
+                meta_parts.append(f"市場出荷実績：{int(q_val):,} 個")
+            if c_cnt != "" and pd.notna(c_cnt):
+                meta_parts.append(f"導入実績：{int(c_cnt):,} 社")
+            if pd.notna(u_val) and int(u_val or 0) > 0:
+                meta_parts.append(f"参考単価：¥{int(u_val):,}")
+            p_m = tf.add_paragraph()
+            p_m.text = "　｜　".join(meta_parts) if meta_parts else "詳細は次ページの一覧表をご参照ください。"
+            p_m.font.name = FONT_JP
+            p_m.font.size = Pt(12.5)
+            p_m.font.bold = True
+            p_m.font.color.rgb = COL_EMERALD_DARK
+            p_m.space_before = Pt(8)
+
+            p_r = tf.add_paragraph()
+            p_r.text = f"★ 推しポイント：{reason_s}"
+            p_r.font.name = FONT_JP
+            p_r.font.size = Pt(11)
+            p_r.font.color.rgb = COL_MUTED
+            p_r.space_before = Pt(4)
+
+        # ==========================================================
+        # Slide 4: ご提案ラインナップ一覧表（お客様公開可能列のみ）
+        # ==========================================================
+        s4 = prs.slides.add_slide(blank)
+        _add_proposal_header(s4, "3. ご提案商品ラインナップ一覧", "※参考単価・ロット条件につきましては貴社専用お見積りにて別途ご案内いたします", 4)
+        prop_cols = [
+            ("順位", "No", 0.55, PP_ALIGN.CENTER),
+            ("番号", "No", 0.55, PP_ALIGN.CENTER),
+            ("商品コード", "品番", 1.40, PP_ALIGN.LEFT),
+            ("商品名", "商品名", 3.40, PP_ALIGN.LEFT),
+            ("数量", "市場出荷数", 1.05, PP_ALIGN.RIGHT),
+            ("全社販売数", "市場出荷数", 1.05, PP_ALIGN.RIGHT),
+            ("期間販売数", "実績数", 1.05, PP_ALIGN.RIGHT),
+            ("導入社数", "導入社数", 0.95, PP_ALIGN.RIGHT),
+            ("参考基準下代", "参考単価", 1.15, PP_ALIGN.RIGHT),
+            ("現状登録単価", "現行単価", 1.15, PP_ALIGN.RIGHT),
+            ("平均単価", "参考単価", 1.15, PP_ALIGN.RIGHT),
+            ("有効フリー在庫", "在庫状況", 1.05, PP_ALIGN.RIGHT),
+            ("提案ポイント", "特徴", 1.80, PP_ALIGN.LEFT),
+        ]
+        for c_nm in prod_df.columns:
+            if str(c_nm).startswith("試算単価"):
+                prop_cols.append((c_nm, str(c_nm), 1.15, PP_ALIGN.RIGHT))
+        _add_styled_table(s4, prod_df, prop_cols, Inches(0.45), Inches(1.25), Inches(12.43), Inches(5.60), max_rows=12)
+
+    # ==========================================================
+    # Slide 5: 導入までの3ステップ（ネクストステップ）
+    # ==========================================================
+    p_last = len(prs.slides) + 1
+    s5 = prs.slides.add_slide(blank)
+    _add_proposal_header(s5, f"{p_last - 1}. 今後の進め方・導入スケジュール", "ご検討から最短納期でのご納品までワンストップで対応いたします", p_last)
+
+    steps = [
+        ("STEP 1", "商品選定・サンプル確認", "気になる品番をお選びいただければ、\n商品サンプル・詳細スペック資料を\n最短翌営業日に手配いたします。"),
+        ("STEP 2", "個別お見積り・条件調整", "貴社のご発注ロット・納品形態に\n合わせた専用単価と在庫確保枠を\nご提示いたします。"),
+        ("STEP 3", "初回ご発注・最短出荷", "青山・名古屋拠点の在庫から\n迅速に出荷手配いたします。\n導入後の売れ行きフォローもお任せください。"),
+    ]
+    sw = Inches(3.65)
+    for si, (st_no, st_t, st_b) in enumerate(steps):
+        sx = Inches(0.55) + si * Inches(4.20)
+        card = s5.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, sx, Inches(1.65), sw, Inches(3.55))
+        card.fill.solid()
+        card.fill.fore_color.rgb = COL_WHITE
+        card.line.color.rgb = COL_EMERALD
+        card.line.width = Pt(1.5)
+
+        pill = s5.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, sx + Inches(0.25), Inches(1.90), Inches(1.30), Inches(0.42))
+        pill.fill.solid()
+        pill.fill.fore_color.rgb = COL_EMERALD
+        pill.line.fill.background()
+        pp = pill.text_frame.paragraphs[0]
+        pp.text = st_no
+        pp.alignment = PP_ALIGN.CENTER
+        pp.font.name = FONT_JP
+        pp.font.size = Pt(12)
+        pp.font.bold = True
+        pp.font.color.rgb = COL_WHITE
+
+        tb = s5.shapes.add_textbox(sx + Inches(0.25), Inches(2.50), sw - Inches(0.50), Inches(2.45))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        pt = tf.paragraphs[0]
+        pt.text = st_t
+        pt.font.name = FONT_JP
+        pt.font.size = Pt(16)
+        pt.font.bold = True
+        pt.font.color.rgb = COL_NAVY
+        pb = tf.add_paragraph()
+        pb.text = st_b
+        pb.font.name = FONT_JP
+        pb.font.size = Pt(11.5)
+        pb.font.color.rgb = COL_TEXT
+        pb.space_before = Pt(12)
+
+        if si < 2:
+            arr = s5.shapes.add_shape(MSO_SHAPE.RIGHT_ARROW, sx + sw + Inches(0.10), Inches(3.15), Inches(0.35), Inches(0.45))
+            arr.fill.solid()
+            arr.fill.fore_color.rgb = COL_EMERALD
+            arr.line.fill.background()
+
+    foot_box = s5.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.55), Inches(5.55), Inches(12.23), Inches(1.25))
+    foot_box.fill.solid()
+    foot_box.fill.fore_color.rgb = COL_EMERALD_SOFT
+    foot_box.line.color.rgb = COL_EMERALD
+    foot_box.line.width = Pt(1.2)
+    ftb = s5.shapes.add_textbox(Inches(0.85), Inches(5.78), Inches(11.6), Inches(0.85))
+    fp0 = ftb.text_frame.paragraphs[0]
+    fp0.text = "お問い合わせ・お見積りご依頼先：スマイルキッズ株式会社 営業部"
+    fp0.font.name = FONT_JP
+    fp0.font.size = Pt(14)
+    fp0.font.bold = True
+    fp0.font.color.rgb = COL_EMERALD_DARK
+    fp1 = ftb.text_frame.add_paragraph()
+    fp1.text = "本資料の掲載品番以外につきましても、ご予算・用途に応じたご提案が可能です。お気軽に担当営業までお申し付けください。"
+    fp1.font.name = FONT_JP
+    fp1.font.size = Pt(11)
+    fp1.font.color.rgb = COL_TEXT
+    fp1.space_before = Pt(4)
+
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
 def generate_sales_assistant_pptx_bytes(result_dict, query_text="", created_date="", mode="meeting"):
     """
     AI営業アシスタントの抽出結果（result_dict）から、
     そのまま営業会議（mode='meeting'）または 得意先商談・提案書（mode='proposal'）に使える
     16:9 PowerPoint (.pptx) バイト列を生成する純粋関数。
     """
+    if mode == "proposal":
+        return _generate_client_proposal_pptx_bytes(result_dict, created_date=created_date)
+
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)

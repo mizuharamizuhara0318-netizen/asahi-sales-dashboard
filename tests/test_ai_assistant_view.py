@@ -24,6 +24,7 @@ from views.ai_assistant_view import (
     execute_risk_recovery_query,
     execute_customer_proposal_query,
     execute_low_margin_audit_query,
+    execute_metric_filter_query,
     build_sales_document_kit,
     generate_multisheet_excel_bytes,
 )
@@ -371,11 +372,13 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertIn("ABO-20010", prop_skus)
         self.assertNotIn("ABO-200100", prop_skus)  # 在庫0品は自動除外！
 
-        # 商談・提案書 PowerPoint (.pptx, mode='proposal') に社内機密（粗利率）が載らないこと
+        # 商談・提案書 PowerPoint (.pptx, mode='proposal')：5枚構成＆表紙あり＆社内機密（粗利率）が載らないこと
         pptx_prop = generate_sales_assistant_pptx_bytes(res_p, query_text="テスト商事に何を提案すればいい？", created_date="2026/12/10", mode="proposal")
         prs_p = Presentation(io.BytesIO(pptx_prop))
-        self.assertGreaterEqual(len(prs_p.slides), 2)
+        self.assertEqual(len(prs_p.slides), 5)
         all_slide_text = "\n".join([sh.text for sl in prs_p.slides for sh in sl.shapes if sh.has_text_frame])
+        self.assertIn("SALES PROPOSAL", all_slide_text)
+        self.assertIn("STEP 1", all_slide_text)
         self.assertNotIn("粗利率", all_slide_text)
 
         # 3) 低粗利・価格防衛診断（ABO-200100 は粗利率 30.0% < 35% なので必ず検出！）
@@ -387,6 +390,60 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertIn("営業会議・日報", kit["meeting_brief"])
         self.assertIn("商談トーク台本", kit["talk_script"])
         self.assertIn("スマイルキッズ株式会社", kit["mail_text"])
+
+    def test_numeric_condition_filter_queries(self):
+        df = _make_dummy_df()
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=df["担当者"].unique().tolist(),
+            valid_ym=["2025年11月", "2026年08月", "2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+        # 1) 「今期で売れ数が100個以下の商品」
+        p_q100 = parse_sales_query("今期で売れ数が100個以下の商品", **common)
+        self.assertEqual(p_q100["intent"], "metric_filter")
+        self.assertEqual(p_q100["filter_entity"], "product")
+        self.assertEqual(p_q100["metric_filters"][0]["metric"], "qty")
+        self.assertEqual(p_q100["metric_filters"][0]["op"], "<=")
+        self.assertEqual(p_q100["metric_filters"][0]["value"], 100)
+        self.assertEqual(p_q100["s_ym"], "2026年07月")
+
+        res_q100 = execute_metric_filter_query(
+            p_q100["metric_filters"], p_q100["filter_entity"], df,
+            p_q100["s_ym"], p_q100["e_ym"], p_q100["ly_s_ym"], p_q100["ly_e_ym"], p_q100["period_label"],
+            logi_inv_map={"ABO-7000": {"good_qty": 300, "incoming_qty": 0}},
+            yayoi_kakuho_map={},
+        )
+        # 今期100個以下は ABO-08PK(30), ABO-08BL(15), ABO-7000(17) のみ（ABO-20010=1300, ABO-200100=150, CON-01=9999等は除外！）
+        self.assertEqual(set(res_q100["df"]["商品コード"].tolist()), {"ABO-08PK", "ABO-08BL", "ABO-7000"})
+        # 在庫300個ある ABO-7000 が「🚨 滞留在庫あり」タブに自動抽出されること
+        self.assertTrue(any("滞留在庫あり" in t[0] for t in res_q100["tabs"]))
+
+        # 2) 「今期で売上が50万円以上の得意先」
+        p_s50 = parse_sales_query("今期で売上が50万円以上の得意先", **common)
+        self.assertEqual(p_s50["intent"], "metric_filter")
+        self.assertEqual(p_s50["filter_entity"], "customer")
+        self.assertEqual(p_s50["metric_filters"][0]["value"], 500000)
+        res_s50 = execute_metric_filter_query(
+            p_s50["metric_filters"], p_s50["filter_entity"], df,
+            p_s50["s_ym"], p_s50["e_ym"], p_s50["ly_s_ym"], p_s50["ly_e_ym"], p_s50["period_label"],
+        )
+        self.assertIn("株式会社ダミー産業", res_s50["df"]["得意先名"].tolist())
+        self.assertNotIn("株式会社MonotaROダミー", res_s50["df"]["得意先名"].tolist())
+
+        # 3) 「今期で粗利率が35%以下の商品」（raise_pctに誤認されないこと！）
+        p_m35 = parse_sales_query("今期で粗利率が35%以下の商品", **common)
+        self.assertEqual(p_m35["intent"], "metric_filter")
+        self.assertIsNone(p_m35["raise_pct"])
+        self.assertEqual(p_m35["metric_filters"][0]["metric"], "margin")
+        res_m35 = execute_metric_filter_query(
+            p_m35["metric_filters"], p_m35["filter_entity"], df,
+            p_m35["s_ym"], p_m35["e_ym"], p_m35["ly_s_ym"], p_m35["ly_e_ym"], p_m35["period_label"],
+        )
+        self.assertEqual(res_m35["df"]["商品コード"].tolist(), ["ABO-200100"])
 
 
 if __name__ == "__main__":
