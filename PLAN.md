@@ -237,7 +237,27 @@
      - ② 自動テスト：全 **61件 OK**（`Ran 61 tests — OK`）
      - ③ ローカル `streamlit run app.py` 画面確認：3画面ともサクサク動作・問題なし（`ABA-507` のみ指摘を受け除外対応済）。
 - **次のアクション（Step 3 残り候補）**
-  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Manage app → ⋮ → Reboot app」を実施し、価格改定・営業会議・簡易見積（`ABA-507` 除外含む）の動作を確認する。
-  - [ ] 次回分割候補：
-    1. **Step 3-9**：`⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)`（約1,455行削減）
-    2. **Step 3-10**：売上分析系ランキング／在庫・発注アラート／ランク価格マスタ一覧の整理
+  - [x] 本番（Streamlit Cloud）反映後、価格改定・営業会議・簡易見積（`ABA-507` 除外含む）の動作確認（問題なし）。
+  - [x] 次回分割候補：
+    1. **Step 3-9**：`⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)` → `views/b2b_realtime_view.py` 完了
+    2. **Step 3-10**：`🛒 アマゾン日別注文数＆利益計算出力` → `views/amazon_daily_view.py` 完了
+    3. **Step 3-11**：`🏭 在庫・確保数＆発注検討アラート` → `views/inventory_alert_view.py` 完了
+
+### 2026-12-10（昼）：Step 3-9〜3-11（楽楽B2B・アマゾン日別・在庫アラート）3画面一括分離完了
+- **実施・完了事項**
+  1. **Step 3-9〜3-11 前の二重バックアップ作成**
+     - 物理退避：`_backups/app_20261210_before_step3_9to11.py`
+     - Git 安全ポイント：復元用タグ `backup/before-step3-9to11-20261210` ／ 作業ブランチ `refactor/split-step3-9to11`
+  2. **段階的分割 Step 3-9〜3-11（3ビュー＋ダミーテスト11件追加）**
+     - **Step 3-9** `views/b2b_realtime_view.py`＋`tests/test_b2b_realtime_view.py`（3件）：B2B API・トークン・ディスクキャッシュ・受注/明細テーブル構築（純粋関数分離）・4大サマリー＆アラート・商品ランキング・UI一式を分離（キャッシュクリア連携・`get_valid_b2b_access_token` 互換ラッパー・`b2b_drill_staff` 維持）。
+     - **Step 3-10** `views/amazon_daily_view.py`＋`tests/test_amazon_daily_view.py`（5件）：日別CSVパス解析・ビジネスレポート読込・SP-APIリアルタイム注文取得＆TSVパーサー・月次統合キャッシュ・3種Excel出力・UI一式を分離（3画面共用の `load_amazon_sku_and_profit_masters` は `app.py` 残置、SP-API取得後のキャッシュクリアを直接参照へ安全化）。
+     - **Step 3-11** `views/inventory_alert_view.py`＋`tests/test_inventory_alert_view.py`（3件）：5段階在庫ステータス集計・絞り込み/ソート・モバイル列抽出・弥生確保明細抽出・UI一式を分離（直後の共有ポップアップ群は `app.py` 残置、0件時17列空DFガード追加）。
+     - `app.py` は **11,104行 → 8,496行（2,608行削減）**。
+  3. **3段階検証すべて合格 → `main` 統合・プッシュ**
+     - ① 構文チェック：全 34 ファイル OK（`SYNTAX_ALL_OK: 34`）
+     - ② 自動テスト：全 **72件 OK**（`Ran 72 tests — OK`）
+     - ③ ローカル `streamlit run app.py` 画面確認：3画面とも問題なし。
+- **次のアクション（Step 3 仕上げ候補）**
+  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Manage app → ⋮ → Reboot app」を実施し、楽楽B2B・アマゾン日別・在庫アラートの動作を確認する。
+  - [ ] 残りの画面分割候補：
+    1. **Step 3-12**：`🏷️ ランク価格マスタ一覧` ＋ 売上分析系8画面（得意先別・商品別・担当者別・新商品・上位社比較・上位客先・前年実績比較2画面、計約1,200行削減 → `app.py` 7,000行台へ）
