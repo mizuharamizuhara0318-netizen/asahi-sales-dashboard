@@ -327,7 +327,9 @@ _QUERY_STOP_PHRASES = sorted([
     "前年同期比", "前年実績", "前年比", "前年差", "前年", "達成率", "目標", "着地見込", "未出荷",
     "商品別", "品番別", "機種別", "会社別", "得意先別", "取引先別", "客先別", "担当者別", "担当別", "月別", "クロス",
     "ランキング", "サマリー", "一覧", "内訳", "詳細", "推移", "比較", "分析", "状況", "確認", "全社", "全体", "全て", "すべて", "全部",
-    "落ちている", "落ちてる", "下がっている", "下がってる", "伸びている", "伸びてる", "ダウン", "アップ", "減少", "増加", "上位", "トップ", "ベスト", "TOP",
+    "落ちている", "落ちてる", "下がっている", "下がってる", "伸びている", "伸びてる", "上がっている", "上がってる", "急落", "急伸", "爆売れ",
+    "ダウン", "アップ", "減少", "増加", "上位", "トップ", "ベスト", "TOP",
+    "今日の作戦", "営業作戦", "ブリーフィング", "朝会", "御用聞き", "リピート切れ", "注文が止まってる", "止まってる", "買い忘れ", "定期発注",
     "その中で", "この中で", "そのうち", "このうち", "さらに", "続けて", "これの", "それを", "さっきの", "今の", "同じ条件", "追加で",
     "絞り込んで", "絞り込み", "絞って", "除外して", "詳しく", "深掘りして", "深掘り", "掘り下げて", "掘り下げ", "並べ替えて", "並べ替え", "並び替えて", "並び替え",
     "未導入", "横展開", "提案候補", "提案したらいい", "提案していない", "提案してない", "未提案", "まだ提案",
@@ -700,7 +702,7 @@ def _detect_sort_by_and_axes(query):
         sort_by = "profit"
     elif any(k in q for k in ("落ち", "ダウン", "減少", "下がっ", "悪化")):
         sort_by = "diff_asc"
-    elif any(k in q for k in ("伸び", "アップ", "増加", "好調")):
+    elif any(k in q for k in ("伸び", "アップ", "増加", "好調", "上が", "急伸", "爆売れ")):
         sort_by = "diff_desc"
     elif any(k in q for k in ("売れ数", "数量", "個数", "出荷数", "販売数")):
         sort_by = "qty"
@@ -790,6 +792,17 @@ def parse_sales_query(
     has_new_prod_kw = any(k in q for k in ("新商品", "新作", "新製品", "新規商品", "最近出た"))
     has_slow_kw = any(k in q for k in ("売れてない", "売れていない", "動いてない", "動いていない", "苦戦", "伸び悩み", "売れない"))
     has_low_mgn_kw = any(k in q for k in ("赤字", "値上げ対象", "値上げすべき", "粗利改善", "低粗利チェック", "低粗利洗い出し", "薄利洗い出し"))
+    has_briefing_kw = any(k in q for k in ("今日の作戦", "営業作戦", "ブリーフィング", "朝会", "今日どうする", "何からやれば", "優先アクション", "今日の営業"))
+    has_repeat_kw = any(k in q for k in ("リピート切れ", "そろそろ注文", "注文が止まっ", "買い忘れ", "御用聞き", "定期発注", "止まってる得意先", "途絶え"))
+    has_qty_word = any(k in q for k in ("売れ数", "数量", "個数", "出荷数", "販売数"))
+    has_down_word = any(k in q for k in ("下が", "落ち", "減", "ダウン", "悪化", "急落"))
+    has_up_word = any(k in q for k in ("上が", "伸び", "増", "アップ", "好調", "急伸", "爆売れ"))
+    has_trend_mover_kw = (
+        (has_qty_word and (has_down_word or has_up_word))
+        or any(k in q for k in ("急落", "急伸", "爆売れ", "売上が上が", "売上が下が"))
+    ) and not has_staff_kw
+    trend_direction = "down" if has_down_word else "up"
+    trend_metric = "qty" if has_qty_word else "sales"
     proposal_mode = "proposed_but_slow" if has_proposed_slow_kw else ("unproposed" if has_unproposed_kw else "recommend")
 
     # ==========================================================
@@ -872,10 +885,19 @@ def parse_sales_query(
 
     has_prod_target = bool(exact_skus or prefix_skus or product_keywords)
 
-    # 意図の決定（新商品診断・提案/未提案・数値条件フィルタを優先し、未知語での誤フォールバックも防止）
-    if has_new_prod_kw:
+    # 意図の決定（ブリーフィング・リピート切れ・売れ数急落/急伸・新商品・提案/未提案・数値条件を優先）
+    if has_briefing_kw:
+        intent = "morning_briefing"
+        def_p = "month"
+    elif has_repeat_kw:
+        intent = "repeat_overdue"
+        def_p = "month"
+    elif has_new_prod_kw:
         intent = "new_product_analysis"
         def_p = "1y"
+    elif has_trend_mover_kw and not metric_filters and not has_price_kw:
+        intent = "trend_mover"
+        def_p = "fy"
     elif (has_proposal_kw or has_slow_kw) and matched_customers and not has_prod_target and not metric_filters:
         intent = "customer_proposal"
         def_p = "1y"
@@ -940,6 +962,8 @@ def parse_sales_query(
         "raise_pct": raise_pct,
         "proposal_mode": proposal_mode,
         "has_slow_kw": has_slow_kw,
+        "trend_direction": trend_direction,
+        "trend_metric": trend_metric,
         "metric_filters": metric_filters,
         "filter_entity": filter_entity,
         "top_n": top_n,
@@ -2872,6 +2896,325 @@ def execute_metric_filter_query(
     }
 
 
+def execute_trend_mover_query(
+    direction, metric, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+    *, target_customers=None, cust_disp="", staff_filter="",
+    exact_skus=None, prefix_skus=None, product_keywords=None,
+    sku_norm_pairs=None, pname_norm_pairs=None,
+    logi_inv_map=None, yayoi_kakuho_map=None, top_n=None, exclude_smilekids=False,
+):
+    """
+    📉📈 エース営業マン機能①：「売れ数が下がってる」「売れ数が上がってる」
+    - 商品別・会社別の数量増減＆売上増減を前年同期比でランキング！
+    - 下がっている上位商品には「主な減少要因（どの得意先が何個減らしたか）」を自動特定！
+    - 上がっている上位商品には「有効フリー在庫（欠品注意）」を自動チェック！
+    """
+    is_down = (direction == "down")
+    is_qty = (metric == "qty")
+    dir_ja = "下がってる（減少）" if is_down else "上がってる（急伸）"
+    met_ja = "売れ数（数量）" if is_qty else "売上金額"
+    scope_parts = [p for p in (cust_disp, f"{staff_filter}担当" if staff_filter else "") if p]
+    if product_keywords:
+        scope_parts.append("×".join([_format_clause_label(k) for k in product_keywords]))
+    scope_lbl = " × ".join(scope_parts) if scope_parts else "全社"
+
+    base_df = _exclude_smilekids_cust(df) if (exclude_smilekids and df is not None and not df.empty) else df
+    if base_df is None or base_df.empty:
+        return {"title": f"{met_ja}{dir_ja}", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    if target_customers:
+        t_norms = {_norm_text_for_match(t) for t in target_customers}
+        base_df = base_df[base_df["得意先名"].map(lambda x: _norm_text_for_match(x) in t_norms)]
+    if staff_filter:
+        base_df = base_df[base_df["担当者"] == staff_filter]
+    if exact_skus or prefix_skus or product_keywords:
+        base_df = _filter_df_by_skus_and_keywords(
+            base_df, exact_skus, prefix_skus, product_keywords,
+            sku_norm_pairs=sku_norm_pairs, pname_norm_pairs=pname_norm_pairs,
+        )
+
+    cur_df = base_df[(base_df["年月"] >= s_ym) & (base_df["年月"] <= e_ym)] if not base_df.empty else pd.DataFrame()
+    ly_df = base_df[(base_df["年月"] >= ly_s_ym) & (base_df["年月"] <= ly_e_ym)] if not base_df.empty else pd.DataFrame()
+    if cur_df.empty and ly_df.empty:
+        return {"title": f"{scope_lbl}_{met_ja}{dir_ja}", "summary_md": f"⚠️ {scope_lbl}（{period_label}）の比較データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    logi = logi_inv_map or {}
+    yayoi = yayoi_kakuho_map or {}
+
+    # 1) 商品別 増減ランキング
+    p_cur = cur_df.groupby("商品コード", as_index=False).agg(商品名=("商品名", "last"), 当年数量=("数量", "sum"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum")) if not cur_df.empty else pd.DataFrame(columns=["商品コード", "商品名", "当年数量", "当年売上", "当年粗利"])
+    p_ly = ly_df.groupby("商品コード", as_index=False).agg(商品名_前年=("商品名", "last"), 前年数量=("数量", "sum"), 前年売上=("金額", "sum")) if not ly_df.empty else pd.DataFrame(columns=["商品コード", "商品名_前年", "前年数量", "前年売上"])
+    p_mrg = pd.merge(p_cur, p_ly, on="商品コード", how="outer").fillna(0)
+    if not p_mrg.empty:
+        p_mrg["商品名"] = p_mrg.apply(lambda r: r["商品名"] if r["商品名"] not in (0, "0", "") else str(r.get("商品名_前年", r["商品コード"])), axis=1)
+        for ci in ("当年数量", "当年売上", "当年粗利", "前年数量", "前年売上"):
+            p_mrg[ci] = p_mrg[ci].astype(int)
+        p_mrg["数量増減"] = p_mrg["当年数量"] - p_mrg["前年数量"]
+        p_mrg["売上増減"] = p_mrg["当年売上"] - p_mrg["前年売上"]
+        p_mrg["数量前年比"] = p_mrg.apply(lambda r: f"{(r['当年数量']/r['前年数量']*100):.0f}%" if r["前年数量"] > 0 else ("新規" if r["当年数量"] > 0 else "-"), axis=1)
+        p_mrg["粗利率"] = p_mrg.apply(lambda r: f"{(r['当年粗利']/r['当年売上']*100):.1f}%" if r["当年売上"] > 0 else "-", axis=1)
+        diff_col = "数量増減" if is_qty else "売上増減"
+        p_mrg = p_mrg[p_mrg[diff_col] < 0] if is_down else p_mrg[p_mrg[diff_col] > 0]
+        p_mrg = p_mrg.sort_values(diff_col, ascending=is_down).reset_index(drop=True)
+        if top_n:
+            p_mrg = p_mrg.head(int(top_n)).reset_index(drop=True)
+        else:
+            p_mrg = p_mrg.head(50).reset_index(drop=True)
+
+        # 上位25品番に対し「主な減少／伸長要因（どの得意先が何個変えたか）」を自動特定！
+        cause_map = {}
+        top_skus_25 = p_mrg["商品コード"].head(25).tolist()
+        if top_skus_25:
+            sub_c = cur_df[cur_df["商品コード"].isin(top_skus_25)].groupby(["商品コード", "得意先名"])["数量"].sum() if not cur_df.empty else pd.Series(dtype=float)
+            sub_l = ly_df[ly_df["商品コード"].isin(top_skus_25)].groupby(["商品コード", "得意先名"])["数量"].sum() if not ly_df.empty else pd.Series(dtype=float)
+            all_idx = sub_c.index.union(sub_l.index)
+            diff_cs = sub_c.reindex(all_idx, fill_value=0) - sub_l.reindex(all_idx, fill_value=0)
+            for sk in top_skus_25:
+                if sk in diff_cs.index.get_level_values(0):
+                    s_sk = diff_cs.loc[sk]
+                    s_sk = s_sk[s_sk < 0].sort_values(ascending=True).head(2) if is_down else s_sk[s_sk > 0].sort_values(ascending=False).head(2)
+                    cause_map[sk] = " ／ ".join([f"{str(k).replace('株式会社','㈱')[:11]}({int(v):+,}個)" for k, v in s_sk.items()])
+
+        cause_col = "主な減少要因（得意先）" if is_down else "主な伸長要因（得意先）"
+        p_mrg[cause_col] = p_mrg["商品コード"].map(lambda sk: cause_map.get(sk, "-"))
+        if logi:
+            p_mrg["有効フリー在庫"] = p_mrg["商品コード"].map(
+                lambda sk: int((logi.get(sk) or {}).get("good_qty", 0)) + int((logi.get(sk) or {}).get("incoming_qty", 0)) - int(yayoi.get(sk, 0))
+            )
+        else:
+            p_mrg["有効フリー在庫"] = "-"
+        p_mrg.insert(0, "順位", range(1, len(p_mrg) + 1))
+        p_mrg = p_mrg[["順位", "商品コード", "商品名", "当年数量", "前年数量", "数量増減", "数量前年比", "当年売上", "売上増減", "粗利率", "有効フリー在庫", cause_col]]
+
+    # 2) 会社別 増減ランキング
+    c_cur = cur_df.groupby("得意先名", as_index=False).agg(担当者=("担当者", "last"), 当年数量=("数量", "sum"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum")) if not cur_df.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年数量", "当年売上", "当年粗利"])
+    c_ly = ly_df.groupby("得意先名", as_index=False).agg(担当者_前年=("担当者", "last"), 前年数量=("数量", "sum"), 前年売上=("金額", "sum")) if not ly_df.empty else pd.DataFrame(columns=["得意先名", "担当者_前年", "前年数量", "前年売上"])
+    c_mrg = pd.merge(c_cur, c_ly, on="得意先名", how="outer").fillna(0)
+    if not c_mrg.empty:
+        c_mrg["担当者"] = c_mrg.apply(lambda r: r["担当者"] if r["担当者"] not in (0, "0", "") else str(r.get("担当者_前年", "")), axis=1)
+        for ci in ("当年数量", "当年売上", "当年粗利", "前年数量", "前年売上"):
+            c_mrg[ci] = c_mrg[ci].astype(int)
+        c_mrg["数量増減"] = c_mrg["当年数量"] - c_mrg["前年数量"]
+        c_mrg["売上増減"] = c_mrg["当年売上"] - c_mrg["前年売上"]
+        c_mrg["数量前年比"] = c_mrg.apply(lambda r: f"{(r['当年数量']/r['前年数量']*100):.0f}%" if r["前年数量"] > 0 else ("新規" if r["当年数量"] > 0 else "-"), axis=1)
+        diff_col = "数量増減" if is_qty else "売上増減"
+        c_mrg = c_mrg[c_mrg[diff_col] < 0] if is_down else c_mrg[c_mrg[diff_col] > 0]
+        c_mrg = c_mrg.sort_values(diff_col, ascending=is_down).reset_index(drop=True)
+        c_mrg = c_mrg.head(int(top_n) if top_n else 50).reset_index(drop=True)
+        c_mrg.insert(0, "順位", range(1, len(c_mrg) + 1))
+        c_mrg = c_mrg[["順位", "得意先名", "担当者", "当年数量", "前年数量", "数量増減", "数量前年比", "当年売上", "前年売上", "売上増減"]]
+
+    tot_q_diff = int(p_mrg["数量増減"].sum()) if not p_mrg.empty else 0
+    tot_a_diff = int(p_mrg["売上増減"].sum()) if not p_mrg.empty else 0
+    cause_col = "主な減少要因（得意先）" if is_down else "主な伸長要因（得意先）"
+
+    insights = [
+        f"**{met_ja}が{dir_ja}傾向（{scope_lbl}）**：該当商品は **{len(p_mrg):,}品番**（合計数量増減 **{tot_q_diff:+,}個** ／ 売上増減 **{tot_a_diff:+,}円**）。"
+    ]
+    if not p_mrg.empty:
+        p1 = p_mrg.iloc[0]
+        insights.append(
+            f"**最大{'下落' if is_down else '急伸'}品番**：1位は **`{p1['商品コード']}` {p1['商品名']}**（前年 {int(p1['前年数量']):,}個 → 当年 {int(p1['当年数量']):,}個 ／ **{int(p1['数量増減']):+,}個**）。要因：**{p1[cause_col]}**。"
+        )
+        if not is_down and logi:
+            low_inv_hot = p_mrg[p_mrg["有効フリー在庫"].map(lambda x: isinstance(x, (int, float)) and x < 100)]
+            if not low_inv_hot.empty:
+                h1 = low_inv_hot.iloc[0]
+                insights.append(
+                    f"**欠品リスク注意（急伸×在庫少）**：急伸中の **`{h1['商品コード']}` {h1['商品名']}**（{int(h1['数量増減']):+,}個）の有効フリー在庫が **{int(h1['有効フリー在庫']):,}個** しかありません！早めの増産・発注確認を推奨。"
+                )
+    if not c_mrg.empty:
+        c1 = c_mrg.iloc[0]
+        insights.append(
+            f"**影響最大の得意先**：**{c1['得意先名']}**（担当：{c1['担当者']} ／ 数量 **{int(c1['数量増減']):+,}個** ／ 売上 **{int(c1['売上増減']):+,}円**）。"
+        )
+
+    kpis = [
+        {"label": f"{'減少' if is_down else '急伸'}品番数", "value": f"{len(p_mrg):,} 品番", "sub": scope_lbl[:18]},
+        {"label": "合計 数量増減", "value": f"{tot_q_diff:+,} 個", "sub": f"売上増減 {tot_a_diff:+,}円"},
+        {"label": f"1位 {'下落' if is_down else '急伸'}品番", "value": str(p_mrg.iloc[0]["商品コード"]) if not p_mrg.empty else "-", "sub": f"{int(p_mrg.iloc[0]['数量増減']):+,}個" if not p_mrg.empty else "-"},
+        {"label": "影響最大 得意先", "value": str(c_mrg.iloc[0]["得意先名"])[:10] if not c_mrg.empty else "-", "sub": f"{int(c_mrg.iloc[0]['数量増減']):+,}個" if not c_mrg.empty else "-"},
+    ]
+    icon = "📉" if is_down else "📈"
+    tabs = [
+        (f"{icon} 商品別・{met_ja}{'ダウン' if is_down else 'アップ'}（{len(p_mrg):,}品番）", p_mrg),
+        (f"🏢 会社別・{met_ja}{'ダウン' if is_down else 'アップ'}（{len(c_mrg):,}社）", c_mrg),
+    ]
+    tabs = [(t, d) for t, d in tabs if not d.empty]
+    return {
+        "title": f"{scope_lbl}_{met_ja}{'ダウン' if is_down else 'アップ'}",
+        "pptx_title": f"{scope_lbl} {met_ja}が{dir_ja}商品＆要因分析",
+        "period_label": period_label,
+        "sort_by": "qty" if is_qty else "sales",
+        "kpis": kpis,
+        "insights": insights,
+        "top_customers": c_mrg["得意先名"].head(10).tolist() if not c_mrg.empty else [],
+        "top_skus": p_mrg["商品コード"].head(10).tolist() if not p_mrg.empty else [],
+        "next_actions": [],
+        "summary_md": f"### {icon} 【{scope_lbl}】{met_ja}が{dir_ja}ランキング（{period_label}）",
+        "summary_rows": [("対象", scope_lbl), ("期間", period_label), ("該当品番数", len(p_mrg)), ("数量増減合計", tot_q_diff), ("売上増減合計", tot_a_diff)],
+        "df": p_mrg,
+        "tabs": tabs,
+        "draft_text": "",
+        "notebook_md": f"# {met_ja}が{dir_ja}分析：{scope_lbl}（{period_label}）\n\n## 商品別\n{_df_to_simple_md(p_mrg, max_rows=40)}\n\n## 会社別\n{_df_to_simple_md(c_mrg, max_rows=30)}",
+    }
+
+
+def execute_repeat_overdue_query(
+    staff_name, df, valid_ym, latest_ym,
+    *, top_n=None, exclude_smilekids=False,
+):
+    """
+    🔄 エース営業マン機能②：リピート切れ・御用聞きアラート
+    過去12ヶ月で3ヶ月以上コンスタントに購入している常連得意先のうち、直近1〜2ヶ月注文が止まっている得意先を自動検知！
+    """
+    base_df = _exclude_smilekids_cust(df) if (exclude_smilekids and df is not None and not df.empty) else df
+    if base_df is None or base_df.empty:
+        return {"title": "リピート切れアラート", "summary_md": "売上データがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+    if staff_name:
+        base_df = base_df[base_df["担当者"] == staff_name]
+
+    v_ym = sorted([str(x) for x in (valid_ym or base_df["年月"].dropna().unique().tolist())])
+    if len(v_ym) < 4:
+        return {"title": "リピート切れアラート", "summary_md": "過去月データが不足しています。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    recent_12 = v_ym[-12:]
+    recent_2 = set(v_ym[-2:])
+    sub12 = base_df[base_df["年月"].isin(recent_12)]
+    if sub12.empty:
+        return {"title": "リピート切れアラート", "summary_md": "直近12ヶ月のデータがありません。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+
+    c_stats = sub12.groupby("得意先名", as_index=False).agg(
+        担当者=("担当者", "last"),
+        稼働月数=("年月", "nunique"),
+        最終購入月=("年月", "max"),
+        直近12ヶ月売上=("金額", "sum"),
+        直近12ヶ月数量=("数量", "sum"),
+    )
+    # 3ヶ月以上購入している常連なのに、直近2ヶ月に注文がない得意先＝「リピート切れ予備軍」
+    overdue = c_stats[(c_stats["稼働月数"] >= 3) & (~c_stats["最終購入月"].isin(recent_2))].copy()
+    if not overdue.empty:
+        top_prod = sub12.groupby(["得意先名", "商品コード", "商品名"], as_index=False)["金額"].sum().sort_values("金額", ascending=False).groupby("得意先名", as_index=False).first()
+        top_prod["定番リピート商品"] = top_prod["商品コード"].astype(str) + " " + top_prod["商品名"].astype(str).str[:16]
+        overdue = pd.merge(overdue, top_prod[["得意先名", "定番リピート商品"]], on="得意先名", how="left")
+        overdue["月平均売上"] = (overdue["直近12ヶ月売上"] / overdue["稼働月数"].replace(0, 1)).round().astype(int)
+        overdue = overdue.sort_values("月平均売上", ascending=False).reset_index(drop=True)
+        if top_n:
+            overdue = overdue.head(int(top_n)).reset_index(drop=True)
+        overdue.insert(0, "順位", range(1, len(overdue) + 1))
+        overdue = overdue[["順位", "得意先名", "担当者", "稼働月数", "最終購入月", "月平均売上", "直近12ヶ月売上", "定番リピート商品"]]
+
+    st_lbl = f"{staff_name} 担当" if staff_name else "全社"
+    tot_mo_avg = int(overdue["月平均売上"].sum()) if not overdue.empty else 0
+    insights = [
+        f"**リピート切れ検知（{st_lbl}）**：過去1年で3ヶ月以上コンスタントに購入している常連先のうち、直近2ヶ月（{', '.join(sorted(recent_2))}）注文が止まっている得意先が **{len(overdue):,}社**（月平均規模合計 **¥{tot_mo_avg:,}**）。",
+    ]
+    if not overdue.empty:
+        o1 = overdue.iloc[0]
+        insights.append(f"**最優先の御用聞き先**：**{o1['得意先名']}**（担当：{o1['担当者']} ／ 年{int(o1['稼働月数'])}回稼働・最終 {o1['最終購入月']}・月平均 ¥{int(o1['月平均売上']):,} ／ 定番：{o1['定番リピート商品']}）。")
+
+    first_c = overdue.iloc[0]["得意先名"] if not overdue.empty else "貴社"
+    first_p = overdue.iloc[0]["定番リピート商品"] if not overdue.empty else "定番商品"
+    draft_mail = (
+        f"件名：定番商品の在庫・ご発注タイミングのご案内（スマイルキッズ株式会社）\n\n"
+        f"{first_c}\nご担当者様\n\n"
+        f"いつも大変お世話になっております。スマイルキッズ株式会社でございます。\n"
+        f"日頃ご愛顧いただいております「{first_p}」につきまして、在庫・納期状況のご案内でお連絡いたしました。\n\n"
+        f"そろそろ補充のタイミングかと存じますが、現在の在庫状況やご入用の時期はいかがでしょうか？\n"
+        f"確保枠のご相談も承っておりますので、お気軽にお申し付けください。"
+    )
+    kpis = [
+        {"label": "リピート切れ常連先", "value": f"{len(overdue):,} 社", "sub": "年3回以上稼働→直近2ヶ月停止"},
+        {"label": "取り戻せる月商規模", "value": f"¥{tot_mo_avg:,}", "sub": "月平均売上の合計"},
+        {"label": "最優先フォロー1位", "value": str(overdue.iloc[0]["得意先名"])[:10] if not overdue.empty else "-", "sub": f"最終 {overdue.iloc[0]['最終購入月']}" if not overdue.empty else "-"},
+        {"label": "判定基準", "value": "直近12ヶ月分析", "sub": f"最新月 {latest_ym}"},
+    ]
+    tabs = [(f"🔄 リピート切れ・御用聞きリスト（{len(overdue):,}社）", overdue)] if not overdue.empty else []
+    return {
+        "title": f"{st_lbl}_リピート切れ御用聞き",
+        "pptx_title": f"{st_lbl} リピート切れ常連先・御用聞きアクション",
+        "period_label": f"直近12ヶ月（〜{latest_ym}）",
+        "sort_by": "sales",
+        "kpis": kpis,
+        "insights": insights,
+        "top_customers": overdue["得意先名"].head(10).tolist() if not overdue.empty else [],
+        "top_skus": [],
+        "next_actions": [],
+        "summary_md": f"### 🔄 【{st_lbl}】リピート切れ・御用聞きアラート（最新月：{latest_ym}）",
+        "summary_rows": [("対象", st_lbl), ("リピート切れ社数", len(overdue)), ("月平均売上規模合計", tot_mo_avg)],
+        "df": overdue,
+        "tabs": tabs,
+        "draft_text": draft_mail,
+        "notebook_md": f"# リピート切れ・御用聞きリスト：{st_lbl}\n\n{_df_to_simple_md(overdue, max_rows=40)}",
+    }
+
+
+def execute_morning_briefing_query(
+    staff_name, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+    *, staff_target_master=None, valid_ym=None, latest_ym="",
+    logi_inv_map=None, yayoi_kakuho_map=None, hacchu_master_map=None, jan_title_dict=None, exclude_smilekids=False,
+):
+    """
+    🌅 エース営業マン機能③：今日の営業作戦ブリーフィング（朝の1分作戦会議）
+    ①目標達成までの残額 ②今日連絡すべき離脱リスク先 ③今売るべき急伸トレンド商品 ④欠品注意の売れ筋 を1画面で総まとめ！
+    """
+    res_risk = execute_risk_recovery_query(
+        staff_name, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+        staff_target_master=staff_target_master, valid_ym=valid_ym, top_n=15, exclude_smilekids=exclude_smilekids,
+    )
+    res_hot = execute_trend_mover_query(
+        "up", "qty", df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+        staff_filter=staff_name, logi_inv_map=logi_inv_map, yayoi_kakuho_map=yayoi_kakuho_map,
+        top_n=15, exclude_smilekids=exclude_smilekids,
+    )
+    res_inv = execute_inventory_query(
+        [], [], logi_inv_map=logi_inv_map, yayoi_kakuho_map=yayoi_kakuho_map,
+        hacchu_master_map=hacchu_master_map, jan_title_dict=jan_title_dict,
+    )
+    inv_df = res_inv["df"].head(15) if isinstance(res_inv.get("df"), pd.DataFrame) else pd.DataFrame()
+    risk_df = res_risk["df"] if isinstance(res_risk.get("df"), pd.DataFrame) else pd.DataFrame()
+    hot_df = res_hot["df"] if isinstance(res_hot.get("df"), pd.DataFrame) else pd.DataFrame()
+
+    st_lbl = f"{staff_name} 担当" if staff_name else "全社"
+    kpis = [
+        res_risk["kpis"][2] if len(res_risk.get("kpis") or []) > 2 else {"label": "当期売上", "value": "-", "sub": ""},
+        res_risk["kpis"][3] if len(res_risk.get("kpis") or []) > 3 else {"label": "目標残額", "value": "-", "sub": ""},
+        {"label": "今日連絡すべき未発注先", "value": f"{len(risk_df):,} 社", "sub": "前年大口のリピート確認"},
+        {"label": "急伸トレンド / 在庫注意", "value": f"{len(hot_df)}品 / {len(inv_df)}品", "sub": "今推すべき品＆欠品注意"},
+    ]
+    insights = []
+    if res_risk.get("insights"):
+        insights.extend(res_risk["insights"][:2])
+    if res_hot.get("insights"):
+        insights.extend(res_hot["insights"][:2])
+    if res_inv.get("insights"):
+        insights.append(res_inv["insights"][0])
+
+    tabs = [
+        (f"🚨 今日連絡すべき得意先（{len(risk_df)}社）", risk_df),
+        (f"🔥 今売るべき急伸トレンド商品（{len(hot_df)}品番）", hot_df),
+        (f"🏭 欠品・確保割れ注意品（{len(inv_df)}品番）", inv_df),
+    ]
+    tabs = [(t, d) for t, d in tabs if not d.empty]
+    return {
+        "title": f"{st_lbl}_今日の営業作戦ブリーフィング",
+        "pptx_title": f"{st_lbl} 営業作戦ブリーフィング（{period_label}）",
+        "period_label": period_label,
+        "sort_by": "qty",
+        "kpis": kpis,
+        "insights": insights,
+        "top_customers": res_risk.get("top_customers") or [],
+        "top_skus": res_hot.get("top_skus") or [],
+        "next_actions": [],
+        "summary_md": f"### 🌅 【{st_lbl}】今日の営業作戦ブリーフィング（{period_label}）",
+        "summary_rows": [("対象", st_lbl), ("期間", period_label), ("優先フォロー先", len(risk_df)), ("急伸商品数", len(hot_df)), ("在庫アラート", len(inv_df))],
+        "df": risk_df,
+        "tabs": tabs,
+        "draft_text": res_risk.get("draft_text", ""),
+        "notebook_md": f"# 今日の営業作戦ブリーフィング：{st_lbl}\n\n## 今日連絡すべき得意先\n{_df_to_simple_md(risk_df, max_rows=15)}\n\n## 今売るべき急伸商品\n{_df_to_simple_md(hot_df, max_rows=15)}",
+    }
+
+
 def build_sales_document_kit(res, query_text=""):
     """📝 資料作成フォロー：会議報告用30秒サマリー・商談トーク台本・営業メールを一括生成する純粋関数"""
     title = str(res.get("pptx_title") or res.get("title") or "営業レポート")
@@ -2989,11 +3332,16 @@ def _render_cockpit_charts(res):
                     yaxis=dict(gridcolor="#e2e8f0"),
                 )
                 charts.append(fig)
-        # 横棒グラフ（商品別・会社別・離脱リスク・おすすめ提案・低粗利）
-        elif any(k in clean_l for k in ("商品別", "会社別", "離脱リスク", "おすすめ提案", "低粗利")) and "クロス" not in clean_l:
+        # 横棒グラフ（商品別・会社別・離脱リスク・おすすめ提案・低粗利・リピート切れ・急伸トレンド）
+        elif any(k in clean_l for k in ("商品別", "会社別", "離脱リスク", "おすすめ提案", "低粗利", "リピート切れ", "急伸トレンド", "連絡すべき")) and "クロス" not in clean_l:
             lbl_col = "商品名" if "商品名" in td.columns else ("得意先名" if "得意先名" in td.columns else None)
-            cand_vals = (["数量", "全社販売数", "当年数量", "販売金額", "当年売上", "前年売上"] if sort_by == "qty"
-                         else ["販売金額", "当年売上", "前年売上", "全社売上", "数量"])
+            if "ダウン" in clean_l or "アップ" in clean_l or "急伸" in clean_l:
+                cand_vals = ["数量増減", "売上増減", "数量", "販売金額"]
+            elif "リピート切れ" in clean_l:
+                cand_vals = ["月平均売上", "直近12ヶ月売上"]
+            else:
+                cand_vals = (["数量", "全社販売数", "当年数量", "販売金額", "当年売上", "前年売上"] if sort_by == "qty"
+                             else ["販売金額", "当年売上", "前年売上", "全社売上", "数量"])
             v_col = next((c for c in cand_vals if c in td.columns), None)
             if lbl_col and v_col and len(td) >= 2:
                 sub = td.head(8).iloc[::-1]
@@ -3001,11 +3349,13 @@ def _render_cockpit_charts(res):
                     (f"{r['商品コード']} {str(r[lbl_col])[:12]}" if ("商品コード" in sub.columns and lbl_col == "商品名") else str(r[lbl_col]).replace("株式会社", "㈱")[:16])
                     for _, r in sub.iterrows()
                 ]
-                color_bar = "#0d9488" if ("会社別" in clean_l or "おすすめ" in clean_l) else ("#dc2626" if ("離脱" in clean_l or "低粗利" in clean_l) else "#2563eb")
+                color_bar = "#dc2626" if any(k in clean_l for k in ("ダウン", "離脱", "低粗利", "リピート切れ", "連絡すべき")) else (
+                    "#059669" if any(k in clean_l for k in ("アップ", "急伸", "おすすめ")) else ("#0d9488" if "会社別" in clean_l else "#2563eb")
+                )
                 fig = go.Figure(go.Bar(
                     x=sub[v_col], y=labels, orientation="h",
                     marker_color=color_bar,
-                    text=sub[v_col].map(lambda v: f"¥{int(v):,}" if any(k in v_col for k in ("金額", "売上")) else f"{int(v):,}"),
+                    text=sub[v_col].map(lambda v: (f"{int(v):+,}" if "増減" in v_col else (f"¥{int(v):,}" if any(k in v_col for k in ("金額", "売上")) else f"{int(v):,}"))),
                     textposition="outside",
                 ))
                 fig.update_layout(
@@ -3130,7 +3480,7 @@ def render_ai_assistant_view(ctx):
         with fc1:
             typed_q = st.text_input(
                 "質問・指示",
-                placeholder="例：今期で売れ数が100個以下の商品 ／ 先月の防災トイレの売れ数 ／ 今月ヤバい得意先は？ ／ 〇〇社に何を提案？",
+                placeholder="例：売れ数が下がってる ／ 売れ数が上がってる ／ アマゾンベンダーで提案してるけど売れてない ／ 今期で売れ数が100個以下の商品",
                 label_visibility="collapsed",
             )
         with fc2:
@@ -3146,30 +3496,31 @@ def render_ai_assistant_view(ctx):
             quick_trigger = typed_q.strip()
             force_fresh_query = not keep_ctx_chk
 
-    # 5つの「営業の困った！一発解決」シナリオボタン
-    qc1, qc2, qc3, qc4, qc5 = st.columns(5)
+    # 6つの「エース営業マン・一発解決」シナリオボタン
+    qc1, qc2, qc3, qc4, qc5, qc6 = st.columns(6)
     st_who = active_bookmark_staff or (cached_staff_list[0] if cached_staff_list else "")
     with qc1:
-        if st.button("🚨 今月の離脱・挽回診断", use_container_width=True, key="ai_q_risk"):
-            quick_trigger = f"{st_who}の今月ヤバい離脱リスク先と挽回プランを教えて" if st_who else "今月ヤバい離脱リスク先と挽回プランを教えて"
+        if st.button("🌅 今日の営業作戦", use_container_width=True, key="ai_q_brief"):
+            quick_trigger = f"{st_who}の今日の営業作戦ブリーフィングを出して" if st_who else "今日の営業作戦ブリーフィングを出して"
             force_fresh_query = True
     with qc2:
-        if st.button("🚽 先月の防災トイレ分析", use_container_width=True, key="ai_q_toilet"):
-            quick_trigger = "先月の防災トイレの売れ数を商品別と会社別で出して"
+        if st.button("📉 売れ数が下がってる", use_container_width=True, key="ai_q_down"):
+            quick_trigger = "今期で売れ数が下がってる商品と原因を出して"
             force_fresh_query = True
     with qc3:
-        if st.button("💡 得意先への提案ネタ発掘", use_container_width=True, key="ai_q_prop"):
-            top_c_sample = (prev_ctx_obj["top_customers"][0] if (prev_ctx_obj and prev_ctx_obj["top_customers"]) else (all_customers[0] if all_customers else ""))
-            if top_c_sample:
-                quick_trigger = f"{top_c_sample} に何を提案すればいい？"
-                st.session_state["_ai_override_cust"] = top_c_sample
-                force_fresh_query = True
+        if st.button("📈 売れ数が上がってる", use_container_width=True, key="ai_q_up"):
+            quick_trigger = "今期で売れ数が上がってる商品を出して"
+            force_fresh_query = True
     with qc4:
-        if st.button("⚠️ 低粗利・値上げ対象診断", use_container_width=True, key="ai_q_lowmgn"):
-            quick_trigger = "今年度の低粗利チェックをして値上げ対象を洗い出して"
+        if st.button("🔄 リピート切れ常連", use_container_width=True, key="ai_q_rep"):
+            quick_trigger = f"{st_who}のリピート切れの常連得意先を教えて" if st_who else "リピート切れの常連得意先を教えて"
             force_fresh_query = True
     with qc5:
-        if st.button("🏭 在庫・確保割れアラート", use_container_width=True, key="ai_q_inv"):
+        if st.button("⚠️ 低粗利・値上げ診断", use_container_width=True, key="ai_q_lowmgn"):
+            quick_trigger = "今年度の低粗利チェックをして値上げ対象を洗い出して"
+            force_fresh_query = True
+    with qc6:
+        if st.button("🏭 在庫・確保割れ", use_container_width=True, key="ai_q_inv"):
             quick_trigger = "確保割れ・要発注の在庫アラートを一覧で出して"
             force_fresh_query = True
 
@@ -3219,6 +3570,45 @@ def render_ai_assistant_view(ctx):
                 "draft_text": "",
                 "notebook_md": "",
             }
+        elif intent == "morning_briefing":
+            result = execute_morning_briefing_query(
+                parsed["staff"], df,
+                parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
+                staff_target_master=staff_target_master,
+                valid_ym=valid_ym,
+                latest_ym=latest_ym,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                hacchu_master_map=hacchu_master_map,
+                jan_title_dict=jan_title_dict,
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+        elif intent == "repeat_overdue":
+            result = execute_repeat_overdue_query(
+                parsed["staff"], df, valid_ym, latest_ym,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+        elif intent == "trend_mover":
+            grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust)
+            result = execute_trend_mover_query(
+                parsed.get("trend_direction", "down"), parsed.get("trend_metric", "qty"), df,
+                parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
+                target_customers=grp_targets,
+                cust_disp=grp_disp,
+                staff_filter=parsed["staff"],
+                exact_skus=parsed["exact_skus"],
+                prefix_skus=parsed["prefix_skus"],
+                product_keywords=parsed["product_keywords"],
+                sku_norm_pairs=sku_norm_pairs,
+                pname_norm_pairs=pname_norm_pairs,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+            if grp_alts:
+                result["alt_customers"] = grp_alts
         elif intent == "metric_filter":
             result = execute_metric_filter_query(
                 parsed["metric_filters"], parsed["filter_entity"], df,
@@ -3661,24 +4051,29 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_prompt"] = f"{solo_p_period}の{solo_sku}の売れ数を商品別と会社別で出して"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
-            pb1, pb2, pb3, pb4 = st.columns(4)
+            pb1, pb2, pb3, pb4, pb5 = st.columns(5)
             with pb1:
-                if st.button("🐢 今期 売れ数100個以下の商品", key=f"ai_solo_q100_{act_idx}", use_container_width=True):
-                    st.session_state["_ai_pending_prompt"] = "今期で売れ数が100個以下の商品"
+                if st.button("📉 売れ数が下がってる", key=f"ai_solo_qdn_{act_idx}", use_container_width=True):
+                    st.session_state["_ai_pending_prompt"] = f"{solo_p_period}で売れ数が下がってる商品"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with pb2:
-                if st.button("🔥 今期 売れ数1000個以上の売れ筋", key=f"ai_solo_q1000_{act_idx}", use_container_width=True):
-                    st.session_state["_ai_pending_prompt"] = "今期で売れ数が1000個以上の商品"
+                if st.button("📈 売れ数が上がってる", key=f"ai_solo_qup_{act_idx}", use_container_width=True):
+                    st.session_state["_ai_pending_prompt"] = f"{solo_p_period}で売れ数が上がってる商品"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with pb3:
-                if st.button("⚠️ 今期 粗利率35%以下の商品", key=f"ai_solo_m35_{act_idx}", use_container_width=True):
-                    st.session_state["_ai_pending_prompt"] = "今期で粗利率が35%以下の商品"
+                if st.button("🐢 売れ数100個以下", key=f"ai_solo_q100_{act_idx}", use_container_width=True):
+                    st.session_state["_ai_pending_prompt"] = f"{solo_p_period}で売れ数が100個以下の商品"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
             with pb4:
-                if st.button("🏭 選択品番の在庫・確保確認", key=f"ai_solo_inv_{act_idx}", use_container_width=True, disabled=not solo_sku):
+                if st.button("⚠️ 粗利率35%以下", key=f"ai_solo_m35_{act_idx}", use_container_width=True):
+                    st.session_state["_ai_pending_prompt"] = f"{solo_p_period}で粗利率が35%以下の商品"
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
+            with pb5:
+                if st.button("🏭 選択品番の在庫", key=f"ai_solo_inv_{act_idx}", use_container_width=True, disabled=not solo_sku):
                     st.session_state["_ai_override_sku"] = solo_sku
                     st.session_state["_ai_pending_prompt"] = f"{solo_sku} の在庫と確保数を教えて"
                     st.session_state["_ai_pending_fresh"] = True

@@ -26,6 +26,9 @@ from views.ai_assistant_view import (
     execute_low_margin_audit_query,
     execute_metric_filter_query,
     execute_new_product_query,
+    execute_trend_mover_query,
+    execute_repeat_overdue_query,
+    execute_morning_briefing_query,
     _resolve_target_customer_group,
     build_sales_document_kit,
     generate_multisheet_excel_bytes,
@@ -523,6 +526,76 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertEqual(r3["tabs"][0][1]["商品コード"].tolist(), ["REG-NEW"])
         self.assertEqual(r3["tabs"][1][1]["商品コード"].tolist(), ["NEW-B"])
         self.assertEqual(r3["tabs"][2][1]["商品コード"].tolist(), ["NEW-A"])
+
+    def test_trend_mover_repeat_overdue_and_morning_briefing(self):
+        df = pd.DataFrame([
+            # 2025年11月（前年）
+            {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "SKU-DN", "商品名": "下落商品", "数量": 500, "金額": 500000, "粗利額": 250000},
+            {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社B電機", "商品コード": "SKU-UP", "商品名": "急伸商品", "数量": 100, "金額": 100000, "粗利額": 50000},
+            # 2026年06〜09月（常連だが直近2ヶ月停止のリピート切れ先）
+            {"年月": "2026年06月", "担当者": "水原", "得意先名": "株式会社常連商事", "商品コード": "SKU-UP", "商品名": "急伸商品", "数量": 50, "金額": 50000, "粗利額": 25000},
+            {"年月": "2026年07月", "担当者": "水原", "得意先名": "株式会社常連商事", "商品コード": "SKU-UP", "商品名": "急伸商品", "数量": 60, "金額": 60000, "粗利額": 30000},
+            {"年月": "2026年08月", "担当者": "水原", "得意先名": "株式会社常連商事", "商品コード": "SKU-UP", "商品名": "急伸商品", "数量": 70, "金額": 70000, "粗利額": 35000},
+            # 2026年11月（当年：SKU-DN は 500 -> 100 で -400個、SKU-UP は 100 -> 900 で +800個）
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "SKU-DN", "商品名": "下落商品", "数量": 100, "金額": 100000, "粗利額": 50000},
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社B電機", "商品コード": "SKU-UP", "商品名": "急伸商品", "数量": 900, "金額": 900000, "粗利額": 450000},
+        ])
+        valid_ym = ["2025年11月", "2026年06月", "2026年07月", "2026年08月", "2026年11月", "2026年12月"]
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=["水原"],
+            valid_ym=valid_ym,
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+
+        # 1) 「先月で売れ数が下がってる」→ SKU-DN(-400個) ＆ 主な減少要因に ㈱A商事(-400個) が自動特定！
+        p_dn = parse_sales_query("先月で売れ数が下がってる", **common)
+        self.assertEqual(p_dn["intent"], "trend_mover")
+        self.assertEqual(p_dn["trend_direction"], "down")
+        self.assertEqual(p_dn["trend_metric"], "qty")
+        r_dn = execute_trend_mover_query(
+            "down", "qty", df, p_dn["s_ym"], p_dn["e_ym"], p_dn["ly_s_ym"], p_dn["ly_e_ym"], p_dn["period_label"]
+        )
+        self.assertEqual(r_dn["df"].iloc[0]["商品コード"], "SKU-DN")
+        self.assertEqual(int(r_dn["df"].iloc[0]["数量増減"]), -400)
+        self.assertIn("A商事", str(r_dn["df"].iloc[0]["主な減少要因（得意先）"]))
+
+        # 2) 「先月で売れ数が上がってる」→ SKU-UP(+800個) ＆ 在庫少ないと欠品リスク警告！
+        p_up = parse_sales_query("先月で売れ数が上がってる", **common)
+        self.assertEqual(p_up["intent"], "trend_mover")
+        self.assertEqual(p_up["trend_direction"], "up")
+        r_up = execute_trend_mover_query(
+            "up", "qty", df, p_up["s_ym"], p_up["e_ym"], p_up["ly_s_ym"], p_up["ly_e_ym"], p_up["period_label"],
+            logi_inv_map={"SKU-UP": {"good_qty": 20, "incoming_qty": 0}},
+            yayoi_kakuho_map={},
+        )
+        self.assertEqual(r_up["df"].iloc[0]["商品コード"], "SKU-UP")
+        self.assertEqual(int(r_up["df"].iloc[0]["数量増減"]), 800)
+        self.assertTrue(any("欠品リスク注意" in x for x in r_up["insights"]))
+
+        # 3) 「リピート切れの常連得意先を教えて」→ 株式会社常連商事（3ヶ月稼働→直近2ヶ月停止）を検知！
+        p_rep = parse_sales_query("リピート切れの常連得意先を教えて", **common)
+        self.assertEqual(p_rep["intent"], "repeat_overdue")
+        r_rep = execute_repeat_overdue_query("", df, valid_ym, "2026年12月")
+        self.assertEqual(r_rep["df"].iloc[0]["得意先名"], "株式会社常連商事")
+        self.assertIn("定番商品の在庫", r_rep["draft_text"])
+
+        # 4) 「今日の営業作戦ブリーフィング」→ 1画面に統合出力
+        p_br = parse_sales_query("今日の営業作戦ブリーフィングを出して", **common)
+        self.assertEqual(p_br["intent"], "morning_briefing")
+        r_br = execute_morning_briefing_query(
+            "水原", df, "2026年11月", "2026年11月", "2025年11月", "2025年11月", "2026年11月",
+            staff_target_master={"水原": {"monthly": {11: 2000000}, "annual": 24000000}},
+            valid_ym=valid_ym, latest_ym="2026年12月",
+            logi_inv_map={"SKU-UP": {"good_qty": 10, "incoming_qty": 0}},
+            yayoi_kakuho_map={"SKU-UP": 50},
+            hacchu_master_map={}, jan_title_dict={"SKU-UP": "急伸商品"},
+        )
+        self.assertGreaterEqual(len(r_br["tabs"]), 2)
+        self.assertGreaterEqual(len(r_br["insights"]), 2)
 
 
 if __name__ == "__main__":
