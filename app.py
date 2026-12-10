@@ -635,6 +635,14 @@ from views.amazon_daily_view import (
     _load_amazon_daily_month_cached,
     render_amazon_daily_view,
 )
+from views.inventory_alert_view import (
+    build_inventory_code_to_name_map,
+    build_inventory_alert_df,
+    filter_and_sort_inventory_df,
+    select_inventory_display_df,
+    build_sku_kakuho_detail_df,
+    render_inventory_alert_view,
+)
 
 
 # generate_excel_bytes は exports.excel_export からインポート済み
@@ -6086,162 +6094,20 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
     })
 
 # ========================================================
-# ★ 🏭 在庫・確保数＆発注検討アラート
+# ★ 🏭 在庫・確保数＆発注検討アラート（views/inventory_alert_view.py へ分離済み）
 # ========================================================
 if view_type == '🏭 在庫・確保数＆発注検討アラート':
-    code_to_name_map = df.dropna(subset=["商品コード", "商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict()
-    for k_t, v_t in jan_title_dict.items():
-        if v_t and str(v_t).strip() not in ["", "nan"]:
-            code_to_name_map[str(k_t).strip()] = str(v_t).strip()
-
-    dt_30_ago = pd.Timestamp(max_date) - pd.Timedelta(days=30)
-    dt_90_ago = pd.Timestamp(max_date) - pd.Timedelta(days=90)
-    sales_30_map = df[df["日付_dt"] >= dt_30_ago].groupby("商品コード")["数量"].sum().to_dict() if not df.empty else {}
-    sales_90_map = df[df["日付_dt"] >= dt_90_ago].groupby("商品コード")["数量"].sum().to_dict() if not df.empty else {}
-
-    all_inv_skus = sorted(list(set(list(logi_inv_map.keys()) + list(yayoi_kakuho_map.keys()) + list(hacchu_master_map.keys()))))
-    inv_rows = []
-    for sku in all_inv_skus:
-        if not sku or sku in ["nan", "None"]: continue
-        l_info = logi_inv_map.get(sku, {})
-        h_info = hacchu_master_map.get(sku, {})
-        y_res = yayoi_kakuho_map.get(sku, h_info.get("sheet_yayoi_res", 0))
-
-        if sku in logi_inv_map:
-            good_q = l_info.get("good_qty", 0)
-            uninsp_q = l_info.get("uninspected_qty", 0)
-            total_logi_q = good_q + uninsp_q
-            logi_res_q = l_info.get("reserved_logi", 0)
-            inc_q = max(l_info.get("incoming_qty", 0), h_info.get("sheet_incoming", 0))
-            wh_str = "/".join(sorted(list(l_info.get("wh_set", set())))) or h_info.get("center", "-")
-        else:
-            good_q = h_info.get("sheet_logi_stock", 0)
-            uninsp_q = 0
-            total_logi_q = good_q
-            logi_res_q = h_info.get("sheet_logi_res", 0)
-            inc_q = h_info.get("sheet_incoming", 0)
-            wh_str = h_info.get("center", "-")
-
-        p_name = code_to_name_map.get(sku, h_info.get("category", clean_product_name(l_info.get("name", sku))))
-        ord_pt = int(round(h_info.get("order_point", 0)))
-        free_after_inc = (total_logi_q + inc_q) - y_res
-        immediate_free = good_q - y_res
-        order_diff = free_after_inc - ord_pt
-        res_gap = logi_res_q - y_res
-
-        q_30 = int(sales_30_map.get(sku, 0))
-        q_90 = int(sales_90_map.get(sku, 0))
-        daily_avg = q_90 / 90.0 if q_90 > 0 else (h_info.get("term77_qty", 0) / 365.0)
-        days_left_str = f"{int(round(max(0, free_after_inc) / daily_avg))}日分" if daily_avg > 0 else "-"
-
-        if h_info.get("discontinued") == "処分品":
-            status_lbl = "⏹️ 処分品"
-        elif free_after_inc < 0:
-            status_lbl = "🚨 確保割れ(不足)"
-        elif ord_pt > 0 and order_diff < 0:
-            status_lbl = "🚨 要発注検討"
-        elif immediate_free < 0 and inc_q > 0:
-            status_lbl = "⏳ 入荷・検品待ち"
-        else:
-            status_lbl = "✅ 適正"
-
-        inv_rows.append({
-            "判定": status_lbl,
-            "倉庫": wh_str,
-            "商品コード": sku,
-            "商品名": p_name,
-            "良品在庫": good_q,
-            "未検品": uninsp_q,
-            "入荷予定": inc_q,
-            "弥生確保数": y_res,
-            "ロジ確保分": logi_res_q,
-            "確保ズレ": res_gap,
-            "有効フリー在庫": free_after_inc,
-            "発注点(5ヶ月)": ord_pt,
-            "発注検討差": order_diff,
-            "直近30日出荷": q_30,
-            "在庫日数目安": days_left_str,
-            "入荷予定日": h_info.get("incoming_date", ""),
-            "決定事項": h_info.get("decision") or h_info.get("prev_note", "")
-        })
-
-    inv_df = pd.DataFrame(inv_rows)
-
-    f_col1, f_col2, f_col3, f_col4 = st.columns([1.6, 1.2, 1.8, 1.0])
-    with f_col1:
-        inv_filter_mode = st.selectbox("🎯 ステータス絞り込み", ["（すべて表示）", "🚨 要発注・確保割れのみ", "🔒 弥生確保ありのみ", "⚖️ 確保数にズレがある商品", "✅ 適正のみ"])
-    with f_col2:
-        wh_opts = ["（すべて）"] + sorted([x for x in inv_df["倉庫"].unique() if x and x != "-"])
-        sel_wh = st.selectbox("🏭 倉庫・センター", wh_opts)
-    with f_col3:
-        kw_inv = st.text_input("🔍 品番・商品名で検索", placeholder="例: ABO-08PK, AHL-1400, ABA-105...")
-    with f_col4:
-        inv_limit = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=1, key="inv_limit_sel")
-
-    work_inv = inv_df.copy()
-    if inv_filter_mode == "🚨 要発注・確保割れのみ":
-        work_inv = work_inv[work_inv["判定"].str.contains("🚨")]
-    elif inv_filter_mode == "🔒 弥生確保ありのみ":
-        work_inv = work_inv[work_inv["弥生確保数"] > 0]
-    elif inv_filter_mode == "⚖️ 確保数にズレがある商品":
-        work_inv = work_inv[work_inv["確保ズレ"] != 0]
-    elif inv_filter_mode == "✅ 適正のみ":
-        work_inv = work_inv[work_inv["判定"] == "✅ 適正"]
-
-    if sel_wh != "（すべて）":
-        work_inv = work_inv[work_inv["倉庫"].str.contains(sel_wh, na=False)]
-    if kw_inv.strip():
-        kw_i = kw_inv.strip()
-        work_inv = work_inv[work_inv["商品コード"].str.contains(kw_i, case=False, na=False) | work_inv["商品名"].str.contains(kw_i, case=False, na=False)]
-
-    work_inv = work_inv.sort_values(by=["発注検討差", "有効フリー在庫"], ascending=[True, True]).reset_index(drop=True)
-    work_inv.insert(0, "番号", range(1, len(work_inv) + 1))
-
-    alert_cnt = len(inv_df[inv_df["判定"].str.contains("🚨")])
-    short_cnt = len(inv_df[inv_df["有効フリー在庫"] < 0])
-    sum_c1, sum_c2 = st.columns([4.0, 1.2])
-    with sum_c1:
-        st.markdown(f"""
-        <div class="total-card" style="margin-bottom:0;">
-            <b>表示対象:</b> <span style="color:#1a73e8; font-weight:bold;">{len(work_inv):,} 品番</span> &nbsp;|&nbsp;
-            <b>🚨 要発注検討(発注点割れ):</b> <span style="color:#d93025; font-size:16px; font-weight:bold;">{alert_cnt:,} 品番</span> &nbsp;|&nbsp;
-            <b>⚠️ 確保割れ(フリー在庫マイナス):</b> <span style="color:#d93025; font-weight:bold;">{short_cnt:,} 品番</span>
-        </div>
-        """, unsafe_allow_html=True)
-    with sum_c2:
-        st.download_button("📥 在庫・発注検討表をExcel保存", data=generate_excel_bytes(work_inv, "在庫_発注検討一覧"), file_name=f"在庫_発注検討一覧_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-
-    st.write("")
-    insp_col1, insp_col2 = st.columns([1.5, 2.5])
-    sku_choices = work_inv["商品コード"].tolist() if not work_inv.empty else all_inv_skus
-    with insp_col1:
-        sel_insp_sku = st.selectbox("🔍 商品を選択して「得意先別の確保内訳・倉庫別在庫」を詳しく見る", sku_choices if sku_choices else ["（なし）"])
-    if sel_insp_sku and sel_insp_sku != "（なし）":
-        row_s = inv_df[inv_df["商品コード"] == sel_insp_sku].iloc[0] if not inv_df[inv_df["商品コード"] == sel_insp_sku].empty else {}
-        l_det = logi_inv_map.get(sel_insp_sku, {})
-        with insp_col2:
-            st.markdown(f"""
-            <div class="total-card" style="margin-top:2px; padding:8px 14px; background:#eff6ff; border-left:5px solid #1d4ed8;">
-                <b>【{sel_insp_sku}】 {row_s.get('商品名', '')}</b> &nbsp;➔&nbsp;
-                良品: <b>{int(row_s.get('良品在庫', 0)):,}</b> (青山:{l_det.get('aoyama_good', 0):,} / 名古屋:{l_det.get('nagoya_good', 0):,}) ｜
-                未検品: <b>{int(row_s.get('未検品', 0)):,}</b> ｜
-                弥生確保: <b style="color:#d93025;">{int(row_s.get('弥生確保数', 0)):,}</b> ｜
-                有効フリー在庫: <b style="color:#16a34a; font-size:15px;">{int(row_s.get('有効フリー在庫', 0)):,} 個</b>
-            </div>
-            """, unsafe_allow_html=True)
-
-        if not yayoi_kakuho_df.empty:
-            sub_k_df = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"] == sel_insp_sku].sort_values(by=["受注日", "受注番号"], ascending=[False, False]).reset_index(drop=True)
-            if not sub_k_df.empty:
-                with st.expander(f"🔒 【{sel_insp_sku}】弥生・在庫確保の得意先別明細（{len(sub_k_df)}件 / 合計 {int(sub_k_df['確保残数'].sum()):,} 個）", expanded=True):
-                    render_universal_table(sub_k_df[["受注日", "受注番号", "得意先名", "担当者", "倉庫", "確保残数", "納入期日", "備考"]], max_h=240)
-
-    disp_inv_df = work_inv.head(int(inv_limit)) if inv_limit != "全件" else work_inv
-    if is_mobile_view:
-        mob_inv_cols = ["番号", "判定", "商品コード", "商品名", "良品在庫", "弥生確保数", "有効フリー在庫", "発注検討差"]
-        disp_inv_df = disp_inv_df[[c for c in mob_inv_cols if c in disp_inv_df.columns]]
-    render_universal_table(disp_inv_df, max_h=560)
-    st.stop()
+    render_inventory_alert_view({
+        "df": df,
+        "max_date": max_date,
+        "jan_title_dict": jan_title_dict,
+        "logi_inv_map": logi_inv_map,
+        "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
+        "hacchu_master_map": hacchu_master_map,
+        "is_mobile_view": is_mobile_view,
+        "render_universal_table": render_universal_table,
+    })
 
 # ========================================================
 # ★ 📦 商品コードクリック対応テーブル ＆ 在庫・確保詳細ポップアップ（POP）
