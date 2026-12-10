@@ -36,11 +36,12 @@ def _make_dummy_df():
         {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社テスト商事", "商品コード": "ABO-08PK", "商品名": "防災ライトピンク", "数量": 20, "金額": 20000, "粗利額": 10000},
         {"年月": "2026年11月", "担当者": "小泉", "得意先名": "B電機株式会社", "商品コード": "ABO-08BL", "商品名": "防災ライトブルー", "数量": 15, "金額": 15000, "粗利額": 7500},
         {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社テスト商事", "商品コード": "ABO-08PK", "商品名": "防災ライトピンク", "数量": 30, "金額": 30000, "粗利額": 15000},
-        # 緊急トイレ系
+        # 緊急トイレ系＋「防災」と「トイレ」の両方を含む1品番（これだけで止まらず緊急トイレ全品番を拾うこと！）
         {"年月": "2026年11月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "ABO-20010", "商品名": "防臭・抗菌・消臭 緊急トイレ10回分", "数量": 500, "金額": 250000, "粗利額": 125000},
-        {"年月": "2026年11月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "ABO-200100", "商品名": "防臭・抗菌・消臭 緊急トイレ100回分", "数量": 100, "金額": 400000, "粗利額": 200000},
+        {"年月": "2026年11月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "ABO-200100", "商品名": "防臭・抗菌・消臭 緊急トイレ100回分", "数量": 100, "金額": 400000, "粗利額": 120000},
         {"年月": "2026年11月", "担当者": "松平", "得意先名": "株式会社くらしダミー", "商品コード": "ABO-20010", "商品名": "防臭・抗菌・消臭 緊急トイレ10回分", "数量": 800, "金額": 400000, "粗利額": 200000},
-        {"年月": "2026年11月", "担当者": "水原", "得意先名": "スマイルキッズ自社", "商品コード": "ABO-200100", "商品名": "防臭・抗菌・消臭 緊急トイレ100回分", "数量": 50, "金額": 200000, "粗利額": 100000},
+        {"年月": "2026年11月", "担当者": "水原", "得意先名": "スマイルキッズ自社", "商品コード": "ABO-200100", "商品名": "防臭・抗菌・消臭 緊急トイレ100回分", "数量": 50, "金額": 200000, "粗利額": 60000},
+        {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社MonotaROダミー", "商品コード": "ABO-7000", "商品名": "防災士が選んだ組立式簡易トイレ", "数量": 17, "金額": 25432, "粗利額": 16728},
         {"年月": "2025年11月", "担当者": "川村", "得意先名": "株式会社ダミー産業", "商品コード": "ABO-20010", "商品名": "防臭・抗菌・消臭 緊急トイレ10回分", "数量": 200, "金額": 100000, "粗利額": 50000},
         # 無関係な高数量商品（防災トイレ検索で絶対に混ざってはいけない！）
         {"年月": "2026年11月", "担当者": "田中", "得意先名": "株式会社テスト商事", "商品コード": "CON-01", "商品名": "カクチョウコンセントカバー1連", "数量": 9999, "金額": 999900, "粗利額": 400000},
@@ -119,10 +120,15 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertEqual(p3["staff"], "水原")
         self.assertEqual(p3["sort_by"], "diff_asc")
 
-        # 9) 商品指定なしの全社売上（余計な語を誤抽出しない）
-        p_all = parse_sales_query("先月の売上を会社別で出して", **common)
+        # 9) 商品指定なしの全社売上＋上位10件（裸の「10」を商品キーワード誤抽出しないこと！）
+        p_all = parse_sales_query("先月の売上を会社別で上位10社出して", **common)
         self.assertEqual(p_all["intent"], "company_overview")
         self.assertEqual(p_all["product_keywords"], [])
+        self.assertEqual(p_all["top_n"], 10)
+
+        p_top10 = parse_sales_query("TOP10で出して", **common)
+        self.assertEqual(p_top10["product_keywords"], [])
+        self.assertEqual(p_top10["top_n"], 10)
 
     def test_bosai_toilet_excludes_unrelated_products_and_builds_insights_and_pptx(self):
         df = _make_dummy_df()
@@ -149,12 +155,13 @@ class TestAIAssistantView(unittest.TestCase):
             axes=parsed["axes"],
             exclude_smilekids=False,
         )
-        # 緊急トイレのみ（1,450個 / ¥1,250,000）が抽出され、コンセントカバー・電池チェッカー・トイレ用センサーライトは完全除外！
-        self.assertIn("¥1,250,000", res["summary_md"])
-        self.assertIn("1,450 個", res["summary_md"])
-        self.assertIn("3 社・2 品番", res["summary_md"])
+        # 「防災士が選んだ組立式簡易トイレ」1品番で止まらず、緊急トイレ全品番（3品番・1,467個・¥1,275,432）を漏れなく拾う！
+        # 一方で無関係商品（コンセントカバー・電池チェッカー・トイレ用センサーライト）は完全除外！
+        self.assertIn("¥1,275,432", res["summary_md"])
+        self.assertIn("1,467 個", res["summary_md"])
+        self.assertIn("4 社・3 品番", res["summary_md"])
         prod_df = res["tabs"][0][1]
-        self.assertEqual(set(prod_df["商品コード"].tolist()), {"ABO-20010", "ABO-200100"})
+        self.assertEqual(set(prod_df["商品コード"].tolist()), {"ABO-20010", "ABO-200100", "ABO-7000"})
         # 売れ数順（数量多い順）
         self.assertEqual(prod_df.iloc[0]["商品コード"], "ABO-20010")
         cust_df = res["tabs"][1][1]
@@ -164,13 +171,12 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertTrue(len(res["insights"]) >= 3)
         tab_names = [t[0] for t in res["tabs"]]
         self.assertTrue(any("未導入・横展開チャンス" in tn for tn in tab_names))
-        self.assertTrue(len(res["next_actions"]) >= 2)
+        self.assertTrue(len(res["next_actions"]) >= 4)
 
-        # PowerPoint (.pptx) 生成検証（表紙＋商品別＋会社別＋未導入＋クロス＝5枚、グラフ＆表あり）
+        # PowerPoint (.pptx) 生成検証
         pptx_bytes = generate_sales_assistant_pptx_bytes(res, query_text="先月の防災トイレの売れ数を商品別と会社別で出して", created_date="2026/12/10")
         prs = Presentation(io.BytesIO(pptx_bytes))
         self.assertGreaterEqual(len(prs.slides), 4)
-        # Slide 2（商品別）と Slide 3（会社別）にネイティブ編集可能グラフと表が存在すること
         self.assertTrue(any(sh.has_chart for sh in prs.slides[1].shapes))
         self.assertTrue(any(sh.has_table for sh in prs.slides[1].shapes))
         self.assertTrue(any(sh.has_chart for sh in prs.slides[2].shapes))
@@ -188,9 +194,75 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertEqual(len(wb["商品別"]._charts), 1)
         self.assertEqual(len(wb["会社別"]._charts), 1)
         self.assertEqual(wb["商品別"].cell(wb["商品別"].max_row, 2).value, "合計")
-        self.assertEqual(wb["商品別"].cell(wb["商品別"].max_row, 4).value, 1450)
+        self.assertEqual(wb["商品別"].cell(wb["商品別"].max_row, 4).value, 1467)
         self.assertEqual(wb["月別推移"].cell(wb["月別推移"].max_row, 1).value, "合計")
-        self.assertEqual(wb["月別推移"].cell(wb["月別推移"].max_row, 2).value, 1450)
+        self.assertEqual(wb["月別推移"].cell(wb["月別推移"].max_row, 2).value, 1467)
+
+    def test_multiturn_drilldown_conversation_flow(self):
+        df = _make_dummy_df()
+        p_norms = [_norm_search_text(f"{r['商品コード']} {r['商品名']}") for _, r in df.iterrows()]
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=df["担当者"].unique().tolist(),
+            valid_ym=["2025年11月", "2026年08月", "2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=p_norms,
+        )
+        # Turn 1: 防災トイレ全体
+        p1 = parse_sales_query("先月の防災トイレの売れ数を商品別と会社別で出して", **common)
+        r1 = execute_product_sales_query(
+            p1["exact_skus"], p1["prefix_skus"], df,
+            p1["s_ym"], p1["e_ym"], p1["ly_s_ym"], p1["ly_e_ym"], p1["period_label"],
+            product_keywords=p1["product_keywords"], sort_by=p1["sort_by"], axes=p1["axes"],
+        )
+        prev_ctx = {"parsed": p1, "top_customers": r1["top_customers"], "top_skus": r1["top_skus"]}
+
+        # Turn 2: 「その中から10回分だけ」→ 防災トイレ＋2026年11月を引き継ぎ、ABO-20010のみに絞り込み！
+        p2 = parse_sales_query("その中から10回分だけにして", prev_context=prev_ctx, **common)
+        self.assertTrue(p2["is_followup"])
+        self.assertEqual(p2["intent"], "product_sales")
+        self.assertEqual(p2["s_ym"], "2026年11月")
+        self.assertEqual(p2["sort_by"], "qty")
+        r2 = execute_product_sales_query(
+            p2["exact_skus"], p2["prefix_skus"], df,
+            p2["s_ym"], p2["e_ym"], p2["ly_s_ym"], p2["ly_e_ym"], p2["period_label"],
+            product_keywords=p2["product_keywords"], sort_by=p2["sort_by"], axes=p2["axes"],
+        )
+        self.assertEqual(set(r2["tabs"][0][1]["商品コード"].tolist()), {"ABO-20010"})
+        self.assertIn("1,300 個", r2["summary_md"])
+
+        # Turn 3: 「1位の会社を詳しく見せて」→ top_customers[0]（株式会社くらしダミー）へ自動解決＋防災トイレ維持！
+        p3 = parse_sales_query("1位の会社を詳しく見せて", prev_context=prev_ctx, **common)
+        self.assertTrue(p3["is_followup"])
+        self.assertEqual(p3["customers"][0], "株式会社くらしダミー")
+        self.assertEqual(p3["intent"], "product_sales")
+        r3 = execute_product_sales_query(
+            p3["exact_skus"], p3["prefix_skus"], df,
+            p3["s_ym"], p3["e_ym"], p3["ly_s_ym"], p3["ly_e_ym"], p3["period_label"],
+            product_keywords=p3["product_keywords"], customer_filter=p3["customers"][0], sort_by=p3["sort_by"],
+        )
+        self.assertIn("800 個", r3["summary_md"])
+
+        # Turn 4: 「粗利率が低い順で上位2件にして」→ ABO-200100 (粗利率30.0%) が1位＆2件制限！
+        p4 = parse_sales_query("粗利率が低い順で上位2件にして", prev_context=prev_ctx, **common)
+        self.assertTrue(p4["is_followup"])
+        self.assertEqual(p4["sort_by"], "margin_asc")
+        self.assertEqual(p4["top_n"], 2)
+        r4 = execute_product_sales_query(
+            p4["exact_skus"], p4["prefix_skus"], df,
+            p4["s_ym"], p4["e_ym"], p4["ly_s_ym"], p4["ly_e_ym"], p4["period_label"],
+            product_keywords=p4["product_keywords"], sort_by=p4["sort_by"], top_n=p4["top_n"], axes=p4["axes"],
+        )
+        self.assertEqual(len(r4["tabs"][0][1]), 2)
+        self.assertEqual(r4["tabs"][0][1].iloc[0]["商品コード"], "ABO-200100")
+
+        # Turn 5: 「直近12ヶ月の推移で見せて」→ 防災トイレを維持したまま期間だけ直近12ヶ月へ切替！
+        p5 = parse_sales_query("直近12ヶ月の推移で見せて", prev_context=prev_ctx, **common)
+        self.assertTrue(p5["is_followup"])
+        self.assertEqual(p5["intent"], "product_sales")
+        self.assertIn("直近12ヶ月", p5["period_label"])
 
     def test_execute_customer_price_query_with_raise_simulation(self):
         df = _make_dummy_df()
