@@ -643,6 +643,12 @@ from views.inventory_alert_view import (
     build_sku_kakuho_detail_df,
     render_inventory_alert_view,
 )
+from views.rank_price_view import (
+    build_rank_code_to_name_map,
+    prepare_rank_price_df,
+    filter_and_format_rank_price_df,
+    render_rank_price_view,
+)
 
 
 # generate_excel_bytes は exports.excel_export からインポート済み
@@ -6584,71 +6590,19 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
     })
 
 # ========================================================
-# ★ 🏷️ ランク価格マスタ一覧（指定12ランク限定・ロット数列削除）
+# ★ 🏷️ ランク価格マスタ一覧（views/rank_price_view.py へ分離済み）
 # ========================================================
 if view_type == '🏷️ ランク価格マスタ一覧':
-    raw_rank_path, raw_rank_mtime = get_rank_price_file_info()
-    raw_rank_df = load_rank_price_master(raw_rank_path, raw_rank_mtime)
-    if raw_rank_df.empty and member_p_path and os.path.exists(member_p_path):
-        raw_rank_df = load_rank_price_master(member_p_path, member_p_mtime)
-    if raw_rank_df.empty:
-        st.error("ランク価格データが見つかりませんでした。")
-        st.stop()
-
-    code_to_name_map = df.dropna(subset=["商品コード", "商品名"]).drop_duplicates(subset=["商品コード"]).set_index("商品コード")["商品名"].to_dict()
-    for k_t, v_t in jan_title_dict.items():
-        if v_t and str(v_t).strip() not in ["", "nan"]:
-            code_to_name_map[str(k_t).strip()] = str(v_t).strip()
-
-    rank_col = next((c for c in raw_rank_df.columns if "ランク名" in str(c)), None)
-    if rank_col is None:
-        rank_col = next((c for c in raw_rank_df.columns if any(k in str(c) for k in ["ランク", "会社名", "取引先", "グループ"])), None)
-    sku_col = next((c for c in raw_rank_df.columns if any(k in str(c) for k in ["商品番号", "商品コード", "商品管理番号", "SKU", "品番"])), raw_rank_df.columns[0])
-    price_col = next((c for c in raw_rank_df.columns if any(k in str(c) for k in ["ロット単価", "単価", "下代", "価格"])), None)
-    cost_col = next((c for c in raw_rank_df.columns if "原価" in str(c)), None)
-
-    work_rk = pd.DataFrame()
-    work_rk["商品番号"] = raw_rank_df[sku_col].astype(str).str.strip()
-    work_rk = work_rk[~work_rk["商品番号"].isin(["", "nan", "None"])].copy()
-    work_rk["商品名"] = raw_rank_df["商品名"].astype(str).str.strip() if "商品名" in raw_rank_df.columns else work_rk["商品番号"].map(lambda c: code_to_name_map.get(c, jan_title_dict.get(c, "")))
-    work_rk["ランク名"] = raw_rank_df[rank_col].astype(str).str.strip() if rank_col is not None else "1.1倍"
-    work_rk = work_rk[work_rk["ランク名"].isin(ALLOWED_EXACT_RANKS)].copy()
-    work_rk["ロット単価"] = raw_rank_df[price_col].apply(clean_num).astype(int) if price_col is not None else 0
-    work_rk["原価"] = raw_rank_df[cost_col].apply(clean_num).astype(int) if cost_col is not None else work_rk["商品番号"].map(lambda c: int(cost_master_dict.get(c, 0)))
-    work_rk = work_rk[(work_rk["ロット単価"] > 0) & (work_rk["ロット単価"] < 90000)].copy()
-
-    r_col1, r_col2, r_col3 = st.columns([1.5, 1.5, 1.0])
-    with r_col1:
-        avail_ranks = [rk for rk in ALLOWED_EXACT_RANKS if rk in work_rk["ランク名"].values]
-        sel_rank = st.selectbox("🎯 ランクで絞り込み", ["（すべて）"] + avail_ranks)
-    with r_col2:
-        search_rank_prod = st.text_input("🔍 商品番号・商品名で検索", placeholder="例：ABO-03...")
-    with r_col3:
-        rank_limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0)
-
-    filt_rank_df = work_rk.copy()
-    if sel_rank != "（すべて）": filt_rank_df = filt_rank_df[filt_rank_df["ランク名"] == sel_rank]
-    if search_rank_prod.strip():
-        kw_rp = search_rank_prod.strip()
-        filt_rank_df = filt_rank_df[filt_rank_df["商品番号"].str.contains(kw_rp, case=False, na=False) | filt_rank_df["商品名"].str.contains(kw_rp, case=False, na=False)]
-
-    filt_rank_df["ロット粗利額"] = filt_rank_df["ロット単価"] - filt_rank_df["原価"]
-    filt_rank_df["粗利率"] = filt_rank_df.apply(lambda r: f"{(r['ロット粗利額'] / r['ロット単価'] * 100):.1f}%" if r['ロット単価'] > 0 else "-", axis=1)
-
-    disp_rank_cols = ["商品番号", "商品名", "ランク名", "ロット単価", "原価", "ロット粗利額", "粗利率"]
-    out_rank_df = filt_rank_df[disp_rank_cols].reset_index(drop=True)
-    out_rank_df.insert(0, "番号", range(1, len(out_rank_df) + 1))
-
-    r_top_c1, r_top_c2 = st.columns([4, 1.5])
-    with r_top_c1:
-        st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>対象ランク:</b> <span style='color:#1a73e8; font-weight:bold;'>{sel_rank}</span> &nbsp;|&nbsp; <b>該当件数:</b> <span style='font-size:16px; font-weight:bold; color:#d93025;'>{len(out_rank_df):,} 件</span></div>", unsafe_allow_html=True)
-    with r_top_c2:
-        st.download_button(label="📥 ランク価格一覧をExcel保存", data=generate_excel_bytes(out_rank_df, "ランク価格一覧"), file_name=f"ランク価格_{sel_rank}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-
-    st.write("")
-    if rank_limit_val != "全件": out_rank_df = out_rank_df.head(int(rank_limit_val))
-    render_universal_table(out_rank_df)
-    st.stop()
+    render_rank_price_view({
+        "df": df,
+        "cost_master_dict": cost_master_dict,
+        "jan_title_dict": jan_title_dict,
+        "member_p_path": member_p_path,
+        "member_p_mtime": member_p_mtime,
+        "get_rank_price_file_info": get_rank_price_file_info,
+        "load_rank_price_master": load_rank_price_master,
+        "render_universal_table": render_universal_table,
+    })
 
 # ========================================================
 # ★ 期間設定（売上分析用）＆ 高速・正確な検索＆AI資料出力エンジン
