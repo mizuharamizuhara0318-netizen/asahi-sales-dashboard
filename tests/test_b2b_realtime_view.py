@@ -150,12 +150,17 @@ class TestB2BRealtimeView(unittest.TestCase):
         ctx = _get_b2b_ssl_context()
         self.assertIsInstance(ctx, ssl.SSLContext)
 
-        wins = _build_b2b_lookback_windows("2026-12-01")
-        self.assertEqual(len(wins), 7)
-        self.assertEqual(wins[0][0], "2026-11-16")
-        self.assertEqual(wins[0][1], "2026-11-30")
+        wins_fast = _build_b2b_lookback_windows("2026-12-01", deep_180=False)
+        self.assertEqual(len(wins_fast), 4)
+        self.assertEqual(wins_fast[0][0], "2026-11-16")
+        self.assertEqual(wins_fast[-1][0], "2026-09-17")
+
+        wins_deep = _build_b2b_lookback_windows("2026-12-01", deep_180=True)
+        self.assertEqual(len(wins_deep), 7)
+        self.assertEqual(wins_deep[0][0], "2026-11-16")
+        self.assertEqual(wins_deep[0][1], "2026-11-30")
         # 180日前まで連続カバーしていること
-        self.assertEqual(wins[-1][0], "2026-06-04")
+        self.assertEqual(wins_deep[-1][0], "2026-06-04")
 
         # product_price_notax が None のとき product_price へフォールバック & 小数単価の丸め
         od = {

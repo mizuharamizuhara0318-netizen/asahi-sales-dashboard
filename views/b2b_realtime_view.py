@@ -54,18 +54,21 @@ def _get_b2b_ssl_context():
     return ssl.create_default_context()
 
 
-def _build_b2b_lookback_windows(date_from_str):
-    """過去受注→当月出荷分の取りこぼしを防ぐため、180日前までを細かい窓（上限40ページ/窓）へ分割"""
+def _build_b2b_lookback_windows(date_from_str, deep_180=False):
+    """過去受注→当月出荷分の取りこぼしを防ぐための窓分割（通常75日／深掘り時180日、各窓上限40ページ）"""
     base_dt = pd.to_datetime(date_from_str)
     spans = [
         (15, 1, 40),
         (30, 16, 40),
         (50, 31, 40),
         (75, 51, 40),
-        (110, 76, 40),
-        (145, 111, 40),
-        (180, 146, 40),
     ]
+    if deep_180:
+        spans += [
+            (110, 76, 40),
+            (145, 111, 40),
+            (180, 146, 40),
+        ]
     return [
         (
             (base_dt - pd.Timedelta(days=d_start)).strftime("%Y-%m-%d"),
@@ -472,7 +475,7 @@ def _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=False):
     return now_str
 
 
-def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, max_pages=45, silent=False, commit_from_str=None):
+def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, max_pages=45, silent=False, commit_from_str=None, deep_180=False):
     if not access_token:
         return [], "アクセストークンが未設定です", ""
     cache_data = _load_b2b_orders_disk_cache(ctx)
@@ -536,10 +539,10 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
             up_str = _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=False)
             return list(orders_map.values()), f"API通信を確認できませんでした（{str(e)}）。", up_str
 
-    # ステップ2：過去受注→当月出荷分の取りこぼしを防ぐため、180日前までを細かい窓に区切って確実にスキャン！
+    # ステップ2：過去受注→当月出荷分の取りこぼしを防ぐため、細かい窓に区切って確実にスキャン（通常75日／深掘り時180日）
     if commit_from_str and not silent:
         ssl_ctx = _get_b2b_ssl_context()
-        windows = _build_b2b_lookback_windows(date_from_str)
+        windows = _build_b2b_lookback_windows(date_from_str, deep_180=deep_180)
         for w_idx, (w_from, w_to, w_max_p) in enumerate(windows, 1):
             offset_p = 0
             for page_p in range(w_max_p):
@@ -914,8 +917,18 @@ def render_b2b_realtime_view(ctx):
             st.rerun()
     with c_ap6:
         st.write("")
+        _use_deep_180 = bool(st.session_state.get("b2b_deep_180_chk", False))
         if st.button("🔄 API直接取得(ローカル用)", use_container_width=True):
-            cached_orders_list, api_msg, last_up_str = fetch_b2b_orders_into_cache(ctx, d_from_str, d_to_str, current_token, max_pages=50, silent=False, commit_from_str=d_from_str)
+            cached_orders_list, api_msg, last_up_str = fetch_b2b_orders_into_cache(
+                ctx, d_from_str, d_to_str, current_token, max_pages=50, silent=False,
+                commit_from_str=d_from_str, deep_180=_use_deep_180,
+            )
+        st.checkbox(
+            "180日深掘り",
+            value=False,
+            key="b2b_deep_180_chk",
+            help="通常は直近75日分を高速照合します。3〜6ヶ月前受注の当月出荷漏れまで確認したい時だけONにしてください（約10分）。",
+        )
 
     col_cap_l, col_cap_r = st.columns([3.8, 1.2])
     with col_cap_l:
