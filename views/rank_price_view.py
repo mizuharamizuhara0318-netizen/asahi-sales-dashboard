@@ -9,12 +9,26 @@ import os
 import pandas as pd
 import streamlit as st
 
-from core.normalizers import ALLOWED_EXACT_RANKS, clean_num
+from core.normalizers import ALLOWED_EXACT_RANKS, clean_code_str, clean_num
 from exports.excel_export import generate_excel_bytes
 
 
 RANK_PRICE_WORK_COLS = ["商品番号", "商品名", "ランク名", "ロット単価", "原価"]
 RANK_PRICE_OUT_COLS = ["番号", "商品番号", "商品名", "ランク名", "ロット単価", "原価", "ロット粗利額", "粗利率"]
+
+
+def _pick_col_by_priority(columns, candidates, fallback=None):
+    """候補リスト優先で列を選択（完全一致優先 → 部分一致）。D列『商品管理番号』よりE列『商品番号』を確実に優先する。"""
+    col_list = list(columns)
+    for cand in candidates:
+        for c in col_list:
+            if str(c).strip() == cand:
+                return c
+    for cand in candidates:
+        for c in col_list:
+            if cand in str(c):
+                return c
+    return fallback
 
 
 def build_rank_code_to_name_map(df, jan_title_dict):
@@ -49,26 +63,40 @@ def prepare_rank_price_df(
     jt = jan_title_dict or {}
     cm = cost_master_dict or {}
 
-    rank_col = next((c for c in raw_rank_df.columns if "ランク名" in str(c)), None)
-    if rank_col is None:
-        rank_col = next((c for c in raw_rank_df.columns if any(k in str(c) for k in ["ランク", "会社名", "取引先", "グループ"])), None)
-    sku_col = next((c for c in raw_rank_df.columns if any(k in str(c) for k in ["商品番号", "商品コード", "商品管理番号", "SKU", "品番"])), raw_rank_df.columns[0])
-    price_col = next((c for c in raw_rank_df.columns if any(k in str(c) for k in ["ロット単価", "単価", "下代", "価格"])), None)
-    cost_col = next((c for c in raw_rank_df.columns if "原価" in str(c)), None)
+    rank_col = _pick_col_by_priority(raw_rank_df.columns, ["ランク名", "ランク", "会社名", "取引先", "グループ"], None)
+    sku_col = _pick_col_by_priority(raw_rank_df.columns, ["商品番号", "商品コード", "SKU", "品番", "商品管理番号"], raw_rank_df.columns[0])
+    mgmt_col = _pick_col_by_priority(raw_rank_df.columns, ["商品管理番号"], None)
+    price_col = _pick_col_by_priority(raw_rank_df.columns, ["ロット単価", "単価", "下代", "価格"], None)
+    cost_col = _pick_col_by_priority(raw_rank_df.columns, ["原価"], None)
 
-    work_rk = pd.DataFrame()
-    work_rk["商品番号"] = raw_rank_df[sku_col].astype(str).str.strip()
+    work_rk = pd.DataFrame(index=raw_rank_df.index)
+    sku_series = raw_rank_df[sku_col].map(clean_code_str)
+    if mgmt_col is not None and mgmt_col != sku_col:
+        mgmt_series = raw_rank_df[mgmt_col].map(clean_code_str)
+        sku_series = sku_series.where(sku_series != "", mgmt_series)
+    work_rk["商品番号"] = sku_series
     work_rk = work_rk[~work_rk["商品番号"].isin(["", "nan", "None"])].copy()
-    work_rk["商品名"] = (
-        raw_rank_df["商品名"].astype(str).str.strip()
-        if "商品名" in raw_rank_df.columns
-        else work_rk["商品番号"].map(lambda c: c2n.get(c, jt.get(c, "")))
-    )
-    work_rk["ランク名"] = raw_rank_df[rank_col].astype(str).str.strip() if rank_col is not None else "1.1倍"
+
+    def _resolve_prod_name(idx_val, sku_val):
+        if "商品名" in raw_rank_df.columns:
+            raw_n = raw_rank_df.at[idx_val, "商品名"]
+            if pd.notna(raw_n):
+                s_n = str(raw_n).strip()
+                if s_n and s_n.lower() not in ("nan", "none"):
+                    return s_n
+        name_v = c2n.get(sku_val) or jt.get(sku_val) or ""
+        if not name_v and mgmt_col is not None:
+            m_val = clean_code_str(raw_rank_df.at[idx_val, mgmt_col])
+            if m_val:
+                name_v = c2n.get(m_val) or jt.get(m_val) or ""
+        return name_v
+
+    work_rk["商品名"] = [_resolve_prod_name(i_v, s_v) for i_v, s_v in work_rk["商品番号"].items()]
+    work_rk["ランク名"] = raw_rank_df.loc[work_rk.index, rank_col].astype(str).str.strip() if rank_col is not None else "1.1倍"
     work_rk = work_rk[work_rk["ランク名"].isin(allowed_ranks)].copy()
-    work_rk["ロット単価"] = raw_rank_df[price_col].apply(clean_num).astype(int) if price_col is not None else 0
+    work_rk["ロット単価"] = raw_rank_df.loc[work_rk.index, price_col].apply(clean_num).astype(int) if price_col is not None else 0
     work_rk["原価"] = (
-        raw_rank_df[cost_col].apply(clean_num).astype(int)
+        raw_rank_df.loc[work_rk.index, cost_col].apply(clean_num).astype(int)
         if cost_col is not None
         else work_rk["商品番号"].map(lambda c: int(cm.get(c, 0)))
     )

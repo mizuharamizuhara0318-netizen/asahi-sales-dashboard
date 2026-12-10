@@ -63,6 +63,25 @@ class TestRankPriceView(unittest.TestCase):
         self.assertTrue(out_empty.empty)
         self.assertEqual(list(out_empty.columns), RANK_PRICE_OUT_COLS)
 
+    def test_prefers_e_col_shohin_bango_over_d_col_kanri_bango(self):
+        # D列「商品管理番号」が E列「商品番号」より前にあっても、E列「商品番号」を優先参照すること
+        raw_df = pd.DataFrame([
+            {"商品管理番号": "ABA-507", "商品番号": "ABA-507WH", "ランク名": "1.1倍", "ロット単価": 550},
+            {"商品管理番号": "ABO-08", "商品番号": "ABO-08PK", "ランク名": "1.2倍", "ロット単価": 600},
+        ])
+        work = prepare_rank_price_df(
+            raw_df,
+            code_to_name_map={"ABA-507WH": "ホワイトライト", "ABO-08PK": "ピンクライト"},
+            jan_title_dict={},
+            cost_master_dict={"ABA-507WH": 250, "ABO-08PK": 300},
+        )
+        self.assertEqual(len(work), 2)
+        self.assertEqual(work.iloc[0]["商品番号"], "ABA-507WH")
+        self.assertEqual(work.iloc[0]["商品名"], "ホワイトライト")
+        self.assertEqual(int(work.iloc[0]["原価"]), 250)
+        self.assertEqual(work.iloc[1]["商品番号"], "ABO-08PK")
+        self.assertEqual(work.iloc[1]["商品名"], "ピンクライト")
+
 
 if __name__ == "__main__":
     unittest.main()

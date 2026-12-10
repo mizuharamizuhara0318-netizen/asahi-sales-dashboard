@@ -487,14 +487,14 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
                 err_body = e.read().decode("utf-8", errors="replace")[:300]
             except Exception:
                 pass
-            up_str = _save_b2b_orders_disk_cache(orders_map, sync_to_drive=False)
+            up_str = _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=False)
             if e.code == 401:
                 return list(orders_map.values()), f"AUTH_EXPIRED (401): {err_body}", up_str
             return list(orders_map.values()), f"HTTP {e.code} 拒否エラー: {err_body}", up_str
         except Exception as e:
             if prog_bar is not None:
                 prog_bar.empty()
-            up_str = _save_b2b_orders_disk_cache(orders_map, sync_to_drive=False)
+            up_str = _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=False)
             return list(orders_map.values()), f"API通信を確認できませんでした（{str(e)}）。", up_str
 
     # ステップ2：過去受注→当月出荷分の6件の取りこぼしを防ぐため、直近の期間から逆順（①15日前〜前日 ➔ ②35日前〜16日前 ➔ ③75日前〜36日前）で細かく区切って確実に全件スキャン！
