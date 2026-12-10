@@ -2,7 +2,7 @@
 """
 🤖 AI営業アシスタント（完全無料・APIキー不要・社外送信ゼロ）
 営業スタッフが日本語で指示するだけで、売上30万行・社別登録価格・在庫マスタから
-1円・1個単位で正確な確定集計・多シート実務Excel・値上げ案内下書き・Gemini/NotebookLM用Markdownを即座に生成する。
+1円・1個単位で正確な確定集計・営業所見＆次の一手・営業会議用PowerPoint(.pptx)・グラフ付き多シートExcelを即座に生成する。
 """
 from datetime import datetime
 import io
@@ -11,6 +11,7 @@ import re
 import unicodedata
 
 import openpyxl
+from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import pandas as pd
 import streamlit as st
@@ -21,6 +22,7 @@ from core.normalizers import (
     clean_num,
     normalize_target_staff_name,
 )
+from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
 
 
 AI_ASSISTANT_VIEW_NAME = "🤖 AI営業アシスタント（チャット抽出）"
@@ -68,7 +70,6 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
     def _make_ret(s_ym, e_ym, label):
         return s_ym, e_ym, _shift_ym_years(s_ym, -1), _shift_ym_years(e_ym, -1), label
 
-    # 1) 明示的な範囲: 2026年7月〜11月 / 7月から11月
     m_rng = re.search(
         r'(?:(20\d{2})\s*[年/\-])?\s*(1[0-2]|0?[1-9])\s*月?\s*[〜~\-から]+\s*(?:(20\d{2})\s*[年/\-])?\s*(1[0-2]|0?[1-9])\s*月',
         q,
@@ -87,13 +88,11 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
             s_ym, e_ym = e_ym, s_ym
         return _make_ret(s_ym, e_ym, f"{s_ym}〜{e_ym}")
 
-    # 2) 明示的な単月: 2026年11月 / 2026/11
     m_ym = re.search(r'(20\d{2})\s*[年/\-]\s*(1[0-2]|0?[1-9])\s*月?', q)
     if m_ym:
         ym = f"{int(m_ym.group(1)):04d}年{int(m_ym.group(2)):02d}月"
         return _make_ret(ym, ym, f"{ym}（単月）")
 
-    # 3) 明示的な年度/年
     m_fy = re.search(r'(20\d{2})\s*年度', q)
     if m_fy:
         yy = int(m_fy.group(1))
@@ -103,7 +102,6 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
         yy = int(m_yr.group(1))
         return _make_ret(f"{yy:04d}年01月", f"{yy:04d}年12月", f"{yy}年（1〜12月）")
 
-    # 4) 月のみ指定: 11月 / 9月度
     m_only = re.search(r'(?<!\d)(1[0-2]|0?[1-9])\s*月(?:度|分)?', q)
     if m_only:
         mm = int(m_only.group(1))
@@ -111,7 +109,6 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
         ym = f"{yy:04d}年{mm:02d}月"
         return _make_ret(ym, ym, f"{ym}（単月）")
 
-    # 5) 相対キーワード
     if any(k in q for k in ("今月", "当月", "最新月")):
         return _make_ret(lat, lat, f"{lat}（当月）")
     if any(k in q for k in ("先月", "前月")):
@@ -217,7 +214,7 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
             q_nfkc,
         )
         stop_words = {
-            "商品", "全体", "今年度", "昨年度", "今月", "先月", "当月", "前月", "現状", "価格", "登録",
+            "商品", "全体", "全社", "今年度", "昨年度", "今月", "先月", "当月", "前月", "現状", "価格", "登録",
             "値上げ", "売上", "販売", "金額", "在庫", "確保", "担当", "自分", "会社", "得意先", "取引先",
             "前年", "直近", "売れ数", "数量", "商品別", "会社別", "得意先別", "月別",
         }
@@ -227,10 +224,13 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
             h_core = _strip_corp_suffix(_norm_text_for_match(hint))
             if len(h_core) < 2 or h_core in stop_words:
                 continue
-            # 「防災の売上」等の曖昧ヒントが商品名にヒットする場合は、商品名優先として会社部分一致を誤爆させない
+            # 「防災の売上」「防災トイレの売れ数」等の曖昧ヒントが商品名・防災系語に該当する場合は会社部分一致を誤爆させない
             if (not is_strong) and p_norms:
                 h_search = _norm_search_text(hint)
-                if h_search and any(h_search in pn for pn in p_norms):
+                if h_search and (
+                    any(h_search in pn for pn in p_norms)
+                    or any(m in h_search for m in ("防災", "緊急", "トイレ", "ライト", "ランタン", "ろうそく", "線香"))
+                ):
                     continue
             for orig in seen_orig:
                 c_core = _strip_corp_suffix(_norm_text_for_match(orig))
@@ -251,6 +251,7 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
 
 _QUERY_STOP_PHRASES = sorted([
     "自社拠点", "スマイルキッズ除外", "自社除外", "スマイルキッズ",
+    "パワーポイント", "パワポ", "スライド資料", "会議資料", "営業会議資料", "提案資料", "営業資料", "スライド", "レポート", "pptx", "PPTX",
     "直近12ヶ月", "直近12か月", "直近3ヶ月", "直近3か月", "直近1年", "過去1年", "過去3ヶ月", "1年間",
     "今年度", "昨年度", "昨年年度", "当期累計", "前期累計", "全期間", "全データ", "期首から", "これまで",
     "今月", "当月", "先月", "前月", "最新月", "昨年", "去年", "当期", "今期", "前期", "通算",
@@ -260,32 +261,74 @@ _QUERY_STOP_PHRASES = sorted([
     "売れ数", "売れ筋", "販売数量", "出荷数", "数量", "個数", "粗利額", "粗利率", "粗利", "原価",
     "前年同期比", "前年実績", "前年比", "前年差", "前年", "達成率", "目標", "着地見込", "未出荷",
     "商品別", "品番別", "機種別", "会社別", "得意先別", "取引先別", "客先別", "担当者別", "担当別", "月別", "クロス",
-    "ランキング", "サマリー", "一覧", "内訳", "詳細", "推移", "比較", "分析", "状況", "確認", "全体", "全て", "すべて",
-    "落ちている", "落ちてる", "下がっている", "下がってる", "伸びている", "伸びてる", "ダウン", "アップ", "減少", "増加", "上位", "トップ",
+    "ランキング", "サマリー", "一覧", "内訳", "詳細", "推移", "比較", "分析", "状況", "確認", "全社", "全体", "全て", "すべて", "全部",
+    "落ちている", "落ちてる", "下がっている", "下がってる", "伸びている", "伸びてる", "ダウン", "アップ", "減少", "増加", "上位", "トップ", "ベスト", "TOP",
     "在庫アラート", "確保割れ", "要発注", "フリー在庫", "入荷予定", "確保数", "発注点", "在庫", "確保", "発注", "欠品", "入荷",
     "Excel", "excel", "EXCEL", "エクセル", "データ", "資料", "ファイル", "メール", "下書き", "試算付き", "試算",
-    "出して下さい", "出してください", "教えてください", "作って下さい", "作ってください", "まとめてください",
-    "出して", "教えて", "作って", "まとめて", "知りたい", "見たい", "ほしい", "欲しい", "お願い", "ください", "下さい",
-    "商品", "品番", "機種", "会社", "得意先", "取引先", "客先", "担当", "自分", "私", "マイ担当",
-    "売れ順", "売上順", "数量順", "多い順", "高い順", "順",
+    "出して下さい", "出してください", "教えてください", "作って下さい", "作ってください", "まとめてください", "見せてください",
+    "出して", "教えて", "作って", "まとめて", "見せて", "知りたい", "見たい", "ほしい", "欲しい", "お願い", "ください", "下さい", "したい", "できる",
+    "商品", "品番", "機種", "会社", "得意先", "取引先", "客先", "担当", "自分", "私", "マイ担当", "営業",
+    "売れ順", "売上順", "数量順", "多い順", "高い順", "順", "のみ", "だけ", "関連", "シリーズ", "カテゴリ",
 ], key=len, reverse=True)
+
+# 営業現場でよく使われる言い換え・修飾語グループ（例：「防災トイレ」→「緊急/災害/防災/非常/簡易/携帯 × トイレ」）
+_SYNONYM_GROUPS = [
+    ("防災", "緊急", "災害", "非常", "非常用", "災害用", "簡易", "携帯", "避難"),
+    ("ろうそく", "ローソク", "ロウソク", "キャンドル"),
+    ("線香", "せんこう", "お線香"),
+    ("ライト", "ランタン", "懐中電灯", "ランプ"),
+    ("電池", "乾電池", "バッテリー"),
+    ("ウォーター", "給水", "水のう"),
+    ("はさみ", "ハサミ", "鋏"),
+]
+
+
+def _get_synonym_group(word):
+    wn = _norm_search_text(word)
+    for grp in _SYNONYM_GROUPS:
+        if any(_norm_search_text(g) == wn for g in grp):
+            return grp
+    return None
+
+
+def _split_compound_jp(word):
+    """複合語を文字種境界や既知修飾語接頭辞で (mod, core) に分解する（例: '防災トイレ' -> ('防災', 'トイレ')）"""
+    w = str(word or "").strip()
+    if len(w) < 4:
+        return []
+    splits = []
+    # 1) 既知の修飾語接頭辞
+    prefixes = ("非常用", "災害用", "防災用", "携帯用", "家庭用", "業務用", "防臭", "抗菌", "消臭", "防災", "緊急", "災害", "非常", "簡易", "携帯", "避難", "電気", "充電", "乾電池", "ソーラー", "ミニ", "LED", "led")
+    for pf in prefixes:
+        if w.lower().startswith(pf.lower()) and len(w) - len(pf) >= 2:
+            splits.append((w[:len(pf)], w[len(pf):]))
+    # 2) 文字種境界（漢字↔カタカナ↔ひらがな↔英数字）
+    seg = re.findall(r'[一-龠々]+|[ァ-ヶー]+|[ぁ-ん]+|[A-Za-z0-9]+', w)
+    if len(seg) >= 2:
+        for i in range(1, len(seg)):
+            left = "".join(seg[:i])
+            right = "".join(seg[i:])
+            if len(left) >= 2 and len(right) >= 2 and (left, right) not in splits:
+                splits.append((left, right))
+    return splits
 
 
 def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=None, prefix_skus=None, matched_customers=None, staff=""):
     """
-    自然文クエリから日本語・英字の商品名キーワード（例: '緊急トイレ', '防災', 'LED', 'ろうそく'）を自動抽出し、
-    実際の商品名リストに1件以上ヒットする語だけを返す純粋関数。
+    自然文クエリから日本語・英字の商品名キーワードを抽出する純粋関数。
+    - 完全一致語だけでなく、「防災トイレ」→「(緊急/災害/防災/非常/簡易/携帯) AND トイレ」の複合語・言い換えを自動解決。
+    - どの商品名にも一致しなかった未知語は unresolved として返し、無関係な全社データへの誤フォールバックを完全に防ぐ。
+    戻り値: (confirmed_clauses, resolution_notes, unresolved_terms, alt_keyword_suggestions)
+      confirmed_clauses の要素は str（単一必須語）または tuple[str, ...]（OR同義語グループ）。全要素をAND検索する。
     """
     if not query or not product_name_norms:
-        return []
+        return [], [], [], []
     work = unicodedata.normalize("NFKC", str(query))
-    # 日付・数値・%・倍率を除去
     work = re.sub(r'20\d{2}\s*[年/\-]\s*\d{1,2}\s*月?', ' ', work)
     work = re.sub(r'20\d{2}\s*年度?', ' ', work)
     work = re.sub(r'(?<!\d)\d{1,2}\s*月(?:度|分)?', ' ', work)
-    work = re.sub(r'\d+(?:\.\d+)?\s*(?:%|倍|件|社|品目|円|個)', ' ', work)
+    work = re.sub(r'\d+(?:\.\d+)?\s*(?:%|倍|件|社|品目|円|個|位|枚)', ' ', work)
 
-    # すでに特定済みの会社名・担当者名・SKUを除去
     for c_nm in (matched_customers or []):
         if c_nm:
             work = work.replace(unicodedata.normalize("NFKC", str(c_nm)), " ")
@@ -299,27 +342,104 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
     for pref, _ in (prefix_skus or []):
         work = re.sub(re.escape(pref), " ", work, flags=re.IGNORECASE)
 
-    # 定型命令語・業務キーワードを除去
     for sp in _QUERY_STOP_PHRASES:
         work = work.replace(sp, " ")
 
-    # 助詞・句読点で分割（まず前後助詞剥がしで商品名ヒットを優先し、ひらがな商品名「はさみ」「のれん」等の破損を防止）
     raw_chunks = re.split(r'[\s\u3000,、。・/／「」『』（）()【】?!！？]+', work)
     confirmed = []
     seen = set()
+    resolution_notes = []
+    unresolved = []
+    alt_suggestions = []
 
-    def _try_confirm(cand_str):
+    def _has_hit(clause):
+        if isinstance(clause, tuple):
+            norms = [_norm_search_text(x) for x in clause if _norm_search_text(x)]
+            return any(any(n in pn for n in norms) for pn in product_name_norms)
+        cn = _norm_search_text(clause)
+        return bool(cn) and any(cn in pn for pn in product_name_norms)
+
+    def _has_and_hit(clauses):
+        for pn in product_name_norms:
+            ok = True
+            for cl in clauses:
+                if isinstance(cl, tuple):
+                    if not any(_norm_search_text(x) in pn for x in cl):
+                        ok = False
+                        break
+                else:
+                    if _norm_search_text(cl) not in pn:
+                        ok = False
+                        break
+            if ok:
+                return True
+        return False
+
+    def _add_clause(cl):
+        key = tuple(_norm_search_text(x) for x in cl) if isinstance(cl, tuple) else _norm_search_text(cl)
+        if key and key not in seen:
+            confirmed.append(cl)
+            seen.add(key)
+
+    def _try_confirm_single(cand_str):
         c_clean = str(cand_str or "").strip()
         c_norm = _norm_search_text(c_clean)
-        if not c_norm or len(c_norm) < 2 or c_norm in seen:
+        if not c_norm or len(c_norm) < 2:
             return False
-        if any(c_norm in pn for pn in product_name_norms):
-            confirmed.append(c_clean)
-            seen.add(c_norm)
+        if _has_hit(c_clean):
+            _add_clause(c_clean)
             return True
+        # 同義語単体チェック（例：「ローソク」→「ろうそく」）
+        syn = _get_synonym_group(c_clean)
+        if syn:
+            hit_syns = tuple(s for s in syn if _has_hit(s))
+            if hit_syns:
+                _add_clause(hit_syns)
+                resolution_notes.append(f"「{c_clean}」→ 表記ゆれ（{' / '.join(hit_syns[:4])}）で自動抽出")
+                return True
+        return False
+
+    def _try_confirm_compound(cand_str):
+        """複合語（「防災トイレ」等）の分解＋同義語展開（AND完全/同義語一致を最優先し、部分一致フォールバックは最後）"""
+        splits = _split_compound_jp(cand_str)
+        # 1) そのまま left AND right
+        for left, right in splits:
+            if _has_and_hit([left, right]):
+                _add_clause(left)
+                _add_clause(right)
+                resolution_notes.append(f"「{cand_str}」→「{left}」×「{right}」のAND検索で自動抽出")
+                return True
+        # 2) 左側または右側を同義語展開して AND 検索（例：防災トイレ → (緊急|災害|防災|非常|簡易|携帯) × トイレ）
+        for left, right in splits:
+            l_syn = _get_synonym_group(left)
+            r_syn = _get_synonym_group(right)
+            l_cl = tuple(x for x in l_syn if _has_hit(x)) if l_syn else (left if _has_hit(left) else None)
+            r_cl = tuple(x for x in r_syn if _has_hit(x)) if r_syn else (right if _has_hit(right) else None)
+            if l_cl and r_cl and _has_and_hit([l_cl, r_cl]):
+                _add_clause(l_cl)
+                _add_clause(r_cl)
+                l_disp = "/".join(l_cl[:4]) if isinstance(l_cl, tuple) else l_cl
+                r_disp = "/".join(r_cl[:4]) if isinstance(r_cl, tuple) else r_cl
+                resolution_notes.append(f"「{cand_str}」はカタログ表記に合わせて「{l_disp}」×「{r_disp}」で自動抽出しました")
+                if isinstance(r_cl, str):
+                    if _has_hit(f"緊急{r_cl}"):
+                        alt_suggestions.append(f"緊急{r_cl}")
+                    alt_suggestions.append(r_cl)
+                return True
+        # 3) 右側（名詞コア）だけヒットする場合の最終フォールバック
+        for left, right in splits:
+            r_syn = _get_synonym_group(right)
+            r_cl = tuple(x for x in r_syn if _has_hit(x)) if r_syn else (right if _has_hit(right) else None)
+            if r_cl and _has_hit(r_cl):
+                _add_clause(r_cl)
+                r_disp = "/".join(r_cl[:4]) if isinstance(r_cl, tuple) else r_cl
+                resolution_notes.append(f"「{cand_str}」の完全一致がなかったため、関連キーワード「{r_disp}」で自動抽出しました")
+                return True
         return False
 
     particles = set("のをとがにはでもへや")
+    ignore_grammar = {"して", "した", "する", "なる", "ある", "ない", "こと", "もの", "ため", "よう", "それ", "これ", "どれ", "など", "から", "まで", "より", "って", "です", "ます", "かな", "かも", "だけ", "ほど", "ぐらい", "くらい", "みたい", "つけて", "付けて", "付け"}
+
     for ch in raw_chunks:
         if not ch:
             continue
@@ -328,10 +448,7 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
             blk = blk.strip()
             if len(blk) < 2:
                 continue
-            # 最長一致優先で先頭・末尾の助詞を1文字ずつ剥がしながら商品名照合（「はさみ」「のれん」等を保護）
-            matched_whole = False
             n_b = len(blk)
-            # 先頭・末尾の助詞連続数を数え、長い候補から試す
             l_max = 0
             while l_max < n_b and blk[l_max] in particles:
                 l_max += 1
@@ -345,15 +462,43 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
                     if end_i - li >= 2:
                         cand_slices.append(blk[li:end_i])
             cand_slices.sort(key=len, reverse=True)
+
+            matched_whole = False
             for cs in cand_slices:
-                if _try_confirm(cs):
+                if _try_confirm_single(cs):
                     matched_whole = True
                     break
             if not matched_whole:
+                # 複合語・言い換え解決は、まず前後助詞を完全に剥がした本体（「防災トイレ」等）から優先チェック
+                trimmed_core = blk[l_max: n_b - r_max] if (n_b - r_max) > l_max else blk
+                comp_cands = [trimmed_core] + [cs for cs in cand_slices if cs != trimmed_core]
+                for cs in comp_cands:
+                    if _try_confirm_compound(cs):
+                        matched_whole = True
+                        break
+            if not matched_whole:
                 trimmed = blk[l_max: n_b - r_max] if (n_b - r_max) > l_max else blk
-                for pc in re.split(r'[のをとがにはでもへや]+', trimmed):
-                    _try_confirm(pc)
-    return confirmed
+                pieces = [p.strip() for p in re.split(r'[のをとがにはでもへや]+', trimmed) if len(p.strip()) >= 2]
+                any_piece_hit = False
+                for pc in pieces:
+                    if _try_confirm_single(pc) or _try_confirm_compound(pc):
+                        any_piece_hit = True
+                    elif pc not in ignore_grammar and not re.fullmatch(r'[ぁ-ん]{1,3}', pc):
+                        if pc not in unresolved:
+                            unresolved.append(pc)
+                if not pieces and len(trimmed) >= 2 and trimmed not in ignore_grammar and not re.fullmatch(r'[ぁ-ん]{1,3}', trimmed):
+                    if trimmed not in unresolved:
+                        unresolved.append(trimmed)
+                elif any_piece_hit:
+                    pass
+
+    return confirmed, resolution_notes, unresolved, list(dict.fromkeys(alt_suggestions))
+
+
+def _format_clause_label(clause):
+    if isinstance(clause, tuple):
+        return "/".join(clause[:3]) + ("等" if len(clause) > 3 else "")
+    return str(clause)
 
 
 def _extract_staff_from_query(query, all_staffs, active_bookmark_staff=""):
@@ -393,7 +538,6 @@ def _detect_sort_by_and_axes(query):
     else:
         sort_by = "sales"
 
-    # ユーザーの発話順で優先タブを決定
     axes_pos = []
     for key, kws in [
         ("product", ("商品別", "品番別", "機種別")),
@@ -438,7 +582,7 @@ def parse_sales_query(
     sort_by, axes = _detect_sort_by_and_axes(q)
     exclude_sk = any(k in q for k in ("スマイルキッズ除外", "自社除外", "スマイルキッズを除"))
 
-    product_keywords = _extract_product_keywords_from_query(
+    product_keywords, resolution_notes, unresolved_terms, alt_keywords = _extract_product_keywords_from_query(
         q,
         product_name_norms or [],
         exact_skus=exact_skus,
@@ -452,7 +596,7 @@ def parse_sales_query(
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
     has_prod_target = bool(exact_skus or prefix_skus or product_keywords)
 
-    # 意図の決定
+    # 意図の決定（未知の商品語があるのに全社へ誤フォールバックしない！）
     if has_price_kw and matched_customers:
         intent = "customer_price"
         def_p = "1y"
@@ -474,6 +618,9 @@ def parse_sales_query(
     elif staff or has_staff_kw or sort_by in ("diff_asc", "diff_desc"):
         intent = "staff_summary"
         def_p = "month"
+    elif unresolved_terms:
+        intent = "not_found"
+        def_p = "month"
     else:
         intent = "company_overview"
         def_p = "fy"
@@ -487,6 +634,9 @@ def parse_sales_query(
         "exact_skus": exact_skus,
         "prefix_skus": prefix_skus,
         "product_keywords": product_keywords,
+        "resolution_notes": resolution_notes,
+        "unresolved_terms": unresolved_terms,
+        "alt_keywords": alt_keywords,
         "customers": matched_customers,
         "staff": staff,
         "raise_pct": raise_pct,
@@ -518,10 +668,9 @@ def _df_to_simple_md(df_in, max_rows=30):
     return "\n".join(lines)
 
 
-def generate_multisheet_excel_bytes(sheets_dict, summary_rows=None):
+def generate_multisheet_excel_bytes(sheets_dict, summary_rows=None, insights=None, sort_by="sales"):
     """
-    実務配布レベルの見やすい多シートExcel（サマリー＋各集計シート・合計行・罫線・列幅自動調整）を生成する純粋関数。
-    sheets_dict: list[tuple[str, pd.DataFrame]] または dict[str, pd.DataFrame]
+    実務配布レベルの見やすい多シートExcel（サマリー＋所見＋各集計シート・合計行・ネイティブ棒グラフ・罫線・列幅自動調整）を生成する純粋関数。
     """
     wb = openpyxl.Workbook()
     ws0 = wb.active
@@ -537,21 +686,37 @@ def generate_multisheet_excel_bytes(sheets_dict, summary_rows=None):
     border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     first_used = False
-    if summary_rows:
+    if summary_rows or insights:
         ws0.title = "サマリー"
         first_used = True
-        ws0["A1"] = "営業アシスタント 確定抽出レポート"
+        ws0["A1"] = "AI営業アシスタント 確定抽出レポート"
         ws0["A1"].font = font_title
-        for r_i, (k_lbl, v_val) in enumerate(summary_rows, start=3):
-            c1 = ws0.cell(row=r_i, column=1, value=str(k_lbl))
-            c2 = ws0.cell(row=r_i, column=2, value=v_val)
+        cur_r = 3
+        for k_lbl, v_val in (summary_rows or []):
+            c1 = ws0.cell(row=cur_r, column=1, value=str(k_lbl))
+            c2 = ws0.cell(row=cur_r, column=2, value=v_val)
             c1.font = font_bold; c1.fill = fill_sub; c1.border = border_all
             c2.font = font_body; c2.border = border_all
             if isinstance(v_val, numbers.Real) and not isinstance(v_val, bool):
                 c2.value = v_val.item() if hasattr(v_val, "item") else v_val
                 c2.number_format = "#,##0"
+            cur_r += 1
+        if insights:
+            cur_r += 1
+            ih = ws0.cell(row=cur_r, column=1, value="💡 営業アシスタント分析所見")
+            ih.font = font_bold; ih.fill = fill_tot; ih.border = border_all
+            ws0.cell(row=cur_r, column=2, value="").fill = fill_tot
+            ws0.cell(row=cur_r, column=2).border = border_all
+            cur_r += 1
+            for ins in insights:
+                clean_ins = re.sub(r'\*\*(.+?)\*\*', r'\1', str(ins)).replace("`", "")
+                ic = ws0.cell(row=cur_r, column=1, value="ポイント")
+                iv = ws0.cell(row=cur_r, column=2, value=clean_ins)
+                ic.font = font_bold; ic.fill = fill_sub; ic.border = border_all
+                iv.font = font_body; iv.border = border_all
+                cur_r += 1
         ws0.column_dimensions["A"].width = 24
-        ws0.column_dimensions["B"].width = 48
+        ws0.column_dimensions["B"].width = 72
 
     items = sheets_dict.items() if isinstance(sheets_dict, dict) else sheets_dict
     num_sum_keywords = ("数量", "販売数", "販売金額", "金額", "売上", "粗利額", "粗利", "原価合計", "増減額", "数量増減", "年間増収試算")
@@ -583,7 +748,7 @@ def generate_multisheet_excel_bytes(sheets_dict, summary_rows=None):
                 if isinstance(py_val, numbers.Real) and not isinstance(py_val, bool) and str(cn) not in ("順位", "番号"):
                     cell.number_format = "#,##0"
 
-        # 合計行を自動追加（すでに末尾が「合計」でない場合）
+        # 合計行を自動追加
         has_rank_col = bool(cols and str(cols[0]) in ("順位", "番号"))
         label_ci = 2 if (has_rank_col and len(cols) > 1) else 1
         last_lbl_val = str(df_s.iloc[-1, label_ci - 1])
@@ -603,12 +768,35 @@ def generate_multisheet_excel_bytes(sheets_dict, summary_rows=None):
                     tc.value = int(df_s[cn].sum())
                     tc.number_format = "#,##0"
 
-        # 列幅自動調整
         for ci, cn in enumerate(cols, 1):
             col_l = openpyxl.utils.get_column_letter(ci)
             max_len = max([len(str(cn))] + [len(str(x)) for x in df_s[cn].head(50).tolist()])
             ws.column_dimensions[col_l].width = min(44, max(10, int(max_len * 1.45) + 3))
         ws.freeze_panes = "A2"
+
+        # 商品別・会社別シートには右側にTOP10ネイティブ棒グラフを自動配置
+        if ("商品別" in safe_name or "会社別" in safe_name) and "クロス" not in safe_name and len(df_s) >= 2:
+            cat_col_nm = "商品名" if "商品名" in cols else ("得意先名" if "得意先名" in cols else None)
+            val_col_nm = "数量" if (sort_by == "qty" and "数量" in cols) else (
+                "販売金額" if "販売金額" in cols else ("当年売上" if "当年売上" in cols else None)
+            )
+            if cat_col_nm and val_col_nm:
+                cat_ci = cols.index(cat_col_nm) + 1
+                val_ci = cols.index(val_col_nm) + 1
+                top_n = min(10, len(df_s))
+                chart = BarChart()
+                chart.type = "bar"
+                chart.style = 10
+                chart.title = f"{safe_name} TOP{top_n}（{val_col_nm}）"
+                chart.legend = None
+                chart.width = 16
+                chart.height = 11
+                data_ref = Reference(ws, min_col=val_ci, min_row=1, max_row=1 + top_n)
+                cats_ref = Reference(ws, min_col=cat_ci, min_row=2, max_row=1 + top_n)
+                chart.add_data(data_ref, titles_from_data=True)
+                chart.set_categories(cats_ref)
+                anchor_col = openpyxl.utils.get_column_letter(len(cols) + 2)
+                ws.add_chart(chart, f"{anchor_col}2")
 
     if not first_used:
         ws0.title = "結果"
@@ -619,8 +807,19 @@ def generate_multisheet_excel_bytes(sheets_dict, summary_rows=None):
     return buf.getvalue()
 
 
+def _match_clauses_on_blob(blob, norm_clauses):
+    for cl in norm_clauses:
+        if isinstance(cl, tuple):
+            if not any(sub in blob for sub in cl):
+                return False
+        else:
+            if cl not in blob:
+                return False
+    return True
+
+
 def _filter_df_by_skus_and_keywords(df_in, exact_skus, prefix_skus, product_keywords, sku_norm_pairs=None, pname_norm_pairs=None):
-    """売上分析画面の `_filter_df_by_prod_keywords_fast` と完全一致する基準で商品絞り込みを行う純粋関数"""
+    """売上分析画面と同一の正規化基準で商品絞り込みを行う純粋関数（OR同義語グループ＋AND検索対応）"""
     if df_in is None or df_in.empty:
         return pd.DataFrame()
     mask = pd.Series(False, index=df_in.index)
@@ -632,24 +831,119 @@ def _filter_df_by_skus_and_keywords(df_in, exact_skus, prefix_skus, product_keyw
         mask = mask | df_in["商品コード"].isin(sku_targets)
 
     if product_keywords:
-        kws_norm = [_norm_search_text(k) for k in product_keywords if _norm_search_text(k)]
-        if kws_norm:
+        norm_clauses = []
+        for k in product_keywords:
+            if isinstance(k, tuple):
+                t_n = tuple(_norm_search_text(x) for x in k if _norm_search_text(x))
+                if t_n:
+                    norm_clauses.append(t_n)
+            else:
+                kn = _norm_search_text(k)
+                if kn:
+                    norm_clauses.append(kn)
+        if norm_clauses:
             if sku_norm_pairs is not None and pname_norm_pairs is not None:
-                matched_skus = {sk for sk, blob in sku_norm_pairs if all(k in blob for k in kws_norm)}
-                matched_pnames = {pn for pn, npn in pname_norm_pairs if all(k in npn for k in kws_norm)}
+                matched_skus = {sk for sk, blob in sku_norm_pairs if _match_clauses_on_blob(blob, norm_clauses)}
+                matched_pnames = {pn for pn, npn in pname_norm_pairs if _match_clauses_on_blob(npn, norm_clauses)}
                 if matched_skus:
                     mask = mask | df_in["商品コード"].isin(matched_skus)
                 if matched_pnames:
                     mask = mask | df_in["商品名"].isin(matched_pnames)
             else:
-                # フォールバック（ダミーテスト用：商品コード＋商品名の正規化AND検索）
                 blob_s = (df_in["商品コード"].astype(str) + " " + df_in["商品名"].astype(str)).map(_norm_search_text)
-                kw_m = pd.Series(True, index=df_in.index)
-                for k in kws_norm:
-                    kw_m = kw_m & blob_s.str.contains(k, regex=False, na=False)
+                kw_m = blob_s.map(lambda b: _match_clauses_on_blob(b, norm_clauses))
                 mask = mask | kw_m
 
     return df_in[mask]
+
+
+def _build_product_sales_insights_and_crosssell(prod_df, cust_df, cur_df, ly_df, tot_amt, tot_qty, tot_prof, ly_amt, sort_by):
+    """確定集計データから営業会議でそのまま語れる所見・気づき＆未導入横展開リストを自動生成"""
+    insights = []
+    mgn_pct = (tot_prof / tot_amt * 100.0) if tot_amt > 0 else 0.0
+    mgn_eval = "高収益商材" if mgn_pct >= 50 else ("標準収益帯" if mgn_pct >= 35 else "粗利改善余地あり")
+
+    # 1) 規模＆前年比所見
+    if ly_amt > 0:
+        yoy = tot_amt / ly_amt * 100.0
+        diff_amt = tot_amt - ly_amt
+        tone = "大幅伸長" if yoy >= 130 else ("堅調推移" if yoy >= 100 else "前年割れ・要フォロー")
+        insights.append(
+            f"**全体概況**：販売金額 **¥{tot_amt:,}**（数量 **{tot_qty:,}個**）で前年比 **{yoy:.1f}%**（{diff_amt:+,}円・{tone}）。粗利率は **{mgn_pct:.1f}%**（{mgn_eval}）。"
+        )
+    else:
+        insights.append(
+            f"**全体概況**：販売金額 **¥{tot_amt:,}**（数量 **{tot_qty:,}個**）、粗利額 **¥{tot_prof:,}**（粗利率 **{mgn_pct:.1f}%**・{mgn_eval}）。"
+        )
+
+    # 2) 主力品番（売れ数1位 vs 金額1位・高粗利）
+    if prod_df is not None and not prod_df.empty:
+        p1 = prod_df.iloc[0]
+        top3_p_amt = int(prod_df.head(3)["販売金額"].sum())
+        top3_p_share = (top3_p_amt / tot_amt * 100.0) if tot_amt > 0 else 0.0
+        metric_lbl = "売れ数1位" if sort_by == "qty" else "売上1位"
+        insights.append(
+            f"**主力品番**：{metric_lbl}は **`{p1['商品コード']}` {p1['商品名']}**（**{int(p1['数量']):,}個** ／ ¥{int(p1['販売金額']):,} ／ 粗利率 {p1['粗利率']}）。上位3品番で売上の **{top3_p_share:.1f}%** を構成。"
+        )
+
+    # 3) 得意先集中度（パレート診断）
+    if cust_df is not None and not cust_df.empty:
+        c1 = cust_df.iloc[0]
+        top3_c_amt = int(cust_df.head(3)["販売金額"].sum())
+        top3_c_share = (top3_c_amt / tot_amt * 100.0) if tot_amt > 0 else 0.0
+        c1_share = (int(c1["販売金額"]) / tot_amt * 100.0) if tot_amt > 0 else 0.0
+        risk_txt = "上位集中度が高いため、主力先フォローと中堅層への横展開が鍵" if top3_c_share >= 50 else "幅広い得意先へ分散導入されており安定した売れ方"
+        insights.append(
+            f"**得意先構造**：1位は **{c1['得意先名']}**（担当：{c1['担当者']} ／ **{int(c1['数量']):,}個**・¥{int(c1['販売金額']):,}・構成比 {c1_share:.1f}%）。上位3社シェア **{top3_c_share:.1f}%**（{risk_txt}）。"
+        )
+
+    # 4) 前年比の牽引・減少ドライバー
+    if cust_df is not None and not cust_df.empty and "前年売上" in cust_df.columns:
+        tmp_c = cust_df.copy()
+        tmp_c["_diff"] = tmp_c["販売金額"] - tmp_c["前年売上"]
+        up_top = tmp_c[tmp_c["_diff"] > 0].sort_values("_diff", ascending=False).head(2)
+        if not up_top.empty:
+            up_str = "・".join([f"{r['得意先名']}(+¥{int(r['_diff']):,})" for _, r in up_top.iterrows()])
+            insights.append(f"**成長ドライバー**：前年からの売上伸長を牽引したのは **{up_str}**。")
+
+    if ly_df is not None and not ly_df.empty and cur_df is not None:
+        ly_c_sum = ly_df.groupby("得意先名")["金額"].sum()
+        cur_c_sum = cur_df.groupby("得意先名")["金額"].sum() if not cur_df.empty else pd.Series(dtype=float)
+        diff_s = (cur_c_sum.reindex(ly_c_sum.index).fillna(0) - ly_c_sum).sort_values()
+        drops = diff_s[diff_s < 0].head(2)
+        if not drops.empty:
+            drop_str = "・".join([f"{k}({int(v):+,}円)" for k, v in drops.items()])
+            insights.append(f"**要フォロー先（前年比減）**：前年実績から落としている優先確認先は **{drop_str}**。")
+
+    # 5) 未導入・横展開（クロスセル）チャンス表を自動生成
+    crosssell_df = pd.DataFrame()
+    if prod_df is not None and len(prod_df) >= 2 and cur_df is not None and not cur_df.empty and cust_df is not None and not cust_df.empty:
+        top_skus = prod_df.head(3)["商品コード"].tolist()
+        sku_name_map = dict(zip(prod_df["商品コード"], prod_df["商品名"]))
+        cust_bought = cur_df.groupby("得意先名")["商品コード"].apply(set).to_dict()
+        cs_rows = []
+        for _, cr in cust_df.head(25).iterrows():
+            cn = cr["得意先名"]
+            bought = cust_bought.get(cn, set())
+            missing = [f"{sk}({str(sku_name_map.get(sk, ''))[:12]})" for sk in top_skus if sk not in bought]
+            if missing:
+                cs_rows.append({
+                    "得意先名": cn,
+                    "担当者": cr["担当者"],
+                    "購入済品目数": int(cr["取扱品目数"]),
+                    "数量": int(cr["数量"]),
+                    "販売金額": int(cr["販売金額"]),
+                    "提案候補（未導入の主力品番）": " ／ ".join(missing),
+                })
+        if cs_rows:
+            crosssell_df = pd.DataFrame(cs_rows)
+            crosssell_df.insert(0, "順位", range(1, len(crosssell_df) + 1))
+            top_cs = crosssell_df.iloc[0]
+            insights.append(
+                f"**横展開（次の一手）**：購入実績がある上位社のうち **{len(crosssell_df)}社** が主力TOP3品番のいずれかを未導入。まずは **{top_cs['得意先名']}**（担当：{top_cs['担当者']}）へ **{top_cs['提案候補（未導入の主力品番）']}** の追加提案が有力。"
+            )
+
+    return insights, crosssell_df
 
 
 def execute_customer_price_query(
@@ -750,13 +1044,32 @@ def execute_customer_price_query(
     tot_sales = int(res_df["期間販売金額"].sum()) if not res_df.empty else 0
     lot_cnt = len(lot_sku_prices)
     active_cnt = len(sales_by_sku)
+    inc_tot = int(res_df["年間増収試算"].sum()) if (raise_pct and not res_df.empty and "年間増収試算" in res_df.columns) else 0
+
+    low_mgn_cnt = 0
+    if not res_df.empty:
+        low_mgn_cnt = int(res_df.apply(lambda r: (r["現状登録単価"] > 0 and r["現行原価"] > 0 and (r["現行粗利額"] / r["現状登録単価"]) < 0.35), axis=1).sum())
+
+    insights = [
+        f"**価格登録状況**：個別ロット単価 **{lot_cnt:,}品目**・加盟店ランク **`{cust_rank or '未設定'}`**・直近稼働 **{active_cnt:,}品目**（合計売上 **¥{tot_sales:,}**）。",
+    ]
+    if low_mgn_cnt > 0:
+        insights.append(f"**粗利改善の優先対象**：現行粗利率35%未満の品目が **{low_mgn_cnt}品目** あります。値上げ交渉ではこれらの品目から優先的に改定根拠を提示するのが効果的です。")
+    if raise_pct and inc_tot > 0:
+        insights.append(f"**値上げインパクト試算**：一律 **+{raise_pct:g}%** 改定した場合、直近販売数ベースで **+¥{inc_tot:,}** の粗利・売上改善が見込めます。")
+
+    kpis = [
+        {"label": "対象品目数", "value": f"{len(res_df):,} 品目", "sub": f"個別登録 {lot_cnt:,} / 稼働 {active_cnt:,}"},
+        {"label": "期間売上合計", "value": f"¥{tot_sales:,}", "sub": f"ランク：{cust_rank or '未設定'}"},
+        {"label": "粗利35%未満品目", "value": f"{low_mgn_cnt:,} 品目", "sub": "値上げ優先見直し候補"},
+        {"label": f"+{raise_pct:g}% 増収試算" if raise_pct else "改定試算", "value": f"+¥{inc_tot:,}" if raise_pct else "未指定", "sub": "直近販売数ベース"},
+    ]
 
     raise_note = f"（**+{raise_pct:g}% 値上げ試算付き**）" if raise_pct else ""
     summary_md = (
         f"### 🏷️ 【{c_raw}】の現状登録価格 ＆ 実績データ{raise_note}\n"
         f"- **個別ロット単価 登録品目数**：**{lot_cnt:,} 品目** ／ **加盟店ランク**：`{cust_rank or '未設定'}`\n"
-        f"- **参照売上期間（{period_label}）**：稼働 **{active_cnt:,} 品目** ／ 合計売上 **¥{tot_sales:,}**\n"
-        f"- **抽出合計**：**{len(res_df):,} 品目**（{'売れ数順' if sort_by == 'qty' else '売上金額順'}）"
+        f"- **参照売上期間（{period_label}）**：稼働 **{active_cnt:,} 品目** ／ 合計売上 **¥{tot_sales:,}**"
     )
     summary_rows = [
         ("対象得意先", c_raw),
@@ -766,9 +1079,7 @@ def execute_customer_price_query(
         ("期間売上合計(税別)", tot_sales),
         ("抽出対象品目数", len(res_df)),
     ]
-    if raise_pct and not res_df.empty and "年間増収試算" in res_df.columns:
-        inc_tot = int(res_df["年間増収試算"].sum())
-        summary_md += f"\n- **+{raise_pct:g}% 改定時の増収インパクト試算**：**+¥{inc_tot:,}**（直近販売数ベース）"
+    if raise_pct and inc_tot > 0:
         summary_rows.append((f"+{raise_pct:g}% 増収インパクト試算", inc_tot))
 
     draft_mail = (
@@ -787,8 +1098,18 @@ def execute_customer_price_query(
         f"- 個別登録品目数: {lot_cnt:,} / ランク: {cust_rank or '未設定'}\n\n"
         f"## 登録価格・直近売上一覧\n" + _df_to_simple_md(res_df, max_rows=80)
     )
+    next_actions = [
+        (f"📈 {c_raw[:12]} の10%値上げ試算を出す", f"{c_raw} の現状の価格登録データを出して（10%値上げ試算）") if not raise_pct else (f"📈 {c_raw[:12]} の15%値上げ試算を比較", f"{c_raw} の現状の価格登録データを出して（15%値上げ試算）"),
+        (f"🏢 {c_raw[:12]} の今年度売上と前年比を見る", f"{c_raw} の今年度の売上と前年比を出して"),
+    ]
     return {
         "title": f"{c_raw}_現状登録価格一覧",
+        "pptx_title": f"{c_raw} 価格改定・現状登録単価レポート",
+        "period_label": period_label,
+        "sort_by": sort_by,
+        "kpis": kpis,
+        "insights": insights,
+        "next_actions": next_actions,
         "summary_md": summary_md,
         "summary_rows": summary_rows,
         "df": res_df,
@@ -809,6 +1130,8 @@ def execute_product_sales_query(
     period_label,
     *,
     product_keywords=None,
+    resolution_notes=None,
+    alt_keywords=None,
     customer_filter="",
     staff_filter="",
     sort_by="sales",
@@ -819,15 +1142,16 @@ def execute_product_sales_query(
     exclude_smilekids=False,
 ):
     """
-    指定商品（品番・シリーズ・日本語キーワード「緊急トイレ」等）の全体売上・売れ数を
-    【商品別】【会社別】【会社×商品クロス】【月別推移】の4軸で1円単位で完全一致抽出する。
+    指定商品（品番・シリーズ・日本語キーワード／複合語言い換え）の確定売上・売れ数を
+    【商品別】【会社別】【未導入・横展開チャンス】【会社×商品クロス】【月別推移】で抽出し、
+    営業アシスタントの所見・PowerPoint用KPI・次の一手ボタンを自動生成する。
     """
     label_parts = list(exact_skus or [])
     for pref, hits in (prefix_skus or []):
         label_parts.append(f"{pref}*({len(hits)}品番)")
     for kw in (product_keywords or []):
-        label_parts.append(f"「{kw}」")
-    label_sku = " / ".join(label_parts) if label_parts else "対象商品"
+        label_parts.append(f"「{_format_clause_label(kw)}」")
+    label_sku = " × ".join(label_parts) if label_parts else "対象商品"
     if customer_filter:
         label_sku = f"{customer_filter} × {label_sku}"
     if staff_filter:
@@ -866,7 +1190,6 @@ def execute_product_sales_query(
     sort_lbl = "売れ数（数量）多い順" if sort_by == "qty" else "販売金額高い順"
 
     if not cur_df.empty:
-        # 1) 商品別（品番別）ランキング
         prod_df = cur_df.groupby("商品コード", as_index=False).agg(
             商品名=("商品名", "last"),
             数量=("数量", "sum"),
@@ -890,7 +1213,6 @@ def execute_product_sales_query(
         prod_df.insert(0, "順位", range(1, len(prod_df) + 1))
         prod_df = prod_df[["順位", "商品コード", "商品名", "数量", "平均単価", "販売金額", "粗利額", "粗利率", "導入社数", "構成比", "前年数量", "前年売上", "前年比"]]
 
-        # 2) 会社別（得意先別）ランキング（得意先名1社1行で売上分析画面と件数・前年比較を完全一致）
         cust_df = cur_df.groupby("得意先名", as_index=False).agg(
             担当者=("担当者", "last"),
             数量=("数量", "sum"),
@@ -913,7 +1235,6 @@ def execute_product_sales_query(
         cust_df.insert(0, "順位", range(1, len(cust_df) + 1))
         cust_df = cust_df[["順位", "得意先名", "担当者", "数量", "販売金額", "粗利額", "粗利率", "取扱品目数", "構成比", "前年数量", "前年売上", "前年比"]]
 
-        # 3) 会社×商品 クロス内訳
         cross_df = cur_df.groupby(["得意先名", "担当者", "商品コード", "商品名"], as_index=False).agg(
             数量=("数量", "sum"),
             販売金額=("金額", "sum"),
@@ -925,7 +1246,6 @@ def execute_product_sales_query(
         cross_df.insert(0, "番号", range(1, len(cross_df) + 1))
         cross_df = cross_df[["番号", "得意先名", "担当者", "商品コード", "商品名", "数量", "平均単価", "販売金額", "粗利額", "粗利率"]]
 
-        # 4) 月別推移
         m_trend = cur_df.groupby("年月", as_index=False).agg(
             数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum"), 稼働社数=("得意先名", "nunique"), 品番数=("商品コード", "nunique")
         ).sort_values("年月").reset_index(drop=True)
@@ -933,10 +1253,14 @@ def execute_product_sales_query(
     else:
         prod_df = cust_df = cross_df = m_trend = pd.DataFrame()
 
-    # ユーザー指定順でタブ順を並べる
+    insights, crosssell_df = _build_product_sales_insights_and_crosssell(
+        prod_df, cust_df, cur_df, ly_df, tot_amt, tot_qty, tot_prof, ly_amt, sort_by
+    )
+
     tab_pool = {
         "product": (f"📦 商品別（{len(prod_df):,}品番）", prod_df),
         "customer": (f"🏢 会社別（{len(cust_df):,}社）", cust_df),
+        "crosssell": (f"🎯 未導入・横展開チャンス（{len(crosssell_df):,}社）", crosssell_df),
         "cross": (f"🔀 会社×商品クロス（{len(cross_df):,}組）", cross_df),
         "month": (f"📅 月別推移（{len(m_trend)}ヶ月）", m_trend),
     }
@@ -944,7 +1268,7 @@ def execute_product_sales_query(
     for ax in (axes or []):
         if ax in tab_pool and ax not in ordered_keys:
             ordered_keys.append(ax)
-    default_order = ["product", "customer", "cross", "month"] if len(prod_df) > 1 else ["customer", "product", "cross", "month"]
+    default_order = ["product", "customer", "crosssell", "cross", "month"] if len(prod_df) > 1 else ["customer", "product", "cross", "month"]
     for dk in default_order:
         if dk not in ordered_keys:
             ordered_keys.append(dk)
@@ -952,11 +1276,18 @@ def execute_product_sales_query(
 
     first_name = (jan_title_dict or {}).get(exact_skus[0], "") if (exact_skus and len(exact_skus) == 1 and not product_keywords and not prefix_skus) else ""
     title_disp = f"{label_sku}（{first_name}）" if first_name else label_sku
+    kpis = [
+        {"label": "販売金額合計（税別）", "value": f"¥{tot_amt:,}", "sub": f"前年同期 ¥{ly_amt:,}"},
+        {"label": "販売数量合計", "value": f"{tot_qty:,} 個", "sub": f"{n_cust:,} 社・{n_skus:,} 品番"},
+        {"label": "粗利額（粗利率）", "value": f"¥{tot_prof:,}", "sub": f"粗利率 {mgn_s}"},
+        {"label": "前年同期比", "value": yoy_s, "sub": f"差額 {tot_amt - ly_amt:+,}円"},
+    ]
+
     summary_md = (
         f"### 📦 【{title_disp}】の確定売上・売れ数レポート（{period_label}）\n"
         f"- **販売金額合計**：**¥{tot_amt:,}** ／ **販売数量**：**{tot_qty:,} 個**（**{n_cust:,} 社・{n_skus:,} 品番**）\n"
         f"- **粗利額（粗利率）**：**¥{tot_prof:,}（{mgn_s}）** ／ **前年同期比**：**{yoy_s}**（前年 ¥{ly_amt:,} / {ly_qty:,}個）\n"
-        f"- **並び順**：**{sort_lbl}**（下のタブで商品別・会社別・クロス内訳を切替／Excelは全シート一括出力）"
+        f"- **並び順**：**{sort_lbl}**"
     )
     summary_rows = [
         ("抽出対象", title_disp),
@@ -971,16 +1302,45 @@ def execute_product_sales_query(
         ("前年比", yoy_s),
         ("該当社数 / 品番数", f"{n_cust:,} 社 / {n_skus:,} 品番"),
     ]
+
+    # ワンクリック深掘り「次の一手」ボタン生成
+    next_actions = []
+    kw_short = alt_keywords[0] if alt_keywords else (
+        exact_skus[0] if exact_skus else (
+            product_keywords[0] if (product_keywords and isinstance(product_keywords[0], str)) else "緊急トイレ"
+        )
+    )
+    if cust_df is not None and not cust_df.empty:
+        c1_name = str(cust_df.iloc[0]["得意先名"])
+        next_actions.append((f"🏷️ 1位「{c1_name[:11]}」の現状価格を見る", f"{c1_name} の現状の価格登録データを出して"))
+    if prod_df is not None and not prod_df.empty:
+        p1_sku = str(prod_df.iloc[0]["商品コード"])
+        next_actions.append((f"🏭 1位品番「{p1_sku}」の在庫・確保数を確認", f"{p1_sku} の在庫と確保数を教えて"))
+    next_actions.append((f"📅 「{kw_short}」の直近12ヶ月推移を見る", f"直近12ヶ月の{kw_short}の売上を月別と商品別で出して"))
+    if sort_by == "qty":
+        next_actions.append((f"💰 金額高い順で並べ替え", f"{period_label.split('（')[0]}の{kw_short}の販売金額を商品別と会社別で出して"))
+    else:
+        next_actions.append((f"📦 売れ数（数量）順で並べ替え", f"{period_label.split('（')[0]}の{kw_short}の売れ数を商品別と会社別で出して"))
+
     nb_md = (
-        f"# 商品・カテゴリ 確定売上レポート：{title_disp}（{period_label}）\n"
+        f"# 営業会議レポート：{title_disp}（{period_label}）\n"
         f"- 販売金額: ¥{tot_amt:,} / 数量: {tot_qty:,}個 / 粗利: ¥{tot_prof:,}（{mgn_s}） / 前年比: {yoy_s} / {n_cust:,}社・{n_skus:,}品番\n\n"
+        f"## 営業アシスタント所見\n" + "\n".join([f"- {x}" for x in insights]) + "\n\n"
         f"## 1. 商品別（{sort_lbl}）\n{_df_to_simple_md(prod_df, max_rows=50)}\n\n"
         f"## 2. 会社別（{sort_lbl}）\n{_df_to_simple_md(cust_df, max_rows=50)}\n\n"
-        f"## 3. 会社×商品 クロス内訳\n{_df_to_simple_md(cross_df, max_rows=80)}"
+        f"## 3. 未導入・横展開チャンス\n{_df_to_simple_md(crosssell_df, max_rows=30)}"
     )
     primary_df = tabs[0][1] if tabs else pd.DataFrame()
     return {
         "title": f"{label_sku}_売上売れ数レポート",
+        "pptx_title": f"{title_disp} 営業分析・売れ筋レポート",
+        "period_label": period_label,
+        "sort_by": sort_by,
+        "kpis": kpis,
+        "insights": insights,
+        "resolution_notes": resolution_notes or [],
+        "alt_keywords": alt_keywords or [],
+        "next_actions": next_actions,
         "summary_md": summary_md,
         "summary_rows": summary_rows,
         "df": primary_df,
@@ -1032,15 +1392,40 @@ def execute_customer_sales_query(
         prod_df = prod_df[["順位", "商品コード", "商品名", "当年数量", "当年売上", "前年売上", "増減額", "前年比", "当年粗利"]]
 
     m_trend = cur_df.groupby("年月", as_index=False).agg(数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum")).sort_values("年月").reset_index(drop=True) if not cur_df.empty else pd.DataFrame()
+    if not m_trend.empty:
+        m_trend["粗利率"] = m_trend.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
     c_rk = (est_cust_rank_map or {}).get(c_raw) or ((est_cust_rank_map or {}).get(norm_comp_fn(c_raw)) if norm_comp_fn else "") or "未設定"
+
+    insights = [
+        f"**取引概況**：売上 **¥{tot_amt:,}**（数量 **{tot_qty:,}個**・粗利率 **{mgn_s}**・ランク `{c_rk}`）、前年差 **{tot_amt - ly_amt:+,}円**（前年比 **{yoy_s}**）。"
+    ]
+    if not prod_df.empty:
+        p1 = prod_df.iloc[0]
+        insights.append(f"**主力購入品番**：1位は **`{p1['商品コード']}` {p1['商品名']}**（¥{int(p1['当年売上']):,} ／ {int(p1['当年数量']):,}個）。")
+        drops = prod_df[prod_df["増減額"] < 0].sort_values("増減額").head(2)
+        if not drops.empty:
+            d_txt = "・".join([f"{r['商品コード']}({int(r['増減額']):+,}円)" for _, r in drops.iterrows()])
+            insights.append(f"**前年比ダウン品番**：商談でフォローすべき減少品番は **{d_txt}**。")
+
+    kpis = [
+        {"label": "販売金額（税別）", "value": f"¥{tot_amt:,}", "sub": f"前年 ¥{ly_amt:,}"},
+        {"label": "販売数量", "value": f"{tot_qty:,} 個", "sub": f"加盟店ランク：{c_rk}"},
+        {"label": "粗利額（粗利率）", "value": f"¥{tot_prof:,}", "sub": f"粗利率 {mgn_s}"},
+        {"label": "前年同期比", "value": yoy_s, "sub": f"差額 {tot_amt - ly_amt:+,}円"},
+    ]
     summary_md = (
         f"### 🏢 【{c_raw}】の売上分析（{period_label}）\n"
         f"- **販売金額**：**¥{tot_amt:,}**（数量：**{tot_qty:,} 個** ／ 加盟店ランク：`{c_rk}`）\n"
         f"- **粗利額（粗利率）**：**¥{tot_prof:,}（{mgn_s}）** ／ **前年同期比**：**{yoy_s}**（前年 ¥{ly_amt:,} ／ 差額 {tot_amt - ly_amt:+,}円）"
     )
-    tabs = [("📦 購入商品別（売れ順）", prod_df)]
+    tabs = [("📦 商品別（購入内訳）", prod_df)]
     if not m_trend.empty:
         tabs.append(("📅 月別推移", m_trend))
+    next_actions = [
+        (f"🏷️ {c_raw[:12]} の現状登録価格を出す", f"{c_raw} の現状の価格登録データを出して"),
+        (f"📈 {c_raw[:12]} の10%値上げ試算を出す", f"{c_raw} の現状の価格登録データを出して（10%値上げ試算）"),
+        (f"📉 {c_raw[:12]} の落ちている品番順で見る", f"{c_raw} の落ちている商品を教えて"),
+    ]
     nb_md = (
         f"# 得意先別 確定売上レポート：{c_raw}（{period_label}）\n"
         f"- 販売金額: ¥{tot_amt:,} / 数量: {tot_qty:,}個 / 粗利: ¥{tot_prof:,}（{mgn_s}） / 前年比: {yoy_s}\n\n"
@@ -1048,6 +1433,12 @@ def execute_customer_sales_query(
     )
     return {
         "title": f"{c_raw}_売上分析",
+        "pptx_title": f"{c_raw} 取引実績・商品別分析レポート",
+        "period_label": period_label,
+        "sort_by": sort_by,
+        "kpis": kpis,
+        "insights": insights,
+        "next_actions": next_actions,
         "summary_md": summary_md,
         "summary_rows": [("得意先名", c_raw), ("期間", period_label), ("販売金額", tot_amt), ("販売数量", tot_qty), ("粗利額", tot_prof), ("粗利率", mgn_s), ("前年比", yoy_s)],
         "df": prod_df,
@@ -1087,7 +1478,6 @@ def execute_staff_summary_query(
         tgt_amt = int(sum(sum(ti.get("monthly", {}).get(m, 0) for m in act_months) for ti in tgt_master.values()))
     ach_s = f"{(tot_amt / tgt_amt * 100):.1f}%" if tgt_amt > 0 else "-"
 
-    # 会社別（売れ順 or ダウン順）
     c_cur = cur_df.groupby("得意先名", as_index=False).agg(数量=("数量", "sum"), 当年売上=("金額", "sum"), 当年粗利=("粗利額", "sum")) if not cur_df.empty else pd.DataFrame(columns=["得意先名", "数量", "当年売上", "当年粗利"])
     c_ly = ly_df.groupby("得意先名", as_index=False).agg(前年売上=("金額", "sum")) if not ly_df.empty else pd.DataFrame(columns=["得意先名", "前年売上"])
     cust_df = pd.merge(c_cur, c_ly, on="得意先名", how="outer").fillna(0)
@@ -1107,7 +1497,6 @@ def execute_staff_summary_query(
         cust_df = cust_df.reset_index(drop=True)
         cust_df.insert(0, "順位", range(1, len(cust_df) + 1))
 
-    # 商品別（売れ順）
     if not cur_df.empty:
         prod_df = cur_df.groupby("商品コード", as_index=False).agg(商品名=("商品名", "last"), 数量=("数量", "sum"), 販売金額=("金額", "sum"), 粗利額=("粗利額", "sum"), 導入社数=("得意先名", "nunique"))
         prod_df["粗利率"] = prod_df.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
@@ -1118,6 +1507,24 @@ def execute_staff_summary_query(
 
     sort_lbl = {"diff_asc": "前年比ダウン大きい順", "diff_desc": "前年比アップ大きい順", "qty": "売れ数（数量）多い順"}.get(sort_by, "売上金額高い順")
     st_lbl = f"{staff_name} 担当" if staff_name else "全社"
+
+    insights = [
+        f"**達成進捗**：確定売上 **¥{tot_amt:,}** ／ 期間目標 **¥{tgt_amt:,}**（達成率 **{ach_s}**・残額 **{max(0, tgt_amt - tot_amt):,}円**）。前年比 **{yoy_s}**（{tot_amt - ly_amt:+,}円）。"
+    ]
+    if not cust_df.empty:
+        top_c = cust_df.sort_values("当年売上", ascending=False).iloc[0]
+        drop_c = cust_df.sort_values("増減額", ascending=True).iloc[0]
+        insights.append(f"**主力得意先**：売上1位は **{top_c['得意先名']}**（¥{int(top_c['当年売上']):,}）。")
+        if int(drop_c["増減額"]) < 0:
+            insights.append(f"**最優先フォロー先**：前年差マイナス最大は **{drop_c['得意先名']}**（{int(drop_c['増減額']):+,}円）。")
+
+    kpis = [
+        {"label": "確定売上（税別）", "value": f"¥{tot_amt:,}", "sub": f"数量 {tot_qty:,} 個"},
+        {"label": "目標達成率", "value": ach_s, "sub": f"期間目標 ¥{tgt_amt:,}"},
+        {"label": "粗利額（粗利率）", "value": f"¥{tot_prof:,}", "sub": f"粗利率 {mgn_s}"},
+        {"label": "前年同期比", "value": yoy_s, "sub": f"差額 {tot_amt - ly_amt:+,}円"},
+    ]
+
     summary_md = (
         f"### 👤 【{st_lbl}】の業績レポート（{period_label}）\n"
         f"- **確定売上**：**¥{tot_amt:,}**（数量：**{tot_qty:,} 個**） ／ **期間目標**：¥{tgt_amt:,}（達成率：**{ach_s}**）\n"
@@ -1126,6 +1533,10 @@ def execute_staff_summary_query(
     )
     tabs = [("📦 商品別", prod_df), ("🏢 会社別", cust_df)] if (axes and axes[0] == "product") else [("🏢 会社別", cust_df), ("📦 商品別", prod_df)]
     tabs = [(t, d) for t, d in tabs if not d.empty]
+    next_actions = [
+        ("📉 前年比ダウン大きい順で見る", f"{staff_name or ''}の{period_label.split('（')[0]}で落ちている得意先を教えて"),
+        ("📈 前年比伸びている得意先順で見る", f"{staff_name or ''}の{period_label.split('（')[0]}で伸びている得意先を教えて"),
+    ]
     nb_md = (
         f"# 業績レポート：{st_lbl}（{period_label}）\n"
         f"- 売上: ¥{tot_amt:,} / 数量: {tot_qty:,}個 / 目標: ¥{tgt_amt:,}（{ach_s}） / 前年比: {yoy_s}\n\n"
@@ -1134,6 +1545,12 @@ def execute_staff_summary_query(
     )
     return {
         "title": f"{st_lbl}_業績レポート",
+        "pptx_title": f"{st_lbl} 営業会議・業績レビュー",
+        "period_label": period_label,
+        "sort_by": sort_by,
+        "kpis": kpis,
+        "insights": insights,
+        "next_actions": next_actions,
         "summary_md": summary_md,
         "summary_rows": [("対象", st_lbl), ("期間", period_label), ("確定売上", tot_amt), ("販売数量", tot_qty), ("期間目標", tgt_amt), ("達成率", ach_s), ("前年比", yoy_s)],
         "df": tabs[0][1] if tabs else pd.DataFrame(),
@@ -1157,11 +1574,21 @@ def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, l
             if h not in target_skus:
                 target_skus.append(h)
     if product_keywords:
-        kws_n = [_norm_search_text(k) for k in product_keywords if _norm_search_text(k)]
-        for sk in all_keys:
-            blob = _norm_search_text(f"{sk} {jt.get(sk, '')} {(logi.get(sk) or {}).get('name', '')}")
-            if all(k in blob for k in kws_n) and sk not in target_skus:
-                target_skus.append(sk)
+        norm_clauses = []
+        for k in product_keywords:
+            if isinstance(k, tuple):
+                t_n = tuple(_norm_search_text(x) for x in k if _norm_search_text(x))
+                if t_n:
+                    norm_clauses.append(t_n)
+            else:
+                kn = _norm_search_text(k)
+                if kn:
+                    norm_clauses.append(kn)
+        if norm_clauses:
+            for sk in all_keys:
+                blob = _norm_search_text(f"{sk} {jt.get(sk, '')} {(logi.get(sk) or {}).get('name', '')}")
+                if _match_clauses_on_blob(blob, norm_clauses) and sk not in target_skus:
+                    target_skus.append(sk)
 
     pool = target_skus if target_skus else all_keys
     rows = []
@@ -1206,17 +1633,62 @@ def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, l
         res_df = res_df.sort_values("有効フリー在庫", ascending=True).reset_index(drop=True)
         res_df.insert(0, "番号", range(1, len(res_df) + 1))
 
-    hdr_lbl = " / ".join(product_keywords or target_skus[:5]) if (product_keywords or target_skus) else "確保割れ・要発注アラート品目"
+    short_cnt = int((res_df["判定"] == "🚨 確保割れ").sum()) if not res_df.empty else 0
+    order_cnt = int((res_df["判定"] == "🚨 要発注").sum()) if not res_df.empty else 0
+    hdr_lbl = " / ".join([_format_clause_label(k) for k in (product_keywords or [])] + target_skus[:5]) if (product_keywords or target_skus) else "確保割れ・要発注アラート品目"
+    kpis = [
+        {"label": "対象品番数", "value": f"{len(res_df):,} 品番", "sub": hdr_lbl[:20]},
+        {"label": "確保割れ（最優先）", "value": f"{short_cnt:,} 品番", "sub": "有効フリー在庫 < 0"},
+        {"label": "要発注（発注点割れ）", "value": f"{order_cnt:,} 品番", "sub": "手配・納期確認推奨"},
+        {"label": "良品在庫合計", "value": f"{int(res_df['良品在庫'].sum()):,} 個" if not res_df.empty else "0 個", "sub": "青山＋名古屋"},
+    ]
+    insights = [
+        f"**在庫診断**：対象 **{len(res_df):,}品番** のうち、確保割れ **{short_cnt}品番**・要発注 **{order_cnt}品番**。",
+    ]
+    if not res_df.empty and short_cnt > 0:
+        w1 = res_df.iloc[0]
+        insights.append(f"**最優先対応**：**`{w1['商品コード']}` {w1['商品名']}** の有効フリー在庫が **{int(w1['有効フリー在庫']):,}個**（弥生確保 {int(w1['弥生確保数']):,}個）。")
+
     summary_md = f"### 🏭 在庫・確保状況（対象：{hdr_lbl} ／ **{len(res_df):,} 品番**）"
     return {
         "title": "在庫・確保状況抽出",
+        "pptx_title": f"在庫・確保状況レポート（{hdr_lbl[:20]}）",
+        "period_label": _now_jst_safe().strftime("%Y/%m/%d 時点"),
+        "sort_by": "sales",
+        "kpis": kpis,
+        "insights": insights,
+        "next_actions": [],
         "summary_md": summary_md,
-        "summary_rows": [("対象", hdr_lbl), ("該当品番数", len(res_df))],
+        "summary_rows": [("対象", hdr_lbl), ("該当品番数", len(res_df)), ("確保割れ", short_cnt), ("要発注", order_cnt)],
         "df": res_df,
         "tabs": [("🏭 在庫・確保状況", res_df)],
         "draft_text": "",
         "notebook_md": f"# 在庫・確保状況レポート\n\n{_df_to_simple_md(res_df, max_rows=50)}",
     }
+
+
+def _suggest_similar_product_terms(unresolved_terms, df):
+    """見つからなかった語に対して、実データから頻出の近い商品名キーワード候補を最大5件提案"""
+    if df is None or df.empty or "商品名" not in df.columns:
+        return []
+    top_names = df["商品名"].dropna().astype(str).value_counts().head(200).index.tolist()
+    tokens = []
+    seen = set()
+    for nm in top_names:
+        for seg in re.findall(r'[一-龠々ァ-ヶー]{3,8}', unicodedata.normalize("NFKC", nm)):
+            if seg not in seen and seg not in ("スマイル", "キッズ", "セット", "タイプ", "カラー"):
+                seen.add(seg)
+                tokens.append(seg)
+    scored = []
+    for tok in tokens:
+        sc = 0
+        for u in (unresolved_terms or []):
+            common_chars = len(set(tok) & set(str(u)))
+            sc = max(sc, common_chars)
+        if sc > 0:
+            scored.append((sc, tok))
+    scored.sort(key=lambda x: (-x[0], len(x[1])))
+    return [t for _, t in scored[:5]]
 
 
 @st.cache_data(show_spinner=False, max_entries=1)
@@ -1241,7 +1713,7 @@ def _build_ai_search_index_cached(df_len, jan_len, _df, _jan_title_dict):
 
 
 def render_ai_assistant_view(ctx):
-    """🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット画面）を描画"""
+    """🤖 AI営業アシスタント（完全無料・営業会議用PowerPoint＆所見分析チャット画面）を描画"""
     df = ctx["df"]
     valid_ym = ctx["valid_ym"]
     latest_ym = ctx["latest_ym"]
@@ -1265,9 +1737,9 @@ def render_ai_assistant_view(ctx):
     st.markdown(
         """
         <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a); color:#fff; padding:12px 16px; border-radius:10px; margin-bottom:10px;">
-            <div style="font-size:18px; font-weight:800;">🤖 AI営業アシスタント（チャットデータ抽出・実務Excel一括作成）</div>
+            <div style="font-size:18px; font-weight:800;">🤖 AI営業アシスタント（会議用パワポ資料・営業所見・多シートExcel即作成）</div>
             <div style="font-size:12px; color:#bfdbfe; margin-top:2px;">
-                🆓 完全無料・🔒 社外送信ゼロ ｜ 品番だけでなく <b>「緊急トイレ」「防災ライト」等の商品名検索</b>・<b>商品別＆会社別同時出力</b>・<b>多シート整形Excel</b> に対応（売上分析画面と1円単位で完全一致）
+                🆓 完全無料・🔒 社外送信ゼロ ｜ 「防災トイレ」等の言い換え対応・<b>営業所見＆未導入横展開リスト</b>・<b>そのまま会議に使えるPowerPoint(.pptx)</b>を1クリック作成
             </div>
         </div>
         """,
@@ -1292,19 +1764,19 @@ def render_ai_assistant_view(ctx):
     if "ai_ast_history" not in st.session_state:
         st.session_state["ai_ast_history"] = []
 
-    st.caption("💡 日本語で自由に指示できます（例：「`先月の緊急トイレの売れ数を商品別と会社別で出して`」「`〇〇商事の現状の価格登録を出して（10%値上げ試算）`」「`ABO-08の今年度の全体販売金額を出して`」）")
+    st.caption("💡 日本語で自由に指示できます（例：「`先月の防災トイレの売れ数を商品別と会社別で出して`」「`〇〇商事の現状の価格登録を出して（10%値上げ試算）`」）")
     qc1, qc2, qc3, qc4, qc5 = st.columns(5)
     quick_trigger = None
     with qc1:
-        if st.button("🚽 先月の緊急トイレ（商品別＋会社別）", use_container_width=True, key="ai_q_toilet"):
-            quick_trigger = "先月の緊急トイレの売れ数を商品別と会社別で出して"
+        if st.button("🚽 先月の防災トイレ（会議資料）", use_container_width=True, key="ai_q_toilet"):
+            quick_trigger = "先月の防災トイレの売れ数を商品別と会社別で出して"
     with qc2:
         if st.button("🏷️ 値上げ用・社別現状価格", use_container_width=True, key="ai_q_price"):
             sample_c = next((k[0] for k in (member_cust_sku_map or {}).keys() if k and k[0]), all_customers[0] if all_customers else "")
             if sample_c:
                 quick_trigger = f"{sample_c} の現状の価格登録データを出して（10%値上げ試算付き）"
     with qc3:
-        if st.button("👤 自分の達成＆売上ランキング", use_container_width=True, key="ai_q_staff"):
+        if st.button("👤 自分の今月業績レビュー", use_container_width=True, key="ai_q_staff"):
             st_who = active_bookmark_staff or (cached_staff_list[0] if cached_staff_list else "")
             quick_trigger = f"{st_who} の今月の達成率と売上を会社別と商品別で出して" if st_who else "今月の全社売上を会社別と商品別で出して"
     with qc4:
@@ -1315,7 +1787,7 @@ def render_ai_assistant_view(ctx):
             st.session_state["ai_ast_history"] = []
             st.rerun()
 
-    with st.expander("🎯 会社名・品番をプルダウンから選んで一発抽出する", expanded=False):
+    with st.expander("🎯 会社名・品番をプルダウンから選んで一発作成する", expanded=False):
         hc1, hc2, hc3, hc4 = st.columns([2.0, 1.4, 1.2, 1.2])
         with hc1:
             pick_cust = st.selectbox("🏢 取引先を選択", ["（指定なし）"] + all_customers, key="ai_pick_cust")
@@ -1323,13 +1795,13 @@ def render_ai_assistant_view(ctx):
             pick_sku = st.selectbox("📦 商品コードを選択", ["（指定なし）"] + all_skus, key="ai_pick_sku")
         with hc3:
             pick_action = st.selectbox(
-                "📌 抽出メニュー",
+                "📌 作成メニュー",
                 ["🏷️ 現状登録価格（値上げ用）", "📦 商品全体の販売金額", "🏢 得意先の売上＆前年比", "🏭 在庫・確保状況"],
                 key="ai_pick_action",
             )
         with hc4:
             pick_raise = st.number_input("値上げ試算(%)", min_value=0, max_value=100, value=0, step=5, key="ai_pick_raise")
-        if st.button("🚀 この条件でチャット抽出を実行", type="primary", key="ai_pick_run_btn"):
+        if st.button("🚀 この条件で資料を作成", type="primary", key="ai_pick_run_btn"):
             if pick_action.startswith("🏷️") and pick_cust != "（指定なし）":
                 r_txt = f"（{pick_raise}%値上げ試算）" if pick_raise > 0 else ""
                 quick_trigger = f"{pick_cust} の現状の価格登録データを出して{r_txt}"
@@ -1345,9 +1817,9 @@ def render_ai_assistant_view(ctx):
                 if pick_sku != "（指定なし）":
                     st.session_state["_ai_override_sku"] = pick_sku
             else:
-                st.warning("抽出メニューに合わせて「取引先」または「商品コード」を選択してください。")
+                st.warning("作成メニューに合わせて「取引先」または「商品コード」を選択してください。")
 
-    user_prompt = st.chat_input("日本語で指示してください（例：先月の緊急トイレの売れ数を商品別と会社別で出して）")
+    user_prompt = st.chat_input("日本語で指示してください（例：先月の防災トイレの売れ数を商品別と会社別で出して）")
     pending_prompt = st.session_state.pop("_ai_pending_prompt", None)
     active_prompt = user_prompt or quick_trigger or pending_prompt
 
@@ -1372,7 +1844,23 @@ def render_ai_assistant_view(ctx):
         cand_customers = parsed["customers"]
         result = None
 
-        if intent == "customer_price":
+        if intent == "not_found":
+            unres = parsed.get("unresolved_terms") or []
+            sugg = _suggest_similar_product_terms(unres, df)
+            result = {
+                "title": "該当商品未一致",
+                "summary_md": (
+                    f"### ⚠️ 「{' / '.join(unres)}」に一致する商品が見つかりませんでした\n"
+                    f"- 無関係な商品が混ざるのを防ぐため、全社データへの自動切替は行っていません。\n"
+                    f"- カタログの正式な呼び方に近いキーワード（下の候補ボタン）を選ぶか、品番の一部を入れて再指示してください。"
+                ),
+                "df": pd.DataFrame(),
+                "tabs": [],
+                "alt_keywords": sugg,
+                "draft_text": "",
+                "notebook_md": "",
+            }
+        elif intent == "customer_price":
             if cand_customers:
                 result = execute_customer_price_query(
                     cand_customers[0], df, parsed["s_ym"], parsed["e_ym"], parsed["period_label"],
@@ -1391,7 +1879,7 @@ def render_ai_assistant_view(ctx):
             else:
                 result = {
                     "title": "会社名未特定",
-                    "summary_md": "⚠️ 会社名を特定できませんでした。会社名の一部を含めて入力するか、上の **「🎯 会社名・品番をプルダウンから選んで一発抽出」** から選んでみてください！",
+                    "summary_md": "⚠️ 会社名を特定できませんでした。会社名の一部を含めて入力するか、上の **「🎯 会社名・品番をプルダウンから選んで一発作成」** から選んでみてください！",
                     "df": pd.DataFrame(),
                     "tabs": [],
                     "draft_text": "",
@@ -1402,6 +1890,8 @@ def render_ai_assistant_view(ctx):
                 parsed["exact_skus"], parsed["prefix_skus"], df,
                 parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
                 product_keywords=parsed["product_keywords"],
+                resolution_notes=parsed["resolution_notes"],
+                alt_keywords=parsed["alt_keywords"],
                 customer_filter=cand_customers[0] if cand_customers else "",
                 staff_filter=parsed["staff"],
                 sort_by=parsed["sort_by"],
@@ -1452,8 +1942,10 @@ def render_ai_assistant_view(ctx):
             st.session_state["ai_ast_history"] = st.session_state["ai_ast_history"][-8:]
 
     if not st.session_state["ai_ast_history"]:
-        st.info("👆 上の「🚽 先月の緊急トイレ（商品別＋会社別）」などを押すか、下のチャット欄に自由に指示してみてください！")
+        st.info("👆 上の「🚽 先月の防災トイレ（会議資料）」などを押すか、下のチャット欄に自由に指示してみてください！")
     else:
+        today_s = _now_jst_safe().strftime("%Y/%m/%d")
+        today_fn = _now_jst_safe().strftime("%Y%m%d")
         for h_idx, item in enumerate(st.session_state["ai_ast_history"]):
             with st.chat_message("user"):
                 st.markdown(f"**{item['query']}**  `({item['ts']})`")
@@ -1461,9 +1953,42 @@ def render_ai_assistant_view(ctx):
             with st.chat_message("assistant"):
                 st.markdown(res.get("summary_md", ""))
 
+                # 言い換え自動解決の透明通知＆絞り替えボタン
+                for rn in (res.get("resolution_notes") or []):
+                    st.info(f"💡 {rn}")
+                alt_kws = res.get("alt_keywords") or []
+                if alt_kws:
+                    st.caption("🔍 別のキーワード条件で再集計：")
+                    ak_cols = st.columns(min(len(alt_kws), 5))
+                    for aki, akw in enumerate(alt_kws[:5]):
+                        with ak_cols[aki]:
+                            if st.button(f"🔎 「{akw}」で再抽出", key=f"ai_akw_{h_idx}_{aki}", use_container_width=True):
+                                p_info = item.get("parsed") or {}
+                                p_str = (p_info.get("period_label") or "").split("（")[0]
+                                st.session_state["_ai_pending_prompt"] = f"{p_str}の{akw}の売れ数を商品別と会社別で出して"
+                                st.rerun()
+
+                # 営業アシスタントの所見・分析メモカード
+                insights = res.get("insights") or []
+                if insights:
+                    ins_items = []
+                    for x in insights:
+                        html_x = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', str(x)).replace('`', '')
+                        ins_items.append(f"<li style='margin-bottom:4px;'>{html_x}</li>")
+                    ins_html = "".join(ins_items)
+                    st.markdown(
+                        f"""
+                        <div style="background:#fffbeb; border:1px solid #f59e0b; border-left:5px solid #d97706; border-radius:8px; padding:10px 14px; margin:6px 0 10px 0;">
+                            <div style="font-weight:800; color:#92400e; font-size:13.5px; margin-bottom:4px;">💡 営業アシスタントの分析所見・会議共有ポイント</div>
+                            <ul style="margin:0; padding-left:18px; font-size:13px; color:#1e293b; line-height:1.55;">{ins_html}</ul>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
                 alt_custs = res.get("alt_customers") or []
                 if alt_custs:
-                    st.caption("🔍 もし別拠点・関連会社をお探しの場合はクリックで即切替：")
+                    st.caption("🔍 別拠点・関連会社へ切替：")
                     ac_cols = st.columns(min(len(alt_custs), 5))
                     for ai, ac_nm in enumerate(alt_custs[:5]):
                         with ac_cols[ai]:
@@ -1474,21 +1999,45 @@ def render_ai_assistant_view(ctx):
 
                 tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
                 if tabs_data:
+                    pptx_bytes = generate_sales_assistant_pptx_bytes(res, query_text=item["query"], created_date=today_s)
                     excel_bytes = generate_multisheet_excel_bytes(
                         [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
                         summary_rows=res.get("summary_rows"),
+                        insights=insights,
+                        sort_by=res.get("sort_by", "sales"),
                     )
-                    b_c1, b_c2 = st.columns([1.8, 3.2])
+                    safe_fn_title = re.sub(r'[\\/*?:"<>|]', '_', str(res.get('title', '営業会議資料')))[:60]
+                    b_c1, b_c2, b_c3 = st.columns([1.8, 1.8, 1.4])
                     with b_c1:
                         st.download_button(
-                            f"📥 実務用Excel（全{len(tabs_data)}シート＋サマリー）を保存",
-                            data=excel_bytes,
-                            file_name=f"{res.get('title', '抽出レポート')}_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            "📊 営業会議用 PowerPoint (.pptx) を保存",
+                            data=pptx_bytes,
+                            file_name=f"{safe_fn_title}_{today_fn}.pptx",
+                            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                             type="primary",
+                            use_container_width=True,
+                            key=f"ai_dl_pptx_{h_idx}",
+                        )
+                    with b_c2:
+                        st.download_button(
+                            f"📥 グラフ付Excel（全{len(tabs_data)}シート＋サマリー）",
+                            data=excel_bytes,
+                            file_name=f"{safe_fn_title}_{today_fn}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             use_container_width=True,
                             key=f"ai_dl_xlsx_{h_idx}",
                         )
+                    with b_c3:
+                        if res.get("notebook_md"):
+                            st.download_button(
+                                "📘 AI/Notebook用 (.md)",
+                                data=res["notebook_md"].encode("utf-8"),
+                                file_name=f"{safe_fn_title}_{today_fn}.md",
+                                mime="text/markdown",
+                                use_container_width=True,
+                                key=f"ai_dl_md_top_{h_idx}",
+                            )
+
                     if len(tabs_data) == 1:
                         render_universal_table(tabs_data[0][1].head(300), max_h=400)
                     else:
@@ -1497,19 +2046,19 @@ def render_ai_assistant_view(ctx):
                             with ui_tabs[ti]:
                                 render_universal_table(t_df.head(300), max_h=400)
 
+                # ワンクリック深掘り「次のアクション」ボタン
+                next_acts = res.get("next_actions") or []
+                if next_acts:
+                    st.caption("🤖 アシスタント提案（クリックで続けて深掘り）：")
+                    na_cols = st.columns(min(len(next_acts), 4))
+                    for ni, (na_lbl, na_prompt) in enumerate(next_acts[:4]):
+                        with na_cols[ni]:
+                            if st.button(na_lbl, key=f"ai_na_{h_idx}_{ni}", use_container_width=True):
+                                st.session_state["_ai_pending_prompt"] = na_prompt
+                                st.rerun()
+
                 if res.get("draft_text"):
                     with st.expander("✉️ 値上げ案内メール下書き（コピーしてそのまま使用可）", expanded=False):
                         st.code(res["draft_text"], language="text")
-
-                if res.get("notebook_md"):
-                    with st.expander("📘 Gemini / NotebookLM 貼付用 確定データ(.md)（スライド・提案書作成用）", expanded=False):
-                        st.download_button(
-                            "💾 .mdファイルとして保存",
-                            data=res["notebook_md"].encode("utf-8"),
-                            file_name=f"{res.get('title', 'AIレポート')}_{datetime.now().strftime('%Y%m%d')}.md",
-                            mime="text/markdown",
-                            key=f"ai_dl_md_{h_idx}",
-                        )
-                        st.code(res["notebook_md"][:12000], language="markdown")
 
     st.stop()
