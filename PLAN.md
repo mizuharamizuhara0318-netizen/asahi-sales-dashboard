@@ -215,8 +215,29 @@
      - ② 自動テスト：全 **49件 OK**（`Ran 49 tests — OK`）
      - ③ ローカル `streamlit run app.py` 画面確認：商品提案・詳細パネル・削除UI・Amazon売れ筋リサーチすべて正常確認 OK。
 - **次のアクション（Step 3 後半候補）**
-  - [ ] 本番（Streamlit Cloud）で新規5画面（楽天・Amazon売れ筋リサーチ・Amazon広告ROAS・Amazon注文/FBA出荷・商品提案）の反映確認（必要に応じ `Reboot app`）。
+  - [x] 本番（Streamlit Cloud）で新規5画面（楽天・Amazon売れ筋リサーチ・Amazon広告ROAS・Amazon注文/FBA出荷・商品提案）の反映確認（問題なし）。
+  - [x] 次回分割候補：
+    1. **Step 3-6**：`🚀 次回値上げ・価格改定シミュレーター` → `views/price_revision_view.py` 完了
+    2. **Step 3-7**：`🏛️ 営業会議ダッシュボード（統合版）` → `views/meeting_dashboard_view.py` 完了
+    3. **Step 3-8**：`🧮 簡易見積＆利益シミュレーター` → `views/quotation_view.py` 完了
+
+### 2026-12-10（午前3）：Step 3-6〜3-8（価格改定・営業会議・簡易見積）3画面一括分離 ＆ `ABA-507` 除外対応完了
+- **実施・完了事項**
+  1. **Step 3-6〜3-8 前の二重バックアップ作成**
+     - 物理退避：`_backups/app_20261210_before_step3_6to8.py`
+     - Git 安全ポイント：復元用タグ `backup/before-step3-6to8-20261210` ／ 作業ブランチ `refactor/split-step3-6to8`
+  2. **段階的分割 Step 3-6〜3-8（3ビュー＋ダミーテスト12件追加）**
+     - **Step 3-6** `views/price_revision_view.py`＋`tests/test_price_revision_view.py`（4件）：原紙Excel同期・読込（`with pd.ExcelFile(...)` でWindowsファイルロック解消）・ランク倍率計算・横一列テーブル指標算出・UI一式を分離。
+     - **Step 3-7** `views/meeting_dashboard_view.py`＋`tests/test_meeting_dashboard_view.py`（4件）：会議Notebook用Markdown・5キャッシュ集計関数（純粋集計関数分離＆暗黙グローバル依存解消）・遅延読込マスタ戻り値反映・5タブUI一式を分離。
+     - **Step 3-8** `views/quotation_view.py`＋`tests/test_quotation_view.py`（4件）：候補SKUマスタ構築・ロット/ランク優先単価解決・角印付きExcel生成・3タブUI一式を分離。
+     - **追加修正**：簡易見積シミュレーターの候補SKUリストおよび明細エディタから誤登録品番 `ABA-507` を除外（`EST_EXCLUDED_SKUS = {"ABA-40", "ABA-507"}`、正規品番 `ABA-507WH` は維持）。
+     - `app.py` は **13,445行 → 11,104行（2,341行削減）**。
+  3. **3段階検証すべて合格 → `main` 統合・プッシュ**
+     - ① 構文チェック：全 28 ファイル OK（`SYNTAX_ALL_OK: 28`）
+     - ② 自動テスト：全 **61件 OK**（`Ran 61 tests — OK`）
+     - ③ ローカル `streamlit run app.py` 画面確認：3画面ともサクサク動作・問題なし（`ABA-507` のみ指摘を受け除外対応済）。
+- **次のアクション（Step 3 残り候補）**
+  - [ ] 本番（Streamlit Cloud）反映後、必要に応じて「Manage app → ⋮ → Reboot app」を実施し、価格改定・営業会議・簡易見積（`ABA-507` 除外含む）の動作を確認する。
   - [ ] 次回分割候補：
-    1. **Step 3-6**：`🚀 次回値上げ・価格改定シミュレーター`（`df` 非依存、約500〜550行削減、安全度高）
-    2. **Step 3-7**：`🏛️ 営業会議ダッシュボード（統合版）`（約860行削減）または `🧮 簡易見積＆利益シミュレーター`（約940行削減）
-    3. **Step 3-8**：`⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)`（約1,455行削減）
+    1. **Step 3-9**：`⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)`（約1,455行削減）
+    2. **Step 3-10**：売上分析系ランキング／在庫・発注アラート／ランク価格マスタ一覧の整理
