@@ -24,6 +24,7 @@ EST_UNREGISTERED_LABEL = "登録無し"
 EST_UNREGISTERED_PRICE = 99999
 EST_MANUAL_LABEL = "手動入力"
 EST_AUTO_BULK_LABEL = "🔄 自動判定（ロット＞ランク）"
+EST_EXCLUDED_SKUS = frozenset({"ABA-40", "ABA-507"})
 STANDARD_RANKS = [
     "ロット単価", EST_UNREGISTERED_LABEL, EST_MANUAL_LABEL,
     "1.05倍", "1.07倍", "1.1倍", "1.15倍", "1.2倍", "1.25倍",
@@ -60,7 +61,8 @@ def build_simulator_master_maps(
                 s = str(c).strip()
                 if s:
                     all_code_set.add(s)
-    all_code_set.discard("ABA-40")
+    for _ex_sku in EST_EXCLUDED_SKUS:
+        all_code_set.discard(_ex_sku)
     all_code_set.discard("")
     raw_calc_codes = sorted(all_code_set)
 
@@ -542,7 +544,7 @@ def render_quotation_view(ctx):
                 lot_needs_rerun = True
                 continue
             c_code = str(row_l.get("商品コード", "")).strip() if pd.notna(row_l.get("商品コード")) else ""
-            if not c_code or c_code in ["None", "ABA-40"]: continue
+            if not c_code or c_code == "None" or c_code in EST_EXCLUDED_SKUS: continue
 
             prev_rec = st.session_state[lot_items_key][idx_l] if idx_l < len(st.session_state[lot_items_key]) else {}
             prev_code = str(prev_rec.get("商品コード", "")).strip()
@@ -782,7 +784,7 @@ def render_quotation_view(ctx):
                 needs_rerun = True
                 continue
             c_code = str(row_e["商品コード"]).strip() if pd.notna(row_e["商品コード"]) else ""
-            if not c_code or c_code in ["None", "ABA-40"]: continue
+            if not c_code or c_code == "None" or c_code in EST_EXCLUDED_SKUS: continue
 
             prev_rec = st.session_state[k_items][idx_e] if idx_e < len(st.session_state[k_items]) else {}
             prev_code = str(prev_rec.get("商品コード", "")).strip()

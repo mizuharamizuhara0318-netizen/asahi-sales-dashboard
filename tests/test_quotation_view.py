@@ -40,11 +40,13 @@ class TestQuotationView(unittest.TestCase):
             {"商品コード": "AAA-10", "商品名": "旧名A"},
             {"商品コード": "AAA-100", "商品名": "子品番A"},
             {"商品コード": "ABA-40", "商品名": "除外対象"},
+            {"商品コード": "ABA-507", "商品名": "除外対象507"},
+            {"商品コード": "ABA-507WH", "商品名": "正規507WH"},
             {"商品コード": "BBB-1", "商品名": "実SKU親"},
             {"商品コード": "BBB-10", "商品名": "実SKU子"},
         ])
-        jan_title = {"AAA-100": "正規タイトルA100", "EMPTY-1": "nan"}
-        cost = {"AAA-100": 300, "BBB-1": 200, "BBB-10": 250}
+        jan_title = {"AAA-100": "正規タイトルA100", "ABA-507WH": "正規507WH", "EMPTY-1": "nan"}
+        cost = {"AAA-100": 300, "ABA-507": 100, "ABA-507WH": 150, "BBB-1": 200, "BBB-10": 250}
         jan = {"AAA-100": "4962644000001"}
         min_map = {"BBB-1": 400}
         lot_meta = {}
@@ -52,6 +54,8 @@ class TestQuotationView(unittest.TestCase):
         name_map, calc_codes = build_simulator_master_maps(df, jan_title, cost, jan, min_map, lot_meta)
         self.assertEqual(name_map["AAA-100"], "正規タイトルA100")
         self.assertNotIn("ABA-40", calc_codes)
+        self.assertNotIn("ABA-507", calc_codes)
+        self.assertIn("ABA-507WH", calc_codes)
         # AAA-10 は valid_real_skus になく AAA-100 の接頭辞なので除外される
         self.assertNotIn("AAA-10", calc_codes)
         self.assertIn("AAA-100", calc_codes)
