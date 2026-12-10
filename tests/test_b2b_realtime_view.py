@@ -10,6 +10,8 @@ import pandas as pd
 from views.b2b_realtime_view import (
     _extract_token_dict,
     _slim_b2b_order,
+    _get_b2b_ssl_context,
+    _build_b2b_lookback_windows,
     build_b2b_tables_pure,
     compute_b2b_kpi_and_alerts_pure,
     build_b2b_prod_ranking_pure,
@@ -142,6 +144,36 @@ class TestB2BRealtimeView(unittest.TestCase):
         self.assertEqual(int(rank_df.iloc[0]["金額(税別)"]), 10000)
         self.assertEqual(rank_df.iloc[0]["粗利率"], "60.0%")
         self.assertTrue(build_b2b_prod_ranking_pure(pd.DataFrame()).empty)
+
+    def test_ssl_context_lookback_windows_and_decimal_price(self):
+        import ssl
+        ctx = _get_b2b_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
+
+        wins = _build_b2b_lookback_windows("2026-12-01")
+        self.assertEqual(len(wins), 7)
+        self.assertEqual(wins[0][0], "2026-11-16")
+        self.assertEqual(wins[0][1], "2026-11-30")
+        # 180日前まで連続カバーしていること
+        self.assertEqual(wins[-1][0], "2026-06-04")
+
+        # product_price_notax が None のとき product_price へフォールバック & 小数単価の丸め
+        od = {
+            "serial_order_id": "3001",
+            "order_company_name": "テスト社",
+            "order_status_name": "発送済み",
+            "commit_date": "2026-12-04",
+            "plg_raku2_order_date": "2026-08-10 10:00",
+            "details": [
+                {"product_code": "SKU-DEC", "product_name": "小数単価品", "product_quantity": 100, "product_price_notax": None, "product_price": 123.5, "plg_raku2_stock_price": 50},
+            ],
+        }
+        slim = _slim_b2b_order(od)
+        self.assertEqual(slim["details"][0]["product_price_notax"], 123.5)
+        hdr, det = build_b2b_tables_pure([slim], "2026-12-01", "2026-12-31", "🚚 出荷日基準（＋未出荷は受注日）", {}, {})
+        self.assertEqual(len(hdr), 1)
+        self.assertEqual(int(hdr.iloc[0]["商品代金(税別)"]), 12350)
+        self.assertEqual(int(det.iloc[0]["金額(税別)"]), 12350)
 
 
 if __name__ == "__main__":

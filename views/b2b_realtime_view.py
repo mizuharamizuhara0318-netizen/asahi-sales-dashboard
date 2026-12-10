@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +40,40 @@ B2B_DOMAIN = "https://smilekidsb2b.com"
 B2B_CLIENT_ID = _safe_st_secret_get("b2b_client_id", "8d73234fec0c1e1a6e61feb41510c09d425e7ea4")
 B2B_CLIENT_SECRET = _safe_st_secret_get("b2b_client_secret", "74b520b84e782458cf7c114188adbe87af287405")
 B2B_REDIRECT_URI = "https://localhost:8501"
+
+
+def _get_b2b_ssl_context():
+    """Windows Python 3.14等で証明書ストア未参照になる問題を回避するため、certifiの正規CAバンドルを使う"""
+    try:
+        import certifi
+        ca_path = certifi.where()
+        if ca_path and os.path.exists(ca_path):
+            return ssl.create_default_context(cafile=ca_path)
+    except Exception:
+        pass
+    return ssl.create_default_context()
+
+
+def _build_b2b_lookback_windows(date_from_str):
+    """過去受注→当月出荷分の取りこぼしを防ぐため、180日前までを細かい窓（上限40ページ/窓）へ分割"""
+    base_dt = pd.to_datetime(date_from_str)
+    spans = [
+        (15, 1, 40),
+        (30, 16, 40),
+        (50, 31, 40),
+        (75, 51, 40),
+        (110, 76, 40),
+        (145, 111, 40),
+        (180, 146, 40),
+    ]
+    return [
+        (
+            (base_dt - pd.Timedelta(days=d_start)).strftime("%Y-%m-%d"),
+            (base_dt - pd.Timedelta(days=d_end)).strftime("%Y-%m-%d"),
+            max_p,
+        )
+        for d_start, d_end, max_p in spans
+    ]
 
 
 def _get_b2b_paths(ctx):
@@ -188,7 +223,7 @@ def exchange_b2b_code_for_token(ctx, raw_code_or_url):
     }
     req = urllib.request.Request(token_url, data=params, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=_get_b2b_ssl_context()) as resp:
             res_body = resp.read().decode("utf-8", errors="replace")
             res_json = json.loads(res_body)
             d_tok = _extract_token_dict(res_json)
@@ -219,7 +254,7 @@ def refresh_b2b_access_token_with_status(ctx, refresh_tok):
                 "refresh_token": refresh_tok,
             }).encode("utf-8")
             req = urllib.request.Request(token_url, data=params, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=15, context=_get_b2b_ssl_context()) as resp:
                 res_json = json.loads(resp.read().decode("utf-8", errors="replace"))
                 d_tok = _extract_token_dict(res_json)
                 if d_tok:
@@ -281,7 +316,11 @@ def _slim_b2b_order(od):
                 "product_name": dt.get("product_name") or "",
                 "product_jan_cd": dt.get("product_jan_cd") or "",
                 "product_quantity": dt.get("product_quantity") or 0,
-                "product_price_notax": dt.get("product_price_notax", dt.get("product_price", 0)),
+                "product_price_notax": (
+                    dt.get("product_price_notax")
+                    if dt.get("product_price_notax") not in (None, "")
+                    else dt.get("product_price", 0)
+                ),
                 "plg_raku2_stock_price": dt.get("plg_raku2_stock_price") or 0,
             })
     return {
@@ -459,7 +498,7 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
         url = f"{B2B_DOMAIN}/api/v1/orders.php?{q_params}"
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            with urllib.request.urlopen(req, timeout=25, context=_get_b2b_ssl_context()) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             orders_batch = data.get("orders", [])
             if not isinstance(orders_batch, list) or not orders_batch:
@@ -497,14 +536,10 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
             up_str = _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=False)
             return list(orders_map.values()), f"API通信を確認できませんでした（{str(e)}）。", up_str
 
-    # ステップ2：過去受注→当月出荷分の6件の取りこぼしを防ぐため、直近の期間から逆順（①15日前〜前日 ➔ ②35日前〜16日前 ➔ ③75日前〜36日前）で細かく区切って確実に全件スキャン！
+    # ステップ2：過去受注→当月出荷分の取りこぼしを防ぐため、180日前までを細かい窓に区切って確実にスキャン！
     if commit_from_str and not silent:
-        base_dt = pd.to_datetime(date_from_str)
-        windows = [
-            ((base_dt - pd.Timedelta(days=15)).strftime("%Y-%m-%d"), (base_dt - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), 30),
-            ((base_dt - pd.Timedelta(days=35)).strftime("%Y-%m-%d"), (base_dt - pd.Timedelta(days=16)).strftime("%Y-%m-%d"), 30),
-            ((base_dt - pd.Timedelta(days=75)).strftime("%Y-%m-%d"), (base_dt - pd.Timedelta(days=36)).strftime("%Y-%m-%d"), 30),
-        ]
+        ssl_ctx = _get_b2b_ssl_context()
+        windows = _build_b2b_lookback_windows(date_from_str)
         for w_idx, (w_from, w_to, w_max_p) in enumerate(windows, 1):
             offset_p = 0
             for page_p in range(w_max_p):
@@ -516,25 +551,33 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
                     "offset": offset_p
                 })
                 req_p = urllib.request.Request(f"{B2B_DOMAIN}/api/v1/orders.php?{q_p}", headers=headers, method="GET")
-                try:
-                    with urllib.request.urlopen(req_p, timeout=20) as resp_p:
-                        d_p = json.loads(resp_p.read().decode("utf-8", errors="replace"))
-                    batch_p = d_p.get("orders", [])
-                    if not batch_p:
+                d_p = None
+                for _retry in range(2):
+                    try:
+                        with urllib.request.urlopen(req_p, timeout=25, context=ssl_ctx) as resp_p:
+                            d_p = json.loads(resp_p.read().decode("utf-8", errors="replace"))
                         break
-                    for od_p in batch_p:
-                        slim_p = _slim_b2b_order(od_p)
-                        oid_p = slim_p.get("serial_order_id", "")
-                        c_dt_p = slim_p.get("commit_date", "")[:10]
-                        if oid_p and ((c_dt_p and c_dt_p >= commit_from_str) or not c_dt_p or c_dt_p.startswith("0000")):
-                            orders_map[oid_p] = slim_p
-                    if prog_bar is not None:
-                        prog_bar.progress(min(1.0, (page_p + 1) / w_max_p), text=f"過去受注({w_from}〜{w_to})の当月出荷分を照合中... ({len(orders_map):,} 件)")
-                    if len(batch_p) < limit:
-                        break
-                    offset_p += limit
-                except Exception:
+                    except Exception:
+                        if _retry == 0:
+                            time.sleep(1.2)
+                        else:
+                            d_p = None
+                if not isinstance(d_p, dict):
                     break
+                batch_p = d_p.get("orders", [])
+                if not batch_p:
+                    break
+                for od_p in batch_p:
+                    slim_p = _slim_b2b_order(od_p)
+                    oid_p = slim_p.get("serial_order_id", "")
+                    c_dt_p = slim_p.get("commit_date", "")[:10].replace("/", "-")
+                    if oid_p and ((c_dt_p and c_dt_p >= commit_from_str) or not c_dt_p or c_dt_p.startswith("0000")):
+                        orders_map[oid_p] = slim_p
+                if prog_bar is not None:
+                    prog_bar.progress(min(1.0, (page_p + 1) / w_max_p), text=f"過去受注({w_idx}/{len(windows)}: {w_from}〜{w_to})の当月出荷分を照合中... ({len(orders_map):,} 件)")
+                if len(batch_p) < limit:
+                    break
+                offset_p += limit
 
     if prog_bar is not None:
         prog_bar.empty()
@@ -596,8 +639,12 @@ def build_b2b_tables_pure(raw_orders, d_from, d_to, basis_mode, cost_master_dict
             pname = clean_product_name(str(dt_item.get("product_name", "")).strip())
             jan = str(dt_item.get("product_jan_cd", "") or "").strip()
             qty = int(clean_num(dt_item.get("product_quantity", 0)))
-            u_price = int(clean_num(dt_item.get("product_price_notax", dt_item.get("product_price", 0))))
-            line_amt = u_price * qty
+            raw_u_p = dt_item.get("product_price_notax")
+            if raw_u_p in (None, ""):
+                raw_u_p = dt_item.get("product_price", 0)
+            u_price_f = clean_num(raw_u_p)
+            u_price = int(round(u_price_f))
+            line_amt = int(round(u_price_f * qty))
             api_cost = clean_num(dt_item.get("plg_raku2_stock_price", 0))
             u_cost = int(round(api_cost)) if api_cost > 0 else int(round(clean_num(cost_map.get(sku, 0))))
             line_cost = u_cost * qty
