@@ -95,7 +95,7 @@ class TestProposalsView(unittest.TestCase):
                 "updated_at": "2026/12/10 09:00",
                 "items": [
                     {
-                        "rel_path": "2026/企画書A.xlsx",
+                        "rel_path": "2026/新商品の提案資料はこのフォルダーに入れてください/企画書A.xlsx",
                         "file_name": "企画書A.xlsx",
                         "ext": "xlsx",
                         "ym": "2026-12",
@@ -153,18 +153,18 @@ class TestProposalsView(unittest.TestCase):
 
         # 既存11月分の順序を100%保持しつつ、ドライブ削除済みは missing=True で非表示・12月新規追加分だけ末尾追記されること
         existing = [
-            {"rel_path": "2026年11月/既存提案A.xlsx", "file_name": "既存提案A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存提案A", "member": "水原", "updated_at": "2026/11/10 10:00", "sheets": ["案1"]},
-            {"rel_path": "2026年11月/削除済提案B.xlsx", "file_name": "削除済提案B.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "削除済提案B", "member": "水原", "updated_at": "2026/11/11 10:00", "sheets": ["消去案"]},
+            {"rel_path": "2026年11月/既存商品提案A.xlsx", "file_name": "既存商品提案A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存商品提案A", "member": "水原", "updated_at": "2026/11/10 10:00", "sheets": ["案1"]},
+            {"rel_path": "2026年11月/削除済商品提案B.xlsx", "file_name": "削除済商品提案B.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "削除済商品提案B", "member": "水原", "updated_at": "2026/11/11 10:00", "sheets": ["消去案"]},
         ]
         scanned = [
-            {"rel_path": "2026年11月/既存提案A.xlsx", "file_name": "既存提案A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存提案A", "member": "水原", "updated_at": "2026/11/15 12:00", "sheets": ["案1", "案2"]},
+            {"rel_path": "2026年11月/既存商品提案A.xlsx", "file_name": "既存商品提案A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存商品提案A", "member": "水原", "updated_at": "2026/11/15 12:00", "sheets": ["案1", "案2"]},
             {"rel_path": "2026年12月/水原_12月新商品提案.xlsx", "file_name": "水原_12月新商品提案.xlsx", "ext": "xlsx", "ym": "2026-12", "title": "水原_12月新商品提案", "member": "水原", "updated_at": "2026/12/11 09:00", "sheets": ["防災LED"]},
         ]
         merged, added, updated = _merge_scanned_proposal_items(existing, scanned, mark_missing=True)
         self.assertEqual(added, 1)
         self.assertEqual(updated, 2)
         self.assertEqual(len(merged), 3)
-        self.assertEqual(merged[0]["rel_path"], "2026年11月/既存提案A.xlsx")
+        self.assertEqual(merged[0]["rel_path"], "2026年11月/既存商品提案A.xlsx")
         self.assertEqual(merged[0]["sheets"], ["案1", "案2"])
         self.assertTrue(merged[1].get("missing"))
         self.assertEqual(merged[2]["rel_path"], "2026年12月/水原_12月新商品提案.xlsx")
@@ -207,19 +207,20 @@ class TestProposalsView(unittest.TestCase):
             self.assertIn("https://example.com/item/123", prev["html_table"])
 
     def test_is_valid_proposal_drive_item_filters_non_proposals(self):
-        # 本来の商品提案・企画資料は True（営業会議フォルダ配下でもファイル名が提案用紙なら OK）
+        # ユーザー確定ルール：『商品提案』記載のExcel/PDF または 『新商品の提案資料は』フォルダ内のExcel/PDF のみ True
         self.assertTrue(_is_valid_proposal_drive_item("2026/202612/新商品の提案資料はこのフォルダーに入れてください/新商品提案用紙-2026-12（水原）.xlsx"))
         self.assertTrue(_is_valid_proposal_drive_item("2026/202610/20261009営業会議資料（西山)/新商品提案用紙（西山）202610.xls"))
         self.assertTrue(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/穴山　KBO-2701C 商品企画書.xlsx"))
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/穴山　原価表 北区ﾄｲﾚ大口案件.xlsx"))
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202610/小泉/26.10新商品提案(小泉).pdf"))
 
-        # 無関係ファイル（売上集計・営業会議資料・経営理念・原価表・没フォルダ等）はすべて False
+        # 無関係ファイル（売上集計・営業会議資料・経営理念・画像・没フォルダ等）はすべて False
         self.assertFalse(_is_valid_proposal_drive_item("2026/202610/20261009営業会議資料（西山)/㊙取引先別売上集計リスト㊙202610.xlsx"))
         self.assertFalse(_is_valid_proposal_drive_item("2026/202610/ミニアメーバ　経営理念.pdf"))
         self.assertFalse(_is_valid_proposal_drive_item("2026/202610/小泉/営業会議資料5期.pdf"))
-        self.assertFalse(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/穴山　原価表 北区ﾄｲﾚ大口案件.xlsx"))
-        self.assertFalse(_is_valid_proposal_drive_item("2026/202609/新商品の提案資料はこのフォルダーに入れてください/松平※情報　会議用トップ産業売れ筋商品.xlsx"))
-        self.assertFalse(_is_valid_proposal_drive_item("2026/202604/sota/没/２０２６．２ 提案　壯太.xlsx"))
-        self.assertFalse(_is_valid_proposal_drive_item("2025/202507/壮太/botu/発明提案壮太6 月.xlsx"))
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/写真.png"))
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202604/sota/没/２０２６．２ 新商品提案　壯太.xlsx"))
+        self.assertFalse(_is_valid_proposal_drive_item("2025/202507/壮太/botu/新商品提案壮太6月.xlsx"))
 
 
 if __name__ == "__main__":

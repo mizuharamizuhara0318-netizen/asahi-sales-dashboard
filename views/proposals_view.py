@@ -145,30 +145,25 @@ def _fetch_proposal_file_from_gdrive(ctx, rel_path):
 
 def _is_valid_proposal_drive_item(rel_path, file_name=""):
     """
-    Googleドライブの『商品提案』フォルダ配下から、本来の商品提案・企画資料のみを抽出し、
-    営業会議資料・売上集計リスト・出荷実績・経営理念・原価表・没フォルダ等の無関係ファイルを除外する純粋関数。
+    Googleドライブの『商品提案』フォルダ配下から、本来の商品提案資料のみを厳密抽出する純粋関数。
+    【確定ルール】
+      1) 拡張子が Excel (.xlsx / .xls) または PDF (.pdf) であること
+      2) 没・ボツフォルダ（没 / botu / ボツ）配下でないこと
+      3) 以下のいずれかを満たすこと：
+         - ファイル名に「商品提案」が記載されている
+         - 親フォルダ（相対パス）に「新商品の提案資料は」が記載されている
     """
     norm_p = str(rel_path or "").replace("\\", "/").strip("/")
     fn = str(file_name or (norm_p.rsplit("/", 1)[-1] if norm_p else "")).strip()
-    low_p = norm_p.lower()
-    low_fn = fn.lower()
+    ext = os.path.splitext(fn or norm_p)[1].lower()
+    if ext not in (".xlsx", ".xls", ".pdf"):
+        return False
 
-    # 1) 没・ボツフォルダ配下は除外
     dir_parts = [seg.strip().lower() for seg in norm_p.split("/")[:-1] if seg.strip()]
-    if any(seg in ("没", "botu", "ボツ", "old", "旧", "archive") for seg in dir_parts):
+    if any(seg in ("没", "botu", "ボツ") for seg in dir_parts):
         return False
 
-    # 2) ファイル名に明らかな無関係資料（売上集計・会議資料・原価表・経営理念・在庫・入稿等）が含まれる場合は除外
-    ng_file_kws = (
-        "㊙", "売上集計", "売上報告", "出荷実績", "営業会議", "会議資料", "会議用",
-        "営業分析", "年間予算", "経営理念", "入稿", "在庫", "原価表", "※情報", "サブスク",
-    )
-    if any(k in low_fn for k in ng_file_kws):
-        return False
-
-    # 3) パスまたはファイル名に商品提案・企画を示す語が含まれるものだけを採用
-    ok_kws = ("提案", "企画", "創り事")
-    return any(k in low_p or k in low_fn for k in ok_kws)
+    return ("商品提案" in fn) or ("新商品の提案資料は" in norm_p)
 
 
 @st.cache_data(show_spinner=False, max_entries=1)
@@ -672,13 +667,28 @@ def _load_raw_saved_proposals(ctx, prefer_drive=False):
 
 def load_saved_proposals(ctx, prefer_drive=False, include_deleted=False):
     saved_list = _load_raw_saved_proposals(ctx, prefer_drive=prefer_drive)
+    # ドライブキャッシュから「ドライブ削除済み(missing)パス」と「最新年月マップ」を取得
+    raw_drive_items = _load_raw_proposals_drive_cache_items(ctx)
+    missing_rels = set()
+    ym_by_rel = {}
+    for rit in raw_drive_items:
+        if not isinstance(rit, dict):
+            continue
+        rk = str(rit.get("rel_path", "") or "").replace("\\", "/").strip("/").lower()
+        if not rk:
+            continue
+        if rit.get("missing"):
+            missing_rels.add(rk)
+        elif str(rit.get("ym", "") or "").strip():
+            ym_by_rel[rk] = str(rit["ym"]).strip()
+
     deleted_ids = set()
     deleted_rels = set()
     active_saved = []
     for p in saved_list:
         if p.get("_deleted"):
             pid_del = str(p.get("prop_id", "")).strip()
-            rel_del = str(p.get("drive_rel_path", "")).strip()
+            rel_del = str(p.get("drive_rel_path", "")).replace("\\", "/").strip("/").lower()
             if pid_del:
                 deleted_ids.add(pid_del)
             if rel_del:
@@ -686,6 +696,21 @@ def load_saved_proposals(ctx, prefer_drive=False, include_deleted=False):
             if include_deleted:
                 active_saved.append(p)
             continue
+
+        # ドライブ由来（drive_rel_pathあり）の旧保存レコードにも厳密フィルタ＆ドライブ削除除外＆年月補正を適用
+        rel_raw = str(p.get("drive_rel_path", "") or "").strip()
+        if rel_raw and not include_deleted:
+            rel_norm = rel_raw.replace("\\", "/").strip("/").lower()
+            fn_raw = str(p.get("file_name", "") or "").strip()
+            if rel_norm in missing_rels:
+                continue
+            if not _is_valid_proposal_drive_item(rel_raw, fn_raw):
+                continue
+            # フォルダ年月（例: 2026/202612/... → 2026-12）の補正を反映
+            if rel_norm in ym_by_rel and ym_by_rel[rel_norm]:
+                p = dict(p)
+                p["target_date"] = ym_by_rel[rel_norm]
+
         if not isinstance(p.get("comments"), list):
             p["comments"] = []
         if not isinstance(p.get("likes"), list):
@@ -697,21 +722,38 @@ def load_saved_proposals(ctx, prefer_drive=False, include_deleted=False):
         return active_saved
 
     saved_by_id = {str(p.get("prop_id", "")).strip(): p for p in active_saved if str(p.get("prop_id", "")).strip()}
-    saved_by_rel = {
-        str(p.get("drive_rel_path", "")).strip(): p
+    saved_by_rel_parent = {
+        str(p.get("drive_rel_path", "")).replace("\\", "/").strip("/").lower(): p
         for p in active_saved
-        if str(p.get("drive_rel_path", "")).strip()
+        if str(p.get("drive_rel_path", "")).strip() and not str(p.get("parent_id", "") or "").strip()
+    }
+    saved_by_rel_sheet = {
+        (
+            str(p.get("drive_rel_path", "")).replace("\\", "/").strip("/").lower(),
+            str(p.get("sheet_name", "") or "").strip(),
+        )
+        for p in active_saved
+        if str(p.get("drive_rel_path", "")).strip() and str(p.get("sheet_name", "") or "").strip()
     }
 
     merged = list(active_saved)
     for d_item in drive_list:
         did = d_item["prop_id"]
-        drel = d_item.get("drive_rel_path", "")
+        drel_norm = str(d_item.get("drive_rel_path", "") or "").replace("\\", "/").strip("/").lower()
+        d_sh = str(d_item.get("sheet_name", "") or "").strip()
         is_child_item = bool(d_item.get("parent_id"))
-        if did in deleted_ids or (not is_child_item and drel and drel in deleted_rels):
+        if did in deleted_ids or (drel_norm and drel_norm in deleted_rels):
             continue
-        if did in saved_by_id or (not is_child_item and drel and drel in saved_by_rel):
+        if did in saved_by_id:
             continue
+        if (not is_child_item) and drel_norm and drel_norm in saved_by_rel_parent:
+            continue
+        if is_child_item and drel_norm and d_sh and (drel_norm, d_sh) in saved_by_rel_sheet:
+            continue
+        # 親がすでに saved_proposals に別 prop_id で存在する場合、子の parent_id を親に合わせてツリー整合性を保つ
+        if is_child_item and drel_norm and drel_norm in saved_by_rel_parent:
+            d_item = dict(d_item)
+            d_item["parent_id"] = str(saved_by_rel_parent[drel_norm].get("prop_id") or d_item["parent_id"])
         merged.append(d_item)
     return merged
 
