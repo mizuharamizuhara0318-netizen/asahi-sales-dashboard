@@ -12,6 +12,7 @@ from views.proposals_view import (
     _parse_drive_extracted_proposals_cached,
     apply_proposals_mutations,
     build_proposals_notebook_markdown,
+    extract_excel_sheet_preview_data,
 )
 
 
@@ -141,29 +142,60 @@ class TestProposalsView(unittest.TestCase):
         self.assertIn("水原", md)
 
     def test_scan_ym_member_inference_and_order_preserving_merge(self):
-        # 12月フォルダ・各命名パターンからの年月＆担当者推定
+        # 12月フォルダ・各命名パターンからの年月＆担当者推定（フォルダの6桁YYYYMMをファイル名2611より優先！）
         self.assertEqual(_infer_proposal_ym_from_path("2026年12月/水原_新防災トイレ.xlsx"), "2026-12")
         self.assertEqual(_infer_proposal_ym_from_path("2026年/12月/西山_企画書.pdf"), "2026-12")
         self.assertEqual(_infer_proposal_ym_from_path("2612/新企画案.xlsx"), "2026-12")
+        self.assertEqual(_infer_proposal_ym_from_path("2026/202612/新商品の提案資料はこのフォルダーに入れてください/2611 新商品提案用紙(川村).xlsx"), "2026-12")
         self.assertEqual(_infer_proposal_member_from_path("2026年12月/水原_新防災トイレ.xlsx"), "水原")
         self.assertEqual(_infer_proposal_member_from_path("2026年12月/無記名案.xlsx"), "未設定")
 
-        # 既存11月分の順序を100%保持したまま、12月新規追加分だけ末尾追記されること（既存prop_idズレ防止）
+        # 既存11月分の順序を100%保持しつつ、ドライブ削除済みは missing=True で非表示・12月新規追加分だけ末尾追記されること
         existing = [
             {"rel_path": "2026年11月/既存A.xlsx", "file_name": "既存A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存A", "member": "水原", "updated_at": "2026/11/10 10:00", "sheets": ["案1"]},
+            {"rel_path": "2026年11月/削除済B.xlsx", "file_name": "削除済B.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "削除済B", "member": "水原", "updated_at": "2026/11/11 10:00", "sheets": ["消去案"]},
         ]
         scanned = [
             {"rel_path": "2026年11月/既存A.xlsx", "file_name": "既存A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存A", "member": "水原", "updated_at": "2026/11/15 12:00", "sheets": ["案1", "案2"]},
             {"rel_path": "2026年12月/水原_12月新案.xlsx", "file_name": "水原_12月新案.xlsx", "ext": "xlsx", "ym": "2026-12", "title": "水原_12月新案", "member": "水原", "updated_at": "2026/12/11 09:00", "sheets": ["防災LED"]},
         ]
-        merged, added, updated = _merge_scanned_proposal_items(existing, scanned)
+        merged, added, updated = _merge_scanned_proposal_items(existing, scanned, mark_missing=True)
         self.assertEqual(added, 1)
-        self.assertEqual(updated, 1)
-        self.assertEqual(len(merged), 2)
+        self.assertEqual(updated, 2)
+        self.assertEqual(len(merged), 3)
         self.assertEqual(merged[0]["rel_path"], "2026年11月/既存A.xlsx")
         self.assertEqual(merged[0]["sheets"], ["案1", "案2"])
-        self.assertEqual(merged[1]["rel_path"], "2026年12月/水原_12月新案.xlsx")
-        self.assertEqual(merged[1]["ym"], "2026-12")
+        self.assertTrue(merged[1].get("missing"))
+        self.assertEqual(merged[2]["rel_path"], "2026年12月/水原_12月新案.xlsx")
+        self.assertEqual(merged[2]["ym"], "2026-12")
+
+        # missing=True の項目は _parse_drive_extracted_proposals_cached で自動スキップされ、かつ3番目IDはズレないこと
+        with tempfile.TemporaryDirectory() as tmpd:
+            cp = os.path.join(tmpd, "proposals_drive_cache.json")
+            with open(cp, "w", encoding="utf-8") as fp:
+                json.dump({"updated_at": "2026/12/11 14:00", "items": merged}, fp, ensure_ascii=False)
+            _parse_drive_extracted_proposals_cached.clear()
+            parsed_items, _ = _parse_drive_extracted_proposals_cached(cp, os.path.getmtime(cp), os.path.getsize(cp))
+            pids = [x["prop_id"] for x in parsed_items]
+            self.assertNotIn("2611-002", pids)
+            self.assertIn("2612-003", pids)
+
+            # ネイティブExcelプレビュー抽出（fitz無しでもセル値＆結合HTMLが生成されること）
+            import openpyxl
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "テスト提案"
+            ws["A1"] = "商品名"
+            ws["B1"] = "ダミー防災ライト"
+            ws["A2"] = "想定下代"
+            ws["B2"] = 680
+            xl_p = os.path.join(tmpd, "dummy_prop.xlsx")
+            wb.save(xl_p)
+            wb.close()
+            extract_excel_sheet_preview_data.clear()
+            prev = extract_excel_sheet_preview_data(xl_p, os.path.getmtime(xl_p), "テスト提案")
+            self.assertIn("ダミー防災ライト", prev["html_table"])
+            self.assertIn("680", prev["html_table"])
 
 
 if __name__ == "__main__":

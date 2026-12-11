@@ -153,6 +153,8 @@ def _parse_drive_extracted_proposals_cached(cp_path, cp_mtime, cp_size):
         for idx, it in enumerate(raw_items, 1):
             if not isinstance(it, dict):
                 continue
+            if it.get("missing"):
+                continue
             rel_p = str(it.get("rel_path", "") or "").strip()
             fname = str(it.get("file_name", "") or "").strip()
             ext_u = str(it.get("ext", "") or "").upper()
@@ -196,21 +198,36 @@ def _parse_drive_extracted_proposals_cached(cp_path, cp_mtime, cp_size):
 
 
 def _infer_proposal_ym_from_path(rel_path, mtime_dt=None):
-    """商品提案フォルダの相対パス・ファイル名から年月（YYYY-MM）を推定する"""
+    """商品提案フォルダの相対パス・ファイル名から年月（YYYY-MM）を推定する（フォルダ階層の6桁YYYYMMを最優先）"""
     s = str(rel_path or "").replace("\\", "/")
-    # 1) 明示的な YYYY-MM / YYYY年MM月 / YYYY/MM / YYYY_MM
+    dir_part = s.rsplit("/", 1)[0] if "/" in s else ""
+    # 0) フォルダ階層の6桁 YYYYMM（例: 2026/202612/...）を最優先
+    if dir_part:
+        m_dir6 = re.search(r'(?:^|[/_\-\s])(20\d{2})(0[1-9]|1[0-2])(?:$|[/_\-\s年])', dir_part)
+        if m_dir6:
+            return f"{m_dir6.group(1)}-{m_dir6.group(2)}"
+        m_dir_full = re.search(r'(20\d{2})\s*[-/_年\.]\s*(\d{1,2})(?:\s*月)?(?:\D|$)', dir_part)
+        if m_dir_full:
+            y, mo = int(m_dir_full.group(1)), int(m_dir_full.group(2))
+            if 1 <= mo <= 12:
+                return f"{y:04d}-{mo:02d}"
+    # 1) フルパス内の6桁 YYYYMM（例: 202612）
+    m_all6 = re.search(r'(?:^|[/_\-\s])(20\d{2})(0[1-9]|1[0-2])(?:$|[/_\-\s年\.])', s)
+    if m_all6:
+        return f"{m_all6.group(1)}-{m_all6.group(2)}"
+    # 2) 明示的な YYYY-MM / YYYY年MM月 / YYYY/MM / YYYY_MM
     m_full = re.search(r'(20\d{2})\s*[-/_年\.]\s*(\d{1,2})(?:\s*月)?(?:\D|$)', s)
     if m_full:
         y, mo = int(m_full.group(1)), int(m_full.group(2))
         if 1 <= mo <= 12:
             return f"{y:04d}-{mo:02d}"
-    # 2) パス内に年(20XX)と別階層に「12月」がある場合（例: 2026年/12月/xxx.xlsx）
+    # 3) パス内に年(20XX)と別階層に「12月」がある場合（例: 2026年/12月/xxx.xlsx）
     m_yr = re.search(r'(20\d{2})', s)
     m_mo = re.search(r'(?:^|[/_\-\s（(])(1[0-2]|0?[1-9])月', s)
     if m_mo:
         yr = int(m_yr.group(1)) if m_yr else (mtime_dt.year if mtime_dt else _now_jst_safe().year)
         return f"{yr:04d}-{int(m_mo.group(1)):02d}"
-    # 3) 4桁コンパクト表記（2612 / 26年12月）
+    # 4) 4桁コンパクト表記（2612 / 26年12月）
     m_s2 = re.search(r'(?:^|[/_\-\s])(2[4-9])年?(1[0-2]|0[1-9])(?:月|[/_\-\s.]|$)', s)
     if m_s2:
         return f"20{m_s2.group(1)}-{m_s2.group(2)}"
@@ -248,10 +265,11 @@ def _extract_excel_sheet_names_fast(file_path):
         return []
 
 
-def _merge_scanned_proposal_items(existing_items, scanned_items):
+def _merge_scanned_proposal_items(existing_items, scanned_items, mark_missing=True):
     """
     既存の proposals_drive_cache.json のアイテム順序を100%維持しつつ、
-    新規追加ファイル（12月分等）を末尾に追記・既存ファイルのシート/更新日時を最新化する純粋関数。
+    新規追加ファイル（12月分等）を末尾に追記・既存ファイルのシート/更新日時/年月を最新化し、
+    ドライブから削除されたファイルには missing=True を立てて非表示化する純粋関数。
     ※順序維持により既存 prop_id（例: 2611-001）とコメント・ステータスの紐づけズレを完全防止。
     """
     def _norm_rel(p):
@@ -266,6 +284,7 @@ def _merge_scanned_proposal_items(existing_items, scanned_items):
 
     added = 0
     updated = 0
+    seen_scanned = set()
     new_additions = []
     for sc in (scanned_items or []):
         if not isinstance(sc, dict):
@@ -273,9 +292,13 @@ def _merge_scanned_proposal_items(existing_items, scanned_items):
         rk = _norm_rel(sc.get("rel_path", ""))
         if not rk:
             continue
+        seen_scanned.add(rk)
         if rk in by_rel:
             ex = merged[by_rel[rk]]
             changed = False
+            if ex.get("missing"):
+                ex["missing"] = False
+                changed = True
             sc_upd = str(sc.get("updated_at") or "").strip()
             if sc_upd and sc_upd != str(ex.get("updated_at") or "").strip():
                 ex["updated_at"] = sc_upd
@@ -284,8 +307,9 @@ def _merge_scanned_proposal_items(existing_items, scanned_items):
             if sc_sheets and list(sc_sheets) != list(ex.get("sheets") or []):
                 ex["sheets"] = list(sc_sheets)
                 changed = True
-            if not str(ex.get("ym") or "").strip() and str(sc.get("ym") or "").strip():
-                ex["ym"] = sc["ym"]
+            sc_ym = str(sc.get("ym") or "").strip()
+            if sc_ym and sc_ym != str(ex.get("ym") or "").strip():
+                ex["ym"] = sc_ym
                 changed = True
             if str(ex.get("member") or "").strip() in ("", "未設定") and str(sc.get("member") or "").strip() not in ("", "未設定"):
                 ex["member"] = sc["member"]
@@ -293,9 +317,19 @@ def _merge_scanned_proposal_items(existing_items, scanned_items):
             if changed:
                 updated += 1
         else:
-            new_additions.append(dict(sc))
+            new_it = dict(sc)
+            new_it["missing"] = False
+            new_additions.append(new_it)
             by_rel[rk] = -1
             added += 1
+
+    # フルスキャン結果に存在しない既存ファイル（ドライブから削除済み）は順序を保ったまま missing=True に設定
+    if mark_missing and scanned_items is not None:
+        for ex in merged:
+            rk = _norm_rel(ex.get("rel_path", ""))
+            if rk and rk not in seen_scanned and not ex.get("missing"):
+                ex["missing"] = True
+                updated += 1
 
     new_additions.sort(key=lambda x: (str(x.get("ym") or ""), str(x.get("rel_path") or "")))
     merged.extend(new_additions)
@@ -327,14 +361,19 @@ def _load_raw_proposals_drive_cache_items(ctx):
 
 
 def _count_unindexed_local_proposal_files(ctx):
-    """ローカル『商品提案』フォルダに未取込の新規ファイルがあるか高速確認（Excelは開かない）"""
+    """ローカル『商品提案』フォルダの新規追加・削除済み・年月ズレを高速確認（Excelは開かない）"""
     prop_root = os.path.join(ctx.get('BASE_SHARE', ''), '商品提案')
     if not prop_root or not os.path.isdir(prop_root):
         return 0
     existing = _load_raw_proposals_drive_cache_items(ctx)
-    known = {str(x.get("rel_path", "")).replace("\\", "/").strip("/").lower() for x in existing if isinstance(x, dict)}
+    active_known = {
+        str(x.get("rel_path", "")).replace("\\", "/").strip("/").lower(): x
+        for x in existing
+        if isinstance(x, dict) and not x.get("missing")
+    }
     valid_exts = {".xlsx", ".xls", ".pdf", ".png", ".jpg", ".jpeg"}
-    new_cnt = 0
+    disk_rels = set()
+    diff_cnt = 0
     try:
         for cur_dir, dir_names, file_names in os.walk(prop_root):
             dir_names[:] = [d for d in dir_names if not d.startswith((".", "_"))]
@@ -345,11 +384,23 @@ def _count_unindexed_local_proposal_files(ctx):
                 if ext not in valid_exts:
                     continue
                 rel = os.path.relpath(os.path.join(cur_dir, fn), prop_root).replace("\\", "/").strip("/")
-                if rel.lower() not in known:
-                    new_cnt += 1
+                rk = rel.lower()
+                disk_rels.add(rk)
+                if rk not in active_known:
+                    diff_cnt += 1
+                else:
+                    # フォルダ年月（例: 2026/202612/...）とのズレがあれば自動補正対象にする
+                    ex_ym = str(active_known[rk].get("ym") or "").strip()
+                    inf_ym = _infer_proposal_ym_from_path(rel)
+                    if ex_ym and inf_ym and ex_ym != inf_ym:
+                        diff_cnt += 1
+        # ドライブから削除されたファイルがあるかも検知
+        for rk in active_known.keys():
+            if rk and rk not in disk_rels:
+                diff_cnt += 1
     except Exception:
         return 0
-    return new_cnt
+    return diff_cnt
 
 
 def scan_and_rebuild_proposals_drive_cache(ctx):
@@ -900,6 +951,209 @@ def render_excel_sheet_as_1page_png(excel_path, file_mtime, sheet_name):
         return None, str(e)
 
 
+@st.cache_data(show_spinner=False, max_entries=16, ttl=600)
+def extract_excel_sheet_preview_data(excel_path, file_mtime, sheet_name):
+    """
+    pymupdf(fitz) や LibreOffice が無いローカルPC環境でも提案書Excelをそのまま閲覧できるよう、
+    openpyxl で『シート内埋め込み画像（商品写真等）』＋『セル結合・背景色対応のHTML表』を抽出する。
+    """
+    import html as _html
+
+    images_bytes = []
+    html_table = ""
+    fallback_df = None
+    ext = os.path.splitext(str(excel_path or ""))[1].lower()
+
+    if ext == ".xlsx":
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(excel_path, data_only=True)
+            try:
+                ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+
+                # 1) シート内の埋め込み画像（商品写真・参考画像）を全件抽出
+                for img_obj in getattr(ws, "_images", []) or []:
+                    try:
+                        img_b = img_obj._data()
+                        if img_b:
+                            images_bytes.append(img_b)
+                    except Exception:
+                        continue
+
+                # 2) セル結合情報と有効範囲を解析して綺麗な提案書HTML表を生成
+                max_r = min(ws.max_row or 0, 80)
+                max_c = min(ws.max_column or 0, 26)
+                merge_span = {}
+                merge_skip = set()
+                for mr in ws.merged_cells.ranges:
+                    if mr.min_row > max_r or mr.min_col > max_c:
+                        continue
+                    r2 = min(mr.max_row, max_r)
+                    c2 = min(mr.max_col, max_c)
+                    merge_span[(mr.min_row, mr.min_col)] = (r2 - mr.min_row + 1, c2 - mr.min_col + 1)
+                    for rr in range(mr.min_row, r2 + 1):
+                        for cc in range(mr.min_col, c2 + 1):
+                            if (rr, cc) != (mr.min_row, mr.min_col):
+                                merge_skip.add((rr, cc))
+
+                # 値が入っている最小・最大行/列を特定して余白をトリミング
+                used_rows = []
+                used_cols = set()
+                for rr in range(1, max_r + 1):
+                    row_has = False
+                    for cc in range(1, max_c + 1):
+                        v = ws.cell(rr, cc).value
+                        if v is not None and str(v).strip() != "":
+                            row_has = True
+                            used_cols.add(cc)
+                            rs, cs = merge_span.get((rr, cc), (1, 1))
+                            for c_ex in range(cc, min(cc + cs, max_c + 1)):
+                                used_cols.add(c_ex)
+                    if row_has:
+                        used_rows.append(rr)
+
+                if used_rows and used_cols:
+                    min_r_u, max_r_u = min(used_rows), max(used_rows)
+                    min_c_u, max_c_u = min(used_cols), max(used_cols)
+                    tr_list = []
+                    for rr in range(min_r_u, max_r_u + 1):
+                        tds = []
+                        row_non_empty = False
+                        for cc in range(min_c_u, max_c_u + 1):
+                            if (rr, cc) in merge_skip:
+                                continue
+                            cell = ws.cell(rr, cc)
+                            val = cell.value
+                            if val is None:
+                                val_s = ""
+                            elif isinstance(val, float) and val.is_integer():
+                                val_s = f"{int(val):,}"
+                            elif isinstance(val, (int, float)):
+                                val_s = f"{val:,.2f}".rstrip("0").rstrip(".")
+                            else:
+                                val_s = str(val).strip()
+                            if val_s:
+                                row_non_empty = True
+                            esc_v = _html.escape(val_s).replace("\n", "<br>")
+                            rs, cs = merge_span.get((rr, cc), (1, 1))
+                            rs = min(rs, max_r_u - rr + 1)
+                            cs = min(cs, max_c_u - cc + 1)
+                            span_attr = ""
+                            if rs > 1:
+                                span_attr += f" rowspan='{rs}'"
+                            if cs > 1:
+                                span_attr += f" colspan='{cs}'"
+
+                            # セル背景色・太字を穏やかに反映
+                            bg_css = ""
+                            try:
+                                fill = cell.fill
+                                if fill and fill.fill_type == "solid" and fill.start_color and fill.start_color.type == "rgb":
+                                    rgb = str(fill.start_color.rgb or "")
+                                    if len(rgb) == 8 and rgb[2:].upper() not in ("000000", "FFFFFF"):
+                                        bg_css = f"background:#{rgb[2:]};"
+                            except Exception:
+                                pass
+                            fw_css = "font-weight:700;" if (cell.font and cell.font.bold) else ""
+                            al_css = "text-align:right;" if isinstance(val, (int, float)) else "text-align:left;"
+                            tds.append(
+                                f"<td{span_attr} style='border:1px solid #cbd5e1; padding:5px 8px; vertical-align:top; "
+                                f"font-size:12.5px; color:#0f172a; line-height:1.45; {bg_css} {fw_css} {al_css}'>{esc_v}</td>"
+                            )
+                        if tds and (row_non_empty or len(tr_list) > 0):
+                            tr_list.append(f"<tr>{''.join(tds)}</tr>")
+                    if tr_list:
+                        html_table = (
+                            "<div style='overflow-x:auto; border:1px solid #94a3b8; border-radius:8px; background:#ffffff; padding:6px;'>"
+                            "<table style='border-collapse:collapse; width:100%; font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;'>"
+                            + "".join(tr_list)
+                            + "</table></div>"
+                        )
+            finally:
+                wb.close()
+        except Exception:
+            pass
+
+    if not html_table:
+        try:
+            with pd.ExcelFile(excel_path) as xf:
+                sh_use = sheet_name if sheet_name in xf.sheet_names else xf.sheet_names[0]
+                fallback_df = pd.read_excel(xf, sheet_name=sh_use).dropna(how="all").dropna(axis=1, how="all").fillna("")
+        except Exception:
+            fallback_df = None
+
+    return {"images": images_bytes, "html_table": html_table, "fallback_df": fallback_df}
+
+
+def render_excel_sheet_native_preview(excel_path, sheet_name, show_notice=True):
+    """ローカルPCでも商品写真＋提案書レイアウト表をそのまま閲覧できるネイティブプレビューを描画"""
+    if not excel_path or not os.path.exists(excel_path):
+        st.info("Excelファイルが見つかりませんでした。")
+        return
+    try:
+        mtime = os.path.getmtime(excel_path)
+    except Exception:
+        mtime = 0.0
+    prev = extract_excel_sheet_preview_data(excel_path, mtime, sheet_name)
+    imgs = prev.get("images") or []
+    html_tbl = prev.get("html_table") or ""
+    fb_df = prev.get("fallback_df")
+
+    if show_notice:
+        st.caption(f"✨ 提案書プレビュー（シート：`{sheet_name}` ／ 埋め込み画像 {len(imgs)}枚）")
+
+    if imgs:
+        # 商品写真を最大3列ギャラリーで見やすく並べて表示
+        n_cols = min(len(imgs), 3)
+        for start_i in range(0, len(imgs), n_cols):
+            chunk = imgs[start_i: start_i + n_cols]
+            icols = st.columns(len(chunk))
+            for ci, ib in enumerate(chunk):
+                with icols[ci]:
+                    try:
+                        st.image(ib, use_container_width=True)
+                    except Exception:
+                        pass
+
+    if html_tbl:
+        st.markdown(html_tbl, unsafe_allow_html=True)
+    elif isinstance(fb_df, pd.DataFrame) and not fb_df.empty:
+        st.dataframe(fb_df.head(150), use_container_width=True, height=420)
+    elif not imgs:
+        st.info("このシートに表示できるテキスト・画像データが見つかりませんでした。上の「📥 原本ExcelをDL」からご確認ください。")
+
+
+def render_pdf_inline_preview(pdf_path, height=680):
+    """pymupdf(fitz)が無い環境でもブラウザ上でPDF提案資料をそのまま閲覧できるインライン表示"""
+    import base64
+
+    if not pdf_path or not os.path.exists(pdf_path):
+        st.info("PDFファイルが見つかりませんでした。")
+        return
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        for page_idx, page in enumerate(doc):
+            pix = page.get_pixmap(dpi=120)
+            st.image(pix.tobytes("png"), use_container_width=True)
+            if len(doc) > 1:
+                st.caption(f"ページ {page_idx + 1} / {len(doc)}")
+        doc.close()
+        return
+    except Exception:
+        pass
+    try:
+        with open(pdf_path, "rb") as fp:
+            b64 = base64.b64encode(fp.read()).decode("ascii")
+        st.markdown(
+            f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="{int(height)}" '
+            f'style="border:1px solid #cbd5e1; border-radius:8px;" type="application/pdf"></iframe>',
+            unsafe_allow_html=True,
+        )
+    except Exception as e_pdf:
+        st.warning(f"PDFインライン表示に失敗しました（上のダウンロードボタンから開けます）: {e_pdf}")
+
+
 @st.cache_data(ttl=60, show_spinner=False, max_entries=1)
 def _get_proposal_files_index(search_dirs):
     """提案資料フォルダのファイル一覧を60秒キャッシュし、毎回globスキャンする負荷を削減"""
@@ -1333,7 +1587,7 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                             key=f"dl_prop_xls_from_pdf_{prop_id}_{os.path.basename(ep)}"
                         )
 
-                with st.spinner(f"シート「{sel_pdf_sheet}」を1ページ資料として描画しています..."):
+                with st.spinner(f"シート「{sel_pdf_sheet}」を資料プレビューとして描画しています..."):
                     mtime = os.path.getmtime(ep)
                     png_list, err_msg = render_excel_sheet_as_1page_png(ep, mtime, sel_pdf_sheet)
                 if png_list:
@@ -1342,7 +1596,8 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                         if len(png_list) > 1:
                             st.caption(f"ページ {p_idx + 1} / {len(png_list)}")
                 else:
-                    st.error(f"プレビュー生成エラー: {err_msg}")
+                    # ローカルPC（fitz/LibreOffice未導入）でも赤いエラーにせず、商品写真＋提案書HTMLプレビューを自動表示！
+                    render_excel_sheet_native_preview(ep, sel_pdf_sheet, show_notice=True)
 
         elif pdf_paths:
             for pp in pdf_paths:
@@ -1359,17 +1614,7 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                             use_container_width=True,
                             key=f"dl_prop_pdf_{prop_id}_{os.path.basename(pp)}"
                         )
-                try:
-                    import fitz
-                    doc = fitz.open(pp)
-                    for page_idx, page in enumerate(doc):
-                        pix = page.get_pixmap(dpi=120)
-                        st.image(pix.tobytes("png"), use_container_width=True)
-                        if len(doc) > 1:
-                            st.caption(f"ページ {page_idx + 1} / {len(doc)}")
-                    doc.close()
-                except Exception as e:
-                    st.error(f"PDF画像化エラー: {e}")
+                render_pdf_inline_preview(pp, height=680)
         else:
             st.info("まだ資料が見つかりませんでした。Googleドライブの「商品提案」フォルダにファイルがあるか確認してください。")
 
@@ -1882,6 +2127,9 @@ def render_proposals_view(ctx):
 
         d_ext = str(p.get("drive_ext", "")).upper()
         is_excel_par = bool(p.get("excel_file")) or d_ext in ("XLSX", "XLS") or bool(my_children)
+        # ドライブ由来のExcel親で、配下の子シートがすべて削除されて0件になった場合は空タイトルだけ残さない
+        if is_excel_par and p.get("from_drive_scan") and not my_children:
+            continue
 
         tree_rows.append(_build_row_dict(p, is_child=False, is_excel_parent=is_excel_par))
         if not is_excel_par:

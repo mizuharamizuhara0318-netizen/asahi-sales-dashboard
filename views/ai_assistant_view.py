@@ -44,6 +44,8 @@ from views.proposals_view import (
     build_proposals_notebook_markdown,
     find_proposal_attachments_all,
     load_saved_proposals,
+    render_excel_sheet_native_preview,
+    render_pdf_inline_preview,
 )
 
 
@@ -3617,21 +3619,24 @@ def _render_proposal_docs_attachment_viewer(matched_props, prop_ctx, act_idx):
             except Exception:
                 pass
 
-        # Excel中身プレビュー（対象シートがあれば優先表示！）
+        # PDFインラインプレビュー
+        if pdfs:
+            render_pdf_inline_preview(pdfs[0], height=560)
+
+        # Excel提案書プレビュー（商品写真＋セル結合HTMLプレビュー！）
         if xlss:
             ep = xlss[0]
             try:
                 with pd.ExcelFile(ep) as xf:
                     s_names = xf.sheet_names
-                    def_s = p_obj.get("sheet_name") if p_obj.get("sheet_name") in s_names else s_names[0]
-                    sel_sh = st.selectbox(
-                        f"📑 Excelシート内容をプレビュー（{os.path.basename(ep)}）",
-                        s_names,
-                        index=s_names.index(def_s),
-                        key=f"ai_pdoc_sh_{act_idx}_{pid_v}",
-                    )
-                    df_sh = pd.read_excel(xf, sheet_name=sel_sh).dropna(how="all").fillna("")
-                    st.dataframe(df_sh.head(120), use_container_width=True, height=320)
+                def_s = p_obj.get("sheet_name") if p_obj.get("sheet_name") in s_names else s_names[0]
+                sel_sh = st.selectbox(
+                    f"📑 提案書Excelシートをプレビュー（{os.path.basename(ep)}）",
+                    s_names,
+                    index=s_names.index(def_s),
+                    key=f"ai_pdoc_sh_{act_idx}_{pid_v}",
+                )
+                render_excel_sheet_native_preview(ep, sel_sh, show_notice=True)
             except Exception as e_xl:
                 st.warning(f"Excelプレビュー読込エラー: {e_xl}")
 

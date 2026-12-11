@@ -24,6 +24,8 @@ from views.proposals_view import (
     _fetch_proposal_file_from_gdrive,
     _get_proposal_ym,
     find_proposal_attachments_all,
+    render_excel_sheet_native_preview,
+    render_pdf_inline_preview,
 )
 
 
@@ -701,6 +703,22 @@ def render_sku_oneclick_tab(
                                         use_container_width=True,
                                         key=f"ai_dos_rp_dl_{act_idx}_{active_sk}_{sel_rp_id}_{ri}",
                                     )
+                            except Exception:
+                                pass
+                        # 関連提案資料もその場で直接プレビュー表示
+                        if r_xlss:
+                            try:
+                                with pd.ExcelFile(r_xlss[0]) as rxf:
+                                    r_snames = rxf.sheet_names
+                                r_def = rp_obj.get("sheet_name") if rp_obj.get("sheet_name") in r_snames else r_snames[0]
+                                render_excel_sheet_native_preview(r_xlss[0], r_def, show_notice=True)
+                            except Exception:
+                                pass
+                        elif r_pdfs:
+                            render_pdf_inline_preview(r_pdfs[0], height=520)
+                        elif r_imgs:
+                            try:
+                                st.image(r_imgs[0], use_container_width=True)
                             except Exception:
                                 pass
                     else:
