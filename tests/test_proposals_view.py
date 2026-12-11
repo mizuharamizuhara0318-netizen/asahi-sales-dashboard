@@ -6,9 +6,14 @@ import unittest
 from views.proposals_view import (
     _get_proposal_stale_days,
     _get_proposal_ym,
+    _infer_proposal_member_from_path,
+    _infer_proposal_ym_from_path,
+    _is_valid_proposal_drive_item,
+    _merge_scanned_proposal_items,
     _parse_drive_extracted_proposals_cached,
     apply_proposals_mutations,
     build_proposals_notebook_markdown,
+    extract_excel_sheet_preview_data,
 )
 
 
@@ -90,7 +95,7 @@ class TestProposalsView(unittest.TestCase):
                 "updated_at": "2026/12/10 09:00",
                 "items": [
                     {
-                        "rel_path": "2026/企画書A.xlsx",
+                        "rel_path": "2026/新商品の提案資料はこのフォルダーに入れてください/企画書A.xlsx",
                         "file_name": "企画書A.xlsx",
                         "ext": "xlsx",
                         "ym": "2026-12",
@@ -136,6 +141,86 @@ class TestProposalsView(unittest.TestCase):
         self.assertIn("省スペース設計", md)
         self.assertIn("高評価", md)
         self.assertIn("水原", md)
+
+    def test_scan_ym_member_inference_and_order_preserving_merge(self):
+        # 12月フォルダ・各命名パターンからの年月＆担当者推定（フォルダの6桁YYYYMMをファイル名2611より優先！）
+        self.assertEqual(_infer_proposal_ym_from_path("2026年12月/水原_新防災トイレ.xlsx"), "2026-12")
+        self.assertEqual(_infer_proposal_ym_from_path("2026年/12月/西山_企画書.pdf"), "2026-12")
+        self.assertEqual(_infer_proposal_ym_from_path("2612/新企画案.xlsx"), "2026-12")
+        self.assertEqual(_infer_proposal_ym_from_path("2026/202612/新商品の提案資料はこのフォルダーに入れてください/2611 新商品提案用紙(川村).xlsx"), "2026-12")
+        self.assertEqual(_infer_proposal_member_from_path("2026年12月/水原_新防災トイレ.xlsx"), "水原")
+        self.assertEqual(_infer_proposal_member_from_path("2026年12月/無記名案.xlsx"), "未設定")
+
+        # 既存11月分の順序を100%保持しつつ、ドライブ削除済みは missing=True で非表示・12月新規追加分だけ末尾追記されること
+        existing = [
+            {"rel_path": "2026年11月/既存商品提案A.xlsx", "file_name": "既存商品提案A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存商品提案A", "member": "水原", "updated_at": "2026/11/10 10:00", "sheets": ["案1"]},
+            {"rel_path": "2026年11月/削除済商品提案B.xlsx", "file_name": "削除済商品提案B.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "削除済商品提案B", "member": "水原", "updated_at": "2026/11/11 10:00", "sheets": ["消去案"]},
+        ]
+        scanned = [
+            {"rel_path": "2026年11月/既存商品提案A.xlsx", "file_name": "既存商品提案A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存商品提案A", "member": "水原", "updated_at": "2026/11/15 12:00", "sheets": ["案1", "案2"]},
+            {"rel_path": "2026年12月/水原_12月新商品提案.xlsx", "file_name": "水原_12月新商品提案.xlsx", "ext": "xlsx", "ym": "2026-12", "title": "水原_12月新商品提案", "member": "水原", "updated_at": "2026/12/11 09:00", "sheets": ["防災LED"]},
+        ]
+        merged, added, updated = _merge_scanned_proposal_items(existing, scanned, mark_missing=True)
+        self.assertEqual(added, 1)
+        self.assertEqual(updated, 2)
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[0]["rel_path"], "2026年11月/既存商品提案A.xlsx")
+        self.assertEqual(merged[0]["sheets"], ["案1", "案2"])
+        self.assertTrue(merged[1].get("missing"))
+        self.assertEqual(merged[2]["rel_path"], "2026年12月/水原_12月新商品提案.xlsx")
+        self.assertEqual(merged[2]["ym"], "2026-12")
+
+        # missing=True の項目は _parse_drive_extracted_proposals_cached で自動スキップされ、かつ3番目IDはズレないこと
+        with tempfile.TemporaryDirectory() as tmpd:
+            cp = os.path.join(tmpd, "proposals_drive_cache.json")
+            with open(cp, "w", encoding="utf-8") as fp:
+                json.dump({"updated_at": "2026/12/11 14:00", "items": merged}, fp, ensure_ascii=False)
+            _parse_drive_extracted_proposals_cached.clear()
+            parsed_items, _ = _parse_drive_extracted_proposals_cached(cp, os.path.getmtime(cp), os.path.getsize(cp))
+            pids = [x["prop_id"] for x in parsed_items]
+            self.assertNotIn("2611-002", pids)
+            self.assertIn("2612-003", pids)
+
+            # ネイティブExcelプレビュー抽出（新商品提案用紙テンプレートは専用2カラム1ページ帳票HTMLへ変換されること）
+            import openpyxl
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "テスト提案"
+            ws["A3"] = "●タイトル"
+            ws["A4"] = "ダミー防災シューズラック"
+            ws["A5"] = "●商品図（イラストなど）／改善課題の概要"
+            ws["A6"] = "プラスチック製で軽量化"
+            ws["M5"] = "●商品説明（セールスポイント・他社との差別化など）／改善策の説明"
+            ws["M6"] = "組み立て簡単・8足収納"
+            ws["M14"] = "●商品予想実売・販売個数（分かれば）"
+            ws["M15"] = "2,980円 / 月500個"
+            ws["M19"] = "●類似商品"
+            ws["M20"] = "https://example.com/item/123"
+            xl_p = os.path.join(tmpd, "dummy_prop.xlsx")
+            wb.save(xl_p)
+            wb.close()
+            extract_excel_sheet_preview_data.clear()
+            prev = extract_excel_sheet_preview_data(xl_p, os.path.getmtime(xl_p), "テスト提案")
+            self.assertTrue(prev["is_proposal_form"])
+            self.assertIn("ダミー防災シューズラック", prev["html_table"])
+            self.assertIn("組み立て簡単・8足収納", prev["html_table"])
+            self.assertIn("https://example.com/item/123", prev["html_table"])
+
+    def test_is_valid_proposal_drive_item_filters_non_proposals(self):
+        # ユーザー確定ルール：『商品提案』記載のExcel/PDF または 『新商品の提案資料は』フォルダ内のExcel/PDF のみ True
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202612/新商品の提案資料はこのフォルダーに入れてください/新商品提案用紙-2026-12（水原）.xlsx"))
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202610/20261009営業会議資料（西山)/新商品提案用紙（西山）202610.xls"))
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/穴山　KBO-2701C 商品企画書.xlsx"))
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/穴山　原価表 北区ﾄｲﾚ大口案件.xlsx"))
+        self.assertTrue(_is_valid_proposal_drive_item("2026/202610/小泉/26.10新商品提案(小泉).pdf"))
+
+        # 無関係ファイル（売上集計・営業会議資料・経営理念・画像・没フォルダ等）はすべて False
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202610/20261009営業会議資料（西山)/㊙取引先別売上集計リスト㊙202610.xlsx"))
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202610/ミニアメーバ　経営理念.pdf"))
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202610/小泉/営業会議資料5期.pdf"))
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202610/新商品の提案資料はこのフォルダーに入れてください/写真.png"))
+        self.assertFalse(_is_valid_proposal_drive_item("2026/202604/sota/没/２０２６．２ 新商品提案　壯太.xlsx"))
+        self.assertFalse(_is_valid_proposal_drive_item("2025/202507/壮太/botu/新商品提案壮太6月.xlsx"))
 
 
 if __name__ == "__main__":

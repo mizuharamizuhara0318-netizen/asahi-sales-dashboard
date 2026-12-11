@@ -658,6 +658,16 @@ from views.sales_analysis_view import (
     build_yoy_customer_comparison_df,
     render_sales_analysis_views,
 )
+from views.ai_assistant_view import (
+    AI_ASSISTANT_VIEW_NAME,
+    parse_sales_query,
+    execute_customer_price_query,
+    execute_product_sales_query,
+    execute_customer_sales_query,
+    execute_staff_summary_query,
+    execute_inventory_query,
+    render_ai_assistant_view,
+)
 
 
 # generate_excel_bytes は exports.excel_export からインポート済み
@@ -3998,7 +4008,12 @@ def render_universal_table(df_data, max_h=600):
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
         "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
-        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "タイトル", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県", "商品管理番号", "親ジャンル", "ジャンル", "売れない原因・診断詳細", "推奨改善アクション"
+        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "タイトル", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県", "商品管理番号", "親ジャンル", "ジャンル", "売れない原因・診断詳細", "推奨改善アクション",
+        "主な伸長要因（得意先）", "主な減少要因（得意先）", "主な伸長要因（品番）", "主な減少要因（品番）",
+        "提案チャンス（未導入品番）", "未導入のおすすめ商品（上位）", "同時購入（定番セット）", "改善ヒント",
+        "アクション提案", "前年主力商品", "定番リピート商品", "欠品リスク", "提案状況",
+        "おすすめ理由", "提案理由", "提案ID", "元資料", "シート名", "最新コメント",
+        "概要・メモ", "導入ギャップ", "未導入品番", "未導入の会社", "関連資料", "診断・アクション", "比較項目",
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -5705,6 +5720,9 @@ VIEW_CATEGORIES = {
     "🏛️ 営業会議": [
         '🏛️ 営業会議ダッシュボード（統合版）',
     ],
+    "🤖 AIアシスタント": [
+        AI_ASSISTANT_VIEW_NAME,
+    ],
     "📊 売上分析": [
         '🏢 得意先別ランキング',
         '📦 商品別売上ランキング',
@@ -5967,6 +5985,13 @@ elif view_type == '📢 Amazon広告ROAS・損益分岐分析':
     ensure_jan_master()
 elif view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     ensure_target_master()
+elif view_type == AI_ASSISTANT_VIEW_NAME:
+    ensure_cost_master()
+    ensure_member_price_master()
+    ensure_jan_master()
+    ensure_customer_master()
+    ensure_target_master()
+    ensure_inventory_masters()
 
 try:
     if _qp_view != view_type:
@@ -6187,6 +6212,43 @@ init();
 </html>"""
 _ensure_component_html_once(_CLICKABLE_PROD_HTML, _PROD_COMP_CONTENT)
 _clickable_prod_table_func = components.declare_component("clickable_prod_table_v2", path=_CLICKABLE_PROD_DIR)
+
+# ========================================================
+# ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
+# ========================================================
+if view_type == AI_ASSISTANT_VIEW_NAME:
+    render_ai_assistant_view({
+        "df": df,
+        "valid_ym": valid_ym,
+        "latest_ym": latest_ym,
+        "fiscal_year": fiscal_year,
+        "cached_staff_list": cached_staff_list,
+        "active_bookmark_staff": active_bookmark_staff,
+        "staff_target_master": staff_target_master,
+        "cost_master_dict": cost_master_dict,
+        "jan_master_dict": jan_master_dict,
+        "jan_title_dict": jan_title_dict,
+        "member_cust_sku_map": member_cust_sku_map,
+        "member_default_min_map": member_default_min_map,
+        "rank_price_master_map": rank_price_master_map,
+        "est_cust_rank_map": est_cust_rank_map,
+        "logi_inv_map": logi_inv_map,
+        "yayoi_kakuho_map": yayoi_kakuho_map,
+        "hacchu_master_map": hacchu_master_map,
+        "_norm_comp_key_strict": _norm_comp_key_strict,
+        "render_universal_table": render_universal_table,
+        "BASE_DIR": BASE_DIR,
+        "BASE_SHARE": BASE_SHARE,
+        "OTHER_DATA_DIR": OTHER_DATA_DIR,
+        "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
+        "_atomic_write_json": _atomic_write_json,
+        "_mirror_json_to_sync_cache": _mirror_json_to_sync_cache,
+        "_load_newest_json_from_paths": _load_newest_json_from_paths,
+        "_fetch_latest_json_from_gdrive": _fetch_latest_json_from_gdrive,
+        "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
+        "upload_file_to_gdrive": upload_file_to_gdrive,
+        "_clickable_prod_table_func": _clickable_prod_table_func,
+    })
 
 def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False):
     if df_data is None or df_data.empty:
