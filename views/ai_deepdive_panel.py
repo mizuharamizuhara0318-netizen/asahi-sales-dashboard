@@ -7,6 +7,7 @@
   3) 複数得意先の横並び徹底比較（12ヶ月推移比較・片方だけ導入済みの商品ギャップ表）
 を完結させるモジュール。
 """
+import os
 import re
 import unicodedata
 
@@ -19,6 +20,11 @@ import streamlit as st
 
 from core.normalizers import _now_jst_safe, clean_num
 from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
+from views.proposals_view import (
+    _fetch_proposal_file_from_gdrive,
+    _get_proposal_ym,
+    find_proposal_attachments_all,
+)
 
 
 def _norm_key(text):
@@ -439,6 +445,426 @@ def _render_kpi_strip_inline(kpis):
     st.markdown('<div style="display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 10px 0;">' + "".join(parts) + "</div>", unsafe_allow_html=True)
 
 
+def match_proposals_for_sku(sku, prod_name, proposals_list, limit=15):
+    """360°商品カルテの対象品番・商品名に関連する商品提案ダッシュボード案件を自動照合する純粋関数"""
+    if not proposals_list:
+        return []
+    sk_norm = _norm_key(sku)
+    nm_raw = unicodedata.normalize("NFKC", str(prod_name or ""))
+    # 商品名から特徴的な名詞トークン（3文字以上の漢字/カタカナ、汎用語は除外）を抽出
+    stop_toks = {"スマイル", "キッズ", "セット", "タイプ", "カラー", "サイズ", "ケース", "ダブル", "シリーズ", "メーカー"}
+    nm_tokens = []
+    for tok in re.findall(r'[一-龠々ァ-ヶー]{3,8}', nm_raw):
+        if tok not in stop_toks and tok not in nm_tokens:
+            nm_tokens.append(tok)
+
+    scored = []
+    for p in proposals_list:
+        if not isinstance(p, dict):
+            continue
+        cm_txt = " ".join(str(c.get("text", "")) for c in (p.get("comments") or []) if isinstance(c, dict))
+        hay_raw = f"{p.get('prop_id','')} {p.get('prod_name','')} {p.get('sheet_name','')} {p.get('file_name','')} {p.get('memo','')} {cm_txt}"
+        hay_n = _norm_key(hay_raw)
+        score = 0
+        if sk_norm and len(sk_norm) >= 4 and sk_norm in hay_n:
+            score += 100
+        for tk in nm_tokens[:6]:
+            if _norm_key(tk) in hay_n:
+                score += 15
+        if score > 0:
+            scored.append((score, str(_get_proposal_ym(p) or ""), str(p.get("updated_at") or ""), p))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return [x[3] for x in scored[:limit]]
+
+
+def render_sku_oneclick_tab(
+    *,
+    act_idx,
+    res_skus,
+    sku_pool,
+    parent_cust_df,
+    df,
+    s_ym,
+    e_ym,
+    ly_s_ym,
+    ly_e_ym,
+    period_label,
+    cost_master_dict,
+    jan_title_dict,
+    jan_master_dict,
+    member_default_min_map,
+    member_cust_sku_map,
+    logi_inv_map,
+    yayoi_kakuho_map,
+    hacchu_master_map,
+    norm_comp_fn,
+    render_universal_table,
+    generate_multisheet_excel_bytes_fn,
+    proposals_list=None,
+    prop_ctx=None,
+):
+    """Tab 1: 親リストを消さずに ABO-2830A / ABO-2710A / ABO-20050 等を1クリック切替（360°カルテ）"""
+    today_s = _now_jst_safe().strftime("%Y/%m/%d")
+    today_fn = _now_jst_safe().strftime("%Y%m%d")
+    sel_key = f"_ai_inline_sku_{act_idx}"
+    sb_key = f"ai_inline_sku_sb_{act_idx}"
+    cmp_key = f"ai_cmp_skus_{act_idx}"
+
+    default_sk = res_skus[0] if res_skus else (sku_pool[0] if sku_pool else "")
+    if sel_key not in st.session_state or not st.session_state.get(sel_key):
+        st.session_state[sel_key] = default_sk
+
+    pool_opts = sku_pool[:400]
+    if st.session_state[sel_key] and st.session_state[sel_key] not in pool_opts:
+        pool_opts = [st.session_state[sel_key]] + pool_opts
+    if sb_key not in st.session_state or st.session_state.get(sb_key) not in pool_opts:
+        if pool_opts:
+            st.session_state[sb_key] = st.session_state[sel_key] if st.session_state[sel_key] in pool_opts else pool_opts[0]
+
+    # 上位8品番の1クリック切替チップボタン（親リストから即ジャンプ！）
+    top_chips = res_skus[:8]
+    if top_chips:
+        st.caption("👆 気になる品番をクリックすると、下の360°カルテが即切り替わります（上の防災トイレ等の分析結果は消えません）：")
+        for row_s in range(0, len(top_chips), 4):
+            chunk = top_chips[row_s: row_s + 4]
+            ccols = st.columns(len(chunk))
+            for ci, c_sk in enumerate(chunk):
+                is_on = (st.session_state.get(sel_key) == c_sk)
+                short_nm = str((jan_title_dict or {}).get(c_sk, ""))[:11]
+                with ccols[ci]:
+                    if st.button(
+                        f"{'▶ ' if is_on else '📦 '}{c_sk} {short_nm}",
+                        key=f"ai_chip_sku_{act_idx}_{row_s + ci}",
+                        type="primary" if is_on else "secondary",
+                        use_container_width=True,
+                    ):
+                        st.session_state[sel_key] = c_sk
+                        st.session_state[sb_key] = c_sk
+                        st.rerun()
+
+    # 任意の品番を直接検索選択できるプルダウン ＋ 比較リスト追加ボタン
+    def _on_sb_change():
+        v = st.session_state.get(sb_key)
+        if v:
+            st.session_state[sel_key] = v
+
+    sc_left, sc_right = st.columns([3.2, 1.3])
+    with sc_left:
+        if pool_opts:
+            st.selectbox(
+                "🔍 他の品番も直接検索・切替（現在の結果が上位に並んでいます）",
+                pool_opts,
+                format_func=lambda s: f"{s} ｜ {(jan_title_dict or {}).get(s, '')[:28]}",
+                key=sb_key,
+                on_change=_on_sb_change,
+            )
+    active_sk = st.session_state.get(sel_key) or st.session_state.get(sb_key) or ""
+    with sc_right:
+        st.write("")
+        if active_sk:
+            cur_cmp_list = list(st.session_state.get(cmp_key) or (res_skus[:3] if len(res_skus) >= 2 else sku_pool[:2]))
+            already_in = active_sk in cur_cmp_list
+            if st.button(
+                "✅ 比較タブに追加済み" if already_in else f"➕ {active_sk} を比較に追加",
+                key=f"ai_add_cmp_{act_idx}_{active_sk}",
+                use_container_width=True,
+                disabled=already_in or len(cur_cmp_list) >= 8,
+                help="横の「⚖️ 複数品番を並べて徹底比較」タブの比較リストに追加します",
+            ):
+                cur_cmp_list.append(active_sk)
+                st.session_state[cmp_key] = cur_cmp_list
+                st.toast(f"「{active_sk}」を比較タブに追加しました！「⚖️ 複数品番を並べて徹底比較」タブで見比べられます。")
+                st.rerun()
+
+    if active_sk:
+        dos = build_single_sku_dossier(
+            active_sk, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+            parent_cust_pool=parent_cust_df,
+            cost_master_dict=cost_master_dict,
+            jan_title_dict=jan_title_dict,
+            jan_master_dict=jan_master_dict,
+            member_default_min_map=member_default_min_map,
+            member_cust_sku_map=member_cust_sku_map,
+            logi_inv_map=logi_inv_map,
+            yayoi_kakuho_map=yayoi_kakuho_map,
+            hacchu_master_map=hacchu_master_map,
+            norm_comp_fn=norm_comp_fn,
+        )
+        st.markdown(f"##### 📋 【`{dos['sku']}`】 {dos['name']}　`JAN: {dos['jan'] or '-'}`")
+        _render_kpi_strip_inline(dos["kpis"])
+
+        # 12ヶ月推移グラフ（左）＋ 単体カルテ出力ボタン＆所見（右）
+        g_col, i_col = st.columns([1.4, 1.0])
+        with g_col:
+            tdf = dos["trend_df"]
+            if go is not None and not tdf.empty:
+                fig_t = go.Figure()
+                fig_t.add_trace(go.Bar(x=tdf["年月"], y=tdf["数量"], name="数量(個)", marker_color="#2563eb", text=tdf["数量"].map(lambda v: f"{int(v):,}"), textposition="outside"))
+                fig_t.update_layout(
+                    title=dict(text=f"📅 {active_sk} 直近12ヶ月 売れ数推移", font=dict(size=13)),
+                    height=245, margin=dict(l=12, r=12, t=34, b=20),
+                    plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", yaxis=dict(gridcolor="#e2e8f0"),
+                )
+                st.plotly_chart(fig_t, use_container_width=True, config={"displayModeBar": False})
+        with i_col:
+            for ins in dos["insights"]:
+                st.markdown(f"- {ins}")
+            dos_tabs_ok = [(tl, td) for tl, td in dos["tabs"] if not td.empty]
+            if dos_tabs_ok:
+                d_pptx = generate_sales_assistant_pptx_bytes(dos, query_text=f"{active_sk} 商品カルテ", created_date=today_s, mode="meeting")
+                d_xlsx = generate_multisheet_excel_bytes_fn(
+                    [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "一覧", td) for tl, td in dos_tabs_ok],
+                    summary_rows=dos["summary_rows"], insights=dos["insights"], sort_by="qty",
+                )
+                b1, b2 = st.columns(2)
+                with b1:
+                    st.download_button(f"📊 {active_sk} PPTX", data=d_pptx, file_name=f"{active_sk}_カルテ_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", use_container_width=True, key=f"ai_dos_pptx_{act_idx}_{active_sk}")
+                with b2:
+                    st.download_button(f"📥 {active_sk} Excel", data=d_xlsx, file_name=f"{active_sk}_カルテ_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_dos_xlsx_{act_idx}_{active_sk}")
+
+        rel_props = match_proposals_for_sku(active_sk, dos["name"], proposals_list or [], limit=15)
+        dt1, dt2, dt3, dt4 = st.tabs([
+            f"🏢 購入全得意先（{len(dos['buyers_df'])}社・卸単価＆ロット単価付）",
+            f"🎯 同カテゴリ購入中だが {active_sk} 未導入（{len(dos['unadopted_df'])}社）",
+            f"📅 直近12ヶ月数値表（{len(dos['trend_df'])}ヶ月）",
+            f"💡 関連する商品提案資料（{len(rel_props)}件）",
+        ])
+        with dt1:
+            if not dos["buyers_df"].empty:
+                render_universal_table(dos["buyers_df"].head(200), max_h=300)
+            else:
+                st.info("対象期間の購入実績はありません。")
+        with dt2:
+            if not dos["unadopted_df"].empty:
+                render_universal_table(dos["unadopted_df"].head(100), max_h=300)
+            else:
+                st.info("同カテゴリ購入社はすべて導入済み、または単体分析モードです。")
+        with dt3:
+            if not dos["trend_df"].empty:
+                render_universal_table(dos["trend_df"], max_h=300)
+        with dt4:
+            if not rel_props:
+                st.info(f"「{active_sk} / {dos['name'][:20]}」に一致する商品提案ダッシュボード資料はまだありません。")
+            else:
+                rp_rows = []
+                for rp in rel_props:
+                    rp_rows.append({
+                        "提案ID": str(rp.get("prop_id") or ""),
+                        "提案年月": _get_proposal_ym(rp),
+                        "提案商品名": str(rp.get("prod_name") or ""),
+                        "提案者": str(rp.get("staff") or "未設定"),
+                        "進捗ステータス": str(rp.get("status") or "起案中"),
+                        "関連資料": str(rp.get("file_name") or rp.get("excel_file") or rp.get("pdf_file") or "-"),
+                        "概要・メモ": str(rp.get("memo") or "").replace("\n", " ")[:50] or "-",
+                        "更新日時": str(rp.get("updated_at") or "-"),
+                    })
+                render_universal_table(pd.DataFrame(rp_rows), max_h=240)
+                if prop_ctx:
+                    rp_map = {str(rp.get("prop_id") or ""): rp for rp in rel_props if rp.get("prop_id")}
+                    sel_rp_id = st.selectbox(
+                        "📥 原本資料を確認・DLする提案案件を選択",
+                        list(rp_map.keys()),
+                        format_func=lambda k: f"【{k}】{str(rp_map[k].get('prod_name',''))[:30]}（{_get_proposal_ym(rp_map[k])} / {rp_map[k].get('staff','未設定')}）",
+                        key=f"ai_dos_rp_sel_{act_idx}_{active_sk}",
+                    )
+                    rp_obj = rp_map[sel_rp_id]
+                    r_imgs, r_xlss, r_pdfs = find_proposal_attachments_all(
+                        prop_ctx, sel_rp_id, rp_obj.get("img_file", ""), rp_obj.get("excel_file", ""), rp_obj.get("pdf_file", "")
+                    )
+                    if rp_obj.get("drive_rel_path") and not (r_imgs or r_xlss or r_pdfs):
+                        fp_get = _fetch_proposal_file_from_gdrive(prop_ctx, rp_obj["drive_rel_path"])
+                        if fp_get and os.path.exists(fp_get):
+                            fx = os.path.splitext(fp_get)[1].lower()
+                            if fx in (".xlsx", ".xls"):
+                                r_xlss.append(fp_get)
+                            elif fx == ".pdf":
+                                r_pdfs.append(fp_get)
+                            elif fx in (".png", ".jpg", ".jpeg"):
+                                r_imgs.append(fp_get)
+                    dl_cand = (
+                        [("📊 原本ExcelをDL", p, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") for p in r_xlss]
+                        + [("📄 原本PDFをDL", p, "application/pdf") for p in r_pdfs]
+                        + [("🖼️ 画像をDL", p, "image/png") for p in r_imgs]
+                    )
+                    if dl_cand:
+                        rc_dl = st.columns(min(len(dl_cand), 3))
+                        for ri, (rlbl, rfp, rmime) in enumerate(dl_cand[:3]):
+                            try:
+                                with open(rfp, "rb") as f_rb:
+                                    rb_bytes = f_rb.read()
+                                with rc_dl[ri]:
+                                    st.download_button(
+                                        f"{rlbl}（{os.path.basename(rfp)[:16]}）",
+                                        data=rb_bytes,
+                                        file_name=os.path.basename(rfp),
+                                        mime=rmime,
+                                        use_container_width=True,
+                                        key=f"ai_dos_rp_dl_{act_idx}_{active_sk}_{sel_rp_id}_{ri}",
+                                    )
+                            except Exception:
+                                pass
+                    else:
+                        st.caption("※この提案案件に添付ファイルは見つかりませんでした。")
+
+
+def render_multi_sku_compare_tab(
+    *,
+    act_idx,
+    res_skus,
+    sku_pool,
+    df,
+    s_ym,
+    e_ym,
+    ly_s_ym,
+    ly_e_ym,
+    period_label,
+    cost_master_dict,
+    jan_title_dict,
+    member_default_min_map,
+    logi_inv_map,
+    yayoi_kakuho_map,
+    hacchu_master_map,
+    render_universal_table,
+    generate_multisheet_excel_bytes_fn,
+):
+    """Tab 2: 複数品番を並べて徹底比較（ABO-2830A vs ABO-2710A vs ABO-20050！）"""
+    today_s = _now_jst_safe().strftime("%Y/%m/%d")
+    today_fn = _now_jst_safe().strftime("%Y%m%d")
+    pool_opts = sku_pool[:400]
+    def_cmp = res_skus[:3] if len(res_skus) >= 2 else pool_opts[:3]
+    cmp_key = f"ai_cmp_skus_{act_idx}"
+    if cmp_key not in st.session_state:
+        st.session_state[cmp_key] = [s for s in def_cmp if s in pool_opts]
+    else:
+        st.session_state[cmp_key] = [s for s in st.session_state[cmp_key] if s in pool_opts]
+    cmp_skus = st.multiselect(
+        "⚖️ 見比べたい品番を複数選択してください（例：ABO-2830A, ABO-2710A, ABO-20050 — 最大8品番）",
+        pool_opts,
+        format_func=lambda s: f"{s} ｜ {(jan_title_dict or {}).get(s, '')[:20]}",
+        max_selections=8,
+        key=cmp_key,
+    )
+    if len(cmp_skus) >= 2:
+        cmp_res = build_multi_sku_comparison(
+            cmp_skus, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
+            cost_master_dict=cost_master_dict,
+            jan_title_dict=jan_title_dict,
+            member_default_min_map=member_default_min_map,
+            logi_inv_map=logi_inv_map,
+            yayoi_kakuho_map=yayoi_kakuho_map,
+            hacchu_master_map=hacchu_master_map,
+        )
+        _render_kpi_strip_inline(cmp_res["kpis"])
+        for ins in cmp_res["insights"]:
+            st.markdown(f"- {ins}")
+
+        t_long = cmp_res["trend_long_df"]
+        if go is not None and not t_long.empty:
+            fig_ov = go.Figure()
+            palette = ["#2563eb", "#059669", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#be123c", "#475569"]
+            for si, sk in enumerate(cmp_skus):
+                s_sub = t_long[t_long["商品コード"] == sk]
+                if not s_sub.empty:
+                    fig_ov.add_trace(go.Scatter(
+                        x=s_sub["年月"], y=s_sub["数量"], mode="lines+markers",
+                        name=f"{sk}", line=dict(width=2.6, color=palette[si % len(palette)]),
+                    ))
+            fig_ov.update_layout(
+                title=dict(text="📈 選択品番 直近12ヶ月 売れ数トレンド重ね合わせ比較", font=dict(size=13.5)),
+                height=275, margin=dict(l=16, r=16, t=36, b=24),
+                plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", yaxis=dict(gridcolor="#e2e8f0"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_ov, use_container_width=True, config={"displayModeBar": False})
+
+        cmp_tabs_ok = [(tl, td) for tl, td in cmp_res["tabs"] if not td.empty]
+        if cmp_tabs_ok:
+            c_pptx = generate_sales_assistant_pptx_bytes(cmp_res, query_text=f"{' vs '.join(cmp_skus)} 比較", created_date=today_s, mode="meeting")
+            c_xlsx = generate_multisheet_excel_bytes_fn(
+                [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "比較", td) for tl, td in cmp_tabs_ok],
+                summary_rows=cmp_res["summary_rows"], insights=cmp_res["insights"], sort_by="qty",
+            )
+            cb1, cb2 = st.columns(2)
+            with cb1:
+                st.download_button("📊 この複数品番比較を PowerPoint (.pptx) 保存", data=c_pptx, file_name=f"品番比較_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", type="primary", use_container_width=True, key=f"ai_cmp_pptx_{act_idx}")
+            with cb2:
+                st.download_button("📥 この複数品番比較を Excel (.xlsx) 保存", data=c_xlsx, file_name=f"品番比較_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_cmp_xlsx_{act_idx}")
+
+        ct1, ct2 = st.tabs([
+            f"📊 横並びスペック＆実績比較（{len(cmp_res['summary_df'])}品番）",
+            f"🔀 得意先×選択品番 導入マトリクス（{len(cmp_res['matrix_df'])}社・未導入提案付き）",
+        ])
+        with ct1:
+            render_universal_table(cmp_res["summary_df"], max_h=310)
+        with ct2:
+            if not cmp_res["matrix_df"].empty:
+                render_universal_table(cmp_res["matrix_df"].head(200), max_h=330)
+    else:
+        st.info("👆 2品番以上を選択すると、横並び比較表・12ヶ月重ね合わせグラフ・得意先×品番クロス導入マトリクスが即表示されます！")
+
+
+def render_multi_cust_compare_tab(
+    *,
+    act_idx,
+    res_custs,
+    cust_pool,
+    df,
+    s_ym,
+    e_ym,
+    ly_s_ym,
+    ly_e_ym,
+    period_label,
+    render_universal_table,
+):
+    """Tab 3: 複数会社を並べて徹底比較"""
+    pool_opts = cust_pool[:400]
+    def_cc = res_custs[:3] if len(res_custs) >= 2 else pool_opts[:3]
+    cc_key = f"ai_cmp_custs_{act_idx}"
+    if cc_key not in st.session_state:
+        st.session_state[cc_key] = [c for c in def_cc if c in pool_opts]
+    else:
+        st.session_state[cc_key] = [c for c in st.session_state[cc_key] if c in pool_opts]
+    cmp_custs = st.multiselect(
+        "🏢 見比べたい得意先を複数選択してください（最大6社）",
+        pool_opts,
+        max_selections=6,
+        key=cc_key,
+    )
+    if len(cmp_custs) >= 2:
+        c_cmp = build_multi_customer_comparison(cmp_custs, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label)
+        tlc = c_cmp["trend_long_df"]
+        if go is not None and not tlc.empty:
+            fig_cc = go.Figure()
+            palette = ["#0d9488", "#2563eb", "#d97706", "#dc2626", "#7c3aed", "#475569"]
+            for ci_k, cn in enumerate(cmp_custs):
+                c_sub_t = tlc[tlc["得意先名"] == cn]
+                if not c_sub_t.empty:
+                    fig_cc.add_trace(go.Scatter(
+                        x=c_sub_t["年月"], y=c_sub_t["販売金額"], mode="lines+markers",
+                        name=cn.replace("株式会社", "㈱")[:14],
+                        line=dict(width=2.6, color=palette[ci_k % len(palette)]),
+                    ))
+            fig_cc.update_layout(
+                title=dict(text="📈 選択得意先 直近12ヶ月 売上トレンド比較", font=dict(size=13.5)),
+                height=265, margin=dict(l=16, r=16, t=36, b=24),
+                plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", yaxis=dict(gridcolor="#e2e8f0"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_cc, use_container_width=True, config={"displayModeBar": False})
+
+        cct1, cct2 = st.tabs([
+            f"🏢 会社別 横並び比較（{len(c_cmp['summary_df'])}社）",
+            f"🎯 商品×選択会社 導入ギャップ表（片方だけ買ってる商品）",
+        ])
+        with cct1:
+            render_universal_table(c_cmp["summary_df"], max_h=300)
+        with cct2:
+            if not c_cmp["gap_df"].empty:
+                render_universal_table(c_cmp["gap_df"], max_h=330)
+    else:
+        st.info("👆 2社以上を選択すると、売上推移の重ね合わせグラフと「A社は買ってるけどB社は未導入の商品」ギャップ表が即表示されます！")
+
+
 def render_inline_sku_and_cust_inspector(
     *,
     act_idx,
@@ -460,14 +886,7 @@ def render_inline_sku_and_cust_inspector(
     render_universal_table,
     generate_multisheet_excel_bytes_fn,
 ):
-    """
-    🔬 親の抽出結果（防災トイレ等）を保ったまま、その場で
-      ・ABO-2830A / ABO-2710A / ABO-20050 を 1クリックで次々深掘り（360°商品カルテ）
-      ・複数品番を並べて徹底比較（比較表＋12ヶ月重ね合わせグラフ＋得意先×品番導入マトリクス＋PPTX/Excel保存）
-      ・複数得意先を並べて徹底比較（12ヶ月比較＋商品導入ギャップ表）
-    を行えるエース営業マン用インライン比較・深掘りパネルを描画する。
-    """
-    # 現在の結果に含まれる品番・得意先を上位順に収集
+    """後方互換のスタンドアロン3タブ描画ラッパー"""
     res_skus = []
     res_custs = []
     parent_cust_df = pd.DataFrame()
@@ -488,9 +907,6 @@ def render_inline_sku_and_cust_inspector(
     ly_s_ym = cur_parsed.get("ly_s_ym", "")
     ly_e_ym = cur_parsed.get("ly_e_ym", "")
     period_label = cur_parsed.get("period_label", "")
-    today_s = _now_jst_safe().strftime("%Y/%m/%d")
-    today_fn = _now_jst_safe().strftime("%Y%m%d")
-
     sku_pool = res_skus + [s for s in all_skus if s not in res_skus]
     cust_pool = res_custs + [c for c in all_customers if c not in res_custs]
 
@@ -501,229 +917,29 @@ def render_inline_sku_and_cust_inspector(
             "⚖️ 複数品番を並べて徹底比較",
             "🏢 複数会社を並べて徹底比較",
         ])
-
-        # ==========================================================
-        # Tab 1: 品番を1クリック切替（ABO-2830A → ABO-2710A → ABO-20050 を即確認！）
-        # ==========================================================
         with insp_t1:
-            sel_key = f"_ai_inline_sku_{act_idx}"
-            if sel_key not in st.session_state:
-                st.session_state[sel_key] = res_skus[0] if res_skus else (all_skus[0] if all_skus else "")
-
-            # 上位8品番の1クリック切替チップボタン（親リストから即ジャンプ！）
-            top_chips = res_skus[:8]
-            if top_chips:
-                st.caption("👆 気になる品番をクリックすると、下の360°カルテが即切り替わります（親の分析は消えません）：")
-                for row_s in range(0, len(top_chips), 4):
-                    chunk = top_chips[row_s: row_s + 4]
-                    ccols = st.columns(len(chunk))
-                    for ci, c_sk in enumerate(chunk):
-                        is_on = (st.session_state.get(sel_key) == c_sk)
-                        short_nm = str((jan_title_dict or {}).get(c_sk, ""))[:10]
-                        with ccols[ci]:
-                            if st.button(
-                                f"{'▶ ' if is_on else '📦 '}{c_sk} {short_nm}",
-                                key=f"ai_chip_sku_{act_idx}_{row_s + ci}",
-                                type="primary" if is_on else "secondary",
-                                use_container_width=True,
-                            ):
-                                st.session_state[sel_key] = c_sk
-                                st.rerun()
-
-            # 任意の品番を直接検索選択できるプルダウン（57品番以上でも一発指定！）
-            cur_sk = st.session_state.get(sel_key) or (sku_pool[0] if sku_pool else "")
-            pick_idx = sku_pool.index(cur_sk) if cur_sk in sku_pool else 0
-            picked_sk = st.selectbox(
-                "🔍 他の品番も直接検索・切替（現在の結果が上位に並んでいます）",
-                sku_pool[:400],
-                index=min(pick_idx, max(0, min(len(sku_pool), 400) - 1)),
-                format_func=lambda s: f"{s} ｜ {(jan_title_dict or {}).get(s, '')[:28]}",
-                key=f"ai_inline_sku_sb_{act_idx}",
-            ) if sku_pool else ""
-            if picked_sk and picked_sk != st.session_state.get(sel_key):
-                st.session_state[sel_key] = picked_sk
-
-            active_sk = st.session_state.get(sel_key)
-            if active_sk:
-                dos = build_single_sku_dossier(
-                    active_sk, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
-                    parent_cust_pool=parent_cust_df,
-                    cost_master_dict=cost_master_dict,
-                    jan_title_dict=jan_title_dict,
-                    jan_master_dict=jan_master_dict,
-                    member_default_min_map=member_default_min_map,
-                    member_cust_sku_map=member_cust_sku_map,
-                    logi_inv_map=logi_inv_map,
-                    yayoi_kakuho_map=yayoi_kakuho_map,
-                    hacchu_master_map=hacchu_master_map,
-                    norm_comp_fn=norm_comp_fn,
-                )
-                st.markdown(f"##### 📋 【`{dos['sku']}`】 {dos['name']}　`JAN: {dos['jan'] or '-'}`")
-                _render_kpi_strip_inline(dos["kpis"])
-
-                # 12ヶ月推移グラフ（左）＋ 単体カルテ出力ボタン＆所見（右）
-                g_col, i_col = st.columns([1.4, 1.0])
-                with g_col:
-                    tdf = dos["trend_df"]
-                    if go is not None and not tdf.empty:
-                        fig_t = go.Figure()
-                        fig_t.add_trace(go.Bar(x=tdf["年月"], y=tdf["数量"], name="数量(個)", marker_color="#2563eb", text=tdf["数量"].map(lambda v: f"{int(v):,}"), textposition="outside"))
-                        fig_t.update_layout(
-                            title=dict(text=f"📅 {active_sk} 直近12ヶ月 売れ数推移", font=dict(size=13)),
-                            height=250, margin=dict(l=12, r=12, t=34, b=20),
-                            plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", yaxis=dict(gridcolor="#e2e8f0"),
-                        )
-                        st.plotly_chart(fig_t, use_container_width=True, config={"displayModeBar": False})
-                with i_col:
-                    for ins in dos["insights"]:
-                        st.markdown(f"- {ins}")
-                    dos_tabs_ok = [(tl, td) for tl, td in dos["tabs"] if not td.empty]
-                    if dos_tabs_ok:
-                        d_pptx = generate_sales_assistant_pptx_bytes(dos, query_text=f"{active_sk} 商品カルテ", created_date=today_s, mode="meeting")
-                        d_xlsx = generate_multisheet_excel_bytes_fn(
-                            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "一覧", td) for tl, td in dos_tabs_ok],
-                            summary_rows=dos["summary_rows"], insights=dos["insights"], sort_by="qty",
-                        )
-                        b1, b2 = st.columns(2)
-                        with b1:
-                            st.download_button(f"📊 {active_sk} PPTX", data=d_pptx, file_name=f"{active_sk}_カルテ_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", use_container_width=True, key=f"ai_dos_pptx_{act_idx}_{active_sk}")
-                        with b2:
-                            st.download_button(f"📥 {active_sk} Excel", data=d_xlsx, file_name=f"{active_sk}_カルテ_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_dos_xlsx_{act_idx}_{active_sk}")
-
-                dt1, dt2, dt3 = st.tabs([
-                    f"🏢 購入全得意先（{len(dos['buyers_df'])}社・卸単価＆ロット単価付）",
-                    f"🎯 同カテゴリ購入中だが {active_sk} 未導入（{len(dos['unadopted_df'])}社）",
-                    f"📅 直近12ヶ月数値表（{len(dos['trend_df'])}ヶ月）",
-                ])
-                with dt1:
-                    if not dos["buyers_df"].empty:
-                        render_universal_table(dos["buyers_df"].head(200), max_h=320)
-                    else:
-                        st.info("対象期間の購入実績はありません。")
-                with dt2:
-                    if not dos["unadopted_df"].empty:
-                        render_universal_table(dos["unadopted_df"].head(100), max_h=320)
-                    else:
-                        st.info("同カテゴリ購入社はすべて導入済み、または単体分析モードです。")
-                with dt3:
-                    if not dos["trend_df"].empty:
-                        render_universal_table(dos["trend_df"], max_h=320)
-
-        # ==========================================================
-        # Tab 2: 複数品番を並べて徹底比較（ABO-2830A vs ABO-2710A vs ABO-20050！）
-        # ==========================================================
+            render_sku_oneclick_tab(
+                act_idx=act_idx, res_skus=res_skus, sku_pool=sku_pool, parent_cust_df=parent_cust_df,
+                df=df, s_ym=s_ym, e_ym=e_ym, ly_s_ym=ly_s_ym, ly_e_ym=ly_e_ym, period_label=period_label,
+                cost_master_dict=cost_master_dict, jan_title_dict=jan_title_dict, jan_master_dict=jan_master_dict,
+                member_default_min_map=member_default_min_map, member_cust_sku_map=member_cust_sku_map,
+                logi_inv_map=logi_inv_map, yayoi_kakuho_map=yayoi_kakuho_map, hacchu_master_map=hacchu_master_map,
+                norm_comp_fn=norm_comp_fn, render_universal_table=render_universal_table,
+                generate_multisheet_excel_bytes_fn=generate_multisheet_excel_bytes_fn,
+            )
         with insp_t2:
-            def_cmp = res_skus[:3] if len(res_skus) >= 2 else sku_pool[:3]
-            cmp_skus = st.multiselect(
-                "⚖️ 見比べたい品番を複数選択してください（例：ABO-2830A, ABO-2710A, ABO-20050 — 最大8品番）",
-                sku_pool[:400],
-                default=[s for s in def_cmp if s in sku_pool[:400]],
-                format_func=lambda s: f"{s} ｜ {(jan_title_dict or {}).get(s, '')[:20]}",
-                max_selections=8,
-                key=f"ai_cmp_skus_{act_idx}",
+            render_multi_sku_compare_tab(
+                act_idx=act_idx, res_skus=res_skus, sku_pool=sku_pool,
+                df=df, s_ym=s_ym, e_ym=e_ym, ly_s_ym=ly_s_ym, ly_e_ym=ly_e_ym, period_label=period_label,
+                cost_master_dict=cost_master_dict, jan_title_dict=jan_title_dict,
+                member_default_min_map=member_default_min_map, logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map, hacchu_master_map=hacchu_master_map,
+                render_universal_table=render_universal_table,
+                generate_multisheet_excel_bytes_fn=generate_multisheet_excel_bytes_fn,
             )
-            if len(cmp_skus) >= 2:
-                cmp_res = build_multi_sku_comparison(
-                    cmp_skus, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label,
-                    cost_master_dict=cost_master_dict,
-                    jan_title_dict=jan_title_dict,
-                    member_default_min_map=member_default_min_map,
-                    logi_inv_map=logi_inv_map,
-                    yayoi_kakuho_map=yayoi_kakuho_map,
-                    hacchu_master_map=hacchu_master_map,
-                )
-                _render_kpi_strip_inline(cmp_res["kpis"])
-                for ins in cmp_res["insights"]:
-                    st.markdown(f"- {ins}")
-
-                # 12ヶ月トレンド重ね合わせ折れ線グラフ
-                t_long = cmp_res["trend_long_df"]
-                if go is not None and not t_long.empty:
-                    fig_ov = go.Figure()
-                    palette = ["#2563eb", "#059669", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#be123c", "#475569"]
-                    for si, sk in enumerate(cmp_skus):
-                        s_sub = t_long[t_long["商品コード"] == sk]
-                        if not s_sub.empty:
-                            fig_ov.add_trace(go.Scatter(
-                                x=s_sub["年月"], y=s_sub["数量"], mode="lines+markers",
-                                name=f"{sk}", line=dict(width=2.6, color=palette[si % len(palette)]),
-                            ))
-                    fig_ov.update_layout(
-                        title=dict(text="📈 選択品番 直近12ヶ月 売れ数トレンド重ね合わせ比較", font=dict(size=13.5)),
-                        height=280, margin=dict(l=16, r=16, t=36, b=24),
-                        plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", yaxis=dict(gridcolor="#e2e8f0"),
-                        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
-                    )
-                    st.plotly_chart(fig_ov, use_container_width=True, config={"displayModeBar": False})
-
-                # 比較レポート PPTX / Excel 即保存
-                cmp_tabs_ok = [(tl, td) for tl, td in cmp_res["tabs"] if not td.empty]
-                if cmp_tabs_ok:
-                    c_pptx = generate_sales_assistant_pptx_bytes(cmp_res, query_text=f"{' vs '.join(cmp_skus)} 比較", created_date=today_s, mode="meeting")
-                    c_xlsx = generate_multisheet_excel_bytes_fn(
-                        [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "比較", td) for tl, td in cmp_tabs_ok],
-                        summary_rows=cmp_res["summary_rows"], insights=cmp_res["insights"], sort_by="qty",
-                    )
-                    cb1, cb2 = st.columns(2)
-                    with cb1:
-                        st.download_button("📊 この複数品番比較を PowerPoint (.pptx) 保存", data=c_pptx, file_name=f"品番比較_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", type="primary", use_container_width=True, key=f"ai_cmp_pptx_{act_idx}")
-                    with cb2:
-                        st.download_button("📥 この複数品番比較を Excel (.xlsx) 保存", data=c_xlsx, file_name=f"品番比較_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_cmp_xlsx_{act_idx}")
-
-                ct1, ct2 = st.tabs([
-                    f"📊 横並びスペック＆実績比較（{len(cmp_res['summary_df'])}品番）",
-                    f"🔀 得意先×選択品番 導入マトリクス（{len(cmp_res['matrix_df'])}社・未導入提案付き）",
-                ])
-                with ct1:
-                    render_universal_table(cmp_res["summary_df"], max_h=320)
-                with ct2:
-                    if not cmp_res["matrix_df"].empty:
-                        render_universal_table(cmp_res["matrix_df"].head(200), max_h=340)
-            else:
-                st.info("👆 2品番以上を選択すると、横並び比較表・12ヶ月重ね合わせグラフ・得意先×品番クロス導入マトリクスが即表示されます！")
-
-        # ==========================================================
-        # Tab 3: 複数会社を並べて徹底比較
-        # ==========================================================
         with insp_t3:
-            def_cc = res_custs[:3] if len(res_custs) >= 2 else cust_pool[:3]
-            cmp_custs = st.multiselect(
-                "🏢 見比べたい得意先を複数選択してください（最大6社）",
-                cust_pool[:400],
-                default=[c for c in def_cc if c in cust_pool[:400]],
-                max_selections=6,
-                key=f"ai_cmp_custs_{act_idx}",
+            render_multi_cust_compare_tab(
+                act_idx=act_idx, res_custs=res_custs, cust_pool=cust_pool,
+                df=df, s_ym=s_ym, e_ym=e_ym, ly_s_ym=ly_s_ym, ly_e_ym=ly_e_ym, period_label=period_label,
+                render_universal_table=render_universal_table,
             )
-            if len(cmp_custs) >= 2:
-                c_cmp = build_multi_customer_comparison(cmp_custs, df, s_ym, e_ym, ly_s_ym, ly_e_ym, period_label)
-                tlc = c_cmp["trend_long_df"]
-                if go is not None and not tlc.empty:
-                    fig_cc = go.Figure()
-                    palette = ["#0d9488", "#2563eb", "#d97706", "#dc2626", "#7c3aed", "#475569"]
-                    for ci_k, cn in enumerate(cmp_custs):
-                        c_sub_t = tlc[tlc["得意先名"] == cn]
-                        if not c_sub_t.empty:
-                            fig_cc.add_trace(go.Scatter(
-                                x=c_sub_t["年月"], y=c_sub_t["販売金額"], mode="lines+markers",
-                                name=cn.replace("株式会社", "㈱")[:14],
-                                line=dict(width=2.6, color=palette[ci_k % len(palette)]),
-                            ))
-                    fig_cc.update_layout(
-                        title=dict(text="📈 選択得意先 直近12ヶ月 売上トレンド比較", font=dict(size=13.5)),
-                        height=270, margin=dict(l=16, r=16, t=36, b=24),
-                        plot_bgcolor="#ffffff", paper_bgcolor="#ffffff", yaxis=dict(gridcolor="#e2e8f0"),
-                        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
-                    )
-                    st.plotly_chart(fig_cc, use_container_width=True, config={"displayModeBar": False})
-
-                cct1, cct2 = st.tabs([
-                    f"🏢 会社別 横並び比較（{len(c_cmp['summary_df'])}社）",
-                    f"🎯 商品×選択会社 導入ギャップ表（片方だけ買ってる商品）",
-                ])
-                with cct1:
-                    render_universal_table(c_cmp["summary_df"], max_h=300)
-                with cct2:
-                    if not c_cmp["gap_df"].empty:
-                        render_universal_table(c_cmp["gap_df"], max_h=340)
-            else:
-                st.info("👆 2社以上を選択すると、売上推移の重ね合わせグラフと「A社は買ってるけどB社は未導入の商品」ギャップ表が即表示されます！")

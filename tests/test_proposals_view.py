@@ -6,6 +6,9 @@ import unittest
 from views.proposals_view import (
     _get_proposal_stale_days,
     _get_proposal_ym,
+    _infer_proposal_member_from_path,
+    _infer_proposal_ym_from_path,
+    _merge_scanned_proposal_items,
     _parse_drive_extracted_proposals_cached,
     apply_proposals_mutations,
     build_proposals_notebook_markdown,
@@ -136,6 +139,31 @@ class TestProposalsView(unittest.TestCase):
         self.assertIn("省スペース設計", md)
         self.assertIn("高評価", md)
         self.assertIn("水原", md)
+
+    def test_scan_ym_member_inference_and_order_preserving_merge(self):
+        # 12月フォルダ・各命名パターンからの年月＆担当者推定
+        self.assertEqual(_infer_proposal_ym_from_path("2026年12月/水原_新防災トイレ.xlsx"), "2026-12")
+        self.assertEqual(_infer_proposal_ym_from_path("2026年/12月/西山_企画書.pdf"), "2026-12")
+        self.assertEqual(_infer_proposal_ym_from_path("2612/新企画案.xlsx"), "2026-12")
+        self.assertEqual(_infer_proposal_member_from_path("2026年12月/水原_新防災トイレ.xlsx"), "水原")
+        self.assertEqual(_infer_proposal_member_from_path("2026年12月/無記名案.xlsx"), "未設定")
+
+        # 既存11月分の順序を100%保持したまま、12月新規追加分だけ末尾追記されること（既存prop_idズレ防止）
+        existing = [
+            {"rel_path": "2026年11月/既存A.xlsx", "file_name": "既存A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存A", "member": "水原", "updated_at": "2026/11/10 10:00", "sheets": ["案1"]},
+        ]
+        scanned = [
+            {"rel_path": "2026年11月/既存A.xlsx", "file_name": "既存A.xlsx", "ext": "xlsx", "ym": "2026-11", "title": "既存A", "member": "水原", "updated_at": "2026/11/15 12:00", "sheets": ["案1", "案2"]},
+            {"rel_path": "2026年12月/水原_12月新案.xlsx", "file_name": "水原_12月新案.xlsx", "ext": "xlsx", "ym": "2026-12", "title": "水原_12月新案", "member": "水原", "updated_at": "2026/12/11 09:00", "sheets": ["防災LED"]},
+        ]
+        merged, added, updated = _merge_scanned_proposal_items(existing, scanned)
+        self.assertEqual(added, 1)
+        self.assertEqual(updated, 1)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["rel_path"], "2026年11月/既存A.xlsx")
+        self.assertEqual(merged[0]["sheets"], ["案1", "案2"])
+        self.assertEqual(merged[1]["rel_path"], "2026年12月/水原_12月新案.xlsx")
+        self.assertEqual(merged[1]["ym"], "2026-12")
 
 
 if __name__ == "__main__":

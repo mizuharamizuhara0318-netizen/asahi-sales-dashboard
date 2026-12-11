@@ -17,6 +17,7 @@ from views.ai_deepdive_panel import (
     build_single_sku_dossier,
     build_multi_sku_comparison,
     build_multi_customer_comparison,
+    match_proposals_for_sku,
 )
 from views.ai_assistant_view import (
     _norm_search_text,
@@ -34,6 +35,7 @@ from views.ai_assistant_view import (
     execute_trend_mover_query,
     execute_repeat_overdue_query,
     execute_morning_briefing_query,
+    execute_proposal_docs_query,
     _resolve_target_customer_group,
     build_sales_document_kit,
     generate_multisheet_excel_bytes,
@@ -678,6 +680,51 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertEqual(len(c_cmp["summary_df"]), 2)
         gap_20050 = c_cmp["gap_df"][c_cmp["gap_df"]["商品コード"] == "ABO-20050"].iloc[0]
         self.assertIn("くらしダミー", gap_20050["未導入の会社"])
+
+    def test_proposal_docs_query_and_sku_proposal_matching(self):
+        df = _make_dummy_df()
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=["水原", "西山", "川村"],
+            valid_ym=["2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+        # 1) 商品提案ダッシュボード資料検索インテント判定（得意先向け「提案してない」とは衝突しないこと）
+        p_doc12 = parse_sales_query("商品提案の12月の資料を出して", **common)
+        self.assertEqual(p_doc12["intent"], "proposal_docs")
+        self.assertTrue(p_doc12["period_explicit"])
+
+        dummy_props = [
+            {
+                "prop_id": "2611-001", "prod_name": "緊急トイレ 抗菌シート", "staff": "西山",
+                "status": "サンプル確認", "target_date": "2026-11", "memo": "ABO-20010関連の改良案",
+                "file_name": "11月提案.xlsx", "drive_ext": "XLSX", "comments": [], "likes": ["水原"],
+                "updated_at": "2026/11/18 10:00",
+            },
+            {
+                "prop_id": "2612-001", "prod_name": "防災LEDランタン", "staff": "水原",
+                "status": "採用・商品化", "target_date": "2026-12", "memo": "12月新企画",
+                "file_name": "12月企画.xlsx", "drive_ext": "XLSX",
+                "comments": [{"at": "2026/12/10 11:00", "author": "川村", "text": "売れそう"}],
+                "likes": ["川村", "西山"], "updated_at": "2026/12/10 11:00",
+            },
+        ]
+        # 2) 12月フィルタ実行
+        res_12 = execute_proposal_docs_query(
+            dummy_props, "商品提案の12月の資料を出して",
+            s_ym=p_doc12["s_ym"], e_ym=p_doc12["e_ym"], period_explicit=True,
+        )
+        self.assertEqual(len(res_12["matched_proposals"]), 1)
+        self.assertEqual(res_12["matched_proposals"][0]["prop_id"], "2612-001")
+        self.assertEqual(res_12["df"].iloc[0]["提案商品名"], "防災LEDランタン")
+
+        # 3) 360°カルテ用：品番 ABO-20010 に関連する提案を自動照合
+        hits = match_proposals_for_sku("ABO-20010", "防臭・抗菌・消臭 緊急トイレ10回分", dummy_props)
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertEqual(hits[0]["prop_id"], "2611-001")
 
 
 if __name__ == "__main__":

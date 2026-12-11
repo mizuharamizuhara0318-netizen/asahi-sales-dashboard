@@ -4008,7 +4008,11 @@ def render_universal_table(df_data, max_h=600):
     left_cols = {
         "得意先名", "商品コード", "商品名", "商品番号", "ランク名", "担当者", "客先名", "販売価格帯",
         "提案商品名", "提案者", "進捗ステータス", "資料", "目標時期", "進捗メモ", "更新日時",
-        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "タイトル", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県", "商品管理番号", "親ジャンル", "ジャンル", "売れない原因・診断詳細", "推奨改善アクション"
+        "キャンペーン名", "原価根拠", "整理方針", "ROAS帯", "ターゲティング", "NEWS区分", "商品概要", "備考", "受注番号", "SKU", "タイトル", "社内商品名", "フルフィルメントセンター", "配送業者", "追跡番号", "都道府県", "商品管理番号", "親ジャンル", "ジャンル", "売れない原因・診断詳細", "推奨改善アクション",
+        "主な伸長要因（得意先）", "主な減少要因（得意先）", "提案チャンス（未導入品番）",
+        "アクション提案", "前年主力商品", "定番リピート商品", "欠品リスク", "提案状況",
+        "おすすめ理由", "提案理由", "提案ID", "元資料", "シート名", "最新コメント",
+        "概要・メモ", "導入ギャップ", "未導入品番", "未導入の会社", "関連資料", "診断・アクション", "比較項目",
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -6121,6 +6125,13 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "hacchu_master_map": hacchu_master_map,
         "_norm_comp_key_strict": _norm_comp_key_strict,
         "render_universal_table": render_universal_table,
+        "BASE_DIR": BASE_DIR,
+        "BASE_SHARE": BASE_SHARE,
+        "OTHER_DATA_DIR": OTHER_DATA_DIR,
+        "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
+        "_load_newest_json_from_paths": _load_newest_json_from_paths,
+        "_fetch_latest_json_from_gdrive": _fetch_latest_json_from_gdrive,
+        "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
     })
 
 # parse_month_day_from_csv_name 〜 画面本体は views/amazon_daily_view.py へ分離済み

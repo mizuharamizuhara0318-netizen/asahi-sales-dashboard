@@ -195,20 +195,372 @@ def _parse_drive_extracted_proposals_cached(cp_path, cp_mtime, cp_size):
         return [], ""
 
 
+def _infer_proposal_ym_from_path(rel_path, mtime_dt=None):
+    """商品提案フォルダの相対パス・ファイル名から年月（YYYY-MM）を推定する"""
+    s = str(rel_path or "").replace("\\", "/")
+    # 1) 明示的な YYYY-MM / YYYY年MM月 / YYYY/MM / YYYY_MM
+    m_full = re.search(r'(20\d{2})\s*[-/_年\.]\s*(\d{1,2})(?:\s*月)?(?:\D|$)', s)
+    if m_full:
+        y, mo = int(m_full.group(1)), int(m_full.group(2))
+        if 1 <= mo <= 12:
+            return f"{y:04d}-{mo:02d}"
+    # 2) パス内に年(20XX)と別階層に「12月」がある場合（例: 2026年/12月/xxx.xlsx）
+    m_yr = re.search(r'(20\d{2})', s)
+    m_mo = re.search(r'(?:^|[/_\-\s（(])(1[0-2]|0?[1-9])月', s)
+    if m_mo:
+        yr = int(m_yr.group(1)) if m_yr else (mtime_dt.year if mtime_dt else _now_jst_safe().year)
+        return f"{yr:04d}-{int(m_mo.group(1)):02d}"
+    # 3) 4桁コンパクト表記（2612 / 26年12月）
+    m_s2 = re.search(r'(?:^|[/_\-\s])(2[4-9])年?(1[0-2]|0[1-9])(?:月|[/_\-\s.]|$)', s)
+    if m_s2:
+        return f"20{m_s2.group(1)}-{m_s2.group(2)}"
+    if mtime_dt is not None:
+        return mtime_dt.strftime("%Y-%m")
+    return _now_jst_safe().strftime("%Y-%m")
+
+
+def _infer_proposal_member_from_path(rel_path):
+    """相対パス・ファイル名から担当者名を自動推定する（長い名前を優先し『水原』が『原』に誤一致するのを防止）"""
+    s = str(rel_path or "")
+    for nm in sorted({str(v).strip() for v in STAFF_MAP.values() if str(v).strip()}, key=len, reverse=True):
+        if nm in s:
+            return nm
+    return "未設定"
+
+
+def _extract_excel_sheet_names_fast(file_path):
+    """Excelファイルからシート名一覧を高速・安全に取得する（ロック残し防止）"""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".xlsx":
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+            try:
+                return [str(n) for n in wb.sheetnames]
+            finally:
+                wb.close()
+        except Exception:
+            pass
+    try:
+        with pd.ExcelFile(file_path) as xf:
+            return [str(n) for n in xf.sheet_names]
+    except Exception:
+        return []
+
+
+def _merge_scanned_proposal_items(existing_items, scanned_items):
+    """
+    既存の proposals_drive_cache.json のアイテム順序を100%維持しつつ、
+    新規追加ファイル（12月分等）を末尾に追記・既存ファイルのシート/更新日時を最新化する純粋関数。
+    ※順序維持により既存 prop_id（例: 2611-001）とコメント・ステータスの紐づけズレを完全防止。
+    """
+    def _norm_rel(p):
+        return str(p or "").replace("\\", "/").strip("/").lower()
+
+    merged = [dict(it) for it in (existing_items or []) if isinstance(it, dict)]
+    by_rel = {}
+    for idx, it in enumerate(merged):
+        rk = _norm_rel(it.get("rel_path", ""))
+        if rk:
+            by_rel[rk] = idx
+
+    added = 0
+    updated = 0
+    new_additions = []
+    for sc in (scanned_items or []):
+        if not isinstance(sc, dict):
+            continue
+        rk = _norm_rel(sc.get("rel_path", ""))
+        if not rk:
+            continue
+        if rk in by_rel:
+            ex = merged[by_rel[rk]]
+            changed = False
+            sc_upd = str(sc.get("updated_at") or "").strip()
+            if sc_upd and sc_upd != str(ex.get("updated_at") or "").strip():
+                ex["updated_at"] = sc_upd
+                changed = True
+            sc_sheets = sc.get("sheets") or []
+            if sc_sheets and list(sc_sheets) != list(ex.get("sheets") or []):
+                ex["sheets"] = list(sc_sheets)
+                changed = True
+            if not str(ex.get("ym") or "").strip() and str(sc.get("ym") or "").strip():
+                ex["ym"] = sc["ym"]
+                changed = True
+            if str(ex.get("member") or "").strip() in ("", "未設定") and str(sc.get("member") or "").strip() not in ("", "未設定"):
+                ex["member"] = sc["member"]
+                changed = True
+            if changed:
+                updated += 1
+        else:
+            new_additions.append(dict(sc))
+            by_rel[rk] = -1
+            added += 1
+
+    new_additions.sort(key=lambda x: (str(x.get("ym") or ""), str(x.get("rel_path") or "")))
+    merged.extend(new_additions)
+    return merged, added, updated
+
+
+def _load_raw_proposals_drive_cache_items(ctx):
+    candidates = [
+        os.path.join(ctx['BASE_SHARE'], 'proposals_drive_cache.json'),
+        os.path.join(ctx['GDRIVE_SYNC_DIR'], 'proposals_drive_cache.json'),
+        os.path.join(ctx['BASE_DIR'], 'proposals_drive_cache.json'),
+    ]
+    best_items = []
+    best_mtime = -1.0
+    for cp in candidates:
+        if os.path.exists(cp):
+            try:
+                mt = os.path.getmtime(cp)
+                if mt >= best_mtime:
+                    with open(cp, "r", encoding="utf-8") as fp:
+                        raw = json.load(fp)
+                    its = raw.get("items", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                    if isinstance(its, list):
+                        best_items = its
+                        best_mtime = mt
+            except Exception:
+                continue
+    return best_items
+
+
+def _count_unindexed_local_proposal_files(ctx):
+    """ローカル『商品提案』フォルダに未取込の新規ファイルがあるか高速確認（Excelは開かない）"""
+    prop_root = os.path.join(ctx.get('BASE_SHARE', ''), '商品提案')
+    if not prop_root or not os.path.isdir(prop_root):
+        return 0
+    existing = _load_raw_proposals_drive_cache_items(ctx)
+    known = {str(x.get("rel_path", "")).replace("\\", "/").strip("/").lower() for x in existing if isinstance(x, dict)}
+    valid_exts = {".xlsx", ".xls", ".pdf", ".png", ".jpg", ".jpeg"}
+    new_cnt = 0
+    try:
+        for cur_dir, dir_names, file_names in os.walk(prop_root):
+            dir_names[:] = [d for d in dir_names if not d.startswith((".", "_"))]
+            for fn in file_names:
+                if fn.startswith(("~$", ".")):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in valid_exts:
+                    continue
+                rel = os.path.relpath(os.path.join(cur_dir, fn), prop_root).replace("\\", "/").strip("/")
+                if rel.lower() not in known:
+                    new_cnt += 1
+    except Exception:
+        return 0
+    return new_cnt
+
+
+def scan_and_rebuild_proposals_drive_cache(ctx):
+    """
+    Googleドライブ（ローカルGドライブ直結 or Drive API）の「商品提案」フォルダを再帰スキャンし、
+    12月等の新規追加ファイル・シート名を proposals_drive_cache.json へ安全に追記・同期する。
+    """
+    existing_items = _load_raw_proposals_drive_cache_items(ctx)
+    ex_by_rel = {
+        str(x.get("rel_path", "")).replace("\\", "/").strip("/").lower(): x
+        for x in existing_items
+        if isinstance(x, dict) and x.get("rel_path")
+    }
+    valid_exts = {".xlsx", ".xls", ".pdf", ".png", ".jpg", ".jpeg"}
+    scanned = []
+    source_lbl = ""
+
+    prop_root = os.path.join(ctx.get("BASE_SHARE", ""), "商品提案")
+    if prop_root and os.path.isdir(prop_root):
+        source_lbl = "ローカルGドライブ（商品提案フォルダ）"
+        for cur_dir, dir_names, file_names in os.walk(prop_root):
+            dir_names[:] = [d for d in dir_names if not d.startswith((".", "_"))]
+            for fn in file_names:
+                if fn.startswith(("~$", ".")):
+                    continue
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in valid_exts:
+                    continue
+                full_p = os.path.join(cur_dir, fn)
+                rel = os.path.relpath(full_p, prop_root).replace("\\", "/").strip("/")
+                try:
+                    mtime_dt = datetime.fromtimestamp(os.path.getmtime(full_p))
+                    upd_str = mtime_dt.strftime("%Y/%m/%d %H:%M")
+                except Exception:
+                    mtime_dt = None
+                    upd_str = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+
+                ex_hit = ex_by_rel.get(rel.lower())
+                sheets = []
+                if ext in (".xlsx", ".xls"):
+                    if ex_hit and str(ex_hit.get("updated_at") or "") == upd_str and (ex_hit.get("sheets") or []):
+                        sheets = list(ex_hit.get("sheets") or [])
+                    else:
+                        sheets = _extract_excel_sheet_names_fast(full_p)
+
+                scanned.append({
+                    "rel_path": rel,
+                    "file_name": fn,
+                    "ext": ext.lstrip(".").lower(),
+                    "ym": _infer_proposal_ym_from_path(rel, mtime_dt=mtime_dt),
+                    "title": os.path.splitext(fn)[0].strip(),
+                    "member": _infer_proposal_member_from_path(rel),
+                    "updated_at": upd_str,
+                    "sheets": sheets,
+                })
+    else:
+        # クラウド環境（Streamlit Cloud等）：Google Drive API で「商品提案」フォルダを再帰スキャン
+        get_gdrive_service_and_folder = ctx.get("get_gdrive_service_and_folder")
+        service, root_fid = get_gdrive_service_and_folder() if callable(get_gdrive_service_and_folder) else (None, None)
+        if not service or not root_fid:
+            return {"ok": False, "total": len(existing_items), "added": 0, "updated": 0, "source": "未接続", "message": "Googleドライブへ接続できませんでした。"}
+        source_lbl = "Google Drive API（商品提案フォルダ）"
+        try:
+            q_root = f"'{root_fid}' in parents and name = '商品提案' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+            r_folders = service.files().list(
+                q=q_root, fields="files(id, name)", supportsAllDrives=True, includeItemsFromAllDrives=True
+            ).execute().get("files", [])
+            if not r_folders:
+                return {"ok": False, "total": len(existing_items), "added": 0, "updated": 0, "source": source_lbl, "message": "Googleドライブに「商品提案」フォルダが見つかりませんでした。"}
+            prop_fid = r_folders[0]["id"]
+
+            def _walk_drive_folder(fid, prefix=""):
+                page_tok = None
+                while True:
+                    resp = service.files().list(
+                        q=f"'{fid}' in parents and trashed = false",
+                        fields="nextPageToken, files(id, name, mimeType, modifiedTime)",
+                        pageSize=200,
+                        pageToken=page_tok,
+                        supportsAllDrives=True,
+                        includeItemsFromAllDrives=True,
+                    ).execute()
+                    for f_it in resp.get("files", []):
+                        nm = str(f_it.get("name", "") or "")
+                        if not nm or nm.startswith(("~$", ".")):
+                            continue
+                        mt = str(f_it.get("mimeType", "") or "")
+                        rel_cur = f"{prefix}/{nm}" if prefix else nm
+                        if mt == "application/vnd.google-apps.folder":
+                            if not nm.startswith("_"):
+                                _walk_drive_folder(f_it["id"], rel_cur)
+                        else:
+                            ext = os.path.splitext(nm)[1].lower()
+                            if ext not in valid_exts:
+                                continue
+                            mod_raw = str(f_it.get("modifiedTime", "") or "")
+                            mtime_dt = None
+                            try:
+                                mtime_dt = pd.to_datetime(mod_raw, utc=True).tz_convert("Asia/Tokyo").to_pydatetime().replace(tzinfo=None)
+                                upd_str = mtime_dt.strftime("%Y/%m/%d %H:%M")
+                            except Exception:
+                                upd_str = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+
+                            ex_hit = ex_by_rel.get(rel_cur.lower())
+                            sheets = []
+                            if ext in (".xlsx", ".xls"):
+                                if ex_hit and str(ex_hit.get("updated_at") or "") == upd_str and (ex_hit.get("sheets") or []):
+                                    sheets = list(ex_hit.get("sheets") or [])
+                                else:
+                                    dl_p = _fetch_proposal_file_from_gdrive(ctx, rel_cur)
+                                    if dl_p and os.path.exists(dl_p):
+                                        sheets = _extract_excel_sheet_names_fast(dl_p)
+
+                            scanned.append({
+                                "rel_path": rel_cur,
+                                "file_name": nm,
+                                "ext": ext.lstrip(".").lower(),
+                                "ym": _infer_proposal_ym_from_path(rel_cur, mtime_dt=mtime_dt),
+                                "title": os.path.splitext(nm)[0].strip(),
+                                "member": _infer_proposal_member_from_path(rel_cur),
+                                "updated_at": upd_str,
+                                "sheets": sheets,
+                            })
+                    page_tok = resp.get("nextPageToken")
+                    if not page_tok:
+                        break
+
+            _walk_drive_folder(prop_fid, "")
+        except Exception as e_drv:
+            return {"ok": False, "total": len(existing_items), "added": 0, "updated": 0, "source": source_lbl, "message": f"スキャンエラー: {e_drv}"}
+
+    if not scanned:
+        return {"ok": True, "total": len(existing_items), "added": 0, "updated": 0, "source": source_lbl, "message": "「商品提案」フォルダに対象ファイルが見つかりませんでした。"}
+
+    merged_items, added_cnt, updated_cnt = _merge_scanned_proposal_items(existing_items, scanned)
+    now_str = _now_jst_safe().strftime("%Y/%m/%d %H:%M")
+    payload = {"updated_at": now_str, "items": merged_items}
+
+    _atomic_write_json = ctx.get("_atomic_write_json")
+    _mirror_json_to_sync_cache = ctx.get("_mirror_json_to_sync_cache")
+    upload_file_to_gdrive = ctx.get("upload_file_to_gdrive")
+
+    saved_path = ""
+    target_candidates = []
+    if ctx.get("BASE_SHARE") and os.path.isdir(ctx["BASE_SHARE"]):
+        target_candidates.append(os.path.join(ctx["BASE_SHARE"], "proposals_drive_cache.json"))
+    if ctx.get("GDRIVE_SYNC_DIR"):
+        os.makedirs(ctx["GDRIVE_SYNC_DIR"], exist_ok=True)
+        target_candidates.append(os.path.join(ctx["GDRIVE_SYNC_DIR"], "proposals_drive_cache.json"))
+    if ctx.get("BASE_DIR"):
+        target_candidates.append(os.path.join(ctx["BASE_DIR"], "proposals_drive_cache.json"))
+
+    for tp in target_candidates:
+        try:
+            if callable(_atomic_write_json):
+                _atomic_write_json(tp, payload, keep_backups=2)
+            else:
+                with open(tp, "w", encoding="utf-8") as fp:
+                    json.dump(payload, fp, ensure_ascii=False, indent=2)
+            if not saved_path:
+                saved_path = tp
+        except Exception:
+            continue
+
+    if callable(_mirror_json_to_sync_cache):
+        try:
+            _mirror_json_to_sync_cache(payload, "proposals_drive_cache.json")
+        except Exception:
+            pass
+    if saved_path and callable(upload_file_to_gdrive):
+        try:
+            upload_file_to_gdrive(saved_path, "proposals_drive_cache.json")
+        except Exception:
+            pass
+
+    try:
+        _parse_drive_extracted_proposals_cached.clear()
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "total": len(merged_items),
+        "added": added_cnt,
+        "updated": updated_cnt,
+        "source": source_lbl,
+        "message": f"✅ {source_lbl}をスキャン完了！（新規追加: {added_cnt}件 ／ 更新: {updated_cnt}件 ／ 合計: {len(merged_items)}ファイル）",
+    }
+
+
 def load_drive_extracted_proposals(ctx):
     PROPOSALS_DRIVE_CACHE_CANDIDATES = [
         os.path.join(ctx['BASE_SHARE'], 'proposals_drive_cache.json'),
         os.path.join(ctx['GDRIVE_SYNC_DIR'], 'proposals_drive_cache.json'),
         os.path.join(ctx['BASE_DIR'], 'proposals_drive_cache.json'),
     ]
+    existing_paths = []
     for cp in PROPOSALS_DRIVE_CACHE_CANDIDATES:
         if os.path.exists(cp):
             try:
-                converted, up_at = _parse_drive_extracted_proposals_cached(cp, os.path.getmtime(cp), os.path.getsize(cp))
-                if converted or up_at:
-                    return [dict(x) for x in converted], up_at
+                existing_paths.append((os.path.getmtime(cp), cp))
             except Exception:
                 pass
+    existing_paths.sort(key=lambda x: x[0], reverse=True)
+    for _, cp in existing_paths:
+        try:
+            converted, up_at = _parse_drive_extracted_proposals_cached(cp, os.path.getmtime(cp), os.path.getsize(cp))
+            if converted or up_at:
+                return [dict(x) for x in converted], up_at
+        except Exception:
+            pass
     return [], ""
 
 
@@ -1204,10 +1556,25 @@ def render_proposals_view(ctx):
     _df_to_md_table = ctx.get("_df_to_md_table") or _default_df_to_md_table
 
     st.markdown("#### 💡 商品提案・進捗管理ダッシュボード")
+
+    # ローカルGドライブ直結時に未取込の新規提案ファイル（12月分など）があれば自動で初回1回取り込む
+    if not st.session_state.get("_prop_auto_scan_checked"):
+        st.session_state["_prop_auto_scan_checked"] = True
+        _unindexed_n = _count_unindexed_local_proposal_files(ctx)
+        if _unindexed_n > 0:
+            with st.spinner(f"📂 新規追加された商品提案ファイル（{_unindexed_n}件）を自動スキャン＆反映しています..."):
+                _auto_res = scan_and_rebuild_proposals_drive_cache(ctx)
+            if _auto_res.get("ok") and (_auto_res.get("added", 0) > 0 or _auto_res.get("updated", 0) > 0):
+                st.session_state["_prop_scan_flash_msg"] = _auto_res.get("message", "")
+
+    _scan_flash = st.session_state.pop("_prop_scan_flash_msg", "")
+    if _scan_flash:
+        st.success(_scan_flash)
+
     _, drive_cache_updated_at = load_drive_extracted_proposals(ctx)
     proposals_list = load_saved_proposals(ctx)
 
-    c_sync_p1, c_sync_p2, c_sync_p3, c_sync_p4 = st.columns([2.2, 1.2, 1.35, 0.95])
+    c_sync_p1, c_sync_p2, c_sync_p3, c_sync_p4 = st.columns([2.0, 1.15, 1.3, 1.25])
     with c_sync_p1:
         st.caption(
             f"📂 **Googleドライブ抽出データ連動中** ｜ 抽出キャッシュ更新: **{drive_cache_updated_at or '未同期'}**"
@@ -1249,9 +1616,12 @@ def render_proposals_view(ctx):
                 st.rerun()
     with c_sync_p4:
         st.write("")
-        if st.button("🔄 再読込", use_container_width=True, key="reload_prop_drive_cache", help="Googleドライブから最新の商品提案データを再取得します"):
+        if st.button("🔄 最新スキャン＆再読込", type="primary", use_container_width=True, key="reload_prop_drive_cache", help="Googleドライブの『商品提案』フォルダ（12月など新規追加分）を再スキャンして最新状態に反映します"):
+            with st.spinner("📂 『商品提案』フォルダの最新ファイル（12月等）をスキャンしています..."):
+                scan_res = scan_and_rebuild_proposals_drive_cache(ctx)
             sync_all_from_gdrive(force=True)
             clear_all_app_caches()
+            st.session_state["_prop_scan_flash_msg"] = scan_res.get("message", "✅ 最新データへ更新しました。")
             st.rerun()
 
     if st.session_state.get("_prop_nb_md_text"):
@@ -1416,7 +1786,10 @@ def render_proposals_view(ctx):
     </div>
     """, unsafe_allow_html=True)
 
-    pf1, pf2, pf3, pf4 = st.columns([1.2, 1.2, 1.8, 1.1])
+    all_prop_yms = sorted({_get_proposal_ym(p) for p in proposals_list if _get_proposal_ym(p)}, reverse=True)
+    pf0, pf1, pf2, pf3, pf4 = st.columns([1.05, 1.05, 1.15, 1.6, 1.0])
+    with pf0:
+        f_pym = st.selectbox("📅 提案年月", ["（すべて）"] + all_prop_yms, key="prop_filt_ym")
     with pf1:
         f_pstaff = st.selectbox("👤 提案者で絞り込み", ["（すべて）"] + list(STAFF_MAP.values()) + ["未設定"], key="prop_filt_staff")
     with pf2:
@@ -1435,6 +1808,11 @@ def render_proposals_view(ctx):
             children_by_parent.setdefault(par_id, []).append(p)
         else:
             parent_items.append(p)
+    # 新しい年月（2026-12等）が先頭に来るように表示順を整理
+    parent_items.sort(
+        key=lambda x: (str(_get_proposal_ym(x) or ""), str(x.get("updated_at") or ""), str(x.get("prop_id") or "")),
+        reverse=True,
+    )
 
     collapsed_parents = st.session_state.setdefault("collapsed_prop_parents", set())
     expanded_parents = {pid for pid in children_by_parent.keys() if pid not in collapsed_parents}
@@ -1480,6 +1858,8 @@ def render_proposals_view(ctx):
         my_children = children_by_parent.get(pid_str, [])
 
         def _match_filter(obj):
+            if f_pym != "（すべて）" and _get_proposal_ym(obj) != f_pym:
+                return False
             if f_pstaff != "（すべて）" and obj.get("staff") != f_pstaff:
                 return False
             if f_pstat != "（すべて）" and obj.get("status") != f_pstat:
@@ -1508,7 +1888,7 @@ def render_proposals_view(ctx):
             filtered_ids.append(pid_str)
 
         if pid_str in expanded_parents:
-            show_chs = matched_children if (f_pstat != "（すべて）" or f_pkw.strip() or only_stale_chk) else my_children
+            show_chs = matched_children if (f_pym != "（すべて）" or f_pstat != "（すべて）" or f_pkw.strip() or only_stale_chk) else my_children
             for ch in show_chs:
                 tree_rows.append(_build_row_dict(ch, is_child=True, is_excel_parent=False))
                 filtered_ids.append(str(ch.get("prop_id", "")))
