@@ -692,10 +692,17 @@ class TestAIAssistantView(unittest.TestCase):
             fiscal_year=2026,
             product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
         )
-        # 1) 商品提案ダッシュボード資料検索インテント判定（得意先向け「提案してない」とは衝突しないこと）
+        # 1) 商品提案ダッシュボード資料検索インテント判定（『12月の提案商品』『提案品』でもヒットし、得意先指定時は customer_proposal を維持）
         p_doc12 = parse_sales_query("商品提案の12月の資料を出して", **common)
         self.assertEqual(p_doc12["intent"], "proposal_docs")
         self.assertTrue(p_doc12["period_explicit"])
+
+        p_teian12 = parse_sales_query("12月の提案商品", **common)
+        self.assertEqual(p_teian12["intent"], "proposal_docs")
+        self.assertTrue(p_teian12["period_explicit"])
+
+        p_cust_prop = parse_sales_query("テスト商事の提案商品を出して", **common)
+        self.assertEqual(p_cust_prop["intent"], "customer_proposal")
 
         dummy_props = [
             {
@@ -712,10 +719,10 @@ class TestAIAssistantView(unittest.TestCase):
                 "likes": ["川村", "西山"], "updated_at": "2026/12/10 11:00",
             },
         ]
-        # 2) 12月フィルタ実行
+        # 2) 「12月の提案商品」で12月分が確実にヒットすること（ストップワード「提案商品」で0件にならない！）
         res_12 = execute_proposal_docs_query(
-            dummy_props, "商品提案の12月の資料を出して",
-            s_ym=p_doc12["s_ym"], e_ym=p_doc12["e_ym"], period_explicit=True,
+            dummy_props, "12月の提案商品",
+            s_ym=p_teian12["s_ym"], e_ym=p_teian12["e_ym"], period_explicit=True,
         )
         self.assertEqual(len(res_12["matched_proposals"]), 1)
         self.assertEqual(res_12["matched_proposals"][0]["prop_id"], "2612-001")

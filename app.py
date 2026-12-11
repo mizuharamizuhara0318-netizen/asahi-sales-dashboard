@@ -6101,39 +6101,6 @@ def load_amazon_sku_and_profit_masters():
 
     return asin_to_sku, sku_to_clean_name, seller_prof_map, vendor_prof_map
 
-# ========================================================
-# ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
-# ========================================================
-if view_type == AI_ASSISTANT_VIEW_NAME:
-    render_ai_assistant_view({
-        "df": df,
-        "valid_ym": valid_ym,
-        "latest_ym": latest_ym,
-        "fiscal_year": fiscal_year,
-        "cached_staff_list": cached_staff_list,
-        "active_bookmark_staff": active_bookmark_staff,
-        "staff_target_master": staff_target_master,
-        "cost_master_dict": cost_master_dict,
-        "jan_master_dict": jan_master_dict,
-        "jan_title_dict": jan_title_dict,
-        "member_cust_sku_map": member_cust_sku_map,
-        "member_default_min_map": member_default_min_map,
-        "rank_price_master_map": rank_price_master_map,
-        "est_cust_rank_map": est_cust_rank_map,
-        "logi_inv_map": logi_inv_map,
-        "yayoi_kakuho_map": yayoi_kakuho_map,
-        "hacchu_master_map": hacchu_master_map,
-        "_norm_comp_key_strict": _norm_comp_key_strict,
-        "render_universal_table": render_universal_table,
-        "BASE_DIR": BASE_DIR,
-        "BASE_SHARE": BASE_SHARE,
-        "OTHER_DATA_DIR": OTHER_DATA_DIR,
-        "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
-        "_load_newest_json_from_paths": _load_newest_json_from_paths,
-        "_fetch_latest_json_from_gdrive": _fetch_latest_json_from_gdrive,
-        "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
-    })
-
 # parse_month_day_from_csv_name 〜 画面本体は views/amazon_daily_view.py へ分離済み
 if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
     render_amazon_daily_view({
@@ -6244,6 +6211,43 @@ init();
 </html>"""
 _ensure_component_html_once(_CLICKABLE_PROD_HTML, _PROD_COMP_CONTENT)
 _clickable_prod_table_func = components.declare_component("clickable_prod_table_v2", path=_CLICKABLE_PROD_DIR)
+
+# ========================================================
+# ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
+# ========================================================
+if view_type == AI_ASSISTANT_VIEW_NAME:
+    render_ai_assistant_view({
+        "df": df,
+        "valid_ym": valid_ym,
+        "latest_ym": latest_ym,
+        "fiscal_year": fiscal_year,
+        "cached_staff_list": cached_staff_list,
+        "active_bookmark_staff": active_bookmark_staff,
+        "staff_target_master": staff_target_master,
+        "cost_master_dict": cost_master_dict,
+        "jan_master_dict": jan_master_dict,
+        "jan_title_dict": jan_title_dict,
+        "member_cust_sku_map": member_cust_sku_map,
+        "member_default_min_map": member_default_min_map,
+        "rank_price_master_map": rank_price_master_map,
+        "est_cust_rank_map": est_cust_rank_map,
+        "logi_inv_map": logi_inv_map,
+        "yayoi_kakuho_map": yayoi_kakuho_map,
+        "hacchu_master_map": hacchu_master_map,
+        "_norm_comp_key_strict": _norm_comp_key_strict,
+        "render_universal_table": render_universal_table,
+        "BASE_DIR": BASE_DIR,
+        "BASE_SHARE": BASE_SHARE,
+        "OTHER_DATA_DIR": OTHER_DATA_DIR,
+        "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
+        "_atomic_write_json": _atomic_write_json,
+        "_mirror_json_to_sync_cache": _mirror_json_to_sync_cache,
+        "_load_newest_json_from_paths": _load_newest_json_from_paths,
+        "_fetch_latest_json_from_gdrive": _fetch_latest_json_from_gdrive,
+        "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
+        "upload_file_to_gdrive": upload_file_to_gdrive,
+        "_clickable_prod_table_func": _clickable_prod_table_func,
+    })
 
 def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False):
     if df_data is None or df_data.empty:
