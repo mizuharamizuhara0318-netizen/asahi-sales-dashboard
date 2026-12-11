@@ -3531,6 +3531,9 @@ def execute_proposal_docs_query(
         tabs.append((f"💬 社内コメント履歴（{len(cm_df):,}件）", cm_df))
 
     nb_md = build_proposals_notebook_markdown(filtered) if filtered else "# 商品提案・資料抽出\n該当なし"
+    init_ym = s_dash if (s_dash and s_dash == e_dash) else ""
+    init_stat = target_statuses[0] if len(target_statuses) == 1 else "（すべて）"
+    init_kw = " ".join(kw_pool) if kw_pool else ""
     return {
         "title": f"商品提案資料_{scope_lbl[:22]}",
         "pptx_title": f"商品提案・進捗管理レポート（{scope_lbl}）",
@@ -3543,6 +3546,13 @@ def execute_proposal_docs_query(
         "next_actions": [],
         "matched_proposals": filtered[:250],
         "is_proposal_docs": True,
+        "proposal_filter_init": {
+            "ym": init_ym,
+            "staff": staff_filter or "（すべて）",
+            "status": init_stat,
+            "kw": init_kw,
+            "only_stale": only_stale,
+        },
         "summary_md": f"### 💡 商品提案・進捗管理 資料レポート（{scope_lbl}）",
         "summary_rows": [("抽出条件", scope_lbl), ("該当件数", len(filtered)), ("資料あり", with_file_cnt), ("採用・ヒット", adopted_cnt), ("合計ポイント", total_pts)],
         "df": list_df,
@@ -3552,94 +3562,193 @@ def execute_proposal_docs_query(
     }
 
 
-def _render_proposal_docs_attachment_viewer(matched_props, prop_ctx, act_idx, current_user="水原"):
+def _render_proposal_docs_attachment_viewer(
+    matched_props,
+    prop_ctx,
+    act_idx,
+    current_user="水原",
+    all_proposals_list=None,
+    filter_init=None,
+):
     """
-    💡 AI営業内で「商品提案・進捗管理ダッシュボード」とまったく同じ形（ツリーテーブル＋クリックで詳細資料パネル）を描画！
-    親Excelコード配下に各提案品シートを展開し、クリックでそのまま1ページ資料プレビュー（商品写真＋シートHTML／PDF）・原本Excel DL・いいね・コメント・ステータス変更が可能。
+    💡 AI営業内で「商品提案・進捗管理ダッシュボード」とまったく同じ形
+      ・📅 提案年月 / 👤 提案者 / 🚦 進捗ステータス / 🔍 キーワード検索バー
+      ・ツリーテーブル（親Excelコード配下に各提案品シート展開）
+      ・クリックで詳細資料パネル（原本Excel1ページPDF・商品写真・原本DL・いいね・コメント）
+    をそのまま描画する！
     """
-    if not matched_props or not prop_ctx:
+    if not prop_ctx:
+        return
+    base_props = list(all_proposals_list) if all_proposals_list else list(matched_props or [])
+    if not base_props:
+        st.info("商品提案データが見つかりませんでした。")
         return
 
     stale_threshold_days = 14
-    children_by_parent = {}
-    parent_items = []
-    for p in matched_props:
-        par_id = str(p.get("parent_id", "") or "").strip()
-        if par_id:
-            children_by_parent.setdefault(par_id, []).append(p)
-        else:
-            parent_items.append(p)
-    parent_items.sort(
-        key=lambda x: (str(_get_proposal_ym(x) or ""), str(x.get("updated_at") or ""), str(x.get("prop_id") or "")),
+    f_init = filter_init or {}
+
+    # 1) 商品提案・進捗管理ダッシュボードと同一の「📅 提案年月」ほか絞り込みバー
+    all_prop_yms = sorted(
+        {_get_proposal_ym(p) for p in base_props if _get_proposal_ym(p) and _get_proposal_ym(p) != "年月不明"},
         reverse=True,
     )
-    for par_k in children_by_parent:
-        children_by_parent[par_k].sort(key=lambda x: str(x.get("prop_id", "")))
+    recent_2_yms = set(all_prop_yms[:2])
+    ym_options = (["⚡ 直近2ヶ月（高速表示）"] if len(all_prop_yms) >= 2 else []) + all_prop_yms + ["（すべて表示・全件）"]
+    staff_opts = ["（すべて）"] + sorted({str(p.get("staff") or "未設定") for p in base_props if str(p.get("staff") or "").strip()})
+    stat_opts = ["（すべて）"] + list(PROPOSAL_STATUS_LIST)
 
-    collapsed_key = f"_ai_prop_collapsed_{act_idx}"
-    sel_pid_key = f"_ai_prop_sel_pid_{act_idx}"
-    collapsed_parents = st.session_state.setdefault(collapsed_key, set())
-    expanded_parents = {pid for pid in children_by_parent.keys() if pid not in collapsed_parents}
+    k_ym = f"ai_prop_ym_{act_idx}"
+    k_stf = f"ai_prop_stf_{act_idx}"
+    k_stt = f"ai_prop_stt_{act_idx}"
+    k_kw = f"ai_prop_kw_{act_idx}"
+    k_stl = f"ai_prop_stl_{act_idx}"
 
-    def _build_tree_row(p_obj, is_child=False, is_excel_parent=False):
-        s_days = _get_proposal_stale_days(p_obj)
-        is_stale = (s_days is not None and s_days >= stale_threshold_days)
-        d_ext = str(p_obj.get("drive_ext", "")).upper()
-        has_pdf = "📄" if (p_obj.get("pdf_file") or d_ext == "PDF") else "-"
-        has_img = "🖼️" if (p_obj.get("img_file") or d_ext in ("PNG", "JPG", "JPEG")) else "-"
-        has_xls = "📊" if (p_obj.get("excel_file") or d_ext in ("XLSX", "XLS")) else "-"
-        st_label = p_obj.get("status", "起案中")
-        if is_stale:
-            st_label = f"⚠️ {st_label} ({s_days}日滞留)"
-        likes_cnt = len(p_obj.get("likes", []) or [])
-        cm_list = p_obj.get("comments", []) or []
-        latest_memo = cm_list[-1]["text"] if cm_list else p_obj.get("memo", "")
-        if cm_list:
-            latest_memo = f"💬({len(cm_list)}) {cm_list[-1].get('author','')}: {latest_memo}"
-        return {
-            "_is_child": is_child,
-            "_is_excel_parent": is_excel_parent,
-            "_raw_status": p_obj.get("status", "起案中"),
-            "商品コード": str(p_obj.get("prop_id", "")),
-            "提案商品名": p_obj.get("prod_name", ""),
-            "提案者": p_obj.get("staff", ""),
-            "進捗ステータス": st_label,
-            "👍": f"👍{likes_cnt}" if likes_cnt > 0 else "-",
-            "P": PROPOSAL_POINT_MAP.get(p_obj.get("status", "起案中"), 1),
-            "資料": f"{has_pdf} / {has_img} / {has_xls}",
-            "目標時期": p_obj.get("target_date", ""),
-            "進捗メモ": latest_memo,
-            "更新日時": p_obj.get("updated_at", ""),
-        }
-
-    tree_rows = []
-    filtered_ids = []
-    for p in parent_items:
-        pid_str = str(p.get("prop_id", ""))
-        my_children = children_by_parent.get(pid_str, [])
-        d_ext = str(p.get("drive_ext", "")).upper()
-        is_excel_par = bool(p.get("excel_file")) or d_ext in ("XLSX", "XLS") or bool(my_children)
-        if is_excel_par and p.get("from_drive_scan") and not my_children:
-            continue
-        tree_rows.append(_build_tree_row(p, is_child=False, is_excel_parent=is_excel_par))
-        if not is_excel_par:
-            filtered_ids.append(pid_str)
-        if pid_str in expanded_parents:
-            for ch in my_children:
-                tree_rows.append(_build_tree_row(ch, is_child=True, is_excel_parent=False))
-                filtered_ids.append(str(ch.get("prop_id", "")))
-
-    if not tree_rows:
-        st.info("条件に一致する商品提案がありません。")
-        return
-
-    # 初期表示から1件目の提案品（子シート優先）を自動選択してすぐ下に資料プレビューを出す！
-    if filtered_ids and (sel_pid_key not in st.session_state or st.session_state.get(sel_pid_key) not in filtered_ids):
-        st.session_state[sel_pid_key] = filtered_ids[0]
+    if k_ym not in st.session_state:
+        init_ym = str(f_init.get("ym") or "")
+        if init_ym in ym_options:
+            st.session_state[k_ym] = init_ym
+        elif f_init.get("kw") or f_init.get("staff", "（すべて）") != "（すべて）" or f_init.get("status", "（すべて）") != "（すべて）":
+            st.session_state[k_ym] = "（すべて表示・全件）"
+        else:
+            st.session_state[k_ym] = ym_options[0]
+    if k_stf not in st.session_state:
+        init_stf = str(f_init.get("staff") or "（すべて）")
+        st.session_state[k_stf] = init_stf if init_stf in staff_opts else "（すべて）"
+    if k_stt not in st.session_state:
+        init_stt = str(f_init.get("status") or "（すべて）")
+        st.session_state[k_stt] = init_stt if init_stt in stat_opts else "（すべて）"
+    if k_kw not in st.session_state:
+        st.session_state[k_kw] = str(f_init.get("kw") or "")
+    if k_stl not in st.session_state:
+        st.session_state[k_stl] = bool(f_init.get("only_stale", False))
 
     with st.container(border=True):
-        st.markdown("**💡 商品提案・進捗管理（ツリー一覧 ＆ 提案資料プレビュー）**")
-        st.caption("💡 提案商品名（青いシート名）をクリックすると、下の詳細パネルに商品写真・提案書シート・原本Excel DL・コメントが表示されます。")
+        st.markdown("**💡 商品提案・進捗管理（提案年月切替・ツリー一覧 ＆ 原本資料プレビュー）**")
+        pf0, pf1, pf2, pf3, pf4 = st.columns([1.3, 1.0, 1.1, 1.5, 0.95])
+        with pf0:
+            f_pym = st.selectbox("📅 提案年月", ym_options, key=k_ym)
+        with pf1:
+            f_pstaff = st.selectbox("👤 提案者", staff_opts, key=k_stf)
+        with pf2:
+            f_pstat = st.selectbox("🚦 進捗ステータス", stat_opts, key=k_stt)
+        with pf3:
+            f_pkw = st.text_input("🔍 商品名・ID・メモ検索", placeholder="キーワード...", key=k_kw)
+        with pf4:
+            st.write("")
+            only_stale_chk = st.checkbox(f"⚠️ 滞留({stale_threshold_days}日+)", key=k_stl)
+
+        children_by_parent = {}
+        parent_items = []
+        for p in base_props:
+            par_id = str(p.get("parent_id", "") or "").strip()
+            if par_id:
+                children_by_parent.setdefault(par_id, []).append(p)
+            else:
+                parent_items.append(p)
+        parent_items.sort(
+            key=lambda x: (str(_get_proposal_ym(x) or ""), str(x.get("updated_at") or ""), str(x.get("prop_id") or "")),
+            reverse=True,
+        )
+        for par_k in children_by_parent:
+            children_by_parent[par_k].sort(key=lambda x: str(x.get("prop_id", "")))
+
+        collapsed_key = f"_ai_prop_collapsed_{act_idx}"
+        sel_pid_key = f"_ai_prop_sel_pid_{act_idx}"
+        if collapsed_key not in st.session_state:
+            top8_pids = {str(p.get("prop_id", "")) for p in parent_items[:8]}
+            st.session_state[collapsed_key] = {pid for pid in children_by_parent.keys() if pid not in top8_pids}
+        collapsed_parents = st.session_state[collapsed_key]
+        # 特定の年月やキーワードで絞ったときは配下を自動展開して見やすくする
+        auto_expand_filtered = (f_pym not in ("（すべて表示・全件）", "（すべて）") or f_pstaff != "（すべて）" or f_pstat != "（すべて）" or bool(f_pkw.strip()))
+        expanded_parents = {
+            pid for pid in children_by_parent.keys()
+            if (pid not in collapsed_parents) or (auto_expand_filtered and pid not in st.session_state.get(f"_ai_prop_manual_close_{act_idx}", set()))
+        }
+
+        def _match_filter(obj):
+            if f_pym == "⚡ 直近2ヶ月（高速表示）":
+                if not f_pkw.strip() and _get_proposal_ym(obj) not in recent_2_yms:
+                    return False
+            elif f_pym not in ("（すべて表示・全件）", "（すべて）"):
+                if _get_proposal_ym(obj) != f_pym:
+                    return False
+            if f_pstaff != "（すべて）" and str(obj.get("staff") or "未設定") != f_pstaff:
+                return False
+            if f_pstat != "（すべて）" and obj.get("status") != f_pstat:
+                return False
+            if f_pkw.strip():
+                kw_low = f_pkw.strip().lower()
+                cm_txt = " ".join(str(c.get("text", "")) + " " + str(c.get("author", "")) for c in (obj.get("comments") or []))
+                hay = f"{obj.get('prop_id','')} {obj.get('prod_name','')} {obj.get('staff','')} {obj.get('status','')} {obj.get('memo','')} {obj.get('target_date','')} {cm_txt}".lower()
+                if kw_low not in hay:
+                    return False
+            if only_stale_chk:
+                sd = _get_proposal_stale_days(obj)
+                if not (sd is not None and sd >= stale_threshold_days):
+                    return False
+            return True
+
+        def _build_tree_row(p_obj, is_child=False, is_excel_parent=False):
+            s_days = _get_proposal_stale_days(p_obj)
+            is_stale = (s_days is not None and s_days >= stale_threshold_days)
+            d_ext = str(p_obj.get("drive_ext", "")).upper()
+            has_pdf = "📄" if (p_obj.get("pdf_file") or d_ext == "PDF") else "-"
+            has_img = "🖼️" if (p_obj.get("img_file") or d_ext in ("PNG", "JPG", "JPEG")) else "-"
+            has_xls = "📊" if (p_obj.get("excel_file") or d_ext in ("XLSX", "XLS")) else "-"
+            st_label = p_obj.get("status", "起案中")
+            if is_stale:
+                st_label = f"⚠️ {st_label} ({s_days}日滞留)"
+            likes_cnt = len(p_obj.get("likes", []) or [])
+            cm_list = p_obj.get("comments", []) or []
+            latest_memo = cm_list[-1]["text"] if cm_list else p_obj.get("memo", "")
+            if cm_list:
+                latest_memo = f"💬({len(cm_list)}) {cm_list[-1].get('author','')}: {latest_memo}"
+            return {
+                "_is_child": is_child,
+                "_is_excel_parent": is_excel_parent,
+                "_raw_status": p_obj.get("status", "起案中"),
+                "商品コード": str(p_obj.get("prop_id", "")),
+                "提案商品名": p_obj.get("prod_name", ""),
+                "提案者": p_obj.get("staff", ""),
+                "進捗ステータス": st_label,
+                "👍": f"👍{likes_cnt}" if likes_cnt > 0 else "-",
+                "P": PROPOSAL_POINT_MAP.get(p_obj.get("status", "起案中"), 1),
+                "資料": f"{has_pdf} / {has_img} / {has_xls}",
+                "目標時期": p_obj.get("target_date", ""),
+                "進捗メモ": latest_memo,
+                "更新日時": p_obj.get("updated_at", ""),
+            }
+
+        tree_rows = []
+        filtered_ids = []
+        for p in parent_items:
+            pid_str = str(p.get("prop_id", ""))
+            my_children = children_by_parent.get(pid_str, [])
+            matched_children = [ch for ch in my_children if _match_filter(ch)]
+            if not _match_filter(p) and not matched_children:
+                continue
+            d_ext = str(p.get("drive_ext", "")).upper()
+            is_excel_par = bool(p.get("excel_file")) or d_ext in ("XLSX", "XLS") or bool(my_children)
+            if is_excel_par and p.get("from_drive_scan") and not my_children:
+                continue
+            tree_rows.append(_build_tree_row(p, is_child=False, is_excel_parent=is_excel_par))
+            if not is_excel_par:
+                filtered_ids.append(pid_str)
+            if pid_str in expanded_parents:
+                show_chs = matched_children if auto_expand_filtered else my_children
+                for ch in show_chs:
+                    tree_rows.append(_build_tree_row(ch, is_child=True, is_excel_parent=False))
+                    filtered_ids.append(str(ch.get("prop_id", "")))
+
+        if not tree_rows:
+            st.info("選択中の提案年月・条件に一致する商品提案がありません。上の「📅 提案年月」を切り替えてご確認ください。")
+            return
+
+        # 初期表示から1件目の提案品（子シート優先）を自動選択してすぐ下に資料プレビューを出す！
+        if filtered_ids and (sel_pid_key not in st.session_state or st.session_state.get(sel_pid_key) not in filtered_ids):
+            st.session_state[sel_pid_key] = filtered_ids[0]
+
+        st.caption(f"💡 該当 **{len(filtered_ids):,} 件**（提案商品名をクリックすると下に原本Excelそのままの1ページ資料が表示されます）")
 
         if prop_ctx.get("_clickable_prod_table_func"):
             clicked_prop = render_proposal_tree_table(
@@ -3665,27 +3774,24 @@ def _render_proposal_docs_attachment_viewer(matched_props, prop_ctx, act_idx, cu
                         clicked_sku = str(clicked_prop["sku"])
                         if clicked_sku.startswith("TOGGLE::"):
                             t_pid = clicked_sku.replace("TOGGLE::", "", 1)
-                            if t_pid in collapsed_parents:
-                                collapsed_parents.remove(t_pid)
-                            else:
+                            m_close = st.session_state.setdefault(f"_ai_prop_manual_close_{act_idx}", set())
+                            if t_pid in expanded_parents:
                                 collapsed_parents.add(t_pid)
+                                m_close.add(t_pid)
+                            else:
+                                collapsed_parents.discard(t_pid)
+                                m_close.discard(t_pid)
                         else:
                             st.session_state[sel_pid_key] = clicked_sku
                             st.session_state["selected_prop_id"] = clicked_sku
                         st.rerun()
         else:
-            # フォールバック（クリックコンポーネント未接続時）
-            sel_fallback = st.selectbox(
-                "📄 提案品を選択",
-                filtered_ids,
-                key=sel_pid_key,
-            ) if filtered_ids else ""
+            sel_fallback = st.selectbox("📄 提案品を選択", filtered_ids, key=sel_pid_key) if filtered_ids else ""
             if sel_fallback:
                 st.session_state["selected_prop_id"] = sel_fallback
 
         sel_pid = st.session_state.get(sel_pid_key) or (filtered_ids[0] if filtered_ids else "")
         if sel_pid:
-            # render_proposal_detail_panel の「前へ／次へ／閉じる」と同期
             if st.session_state.get("selected_prop_id") in filtered_ids and st.session_state.get("selected_prop_id") != sel_pid:
                 sel_pid = st.session_state["selected_prop_id"]
                 st.session_state[sel_pid_key] = sel_pid
@@ -3698,7 +3804,7 @@ def _render_proposal_docs_attachment_viewer(matched_props, prop_ctx, act_idx, cu
                 filtered_ids=filtered_ids,
                 current_user=current_user or "水原",
                 stale_threshold=stale_threshold_days,
-                proposals_override=matched_props,
+                proposals_override=base_props,
             )
 
 
@@ -4501,13 +4607,15 @@ def render_ai_assistant_view(ctx):
     elif res.get("summary_md"):
         st.markdown(res["summary_md"])
 
-    # 2.5) 💡 商品提案・進捗管理ダッシュボードと完全同一のツリー一覧＆詳細資料パネル！
+    # 2.5) 💡 商品提案・進捗管理ダッシュボードと完全同一の「提案年月切替＋ツリー一覧＆詳細資料パネル」！
     if res.get("is_proposal_docs"):
         _render_proposal_docs_attachment_viewer(
             res.get("matched_proposals") or [],
             prop_ctx,
             act_idx,
             current_user=active_bookmark_staff or "水原",
+            all_proposals_list=all_proposals_list,
+            filter_init=res.get("proposal_filter_init") or {},
         )
         tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
         if tabs_data:

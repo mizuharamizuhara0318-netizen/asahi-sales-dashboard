@@ -143,6 +143,34 @@ def _fetch_proposal_file_from_gdrive(ctx, rel_path):
     return ""
 
 
+def _is_valid_proposal_drive_item(rel_path, file_name=""):
+    """
+    Googleドライブの『商品提案』フォルダ配下から、本来の商品提案・企画資料のみを抽出し、
+    営業会議資料・売上集計リスト・出荷実績・経営理念・原価表・没フォルダ等の無関係ファイルを除外する純粋関数。
+    """
+    norm_p = str(rel_path or "").replace("\\", "/").strip("/")
+    fn = str(file_name or (norm_p.rsplit("/", 1)[-1] if norm_p else "")).strip()
+    low_p = norm_p.lower()
+    low_fn = fn.lower()
+
+    # 1) 没・ボツフォルダ配下は除外
+    dir_parts = [seg.strip().lower() for seg in norm_p.split("/")[:-1] if seg.strip()]
+    if any(seg in ("没", "botu", "ボツ", "old", "旧", "archive") for seg in dir_parts):
+        return False
+
+    # 2) ファイル名に明らかな無関係資料（売上集計・会議資料・原価表・経営理念・在庫・入稿等）が含まれる場合は除外
+    ng_file_kws = (
+        "㊙", "売上集計", "売上報告", "出荷実績", "営業会議", "会議資料", "会議用",
+        "営業分析", "年間予算", "経営理念", "入稿", "在庫", "原価表", "※情報", "サブスク",
+    )
+    if any(k in low_fn for k in ng_file_kws):
+        return False
+
+    # 3) パスまたはファイル名に商品提案・企画を示す語が含まれるものだけを採用
+    ok_kws = ("提案", "企画", "創り事")
+    return any(k in low_p or k in low_fn for k in ok_kws)
+
+
 @st.cache_data(show_spinner=False, max_entries=1)
 def _parse_drive_extracted_proposals_cached(cp_path, cp_mtime, cp_size):
     try:
@@ -157,6 +185,8 @@ def _parse_drive_extracted_proposals_cached(cp_path, cp_mtime, cp_size):
                 continue
             rel_p = str(it.get("rel_path", "") or "").strip()
             fname = str(it.get("file_name", "") or "").strip()
+            if not _is_valid_proposal_drive_item(rel_p, fname):
+                continue
             ext_u = str(it.get("ext", "") or "").upper()
             ym_s = str(it.get("ym") or "").strip()
             short_ym = ym_s.replace("-", "")[2:] if len(ym_s) >= 7 else "DRV"
@@ -384,6 +414,8 @@ def _count_unindexed_local_proposal_files(ctx):
                 if ext not in valid_exts:
                     continue
                 rel = os.path.relpath(os.path.join(cur_dir, fn), prop_root).replace("\\", "/").strip("/")
+                if not _is_valid_proposal_drive_item(rel, fn):
+                    continue
                 rk = rel.lower()
                 disk_rels.add(rk)
                 if rk not in active_known:
@@ -431,6 +463,8 @@ def scan_and_rebuild_proposals_drive_cache(ctx):
                     continue
                 full_p = os.path.join(cur_dir, fn)
                 rel = os.path.relpath(full_p, prop_root).replace("\\", "/").strip("/")
+                if not _is_valid_proposal_drive_item(rel, fn):
+                    continue
                 try:
                     mtime_dt = datetime.fromtimestamp(os.path.getmtime(full_p))
                     upd_str = mtime_dt.strftime("%Y/%m/%d %H:%M")
@@ -495,6 +529,8 @@ def scan_and_rebuild_proposals_drive_cache(ctx):
                         else:
                             ext = os.path.splitext(nm)[1].lower()
                             if ext not in valid_exts:
+                                continue
+                            if not _is_valid_proposal_drive_item(rel_cur, nm):
                                 continue
                             mod_raw = str(f_it.get("modifiedTime", "") or "")
                             mtime_dt = None
@@ -877,6 +913,117 @@ def read_excel_sheet_df_cached(excel_path, file_mtime, sheet_name):
     with pd.ExcelFile(excel_path) as xf:
         sh_use = sheet_name if sheet_name in xf.sheet_names else xf.sheet_names[0]
         return pd.read_excel(xf, sheet_name=sh_use).round(2).fillna("")
+
+
+@st.cache_data(show_spinner=False, max_entries=32, ttl=600)
+def export_excel_sheet_to_1page_pdf_via_win_excel(excel_path, file_mtime, sheet_name, cache_dir=""):
+    """
+    Windows ローカルPC用：インストール済みの本物 Microsoft Excel（COM）を使い、
+    対象シートを原本と100%同一レイアウト（画像・図形・サイズ感完全保持）の横向き1ページPDFへ書き出しキャッシュする。
+    ※元ファイルは一時コピーを ReadOnly で開くため、ロックや編集競合は一切起きない。
+    """
+    import hashlib
+    import shutil
+    import subprocess
+    import tempfile
+
+    if os.name != "nt" or not excel_path or not os.path.exists(excel_path):
+        return None, "Windows Excel非対応環境"
+
+    # ディスクキャッシュ確認（2回目以降は 0.001秒で即返却！）
+    cache_pdf = ""
+    if cache_dir:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            sig = hashlib.sha1(f"{os.path.abspath(excel_path)}|{file_mtime}|{sheet_name}".encode("utf-8")).hexdigest()[:18]
+            cache_pdf = os.path.join(cache_dir, f"xl1p_{sig}.pdf")
+            if os.path.exists(cache_pdf) and os.path.getsize(cache_pdf) > 500:
+                return cache_pdf, "OK"
+        except Exception:
+            cache_pdf = ""
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext = os.path.splitext(excel_path)[1].lower() or ".xlsx"
+            work_xl = os.path.join(tmpdir, f"work{ext}")
+            shutil.copy2(excel_path, work_xl)
+            out_pdf = os.path.join(tmpdir, "out_sheet.pdf")
+            cfg_json = os.path.join(tmpdir, "cfg.json")
+            with open(cfg_json, "w", encoding="utf-8") as fp:
+                json.dump(
+                    {
+                        "work_xl": os.path.abspath(work_xl),
+                        "out_pdf": os.path.abspath(out_pdf),
+                        "sheet_name": str(sheet_name or ""),
+                        "clear_print_area": ("水原" in os.path.basename(excel_path)),
+                    },
+                    fp,
+                    ensure_ascii=False,
+                )
+
+            ps_code = (
+                "$ErrorActionPreference = 'Stop'\n"
+                "$cfg = Get-Content -LiteralPath $args[0] -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                "$excel = $null\n"
+                "$wb = $null\n"
+                "$ws = $null\n"
+                "try {\n"
+                "  $excel = New-Object -ComObject Excel.Application\n"
+                "  $excel.Visible = $false\n"
+                "  $excel.DisplayAlerts = $false\n"
+                "  $excel.ScreenUpdating = $false\n"
+                "  $wb = $excel.Workbooks.Open($cfg.work_xl, 0, $true)\n"
+                "  $ws = $null\n"
+                "  if ($cfg.sheet_name) {\n"
+                "    foreach ($s in $wb.Worksheets) {\n"
+                "      if ($s.Name -eq $cfg.sheet_name) { $ws = $s; break }\n"
+                "    }\n"
+                "  }\n"
+                "  if ($null -eq $ws) { $ws = $wb.Worksheets.Item(1) }\n"
+                "  if ($cfg.clear_print_area) {\n"
+                "    try { $ws.PageSetup.PrintArea = '' } catch {}\n"
+                "  }\n"
+                "  try {\n"
+                "    $ws.PageSetup.Orientation = 2\n"
+                "    $ws.PageSetup.Zoom = $false\n"
+                "    $ws.PageSetup.FitToPagesWide = 1\n"
+                "    $ws.PageSetup.FitToPagesTall = 1\n"
+                "    $ws.PageSetup.LeftMargin = $excel.InchesToPoints(0.2)\n"
+                "    $ws.PageSetup.RightMargin = $excel.InchesToPoints(0.2)\n"
+                "    $ws.PageSetup.TopMargin = $excel.InchesToPoints(0.2)\n"
+                "    $ws.PageSetup.BottomMargin = $excel.InchesToPoints(0.2)\n"
+                "  } catch {}\n"
+                "  $ws.ExportAsFixedFormat(0, $cfg.out_pdf)\n"
+                "} finally {\n"
+                "  if ($wb -ne $null) { try { $wb.Close($false) } catch {} }\n"
+                "  if ($excel -ne $null) { try { $excel.Quit() } catch {} }\n"
+                "  if ($ws -ne $null) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ws) } catch {} }\n"
+                "  if ($wb -ne $null) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch {} }\n"
+                "  if ($excel -ne $null) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel) } catch {} }\n"
+                "  [GC]::Collect()\n"
+                "  [GC]::WaitForPendingFinalizers()\n"
+                "}\n"
+            )
+            ps_path = os.path.join(tmpdir, "export_sheet.ps1")
+            with open(ps_path, "w", encoding="utf-8-sig") as fp:
+                fp.write(ps_code)
+
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, cfg_json],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            if os.path.exists(out_pdf) and os.path.getsize(out_pdf) > 500:
+                if cache_pdf:
+                    shutil.copy2(out_pdf, cache_pdf)
+                    return cache_pdf, "OK"
+                # キャッシュディレクトリ未指定時はPDFバイト列を返す
+                with open(out_pdf, "rb") as f_pdf:
+                    return f_pdf.read(), "OK_BYTES"
+            return None, (proc.stderr or proc.stdout or "Excel PDF変換失敗").strip()[:240]
+    except Exception as e:
+        return None, str(e)
 
 
 @st.cache_data(show_spinner=False, max_entries=6, ttl=600)
@@ -1363,8 +1510,8 @@ def render_pdf_inline_preview(pdf_path, height=680):
         with open(pdf_path, "rb") as fp:
             b64 = base64.b64encode(fp.read()).decode("ascii")
         st.markdown(
-            f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="{int(height)}" '
-            f'style="border:1px solid #cbd5e1; border-radius:8px;" type="application/pdf"></iframe>',
+            f'<iframe src="data:application/pdf;base64,{b64}#toolbar=1&navpanes=0&view=FitH" width="100%" height="{int(height)}" '
+            f'style="border:1px solid #cbd5e1; border-radius:8px; background:#fff;" type="application/pdf"></iframe>',
             unsafe_allow_html=True,
         )
     except Exception as e_pdf:
@@ -1805,7 +1952,7 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                             key=f"dl_prop_xls_from_pdf_{prop_id}_{os.path.basename(ep)}"
                         )
 
-                with st.spinner(f"シート「{sel_pdf_sheet}」を資料プレビューとして描画しています..."):
+                with st.spinner(f"シート「{sel_pdf_sheet}」を原本そのままの1ページ資料として描画しています..."):
                     mtime = os.path.getmtime(ep)
                     png_list, err_msg = render_excel_sheet_as_1page_png(ep, mtime, sel_pdf_sheet)
                 if png_list:
@@ -1814,8 +1961,14 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                         if len(png_list) > 1:
                             st.caption(f"ページ {p_idx + 1} / {len(png_list)}")
                 else:
-                    # ローカルPC（fitz/LibreOffice未導入）でも赤いエラーにせず、商品写真＋提案書HTMLプレビューを自動表示！
-                    render_excel_sheet_native_preview(ep, sel_pdf_sheet, show_notice=True)
+                    # ローカルWindows PC：本物のMicrosoft Excelで原本と100%同一の1ページPDFを直接生成＆キャッシュ表示！
+                    pdf_cache_dir = os.path.join(GDRIVE_SYNC_DIR, "proposal_pdf_cache") if GDRIVE_SYNC_DIR else ""
+                    with st.spinner(f"📄 Excel原本からシート「{sel_pdf_sheet}」を1ページ資料へ変換中（2回目以降は即時表示）..."):
+                        win_pdf_res, win_pdf_st = export_excel_sheet_to_1page_pdf_via_win_excel(ep, mtime, sel_pdf_sheet, cache_dir=pdf_cache_dir)
+                    if win_pdf_st == "OK" and isinstance(win_pdf_res, str) and os.path.exists(win_pdf_res):
+                        render_pdf_inline_preview(win_pdf_res, height=740)
+                    else:
+                        render_excel_sheet_native_preview(ep, sel_pdf_sheet, show_notice=True)
 
         elif pdf_paths:
             for pp in pdf_paths:
