@@ -180,22 +180,30 @@ class TestProposalsView(unittest.TestCase):
             self.assertNotIn("2611-002", pids)
             self.assertIn("2612-003", pids)
 
-            # ネイティブExcelプレビュー抽出（fitz無しでもセル値＆結合HTMLが生成されること）
+            # ネイティブExcelプレビュー抽出（新商品提案用紙テンプレートは専用2カラム1ページ帳票HTMLへ変換されること）
             import openpyxl
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = "テスト提案"
-            ws["A1"] = "商品名"
-            ws["B1"] = "ダミー防災ライト"
-            ws["A2"] = "想定下代"
-            ws["B2"] = 680
+            ws["A3"] = "●タイトル"
+            ws["A4"] = "ダミー防災シューズラック"
+            ws["A5"] = "●商品図（イラストなど）／改善課題の概要"
+            ws["A6"] = "プラスチック製で軽量化"
+            ws["M5"] = "●商品説明（セールスポイント・他社との差別化など）／改善策の説明"
+            ws["M6"] = "組み立て簡単・8足収納"
+            ws["M14"] = "●商品予想実売・販売個数（分かれば）"
+            ws["M15"] = "2,980円 / 月500個"
+            ws["M19"] = "●類似商品"
+            ws["M20"] = "https://example.com/item/123"
             xl_p = os.path.join(tmpd, "dummy_prop.xlsx")
             wb.save(xl_p)
             wb.close()
             extract_excel_sheet_preview_data.clear()
             prev = extract_excel_sheet_preview_data(xl_p, os.path.getmtime(xl_p), "テスト提案")
-            self.assertIn("ダミー防災ライト", prev["html_table"])
-            self.assertIn("680", prev["html_table"])
+            self.assertTrue(prev["is_proposal_form"])
+            self.assertIn("ダミー防災シューズラック", prev["html_table"])
+            self.assertIn("組み立て簡単・8足収納", prev["html_table"])
+            self.assertIn("https://example.com/item/123", prev["html_table"])
 
 
 if __name__ == "__main__":

@@ -865,9 +865,24 @@ def convert_excel_to_1page_pdf_via_gdrive(excel_bytes, temp_name="temp_proposal_
         return None, str(e)
 
 
+@st.cache_data(show_spinner=False, max_entries=32, ttl=600)
+def get_excel_sheet_names_cached(excel_path, file_mtime):
+    """Excelのシート名一覧をキャッシュ付きで超高速取得（詳細パネル開閉の高速化）"""
+    return _extract_excel_sheet_names_fast(excel_path)
+
+
+@st.cache_data(show_spinner=False, max_entries=16, ttl=600)
+def read_excel_sheet_df_cached(excel_path, file_mtime, sheet_name):
+    """ExcelシートのDataFrameをキャッシュ付きで取得"""
+    with pd.ExcelFile(excel_path) as xf:
+        sh_use = sheet_name if sheet_name in xf.sheet_names else xf.sheet_names[0]
+        return pd.read_excel(xf, sheet_name=sh_use).round(2).fillna("")
+
+
 @st.cache_data(show_spinner=False, max_entries=6, ttl=600)
 def render_excel_sheet_as_1page_png(excel_path, file_mtime, sheet_name):
     import gc
+    import shutil
     import subprocess
     import tempfile
     import openpyxl
@@ -876,6 +891,8 @@ def render_excel_sheet_as_1page_png(excel_path, file_mtime, sheet_name):
         import fitz
     except ModuleNotFoundError:
         return None, "ローカル環境に pymupdf（fitz）が未インストールのためPNGプレビューをスキップしました（本番クラウドでは自動表示されます）。"
+    if not shutil.which("libreoffice"):
+        return None, "ローカル環境に LibreOffice が未インストールのためネイティブプレビューを表示します。"
 
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -951,17 +968,256 @@ def render_excel_sheet_as_1page_png(excel_path, file_mtime, sheet_name):
         return None, str(e)
 
 
-@st.cache_data(show_spinner=False, max_entries=16, ttl=600)
-def extract_excel_sheet_preview_data(excel_path, file_mtime, sheet_name):
+def _compress_img_to_data_uri(raw_bytes, max_side=680):
+    """Excel埋め込み画像を軽量リサイズして高速な data URI へ変換する"""
+    import base64
+
+    if not raw_bytes:
+        return ""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw_bytes))
+        w, h = im.size
+        if max(w, h) > max_side:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGB")
+        im.save(buf, format="JPEG", quality=82, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/jpeg;base64,{b64}"
+    except Exception:
+        mime = "image/png" if raw_bytes[:4] == b"\x89PNG" else "image/jpeg"
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+
+
+def _format_cell_text_html(text):
+    import html as _html
+    esc = _html.escape(str(text or "").strip())
+    esc = re.sub(
+        r'(https?://[^\s<>"\']+)',
+        r'<a href="\1" target="_blank" style="color:#1d4ed8; text-decoration:underline; word-break:break-all;">\1</a>',
+        esc,
+    )
+    return esc.replace("\n", "<br>")
+
+
+def _build_proposal_form_sheet_html(ws, images_with_pos):
     """
-    pymupdf(fitz) や LibreOffice が無いローカルPC環境でも提案書Excelをそのまま閲覧できるよう、
-    openpyxl で『シート内埋め込み画像（商品写真等）』＋『セル結合・背景色対応のHTML表』を抽出する。
+    旭電機化成『新商品企画・改善提案・創り事用紙』（●タイトル／●商品図／●商品説明／●商品予想実売／●類似商品）
+    のシートを自動認識し、本番1ページPDFと瓜二つの美しい2カラム1ページ帳票HTMLへ変換する。
     """
     import html as _html
 
-    images_bytes = []
+    max_r = min(ws.max_row or 0, 120)
+    max_c = min(ws.max_column or 0, 80)
+
+    # 1) 主要見出しセルの座標（1-indexed）を探索
+    markers = {}
+    footer_texts = []
+    for rr in range(1, max_r + 1):
+        for cc in range(1, max_c + 1):
+            v = ws.cell(rr, cc).value
+            if v is None:
+                continue
+            s = str(v).strip()
+            if not s:
+                continue
+            if "●タイトル" in s and "title" not in markers:
+                markers["title"] = (rr, cc, s)
+            elif "●商品図" in s and "fig" not in markers:
+                markers["fig"] = (rr, cc, s)
+            elif "●商品説明" in s and "desc" not in markers:
+                markers["desc"] = (rr, cc, s)
+            elif "●商品予想実売" in s and "price" not in markers:
+                markers["price"] = (rr, cc, s)
+            elif "●類似商品" in s and "similar" not in markers:
+                markers["similar"] = (rr, cc, s)
+            elif ("旭電機化成" in s or "改訂" in s) and rr >= 10:
+                footer_texts.append((rr, s))
+
+    # 提案用紙テンプレートでない場合は None を返して汎用HTMLへフォールバック
+    if "fig" not in markers or "desc" not in markers:
+        return None
+
+    r_title = markers.get("title", (1, 1, "●タイトル"))[0]
+    r_fig, c_fig, lbl_fig = markers["fig"]
+    r_desc, c_desc, lbl_desc = markers["desc"]
+    r_price = markers["price"][0] if "price" in markers else (r_desc + 14)
+    lbl_price = markers["price"][2] if "price" in markers else "●商品予想実売・販売個数（分かれば）／課題の影響している人数"
+    r_sim = markers["similar"][0] if "similar" in markers else (r_price + 6)
+    lbl_sim = markers["similar"][2] if "similar" in markers else "●類似商品（商品名・商品画像・メーカー名・実売価格・売れ行きなど、分かる範囲の情報を記載）"
+
+    # 用紙右端の境界列（右見出しセルの結合右端または左幅の約2倍）を推定
+    paper_right_col = c_desc + max(c_desc - c_fig, 12) + 4
+    for mr in ws.merged_cells.ranges:
+        if mr.min_row == r_desc and mr.min_col <= c_desc <= mr.max_col:
+            paper_right_col = max(paper_right_col, mr.max_col)
+        if mr.min_row == r_title and mr.min_col <= c_fig <= mr.max_col:
+            paper_right_col = max(paper_right_col, mr.max_col)
+
+    r_footer = max([x[0] for x in footer_texts], default=max_r + 1)
+
+    # 2) 各セクション内のテキストを収集（重複・見出し自身は除外）
+    def _collect_texts(r1, r2, c1, c2):
+        lines = []
+        seen = set()
+        for rr in range(max(1, r1), min(max_r, r2) + 1):
+            row_parts = []
+            for cc in range(max(1, c1), min(max_c, c2) + 1):
+                v = ws.cell(rr, cc).value
+                if v is None:
+                    continue
+                sv = str(v).strip()
+                if not sv or sv.startswith(("●タイトル", "●商品図", "●商品説明", "●商品予想実売", "●類似商品")):
+                    continue
+                if "旭電機化成" in sv or "新商品企画・改善提案" in sv or "報奨金" in sv:
+                    continue
+                if sv not in row_parts:
+                    row_parts.append(sv)
+            if row_parts:
+                joined = "  ".join(row_parts)
+                if joined not in seen:
+                    seen.add(joined)
+                    lines.append(joined)
+        return "\n".join(lines)
+
+    title_txt = _collect_texts(r_title + 1, r_fig - 1, c_fig, paper_right_col)
+    if not title_txt:
+        title_txt = str(ws.title)
+    left_txt = _collect_texts(r_fig + 1, r_footer - 1, c_fig, c_desc - 1)
+    desc_txt = _collect_texts(r_desc + 1, r_price - 1, c_desc, paper_right_col)
+    price_txt = _collect_texts(r_price + 1, r_sim - 1, c_desc, paper_right_col)
+    sim_txt = _collect_texts(r_sim + 1, r_footer - 1, c_desc, paper_right_col)
+
+    # 3) 埋め込み画像をアンカー座標 (row, col) に基づいて各枠へ自動振り分け！
+    left_imgs, desc_imgs, price_imgs, sim_imgs = [], [], [], []
+    for img_b, img_r, img_c in images_with_pos:
+        uri = _compress_img_to_data_uri(img_b, max_side=640)
+        if not uri:
+            continue
+        if img_c < c_desc:
+            left_imgs.append(uri)
+        else:
+            if img_r < r_price:
+                desc_imgs.append(uri)
+            elif img_r < r_sim:
+                price_imgs.append(uri)
+            else:
+                sim_imgs.append(uri)
+
+    def _imgs_html(uri_list, max_h=240):
+        if not uri_list:
+            return ""
+        n = len(uri_list)
+        w_pct = "100%" if n == 1 else ("48%" if n == 2 else "31%")
+        tags = [
+            f'<img src="{u}" style="max-width:{w_pct}; max-height:{max_h}px; width:auto; height:auto; object-fit:contain; border:1px solid #e2e8f0; border-radius:4px; background:#fff;" />'
+            for u in uri_list
+        ]
+        return f'<div style="display:flex; flex-wrap:wrap; gap:8px; align-items:flex-start; margin:8px 0;">{"".join(tags)}</div>'
+
+    # 4) 用紙の右側外（paper_right_col + 1 以降）に売上推移表等の補足テーブルがあれば抽出
+    side_rows_html = []
+    if max_c > paper_right_col:
+        side_cols = []
+        for cc in range(paper_right_col + 1, max_c + 1):
+            if any(ws.cell(rr, cc).value is not None and str(ws.cell(rr, cc).value).strip() != "" for rr in range(1, min(max_r, 50) + 1)):
+                side_cols.append(cc)
+        if side_cols:
+            for rr in range(1, min(max_r, 45) + 1):
+                vals = []
+                has_v = False
+                for cc in side_cols[:6]:
+                    v = ws.cell(rr, cc).value
+                    if v is None:
+                        vals.append("")
+                    elif isinstance(v, float) and v.is_integer():
+                        vals.append(f"{int(v):,}")
+                        has_v = True
+                    elif isinstance(v, (int, float)):
+                        vals.append(f"{v:,.1f}")
+                        has_v = True
+                    else:
+                        s_v = str(v).strip()
+                        vals.append(s_v)
+                        if s_v:
+                            has_v = True
+                if has_v:
+                    tds = "".join(
+                        f"<td style='border:1px solid #94a3b8; padding:2px 6px; font-size:11px; white-space:nowrap; text-align:{'right' if re.match(r'^[\\d,.-]+$', x) else 'left'};'>{_html.escape(x)}</td>"
+                        for x in vals
+                    )
+                    side_rows_html.append(f"<tr>{tds}</tr>")
+
+    footer_disp = " ／ ".join(dict.fromkeys(x[1] for x in footer_texts)) if footer_texts else ""
+    main_sheet_html = (
+        '<div style="flex:1; min-width:640px; border:2px solid #0f172a; background:#ffffff; color:#0f172a; font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',\'Yu Gothic UI\',sans-serif;">'
+        # タイトル段
+        '<div style="border-bottom:1.5px solid #0f172a; padding:6px 12px; background:#f8fafc;">'
+        '<div style="font-size:12px; font-weight:800; color:#0f172a;">●タイトル</div>'
+        f'<div style="font-size:17px; font-weight:800; color:#0f172a; margin-top:2px;">{_format_cell_text_html(title_txt)}</div>'
+        '</div>'
+        # 2カラム本体（左：商品図・概要 ／ 右：商品説明・予想実売・類似商品）
+        '<div style="display:flex; flex-wrap:nowrap; align-items:stretch;">'
+        # 左カラム
+        '<div style="flex:1.0; min-width:300px; border-right:1.5px solid #0f172a; padding:8px 12px; display:flex; flex-direction:column;">'
+        f'<div style="font-size:12.5px; font-weight:800; border-bottom:1px solid #cbd5e1; padding-bottom:4px; margin-bottom:6px;">{_html.escape(lbl_fig)}</div>'
+        f'{_imgs_html(left_imgs, max_h=270)}'
+        f'<div style="font-size:12.5px; line-height:1.55; color:#1e293b; margin-top:4px;">{_format_cell_text_html(left_txt) if left_txt else "<span style=\'color:#94a3b8;\'>（テキスト記載なし）</span>"}</div>'
+        '</div>'
+        # 右カラム
+        '<div style="flex:1.1; min-width:320px; display:flex; flex-direction:column;">'
+        # 右上：商品説明
+        '<div style="flex:1.25; border-bottom:1.5px solid #0f172a; padding:8px 12px; min-height:140px;">'
+        f'<div style="font-size:12.5px; font-weight:800; border-bottom:1px solid #cbd5e1; padding-bottom:4px; margin-bottom:6px;">{_html.escape(lbl_desc)}</div>'
+        f'{_imgs_html(desc_imgs, max_h=180)}'
+        f'<div style="font-size:12.5px; line-height:1.55; color:#1e293b;">{_format_cell_text_html(desc_txt)}</div>'
+        '</div>'
+        # 右中：商品予想実売
+        '<div style="border-bottom:1.5px solid #0f172a; padding:8px 12px; min-height:66px;">'
+        f'<div style="font-size:12.5px; font-weight:800; border-bottom:1px solid #cbd5e1; padding-bottom:4px; margin-bottom:5px;">{_html.escape(lbl_price)}</div>'
+        f'{_imgs_html(price_imgs, max_h=140)}'
+        f'<div style="font-size:12.5px; line-height:1.5; color:#1e293b;">{_format_cell_text_html(price_txt)}</div>'
+        '</div>'
+        # 右下：類似商品
+        '<div style="flex:0.9; padding:8px 12px; min-height:110px;">'
+        f'<div style="font-size:12.5px; font-weight:800; border-bottom:1px solid #cbd5e1; padding-bottom:4px; margin-bottom:5px;">{_html.escape(lbl_sim)}</div>'
+        f'{_imgs_html(sim_imgs, max_h=180)}'
+        f'<div style="font-size:12.5px; line-height:1.5; color:#1e293b;">{_format_cell_text_html(sim_txt)}</div>'
+        '</div>'
+        '</div>'
+        '</div>'
+        + (f'<div style="text-align:right; font-size:11px; color:#475569; padding:3px 10px; border-top:1px solid #e2e8f0; background:#f8fafc;">{_html.escape(footer_disp)}</div>' if footer_disp else '')
+        + '</div>'
+    )
+
+    if side_rows_html:
+        side_tbl_html = (
+            '<div style="flex:0 0 auto; max-height:620px; overflow-y:auto; margin-left:12px;">'
+            '<table style="border-collapse:collapse; background:#fff;">'
+            + "".join(side_rows_html)
+            + '</table></div>'
+        )
+        return f'<div style="display:flex; align-items:flex-start; overflow-x:auto; padding:4px 0;">{main_sheet_html}{side_tbl_html}</div>'
+    return f'<div style="overflow-x:auto; padding:4px 0;">{main_sheet_html}</div>'
+
+
+@st.cache_data(show_spinner=False, max_entries=24, ttl=600)
+def extract_excel_sheet_preview_data(excel_path, file_mtime, sheet_name):
+    """
+    pymupdf(fitz) や LibreOffice が無いローカルPC環境でも提案書Excelを本番1ページPDFそっくりに閲覧できるよう、
+    ①『新商品企画・改善提案・創り事用紙』フォーマットなら専用2カラム1ページ帳票HTML（画像も枠内に自動配置）
+    ②一般Excelならコンパクトサムネイル画像＋空列除去済み表HTML
+    をキャッシュ付きで高速抽出する。
+    """
+    import html as _html
+
+    images_uris = []
     html_table = ""
     fallback_df = None
+    is_proposal_form = False
     ext = os.path.splitext(str(excel_path or ""))[1].lower()
 
     if ext == ".xlsx":
@@ -971,101 +1227,62 @@ def extract_excel_sheet_preview_data(excel_path, file_mtime, sheet_name):
             try:
                 ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
 
-                # 1) シート内の埋め込み画像（商品写真・参考画像）を全件抽出
+                # 埋め込み画像とアンカー座標 (row, col: 1-indexed) を取得
+                images_with_pos = []
                 for img_obj in getattr(ws, "_images", []) or []:
                     try:
                         img_b = img_obj._data()
-                        if img_b:
-                            images_bytes.append(img_b)
+                        if not img_b:
+                            continue
+                        anc = getattr(img_obj, "anchor", None)
+                        fr = getattr(anc, "_from", None)
+                        r_pos = int(getattr(fr, "row", 0)) + 1 if fr is not None else 1
+                        c_pos = int(getattr(fr, "col", 0)) + 1 if fr is not None else 1
+                        images_with_pos.append((img_b, r_pos, c_pos))
                     except Exception:
                         continue
 
-                # 2) セル結合情報と有効範囲を解析して綺麗な提案書HTML表を生成
-                max_r = min(ws.max_row or 0, 80)
-                max_c = min(ws.max_column or 0, 26)
-                merge_span = {}
-                merge_skip = set()
-                for mr in ws.merged_cells.ranges:
-                    if mr.min_row > max_r or mr.min_col > max_c:
-                        continue
-                    r2 = min(mr.max_row, max_r)
-                    c2 = min(mr.max_col, max_c)
-                    merge_span[(mr.min_row, mr.min_col)] = (r2 - mr.min_row + 1, c2 - mr.min_col + 1)
-                    for rr in range(mr.min_row, r2 + 1):
-                        for cc in range(mr.min_col, c2 + 1):
-                            if (rr, cc) != (mr.min_row, mr.min_col):
-                                merge_skip.add((rr, cc))
-
-                # 値が入っている最小・最大行/列を特定して余白をトリミング
-                used_rows = []
-                used_cols = set()
-                for rr in range(1, max_r + 1):
-                    row_has = False
-                    for cc in range(1, max_c + 1):
-                        v = ws.cell(rr, cc).value
-                        if v is not None and str(v).strip() != "":
-                            row_has = True
-                            used_cols.add(cc)
-                            rs, cs = merge_span.get((rr, cc), (1, 1))
-                            for c_ex in range(cc, min(cc + cs, max_c + 1)):
-                                used_cols.add(c_ex)
-                    if row_has:
-                        used_rows.append(rr)
-
-                if used_rows and used_cols:
-                    min_r_u, max_r_u = min(used_rows), max(used_rows)
-                    min_c_u, max_c_u = min(used_cols), max(used_cols)
+                # 1) まず『新商品企画・改善提案・創り事用紙』専用1ページ帳票HTMLを試行！
+                form_html = _build_proposal_form_sheet_html(ws, images_with_pos)
+                if form_html:
+                    is_proposal_form = True
+                    html_table = form_html
+                else:
+                    # 2) 一般Excel：軽量圧縮画像＋実際に値がある列だけの見やすい表
+                    for img_b, _, _ in images_with_pos[:6]:
+                        u = _compress_img_to_data_uri(img_b, max_side=480)
+                        if u:
+                            images_uris.append(u)
+                    max_r = min(ws.max_row or 0, 80)
+                    max_c = min(ws.max_column or 0, 30)
+                    active_cols = [
+                        cc for cc in range(1, max_c + 1)
+                        if any(ws.cell(rr, cc).value is not None and str(ws.cell(rr, cc).value).strip() != "" for rr in range(1, max_r + 1))
+                    ]
                     tr_list = []
-                    for rr in range(min_r_u, max_r_u + 1):
+                    for rr in range(1, max_r + 1):
+                        row_vals = [ws.cell(rr, cc).value for cc in active_cols]
+                        if not any(v is not None and str(v).strip() != "" for v in row_vals):
+                            continue
                         tds = []
-                        row_non_empty = False
-                        for cc in range(min_c_u, max_c_u + 1):
-                            if (rr, cc) in merge_skip:
-                                continue
-                            cell = ws.cell(rr, cc)
-                            val = cell.value
-                            if val is None:
-                                val_s = ""
-                            elif isinstance(val, float) and val.is_integer():
-                                val_s = f"{int(val):,}"
-                            elif isinstance(val, (int, float)):
-                                val_s = f"{val:,.2f}".rstrip("0").rstrip(".")
+                        for v in row_vals:
+                            if v is None:
+                                s_v = ""
+                            elif isinstance(v, float) and v.is_integer():
+                                s_v = f"{int(v):,}"
+                            elif isinstance(v, (int, float)):
+                                s_v = f"{v:,.2f}".rstrip("0").rstrip(".")
                             else:
-                                val_s = str(val).strip()
-                            if val_s:
-                                row_non_empty = True
-                            esc_v = _html.escape(val_s).replace("\n", "<br>")
-                            rs, cs = merge_span.get((rr, cc), (1, 1))
-                            rs = min(rs, max_r_u - rr + 1)
-                            cs = min(cs, max_c_u - cc + 1)
-                            span_attr = ""
-                            if rs > 1:
-                                span_attr += f" rowspan='{rs}'"
-                            if cs > 1:
-                                span_attr += f" colspan='{cs}'"
-
-                            # セル背景色・太字を穏やかに反映
-                            bg_css = ""
-                            try:
-                                fill = cell.fill
-                                if fill and fill.fill_type == "solid" and fill.start_color and fill.start_color.type == "rgb":
-                                    rgb = str(fill.start_color.rgb or "")
-                                    if len(rgb) == 8 and rgb[2:].upper() not in ("000000", "FFFFFF"):
-                                        bg_css = f"background:#{rgb[2:]};"
-                            except Exception:
-                                pass
-                            fw_css = "font-weight:700;" if (cell.font and cell.font.bold) else ""
-                            al_css = "text-align:right;" if isinstance(val, (int, float)) else "text-align:left;"
+                                s_v = str(v).strip()
+                            al = "right" if isinstance(v, (int, float)) else "left"
                             tds.append(
-                                f"<td{span_attr} style='border:1px solid #cbd5e1; padding:5px 8px; vertical-align:top; "
-                                f"font-size:12.5px; color:#0f172a; line-height:1.45; {bg_css} {fw_css} {al_css}'>{esc_v}</td>"
+                                f"<td style='border:1px solid #cbd5e1; padding:5px 8px; font-size:12.5px; text-align:{al}; white-space:nowrap;'>{_html.escape(s_v)}</td>"
                             )
-                        if tds and (row_non_empty or len(tr_list) > 0):
-                            tr_list.append(f"<tr>{''.join(tds)}</tr>")
+                        tr_list.append(f"<tr>{''.join(tds)}</tr>")
                     if tr_list:
                         html_table = (
-                            "<div style='overflow-x:auto; border:1px solid #94a3b8; border-radius:8px; background:#ffffff; padding:6px;'>"
-                            "<table style='border-collapse:collapse; width:100%; font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;'>"
+                            "<div style='overflow-x:auto; border:1px solid #94a3b8; border-radius:8px; background:#fff; padding:4px;'>"
+                            "<table style='border-collapse:collapse; width:100%;'>"
                             + "".join(tr_list)
                             + "</table></div>"
                         )
@@ -1076,17 +1293,20 @@ def extract_excel_sheet_preview_data(excel_path, file_mtime, sheet_name):
 
     if not html_table:
         try:
-            with pd.ExcelFile(excel_path) as xf:
-                sh_use = sheet_name if sheet_name in xf.sheet_names else xf.sheet_names[0]
-                fallback_df = pd.read_excel(xf, sheet_name=sh_use).dropna(how="all").dropna(axis=1, how="all").fillna("")
+            fallback_df = read_excel_sheet_df_cached(excel_path, file_mtime, sheet_name)
         except Exception:
             fallback_df = None
 
-    return {"images": images_bytes, "html_table": html_table, "fallback_df": fallback_df}
+    return {
+        "is_proposal_form": is_proposal_form,
+        "images_uris": images_uris,
+        "html_table": html_table,
+        "fallback_df": fallback_df,
+    }
 
 
 def render_excel_sheet_native_preview(excel_path, sheet_name, show_notice=True):
-    """ローカルPCでも商品写真＋提案書レイアウト表をそのまま閲覧できるネイティブプレビューを描画"""
+    """ローカルPCでも商品写真＋提案書1ページ帳票を本番そっくり・超高速で閲覧できるプレビューを描画"""
     if not excel_path or not os.path.exists(excel_path):
         st.info("Excelファイルが見つかりませんでした。")
         return
@@ -1095,31 +1315,28 @@ def render_excel_sheet_native_preview(excel_path, sheet_name, show_notice=True):
     except Exception:
         mtime = 0.0
     prev = extract_excel_sheet_preview_data(excel_path, mtime, sheet_name)
-    imgs = prev.get("images") or []
     html_tbl = prev.get("html_table") or ""
+    imgs_uris = prev.get("images_uris") or []
     fb_df = prev.get("fallback_df")
 
-    if show_notice:
-        st.caption(f"✨ 提案書プレビュー（シート：`{sheet_name}` ／ 埋め込み画像 {len(imgs)}枚）")
+    if prev.get("is_proposal_form") and html_tbl:
+        if show_notice:
+            st.caption(f"📄 新商品提案用紙 1ページプレビュー（シート：`{sheet_name}`）")
+        st.markdown(html_tbl, unsafe_allow_html=True)
+        return
 
-    if imgs:
-        # 商品写真を最大3列ギャラリーで見やすく並べて表示
-        n_cols = min(len(imgs), 3)
-        for start_i in range(0, len(imgs), n_cols):
-            chunk = imgs[start_i: start_i + n_cols]
-            icols = st.columns(len(chunk))
-            for ci, ib in enumerate(chunk):
-                with icols[ci]:
-                    try:
-                        st.image(ib, use_container_width=True)
-                    except Exception:
-                        pass
+    if imgs_uris:
+        tags = "".join(
+            f'<img src="{u}" style="max-height:200px; max-width:260px; object-fit:contain; border:1px solid #cbd5e1; border-radius:6px; background:#fff;" />'
+            for u in imgs_uris
+        )
+        st.markdown(f'<div style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:8px;">{tags}</div>', unsafe_allow_html=True)
 
     if html_tbl:
         st.markdown(html_tbl, unsafe_allow_html=True)
     elif isinstance(fb_df, pd.DataFrame) and not fb_df.empty:
-        st.dataframe(fb_df.head(150), use_container_width=True, height=420)
-    elif not imgs:
+        st.dataframe(fb_df.head(150), use_container_width=True, height=400)
+    elif not imgs_uris:
         st.info("このシートに表示できるテキスト・画像データが見つかりませんでした。上の「📥 原本ExcelをDL」からご確認ください。")
 
 
@@ -1305,10 +1522,10 @@ def render_proposal_tree_table(ctx, tree_rows, expanded_ids, selected_pid="", co
     return _clickable_prod_table_func(table_html=full_html, height=calc_h, key=comp_key)
 
 
-def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="水原", stale_threshold=14):
+def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="水原", stale_threshold=14, proposals_override=None):
     GDRIVE_SYNC_DIR = ctx['GDRIVE_SYNC_DIR']
     upload_file_to_gdrive = ctx['upload_file_to_gdrive']
-    proposals = load_saved_proposals(ctx)
+    proposals = proposals_override if proposals_override is not None else load_saved_proposals(ctx)
     target_idx = next((i for i, p in enumerate(proposals) if str(p.get("prop_id")) == str(prop_id)), None)
     if target_idx is None:
         st.session_state.pop("selected_prop_id", None)
@@ -1527,9 +1744,10 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
         if excel_paths:
             ep = excel_paths[0]
             try:
-                xls_obj = pd.ExcelFile(ep)
-                sheet_names = xls_obj.sheet_names
+                ep_mtime = os.path.getmtime(ep)
+                sheet_names = get_excel_sheet_names_cached(ep, ep_mtime)
             except Exception as e:
+                ep_mtime = 0.0
                 sheet_names = []
                 st.error(f"Excelシート読込エラー: {e}")
 
@@ -1629,19 +1847,15 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
     with tab_xls:
         if excel_paths:
             for ep in excel_paths[:1]:
+                ep_mt = os.path.getmtime(ep) if os.path.exists(ep) else 0.0
+                sh_list_x = get_excel_sheet_names_cached(ep, ep_mt)
+                fixed_x = str(item.get("sheet_name", "") or "").strip()
+                def_x_idx = sh_list_x.index(fixed_x) if fixed_x in sh_list_x else 0
                 c_x1, c_x2, c_x3 = st.columns([2.0, 1.8, 1.2])
                 with c_x1:
-                    xls = pd.ExcelFile(ep)
-                    sel_sheet = st.selectbox("表示するシートを選択", xls.sheet_names, key=f"prop_sh_{prop_id}_{os.path.basename(ep)}")
+                    sel_sheet = st.selectbox("表示するシートを選択", sh_list_x or ["Sheet1"], index=def_x_idx, key=f"prop_sh_{prop_id}_{os.path.basename(ep)}")
                 with c_x2:
-                    tbl_size = st.radio(
-                        "表の高さ",
-                        ["標準 (500px)", "大 (750px)", "特大 (1000px)"],
-                        index=1,
-                        horizontal=True,
-                        key=f"prop_sz_{prop_id}_{os.path.basename(ep)}"
-                    )
-                    h_map = {"標準 (500px)": 500, "大 (750px)": 750, "特大 (1000px)": 1000}
+                    show_raw_df = st.checkbox("📊 生のExcel表データを読込・表示（高速化のため必要時のみON）", value=False, key=f"prop_show_raw_{prop_id}")
                 with c_x3:
                     st.write("")
                     with open(ep, "rb") as f_dl:
@@ -1653,11 +1867,14 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                             use_container_width=True,
                             key=f"dl_prop_xls_{prop_id}_{os.path.basename(ep)}"
                         )
-                try:
-                    df_sheet = pd.read_excel(xls, sheet_name=sel_sheet).round(2).fillna("")
-                    st.dataframe(df_sheet, use_container_width=True, height=h_map[tbl_size])
-                except Exception as e:
-                    st.error(f"Excel読込エラー: {e}")
+                if show_raw_df:
+                    try:
+                        df_sheet = read_excel_sheet_df_cached(ep, ep_mt, sel_sheet)
+                        st.dataframe(df_sheet, use_container_width=True, height=580)
+                    except Exception as e:
+                        st.error(f"Excel読込エラー: {e}")
+                else:
+                    st.caption("⚡ 高速動作のため、生のExcel表はチェックONのときだけ読み込みます（1ページ資料プレビューは左タブですぐ見られます）。")
         else:
             st.info("まだExcelファイルが登録されていません。")
 
@@ -1967,45 +2184,47 @@ def render_proposals_view(ctx):
 
     with st.expander("🏆 報奨金ポイント自動集計（担当者別・月別｜提出1P / 継続検討10P / 商品化25P / ヒット50P）", expanded=False):
         if proposals_list:
-            pt_rows = []
-            for p in proposals_list:
-                st_nm = p.get("status", "起案中")
-                pt_val = PROPOSAL_POINT_MAP.get(st_nm, 1)
-                pt_rows.append({
-                    "提案者": p.get("staff", "未設定") or "未設定",
-                    "年月": _get_proposal_ym(p),
-                    "ステータス": st_nm,
-                    "ポイント": pt_val,
-                    "報奨金額(円)": pt_val * 100
-                })
-            pt_df = pd.DataFrame(pt_rows)
+            show_pts_tbl = st.checkbox("📊 報奨金ポイント集計を表示する（画面軽量化のため必要時のみ集計）", value=False, key="prop_show_points_agg")
+            if show_pts_tbl:
+                pt_rows = []
+                for p in proposals_list:
+                    st_nm = p.get("status", "起案中")
+                    pt_val = PROPOSAL_POINT_MAP.get(st_nm, 1)
+                    pt_rows.append({
+                        "提案者": p.get("staff", "未設定") or "未設定",
+                        "年月": _get_proposal_ym(p),
+                        "ステータス": st_nm,
+                        "ポイント": pt_val,
+                        "報奨金額(円)": pt_val * 100
+                    })
+                pt_df = pd.DataFrame(pt_rows)
 
-            pt_tab1, pt_tab2 = st.tabs(["👤 担当者別 累計ポイント", "📅 月別 × 担当者別 ポイント表"])
-            with pt_tab1:
-                staff_pt_agg = pt_df.groupby("提案者", as_index=False).agg(
-                    提出件数=("ステータス", "count"),
-                    継続検討数=("ポイント", lambda s: int((s == 10).sum())),
-                    商品化数=("ポイント", lambda s: int((s == 25).sum())),
-                    ヒット数=("ポイント", lambda s: int((s == 50).sum())),
-                    獲得ポイント=("ポイント", "sum"),
-                    報奨金見込_円=("報奨金額(円)", "sum")
-                ).sort_values("獲得ポイント", ascending=False).reset_index(drop=True)
-                staff_pt_agg.insert(0, "順位", range(1, len(staff_pt_agg) + 1))
-                staff_pt_agg.rename(columns={"報奨金見込_円": "報奨金見込(円)"}, inplace=True)
-                render_universal_table(staff_pt_agg, max_h=340)
-                st.download_button(
-                    "📥 担当者別ポイント集計をExcel保存",
-                    data=generate_excel_bytes(staff_pt_agg, "担当者別ポイント集計"),
-                    file_name=f"商品提案_報奨金ポイント集計_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="dl_prop_points_staff"
-                )
-            with pt_tab2:
-                ym_piv = pt_df.pivot_table(index="提案者", columns="年月", values="ポイント", aggfunc="sum", fill_value=0)
-                ym_piv["合計P"] = ym_piv.sum(axis=1)
-                ym_piv["報奨金見込(円)"] = ym_piv["合計P"] * 100
-                ym_piv = ym_piv.sort_values("合計P", ascending=False).reset_index()
-                render_universal_table(ym_piv, max_h=340)
+                pt_tab1, pt_tab2 = st.tabs(["👤 担当者別 累計ポイント", "📅 月別 × 担当者別 ポイント表"])
+                with pt_tab1:
+                    staff_pt_agg = pt_df.groupby("提案者", as_index=False).agg(
+                        提出件数=("ステータス", "count"),
+                        継続検討数=("ポイント", lambda s: int((s == 10).sum())),
+                        商品化数=("ポイント", lambda s: int((s == 25).sum())),
+                        ヒット数=("ポイント", lambda s: int((s == 50).sum())),
+                        獲得ポイント=("ポイント", "sum"),
+                        報奨金見込_円=("報奨金額(円)", "sum")
+                    ).sort_values("獲得ポイント", ascending=False).reset_index(drop=True)
+                    staff_pt_agg.insert(0, "順位", range(1, len(staff_pt_agg) + 1))
+                    staff_pt_agg.rename(columns={"報奨金見込_円": "報奨金見込(円)"}, inplace=True)
+                    render_universal_table(staff_pt_agg, max_h=340)
+                    st.download_button(
+                        "📥 担当者別ポイント集計をExcel保存",
+                        data=generate_excel_bytes(staff_pt_agg, "担当者別ポイント集計"),
+                        file_name=f"商品提案_報奨金ポイント集計_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_prop_points_staff"
+                    )
+                with pt_tab2:
+                    ym_piv = pt_df.pivot_table(index="提案者", columns="年月", values="ポイント", aggfunc="sum", fill_value=0)
+                    ym_piv["合計P"] = ym_piv.sum(axis=1)
+                    ym_piv["報奨金見込(円)"] = ym_piv["合計P"] * 100
+                    ym_piv = ym_piv.sort_values("合計P", ascending=False).reset_index()
+                    render_universal_table(ym_piv, max_h=340)
         else:
             st.info("集計対象の提案データがありません。")
 
@@ -2031,10 +2250,12 @@ def render_proposals_view(ctx):
     </div>
     """, unsafe_allow_html=True)
 
-    all_prop_yms = sorted({_get_proposal_ym(p) for p in proposals_list if _get_proposal_ym(p)}, reverse=True)
-    pf0, pf1, pf2, pf3, pf4 = st.columns([1.05, 1.05, 1.15, 1.6, 1.0])
+    all_prop_yms = sorted({_get_proposal_ym(p) for p in proposals_list if _get_proposal_ym(p) and _get_proposal_ym(p) != "年月不明"}, reverse=True)
+    recent_2_yms = set(all_prop_yms[:2])
+    ym_options = (["⚡ 直近2ヶ月（高速表示）"] if len(all_prop_yms) >= 2 else []) + all_prop_yms + ["（すべて表示・全件）"]
+    pf0, pf1, pf2, pf3, pf4 = st.columns([1.25, 1.0, 1.1, 1.55, 0.95])
     with pf0:
-        f_pym = st.selectbox("📅 提案年月", ["（すべて）"] + all_prop_yms, key="prop_filt_ym")
+        f_pym = st.selectbox("📅 提案年月", ym_options, index=0, key="prop_filt_ym")
     with pf1:
         f_pstaff = st.selectbox("👤 提案者で絞り込み", ["（すべて）"] + list(STAFF_MAP.values()) + ["未設定"], key="prop_filt_staff")
     with pf2:
@@ -2059,7 +2280,11 @@ def render_proposals_view(ctx):
         reverse=True,
     )
 
-    collapsed_parents = st.session_state.setdefault("collapsed_prop_parents", set())
+    # 爆速化：初回は最新5ファイルだけ展開し、残りは折りたたみ状態に（4,280行の一斉DOM描画によるフリーズを完全解消！）
+    if "collapsed_prop_parents" not in st.session_state:
+        top5_pids = {str(p.get("prop_id", "")) for p in parent_items[:5]}
+        st.session_state["collapsed_prop_parents"] = {pid for pid in children_by_parent.keys() if pid not in top5_pids}
+    collapsed_parents = st.session_state["collapsed_prop_parents"]
     expanded_parents = {pid for pid in children_by_parent.keys() if pid not in collapsed_parents}
 
     def _build_row_dict(p_obj, is_child=False, is_excel_parent=False):
@@ -2098,13 +2323,18 @@ def render_proposals_view(ctx):
 
     tree_rows = []
     filtered_ids = []
+    visible_props_for_del = []
     for p in parent_items:
         pid_str = str(p.get("prop_id", ""))
         my_children = children_by_parent.get(pid_str, [])
 
         def _match_filter(obj):
-            if f_pym != "（すべて）" and _get_proposal_ym(obj) != f_pym:
-                return False
+            if f_pym == "⚡ 直近2ヶ月（高速表示）":
+                if not f_pkw.strip() and _get_proposal_ym(obj) not in recent_2_yms:
+                    return False
+            elif f_pym not in ("（すべて表示・全件）", "（すべて）"):
+                if _get_proposal_ym(obj) != f_pym:
+                    return False
             if f_pstaff != "（すべて）" and obj.get("staff") != f_pstaff:
                 return False
             if f_pstat != "（すべて）" and obj.get("status") != f_pstat:
@@ -2132,13 +2362,15 @@ def render_proposals_view(ctx):
             continue
 
         tree_rows.append(_build_row_dict(p, is_child=False, is_excel_parent=is_excel_par))
+        visible_props_for_del.append(p)
         if not is_excel_par:
             filtered_ids.append(pid_str)
 
         if pid_str in expanded_parents:
-            show_chs = matched_children if (f_pym != "（すべて）" or f_pstat != "（すべて）" or f_pkw.strip() or only_stale_chk) else my_children
+            show_chs = matched_children if (f_pym not in ("（すべて表示・全件）", "（すべて）") or f_pstat != "（すべて）" or f_pkw.strip() or only_stale_chk) else my_children
             for ch in show_chs:
                 tree_rows.append(_build_row_dict(ch, is_child=True, is_excel_parent=False))
+                visible_props_for_del.append(ch)
                 filtered_ids.append(str(ch.get("prop_id", "")))
 
     if tree_rows:
@@ -2210,14 +2442,15 @@ def render_proposals_view(ctx):
 
         with st.expander("🗑️ 提案を選んで削除（複数一括OK・誤登録の取り消し）", expanded=False):
             del_opts_map = {}
-            for p_it in proposals_list:
+            del_source = visible_props_for_del[:200] if visible_props_for_del else proposals_list[:200]
+            for p_it in del_source:
                 pid_d = str(p_it.get("prop_id", "")).strip()
                 if not pid_d:
                     continue
                 lbl_d = f"【{pid_d}】{str(p_it.get('prod_name', ''))[:42]}（{p_it.get('staff', '')} / {p_it.get('status', '')} / {p_it.get('updated_at', '')}）"
                 del_opts_map[lbl_d] = pid_d
             sel_del_lbls = st.multiselect(
-                "削除する提案を選択（新しく追加された提案が上に表示されます）",
+                "削除する提案を選択（現在絞り込み中の案件が上に表示されます）",
                 options=list(del_opts_map.keys()),
                 key="prop_bulk_del_multiselect",
             )
@@ -2254,11 +2487,12 @@ def render_proposals_view(ctx):
         sel_pid = st.session_state.get("selected_prop_id")
         if sel_pid:
             st.divider()
-            render_proposal_detail_panel(ctx, 
+            render_proposal_detail_panel(ctx,
                 sel_pid,
                 filtered_ids=filtered_ids,
                 current_user=cur_op_user,
-                stale_threshold=stale_threshold_days
+                stale_threshold=stale_threshold_days,
+                proposals_override=proposals_list,
             )
     else:
         st.info("条件に一致する商品提案がありません。検索条件を変更するか、上の「➕ 新しい商品提案を登録する」から追加してください。")

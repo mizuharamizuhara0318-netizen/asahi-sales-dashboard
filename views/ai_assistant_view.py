@@ -3698,6 +3698,7 @@ def _render_proposal_docs_attachment_viewer(matched_props, prop_ctx, act_idx, cu
                 filtered_ids=filtered_ids,
                 current_user=current_user or "水原",
                 stale_threshold=stale_threshold_days,
+                proposals_override=matched_props,
             )
 
 
