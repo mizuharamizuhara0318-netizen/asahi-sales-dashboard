@@ -13,6 +13,13 @@ import pandas as pd
 from pptx import Presentation
 
 from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
+from views.ai_ace_engines import (
+    build_customer_ace_dossier,
+    execute_cross_sell_basket_query,
+    execute_price_dispersion_audit_query,
+    execute_seasonal_preview_query,
+    execute_trend_both_query,
+)
 from views.ai_deepdive_panel import (
     build_single_sku_dossier,
     build_multi_sku_comparison,
@@ -732,6 +739,93 @@ class TestAIAssistantView(unittest.TestCase):
         hits = match_proposals_for_sku("ABO-20010", "防臭・抗菌・消臭 緊急トイレ10回分", dummy_props)
         self.assertGreaterEqual(len(hits), 1)
         self.assertEqual(hits[0]["prop_id"], "2611-001")
+
+    def test_v3_conversation_expansion_and_ace_engines(self):
+        # 電池チェッカー＆複数社の増減・単価バラつき・ついで買い・季節先取りテスト用ダミーデータ
+        df = pd.DataFrame([
+            # 前年（2025年01月・11月）
+            {"年月": "2025年01月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 100, "金額": 100000, "粗利額": 55000},
+            {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 200, "金額": 200000, "粗利額": 110000},
+            {"年月": "2025年11月", "担当者": "川村", "得意先名": "株式会社B販売", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 300, "金額": 300000, "粗利額": 150000},
+            {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "OLD-99", "商品名": "昨年のみ購入商品", "数量": 50, "金額": 80000, "粗利額": 40000},
+            # 当年（2026年01月・11月・12月）：A商事は電池チェッカー伸長(+30万)、B販売は減少(-20万)＆安売り(単価700 vs 平均1000)
+            {"年月": "2026年01月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 120, "金額": 120000, "粗利額": 66000},
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 500, "金額": 500000, "粗利額": 275000},
+            {"年月": "2026年11月", "担当者": "川村", "得意先名": "株式会社B販売", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 100, "金額": 70000, "粗利額": 20000},
+            # ついで買い用：A商事とCストアは ADC-07 と ABO-2830A を同時購入、B販売は ADC-07 のみ購入
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 100, "金額": 190000, "粗利額": 95000},
+            {"年月": "2026年11月", "担当者": "小泉", "得意先名": "株式会社Cストア", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカーⅡ", "数量": 80, "金額": 80000, "粗利額": 44000},
+            {"年月": "2026年11月", "担当者": "小泉", "得意先名": "株式会社Cストア", "商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 60, "金額": 114000, "粗利額": 57000},
+            {"年月": "2026年12月", "担当者": "小泉", "得意先名": "株式会社Cストア", "商品コード": "NEW-01", "商品名": "売れ筋ライト", "数量": 300, "金額": 300000, "粗利額": 160000},
+        ])
+        valid_ym = ["2025年01月", "2025年11月", "2026年01月", "2026年11月", "2026年12月"]
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=df["担当者"].unique().tolist(),
+            valid_ym=valid_ym,
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+
+        # 1) 会話2手目：「電池チェッカー」→「ここ1年で売上が上がったところと下がったところを確認したい」
+        p1 = parse_sales_query("電池チェッカー", **common)
+        self.assertEqual(p1["intent"], "product_sales")
+        p2 = parse_sales_query(
+            "ここ1年で売上が上がったところと下がったところを確認したい",
+            prev_context={"parsed": p1, "top_customers": ["株式会社A商事"], "top_skus": ["ADC-07"]},
+            **common,
+        )
+        self.assertTrue(p2["is_followup"])
+        self.assertEqual(p2["intent"], "trend_both")
+        self.assertEqual(p2["trend_direction"], "both")
+        self.assertTrue(bool(p2["product_keywords"]))
+        self.assertIn("直近12ヶ月", p2["period_label"])
+
+        res_both = execute_trend_both_query(
+            "sales", df, p2["s_ym"], p2["e_ym"], p2["ly_s_ym"], p2["ly_e_ym"], p2["period_label"],
+            product_keywords=p2["product_keywords"],
+        )
+        tab_names = [t[0] for t in res_both["tabs"]]
+        self.assertTrue(any("上がった得意先" in t for t in tab_names))
+        self.assertTrue(any("下がった得意先" in t for t in tab_names))
+        up_df = next(d for t, d in res_both["tabs"] if "上がった得意先" in t)
+        dn_df = next(d for t, d in res_both["tabs"] if "下がった得意先" in t)
+        self.assertIn("株式会社A商事", up_df["得意先名"].tolist())
+        self.assertIn("株式会社B販売", dn_df["得意先名"].tolist())
+
+        # 2) 🔥 商談前1分ブリーフ＆得意先360°攻略カルテ（A商事：リピート切れ OLD-99 ＆ 未提案 NEW-01 を同時検出！）
+        p_mp = parse_sales_query("A商事の商談準備を作って", **common)
+        self.assertEqual(p_mp["intent"], "meeting_prep")
+        dos_a = build_customer_ace_dossier(
+            ["株式会社A商事"], "株式会社A商事", df,
+            "2026年01月", "2026年12月", "2025年01月", "2025年12月", "直近12ヶ月",
+            logi_inv_map={"NEW-01": {"good_qty": 200, "incoming_qty": 0}},
+        )
+        self.assertIn("OLD-99", dos_a["stopped_df"]["商品コード"].tolist())
+        self.assertIn("NEW-01", dos_a["unprop_df"]["商品コード"].tolist())
+
+        # 3) 💰 単価バラつき・安売りチェック（B販売の ADC-07 単価700円を割安アラート検知！）
+        p_pd = parse_sales_query("ここ1年の単価バラつき・安売りチェック", **common)
+        self.assertEqual(p_pd["intent"], "price_dispersion")
+        res_pd = execute_price_dispersion_audit_query(df, "2026年01月", "2026年12月", "直近12ヶ月")
+        self.assertIn("株式会社B販売", res_pd["df"]["得意先名"].tolist())
+
+        # 4) 🔗 一緒に売れる商品（ADC-07 を買う社の多くが ABO-2830A を同時購入 → B販売へセット提案！）
+        p_cs = parse_sales_query("ADC-07と一緒に売れる商品を発掘して", **common)
+        self.assertEqual(p_cs["intent"], "cross_sell")
+        res_cs = execute_cross_sell_basket_query(df, "2026年01月", "2026年12月", "直近12ヶ月", exact_skus=["ADC-07"])
+        self.assertIn("ABO-2830A", res_cs["df"]["商品コード"].tolist())
+        opp_tab = next(d for t, d in res_cs["tabs"] if "セット提案チャンス" in t)
+        self.assertIn("株式会社B販売", opp_tab["得意先名"].tolist())
+
+        # 5) 📅 季節先取りヒット予告（2026年12月基準 → 昨年1月・2月の実績 2026年01月 ADC-07 を予告！）
+        p_ss = parse_sales_query("来月売れる商品を先取り予告して", **common)
+        self.assertEqual(p_ss["intent"], "seasonal_preview")
+        res_ss = execute_seasonal_preview_query(df, "2026年12月", logi_inv_map={"ADC-07": {"good_qty": 10, "incoming_qty": 0}})
+        self.assertIn("ADC-07", res_ss["df"]["商品コード"].tolist())
+        self.assertEqual(res_ss["df"].iloc[0]["欠品リスク"], "🚨 在庫不足注意")
 
 
 if __name__ == "__main__":

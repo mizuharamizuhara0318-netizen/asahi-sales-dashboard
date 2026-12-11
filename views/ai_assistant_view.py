@@ -28,6 +28,15 @@ from core.normalizers import (
     normalize_target_staff_name,
 )
 from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
+from views.ai_ace_engines import (
+    build_customer_ace_dossier,
+    execute_cross_sell_basket_query,
+    execute_price_dispersion_audit_query,
+    execute_seasonal_preview_query,
+    execute_trend_both_query,
+    render_clickable_ai_table,
+    render_customer_ace_dossier_panel,
+)
 from views.ai_deepdive_panel import (
     build_multi_sku_comparison,
     render_inline_sku_and_cust_inspector,
@@ -88,6 +97,14 @@ def _shift_ym_years(ym_str, delta_years):
     return f"{int(ym_str[:4]) + delta_years:04d}年{int(ym_str[5:7]):02d}月"
 
 
+def _shift_ym_months(ym_str, delta_months):
+    if not ym_str or len(ym_str) < 7:
+        return ym_str
+    total = int(ym_str[:4]) * 12 + (int(ym_str[5:7]) - 1) + int(delta_months)
+    yy, mm = divmod(total, 12)
+    return f"{yy:04d}年{mm + 1:02d}月"
+
+
 def _has_explicit_period(query):
     """クエリに明示的な期間指定が含まれているか判定（深掘り時の期間引き継ぎ用）"""
     q = unicodedata.normalize("NFKC", str(query or ""))
@@ -95,7 +112,8 @@ def _has_explicit_period(query):
         return True
     return any(k in q for k in (
         "今月", "当月", "最新月", "先月", "前月", "昨年度", "前期", "昨年", "去年",
-        "今年度", "当期", "今期", "期首から", "直近", "過去", "1年間", "全期間", "全データ", "通算", "これまで",
+        "今年度", "当期", "今期", "期首から", "直近", "過去", "1年間", "ここ1年", "この1年",
+        "ここ半年", "この半年", "半年", "ここ3ヶ月", "ここ3か月", "全期間", "全データ", "通算", "これまで",
     ))
 
 
@@ -196,26 +214,14 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
         return _make_ret(f"{lat_y - 1:04d}年01月", f"{lat_y - 1:04d}年12月", f"昨年（{lat_y - 1}年1〜12月）")
     if any(k in q for k in ("今年度", "当期", "今期", "期首から")):
         return _make_ret(f"{fy:04d}年07月", lat, f"当期累計（{fy}年07月〜{lat}）")
-    if any(k in q for k in ("直近1年", "過去1年", "1年間", "直近12ヶ月", "直近12か月")):
-        if lat in v_ym:
-            idx_l = v_ym.index(lat)
-            s_ym = v_ym[max(0, idx_l - 11)]
-        else:
-            s_ym = _shift_ym_years(lat, -1)
+    if any(k in q for k in ("直近1年", "過去1年", "1年間", "ここ1年", "この1年", "直近12ヶ月", "直近12か月")):
+        s_ym = _shift_ym_months(lat, -11)
         return _make_ret(s_ym, lat, f"直近12ヶ月（{s_ym}〜{lat}）")
-    if any(k in q for k in ("直近6ヶ月", "直近6か月", "過去6ヶ月")):
-        if lat in v_ym:
-            idx_l = v_ym.index(lat)
-            s_ym = v_ym[max(0, idx_l - 5)]
-        else:
-            s_ym = lat
+    if any(k in q for k in ("直近6ヶ月", "直近6か月", "過去6ヶ月", "ここ半年", "この半年", "半年")):
+        s_ym = _shift_ym_months(lat, -5)
         return _make_ret(s_ym, lat, f"直近6ヶ月（{s_ym}〜{lat}）")
-    if any(k in q for k in ("直近3ヶ月", "直近3か月", "過去3ヶ月")):
-        if lat in v_ym:
-            idx_l = v_ym.index(lat)
-            s_ym = v_ym[max(0, idx_l - 2)]
-        else:
-            s_ym = lat
+    if any(k in q for k in ("直近3ヶ月", "直近3か月", "過去3ヶ月", "ここ3ヶ月", "ここ3か月")):
+        s_ym = _shift_ym_months(lat, -2)
         return _make_ret(s_ym, lat, f"直近3ヶ月（{s_ym}〜{lat}）")
     if any(k in q for k in ("全期間", "全データ", "通算", "これまで")):
         s_ym = v_ym[0] if v_ym else lat
@@ -224,11 +230,7 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
     if default_mode == "month":
         return _make_ret(lat, lat, f"{lat}（当月）")
     if default_mode == "1y":
-        if lat in v_ym:
-            idx_l = v_ym.index(lat)
-            s_ym = v_ym[max(0, idx_l - 11)]
-        else:
-            s_ym = _shift_ym_years(lat, -1)
+        s_ym = _shift_ym_months(lat, -11)
         return _make_ret(s_ym, lat, f"直近12ヶ月（{s_ym}〜{lat}）")
     return _make_ret(f"{fy:04d}年07月", lat, f"当期累計（{fy}年07月〜{lat}）")
 
@@ -340,10 +342,14 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
 _QUERY_STOP_PHRASES = sorted([
     "自社拠点", "スマイルキッズ除外", "自社除外", "スマイルキッズを除", "スマイルキッズ",
     "パワーポイント", "パワポ", "スライド資料", "会議資料", "営業会議資料", "提案資料", "営業資料", "スライド", "レポート", "pptx", "PPTX",
-    "直近12ヶ月", "直近12か月", "直近6ヶ月", "直近6か月", "直近3ヶ月", "直近3か月", "直近1年", "過去1年", "過去6ヶ月", "過去3ヶ月", "1年間", "直近", "過去",
+    "直近12ヶ月", "直近12か月", "直近6ヶ月", "直近6か月", "直近3ヶ月", "直近3か月", "直近1年", "過去1年", "過去6ヶ月", "過去3ヶ月", "1年間", "ここ1年", "この1年", "ここ半年", "この半年", "ここ3ヶ月", "ここ3か月", "半年", "直近", "過去",
     "今年度", "昨年度", "昨年年度", "当期累計", "前期累計", "全期間", "全データ", "期首から", "これまで",
     "今月", "当月", "先月", "前月", "最新月", "昨年", "去年", "当期", "今期", "前期", "通算",
     "現状の価格登録", "価格登録データ", "現状登録価格", "登録価格", "価格登録", "価格改定", "価格表",
+    "単価バラつき", "単価ばらつき", "単価格差", "価格統制", "安売り", "安く売って", "卸単価が安",
+    "一緒に売れる", "ついで買い", "セット売れ", "セット提案", "併売", "クロスセル", "合わせ買い",
+    "季節先取り", "ヒット予告", "来月売れる", "再来月売れる", "来月の売れ筋", "季節予告", "先行案内",
+    "商談準備", "商談ブリーフ", "1分ブリーフ", "明日の商談", "商談前", "攻略カルテ",
     "値上げ試算", "値上げ案内", "値上げ", "ランク価格", "ロット単価", "最低下代", "下代", "単価", "価格",
     "全体販売金額", "販売金額", "売上金額", "売上合計", "売上推移", "売上実績", "売上分析", "売上",
     "売れ数", "売れ筋", "販売数量", "出荷数", "数量", "個数",
@@ -351,8 +357,9 @@ _QUERY_STOP_PHRASES = sorted([
     "低粗利", "高粗利", "薄利", "粗利率順", "利益率順", "粗利額順", "利益額順", "粗利順", "粗利額", "粗利率", "粗利", "利益率", "利益額", "利益", "原価",
     "前年同期比", "前年実績", "前年比", "前年差", "前年", "達成率", "目標", "着地見込", "未出荷",
     "商品別", "品番別", "機種別", "会社別", "得意先別", "取引先別", "客先別", "担当者別", "担当別", "月別", "クロス",
-    "ランキング", "サマリー", "一覧", "内訳", "詳細", "推移", "比較", "分析", "状況", "確認", "全社", "全体", "全て", "すべて", "全部",
-    "落ちている", "落ちてる", "下がっている", "下がってる", "伸びている", "伸びてる", "上がっている", "上がってる", "急落", "急伸", "爆売れ",
+    "ランキング", "サマリー", "一覧", "内訳", "詳細", "推移", "比較", "分析", "状況", "確認したい", "調べたい", "チェックしたい", "確認して", "チェックして", "調べて", "確認", "全社", "全体", "全て", "すべて", "全部",
+    "上がったところ", "下がったところ", "伸びたところ", "落ちたところ", "増えたところ", "減ったところ",
+    "落ちている", "落ちてる", "落ちた", "下がっている", "下がってる", "下がった", "伸びている", "伸びてる", "伸びた", "上がっている", "上がってる", "上がった", "増えた", "減った", "急落", "急伸", "爆売れ", "ところ",
     "ダウン", "アップ", "減少", "増加", "上位", "トップ", "ベスト", "TOP",
     "今日の作戦", "営業作戦", "ブリーフィング", "朝会", "御用聞き", "リピート切れ", "注文が止まってる", "止まってる", "買い忘れ", "定期発注",
     "その中で", "この中で", "そのうち", "このうち", "さらに", "続けて", "これの", "それを", "さっきの", "今の", "同じ条件", "追加で",
@@ -822,11 +829,17 @@ def parse_sales_query(
     has_qty_word = any(k in q for k in ("売れ数", "数量", "個数", "出荷数", "販売数"))
     has_down_word = any(k in q for k in ("下が", "落ち", "減", "ダウン", "悪化", "急落"))
     has_up_word = any(k in q for k in ("上が", "伸び", "増", "アップ", "好調", "急伸", "爆売れ"))
+    has_both_trend_kw = (has_up_word and has_down_word) or any(k in q for k in ("上がったところと下がったところ", "伸びたところと落ちたところ", "上がった社と下がった社"))
     has_trend_mover_kw = (
-        (has_qty_word and (has_down_word or has_up_word))
-        or any(k in q for k in ("急落", "急伸", "爆売れ", "売上が上が", "売上が下が"))
+        has_both_trend_kw
+        or (has_qty_word and (has_down_word or has_up_word))
+        or any(k in q for k in ("急落", "急伸", "爆売れ", "売上が上が", "売上が下が", "売上が伸び", "売上が落ち", "売上上が", "売上下が"))
     ) and not has_staff_kw
-    trend_direction = "down" if has_down_word else "up"
+    has_meeting_prep_kw = any(k in q for k in ("商談準備", "商談ブリーフ", "1分ブリーフ", "明日の商談", "商談前", "攻略カルテ"))
+    has_price_disp_kw = any(k in q for k in ("単価バラつき", "単価ばらつき", "単価格差", "価格統制", "安売り", "安く売って", "卸単価が安"))
+    has_cross_sell_kw = any(k in q for k in ("一緒に売れる", "ついで買い", "セット売れ", "セット提案", "併売", "クロスセル", "合わせ買い"))
+    has_seasonal_kw = any(k in q for k in ("季節先取り", "ヒット予告", "来月売れる", "再来月売れる", "来月の売れ筋", "季節予告", "先行案内"))
+    trend_direction = "both" if has_both_trend_kw else ("down" if has_down_word else "up")
     trend_metric = "qty" if has_qty_word else "sales"
     proposal_mode = "proposed_but_slow" if has_proposed_slow_kw else ("unproposed" if has_unproposed_kw else "recommend")
 
@@ -863,10 +876,14 @@ def parse_sales_query(
         if has_followup_cue or (rank_kind is not None) or all_new_are_spec:
             is_followup = True
         elif (not has_new_prod) and (not unresolved_terms) and (
-            top_n is not None or bool(metric_filters) or sort_explicit or bool(axes) or exclude_sk or has_inv_kw or has_price_kw or (period_explicit and (prev_had_prod or prev_had_cust))
+            top_n is not None or bool(metric_filters) or sort_explicit or bool(axes) or exclude_sk
+            or has_inv_kw or has_price_kw or has_trend_mover_kw or has_price_disp_kw or has_cross_sell_kw
+            or (period_explicit and (prev_had_prod or prev_had_cust))
         ):
             # ただし「今期で売れ数が100個以下の商品」のように新規の期間＋数値条件＋対象エンティティが揃っている場合は独立検索として扱う
             if bool(metric_filters) and period_explicit and not has_followup_cue:
+                is_followup = False
+            elif has_seasonal_kw or has_briefing_kw or has_repeat_kw:
                 is_followup = False
             else:
                 is_followup = True
@@ -925,9 +942,21 @@ def parse_sales_query(
     has_prod_target = bool(exact_skus or prefix_skus or product_keywords)
     has_compare_kw = any(k in q for k in ("比較", "見比べ", "比べ", "並べ", "vs", "VS"))
 
-    # 意図の決定（商品提案資料・複数品番比較・ブリーフィング・リピート切れ・売れ数急落/急伸・新商品・提案/未提案・数値条件を優先）
-    if has_prop_board_kw and not has_price_kw:
+    # 意図の決定（商品提案資料・4大必殺機能・複数品番比較・ブリーフィング・リピート切れ・増減同時/急落急伸・新商品・提案/未提案・数値条件を優先）
+    if has_prop_board_kw and not has_price_kw and not has_price_disp_kw:
         intent = "proposal_docs"
+        def_p = "month"
+    elif has_meeting_prep_kw and matched_customers:
+        intent = "meeting_prep"
+        def_p = "1y"
+    elif has_price_disp_kw:
+        intent = "price_dispersion"
+        def_p = "1y"
+    elif has_cross_sell_kw:
+        intent = "cross_sell"
+        def_p = "1y"
+    elif has_seasonal_kw:
+        intent = "seasonal_preview"
         def_p = "month"
     elif len(exact_skus) >= 2 and (has_compare_kw or not has_inv_kw):
         intent = "sku_compare"
@@ -940,6 +969,9 @@ def parse_sales_query(
         def_p = "month"
     elif has_new_prod_kw:
         intent = "new_product_analysis"
+        def_p = "1y"
+    elif has_both_trend_kw and not metric_filters and not has_price_kw:
+        intent = "trend_both"
         def_p = "1y"
     elif has_trend_mover_kw and not metric_filters and not has_price_kw:
         intent = "trend_mover"
@@ -4043,13 +4075,13 @@ def render_ai_assistant_view(ctx):
         """
         <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a,#0369a1); color:#fff; padding:14px 18px; border-radius:12px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
             <div>
-                <div style="font-size:19px; font-weight:800;">🤖 AI営業参謀コックピット（エース深掘り・複数比較・提案資料連動）</div>
+                <div style="font-size:19px; font-weight:800;">🤖 AI営業参謀コックピット（会話深掘り・クリック攻略カルテ・資料自動作成）</div>
                 <div style="font-size:12px; color:#e0f2fe; margin-top:3px;">
-                    🆓 完全無料・🔒 社外送信ゼロ ｜ <b>1クリック品番360°カルテ・複数比較・商品提案ダッシュボード資料呼出・会議用＆商談用PPTX</b>を1画面で完結
+                    🆓 完全無料・🔒 社外送信ゼロ ｜ <b>連続会話分析・表クリック360°攻略カルテ・商談1分ブリーフ・単価統制・ついで買い発掘・季節先取り・商品提案連動</b>を1画面で完結
                 </div>
             </div>
             <div style="background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.35); border-radius:999px; padding:4px 12px; font-size:11.5px; font-weight:700; color:#f0f9ff;">
-                ✨ v2.7 提案資料連動＆エース比較
+                🏆 v3.0 エース完全体
             </div>
         </div>
         """,
@@ -4100,7 +4132,7 @@ def render_ai_assistant_view(ctx):
         with fc1:
             typed_q = st.text_input(
                 "質問・指示",
-                placeholder="例：売れ数が下がってる ／ 売れ数が上がってる ／ アマゾンベンダーで提案してるけど売れてない ／ 今期で売れ数が100個以下の商品",
+                placeholder="例：電池チェッカー → 続けて「ここ1年で売上が上がったところと下がったところを確認したい」 ／ 和気産業の商談準備 ／ 単価バラつき ／ 来月売れる商品",
                 label_visibility="collapsed",
             )
         with fc2:
@@ -4148,6 +4180,25 @@ def render_ai_assistant_view(ctx):
             quick_trigger = "確保割れ・要発注の在庫アラートを一覧で出して"
             force_fresh_query = True
 
+    # 2段目：AI営業ならではの4大必殺ボタン（季節先取り・単価バラつき・ついで買い・増減同時比較）
+    q2c1, q2c2, q2c3, q2c4 = st.columns(4)
+    with q2c1:
+        if st.button("📅 来月・再来月の季節先取り予告", use_container_width=True, key="ai_q_season"):
+            quick_trigger = f"{st_who}の来月・再来月の季節先取りヒット予告を出して" if st_who else "来月・再来月の季節先取りヒット予告を出して"
+            force_fresh_query = True
+    with q2c2:
+        if st.button("💰 単価バラつき・安売りチェック", use_container_width=True, key="ai_q_pdisp"):
+            quick_trigger = "ここ1年の単価バラつき・安売りしてる得意先をチェックして"
+            force_fresh_query = True
+    with q2c3:
+        if st.button("🔗 一緒に売れる商品（ついで買い）", use_container_width=True, key="ai_q_xsell"):
+            quick_trigger = "ここ1年で一緒に売れる商品（ついで買い・セット提案）を発掘して"
+            force_fresh_query = False
+    with q2c4:
+        if st.button("📈📉 ここ1年で上がった・下がった同時比較", use_container_width=True, key="ai_q_both"):
+            quick_trigger = "ここ1年で売上が上がったところと下がったところを確認したい"
+            force_fresh_query = False
+
     # ==========================================================
     # クエリ実行＆履歴追加（追加後は最新をアクティブ表示）
     # ==========================================================
@@ -4194,6 +4245,79 @@ def render_ai_assistant_view(ctx):
                 "draft_text": "",
                 "notebook_md": "",
             }
+        elif intent == "meeting_prep":
+            grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust)
+            result = build_customer_ace_dossier(
+                grp_targets, grp_disp, df,
+                parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
+                member_cust_sku_map=member_cust_sku_map,
+                member_default_min_map=member_default_min_map,
+                est_cust_rank_map=est_cust_rank_map,
+                cost_master_dict=cost_master_dict,
+                jan_title_dict=jan_title_dict,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                norm_comp_fn=_norm_comp_key_strict,
+            ) or {"title": "商談準備", "summary_md": "対象得意先のデータが見つかりませんでした。", "df": pd.DataFrame(), "tabs": [], "draft_text": "", "notebook_md": ""}
+            if grp_alts:
+                result["alt_customers"] = grp_alts
+        elif intent == "price_dispersion":
+            result = execute_price_dispersion_audit_query(
+                df, parsed["s_ym"], parsed["e_ym"], parsed["period_label"],
+                exact_skus=parsed["exact_skus"],
+                prefix_skus=parsed["prefix_skus"],
+                product_keywords=parsed["product_keywords"],
+                customer_filter=cand_customers[0] if cand_customers else "",
+                staff_filter=parsed["staff"],
+                sku_norm_pairs=sku_norm_pairs,
+                pname_norm_pairs=pname_norm_pairs,
+                member_default_min_map=member_default_min_map,
+                cost_master_dict=cost_master_dict,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+        elif intent == "cross_sell":
+            result = execute_cross_sell_basket_query(
+                df, parsed["s_ym"], parsed["e_ym"], parsed["period_label"],
+                exact_skus=parsed["exact_skus"],
+                prefix_skus=parsed["prefix_skus"],
+                product_keywords=parsed["product_keywords"],
+                sku_norm_pairs=sku_norm_pairs,
+                pname_norm_pairs=pname_norm_pairs,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+        elif intent == "seasonal_preview":
+            result = execute_seasonal_preview_query(
+                df, latest_ym,
+                staff_filter=parsed["staff"],
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+        elif intent == "trend_both":
+            grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust)
+            result = execute_trend_both_query(
+                parsed.get("trend_metric", "sales"), df,
+                parsed["s_ym"], parsed["e_ym"], parsed["ly_s_ym"], parsed["ly_e_ym"], parsed["period_label"],
+                target_customers=grp_targets,
+                cust_disp=grp_disp,
+                staff_filter=parsed["staff"],
+                exact_skus=parsed["exact_skus"],
+                prefix_skus=parsed["prefix_skus"],
+                product_keywords=parsed["product_keywords"],
+                sku_norm_pairs=sku_norm_pairs,
+                pname_norm_pairs=pname_norm_pairs,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                top_n=parsed.get("top_n"),
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+            if grp_alts:
+                result["alt_customers"] = grp_alts
         elif intent == "proposal_docs":
             result = execute_proposal_docs_query(
                 all_proposals_list,
@@ -4450,11 +4574,16 @@ def render_ai_assistant_view(ctx):
             with sc2:
                 init_s = st.selectbox("📦 品番を選択", ["（選択してください）"] + all_skus, key="ai_init_s")
             with sc3:
-                init_m = st.selectbox("📌 やりたいこと", ["💡 未導入おすすめ提案ネタ", "🏷️ 現状価格＆10%値上げ試算", "🏢 得意先の売上＆前年比", "📦 商品全体の売れ筋分析", "🏭 在庫・確保確認"], key="ai_init_m")
+                init_m = st.selectbox("📌 やりたいこと", ["🔥 商談前1分ブリーフ（攻略カルテ）", "💡 未導入おすすめ提案ネタ", "🏷️ 現状価格＆10%値上げ試算", "🏢 得意先の売上＆前年比", "📦 商品全体の売れ筋分析", "🔗 一緒に売れる商品（ついで買い）", "🏭 在庫・確保確認"], key="ai_init_m")
             with sc4:
                 st.write("")
                 if st.button("🚀 実行", type="primary", use_container_width=True, key="ai_init_go"):
-                    if init_m.startswith("💡") and init_c != "（選択してください）":
+                    if init_m.startswith("🔥") and init_c != "（選択してください）":
+                        st.session_state["_ai_override_cust"] = init_c
+                        st.session_state["_ai_pending_prompt"] = f"{init_c} の商談準備（1分ブリーフ）を作って"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+                    elif init_m.startswith("💡") and init_c != "（選択してください）":
                         st.session_state["_ai_override_cust"] = init_c
                         st.session_state["_ai_pending_prompt"] = f"{init_c} に何を提案すればいい？"
                         st.session_state["_ai_pending_fresh"] = True
@@ -4472,6 +4601,11 @@ def render_ai_assistant_view(ctx):
                     elif init_m.startswith("📦") and init_s != "（選択してください）":
                         st.session_state["_ai_override_sku"] = init_s
                         st.session_state["_ai_pending_prompt"] = f"{init_s} の今年度の全体販売金額を商品別と会社別で出して"
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+                    elif init_m.startswith("🔗") and init_s != "（選択してください）":
+                        st.session_state["_ai_override_sku"] = init_s
+                        st.session_state["_ai_pending_prompt"] = f"{init_s} と一緒に売れる商品（ついで買い）を発掘して"
                         st.session_state["_ai_pending_fresh"] = True
                         st.rerun()
                     elif init_m.startswith("🏭"):
@@ -4602,6 +4736,39 @@ def render_ai_assistant_view(ctx):
         )
     elif res.get("summary_md"):
         st.markdown(res["summary_md"])
+
+    # 2.2) 💬 会話を広げる「次の2手目」ワンクリック提案バー（打たずに分析をどんどん展開！）
+    if not res.get("is_proposal_docs") and (cur_parsed.get("intent") != "not_found"):
+        next_chips = []
+        has_p_ctx = bool(cur_parsed.get("exact_skus") or cur_parsed.get("prefix_skus") or cur_parsed.get("product_keywords"))
+        top_c1 = (res.get("top_customers") or [None])[0]
+        top_s1 = (res.get("top_skus") or [None])[0]
+        if has_p_ctx:
+            next_chips.append(("📈📉 ここ1年で上がった・下がった社を見る", "ここ1年で売上が上がったところと下がったところを確認したい", False))
+            next_chips.append(("💰 単価バラつき・安売りチェック", "ここ1年の単価バラつき・安売りしてる得意先をチェックして", False))
+            next_chips.append(("🔗 一緒に売れる商品（ついで買い）", "ここ1年で一緒に売れる商品（ついで買い・セット提案）を発掘して", False))
+            next_chips.append(("🏭 在庫・確保数を確認", "在庫と確保数を教えて", False))
+        elif top_c1:
+            short_c1 = str(top_c1).replace("株式会社", "㈱")[:10]
+            next_chips.append((f"🔥 {short_c1} の商談1分ブリーフ", f"{top_c1} の商談準備（1分ブリーフ）を作って", True))
+            next_chips.append((f"📈📉 {short_c1} のここ1年の増減商品", f"{top_c1} のここ1年で売上が上がったところと下がったところを確認したい", True))
+            next_chips.append((f"💰 {short_c1} の単価バラつきチェック", f"{top_c1} のここ1年の単価バラつき・安売りチェックをして", True))
+            next_chips.append((f"💡 {short_c1} に提案してない商品", f"{top_c1} で提案してない商品を出して", True))
+        elif top_s1:
+            next_chips.append(("📈📉 ここ1年で上がった・下がった同時比較", "ここ1年で売上が上がったところと下がったところを確認したい", False))
+            next_chips.append((f"🔗 {top_s1} と一緒に売れる商品", f"{top_s1} と一緒に売れる商品（ついで買い）を発掘して", True))
+            next_chips.append(("💰 単価バラつき・安売りチェック", "ここ1年の単価バラつき・安売りしてる得意先をチェックして", True))
+            next_chips.append(("📅 来月・再来月の季節先取り予告", "来月・再来月の季節先取りヒット予告を出して", True))
+        if next_chips:
+            nc_cols = st.columns([1.05] + [1.2] * len(next_chips))
+            with nc_cols[0]:
+                st.caption("💬 会話を広げる（次の2手目）：")
+            for nci, (nlbl, nprompt, nfresh) in enumerate(next_chips):
+                with nc_cols[nci + 1]:
+                    if st.button(nlbl, key=f"ai_next_chip_{act_idx}_{nci}", use_container_width=True):
+                        st.session_state["_ai_pending_prompt"] = nprompt
+                        st.session_state["_ai_pending_fresh"] = nfresh
+                        st.rerun()
 
     # 2.5) 💡 商品提案・進捗管理ダッシュボードと完全同一の「提案年月切替＋ツリー一覧＆詳細資料パネル」！
     if res.get("is_proposal_docs"):
@@ -4931,13 +5098,59 @@ def render_ai_assistant_view(ctx):
         # 5) 📈 ビジュアル分析チャート（Plotly）
         _render_cockpit_charts(res)
 
-        # 6) 📋 詳細データテーブル（タブ切替）
+        # 6) 📋 クリック対応 詳細データテーブル（🏢 得意先名クリック → 360°攻略カルテ ／ 📦 商品コードクリック → 360°商品カルテ即切替！）
+        _click_fn = ctx.get("_clickable_prod_table_func")
+
+        def _render_ai_result_table(t_df_in, tab_i):
+            has_click_cols = _click_fn is not None and ("得意先名" in t_df_in.columns or "商品コード" in t_df_in.columns)
+            if has_click_cols:
+                st.caption("👆 表内の **🏢 得意先名** をクリックすると下に『360°得意先攻略カルテ』、**📦 商品コード** をクリックすると上の『360°商品カルテ』が即開きます！")
+                ev = render_clickable_ai_table(t_df_in.head(250), _click_fn, comp_key=f"ai_res_clk_{act_idx}_{tab_i}", max_h=420)
+                if ev and isinstance(ev, dict) and ev.get("sku"):
+                    ts_k = f"_ai_tbl_clk_ts_{act_idx}_{tab_i}"
+                    if ev.get("ts", 0) != st.session_state.get(ts_k, 0):
+                        st.session_state[ts_k] = ev.get("ts", 0)
+                        raw_tok = str(ev["sku"])
+                        if raw_tok.startswith("CUST::"):
+                            st.session_state[f"_ai_clicked_cust_{act_idx}"] = raw_tok[6:]
+                            st.rerun()
+                        elif raw_tok.startswith("SKU::"):
+                            picked_sk_c = raw_tok[5:]
+                            st.session_state[f"_ai_inline_sku_{act_idx}"] = picked_sk_c
+                            st.session_state[f"ai_inline_sku_sb_{act_idx}"] = picked_sk_c
+                            st.toast(f"📦 「{picked_sk_c}」を上の『⚡ 品番1クリック深掘り（360°カルテ）』へセットしました！")
+                            st.rerun()
+            else:
+                render_universal_table(t_df_in.head(300), max_h=420)
+
         if len(tabs_data) == 1:
-            render_universal_table(tabs_data[0][1].head(300), max_h=420)
+            _render_ai_result_table(tabs_data[0][1], 0)
         else:
             ui_tabs = st.tabs([tl for tl, _ in tabs_data])
             for ti, (_, t_df) in enumerate(tabs_data):
                 with ui_tabs[ti]:
-                    render_universal_table(t_df.head(300), max_h=420)
+                    _render_ai_result_table(t_df, ti)
+
+        # 6.5) 🏢 表からクリックされた得意先の『360°攻略カルテ』をその場で展開！
+        clicked_cust_nm = st.session_state.get(f"_ai_clicked_cust_{act_idx}", "")
+        if clicked_cust_nm:
+            c_dos = build_customer_ace_dossier(
+                [clicked_cust_nm], clicked_cust_nm, df,
+                s_ym_cur, e_ym_cur, ly_s_ym_cur, ly_e_ym_cur, period_label_cur,
+                member_cust_sku_map=member_cust_sku_map,
+                member_default_min_map=member_default_min_map,
+                est_cust_rank_map=est_cust_rank_map,
+                cost_master_dict=cost_master_dict,
+                jan_title_dict=jan_title_dict,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                norm_comp_fn=_norm_comp_key_strict,
+            )
+            render_customer_ace_dossier_panel(
+                c_dos,
+                act_idx=act_idx,
+                render_universal_table=render_universal_table,
+                generate_multisheet_excel_bytes_fn=generate_multisheet_excel_bytes,
+            )
 
     st.stop()

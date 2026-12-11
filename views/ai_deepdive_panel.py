@@ -136,14 +136,32 @@ def build_single_sku_dossier(
         else:
             buyers_df["前年数量"], buyers_df["前年売上"], buyers_df["前年比"] = 0, 0, "-"
         buyers_df["平均卸単価"] = (buyers_df["販売金額"] / buyers_df["数量"].replace(0, 1)).round().astype(int)
+        buyers_df["平均比単価"] = buyers_df["平均卸単価"].map(lambda u: f"{((u - avg_u) / avg_u * 100):+.1f}%" if avg_u > 0 else "-")
         buyers_df["登録ロット単価"] = buyers_df["得意先名"].map(lambda c: lot_by_cust.get(_norm_key(c), 0))
         buyers_df["粗利率"] = buyers_df.apply(lambda r: f"{(r['粗利額']/r['販売金額']*100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
         buyers_df["構成比"] = buyers_df["販売金額"].map(lambda x: f"{(x/tot_amt*100):.1f}%" if tot_amt > 0 else "0.0%")
+        buyers_df["売上増減"] = (buyers_df["販売金額"] - buyers_df["前年売上"]).astype(int)
         buyers_df = buyers_df.sort_values(["数量", "販売金額"], ascending=[False, False]).reset_index(drop=True)
         buyers_df.insert(0, "順位", range(1, len(buyers_df) + 1))
-        buyers_df = buyers_df[["順位", "得意先名", "担当者", "数量", "平均卸単価", "登録ロット単価", "販売金額", "粗利額", "粗利率", "構成比", "前年数量", "前年比"]]
+        buyers_df = buyers_df[["順位", "得意先名", "担当者", "数量", "平均卸単価", "平均比単価", "登録ロット単価", "販売金額", "売上増減", "粗利率", "構成比", "前年数量", "前年比"]]
     else:
         buyers_df = pd.DataFrame()
+
+    # 1.5) 前年差：伸びた社 vs 落ちた社（前年購入あり→当年0の離脱社も含む！）
+    mc_cur = cur.groupby("得意先名", as_index=False).agg(担当者=("担当者", "last"), 当年数量=("数量", "sum"), 当年売上=("金額", "sum")) if not cur.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年数量", "当年売上"])
+    mc_ly = ly.groupby("得意先名", as_index=False).agg(担当者_前年=("担当者", "last"), 前年数量=("数量", "sum"), 前年売上=("金額", "sum")) if not ly.empty else pd.DataFrame(columns=["得意先名", "担当者_前年", "前年数量", "前年売上"])
+    movers_df = pd.merge(mc_cur, mc_ly, on="得意先名", how="outer").fillna(0)
+    if not movers_df.empty:
+        movers_df["担当者"] = movers_df.apply(lambda r: r["担当者"] if r["担当者"] not in (0, "0", "") else str(r.get("担当者_前年", "")), axis=1)
+        for ci in ("当年数量", "当年売上", "前年数量", "前年売上"):
+            movers_df[ci] = movers_df[ci].astype(int)
+        movers_df["売上増減"] = movers_df["当年売上"] - movers_df["前年売上"]
+        movers_df["数量増減"] = movers_df["当年数量"] - movers_df["前年数量"]
+        movers_df["区分"] = movers_df["売上増減"].map(lambda v: "📈 伸長" if v > 0 else ("📉 減少" if v < 0 else "横ばい"))
+        movers_df = movers_df[movers_df["売上増減"] != 0].sort_values("売上増減", ascending=True).reset_index(drop=True)
+        if not movers_df.empty:
+            movers_df.insert(0, "順位", range(1, len(movers_df) + 1))
+            movers_df = movers_df[["順位", "区分", "得意先名", "担当者", "当年売上", "前年売上", "売上増減", "当年数量", "前年数量", "数量増減"]]
 
     # 2) 直近12ヶ月の月別推移
     if not sku_all.empty:
@@ -207,6 +225,7 @@ def build_single_sku_dossier(
         "kpis": kpis,
         "insights": insights,
         "buyers_df": buyers_df,
+        "movers_df": movers_df,
         "trend_df": trend_df,
         "unadopted_df": unadopted_df,
         "top_customers": buyers_df["得意先名"].head(10).tolist() if not buyers_df.empty else [],
@@ -625,9 +644,11 @@ def render_sku_oneclick_tab(
                     st.download_button(f"📥 {active_sk} Excel", data=d_xlsx, file_name=f"{active_sk}_カルテ_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_dos_xlsx_{act_idx}_{active_sk}")
 
         rel_props = match_proposals_for_sku(active_sk, dos["name"], proposals_list or [], limit=15)
-        dt1, dt2, dt3, dt4 = st.tabs([
-            f"🏢 購入全得意先（{len(dos['buyers_df'])}社・卸単価＆ロット単価付）",
-            f"🎯 同カテゴリ購入中だが {active_sk} 未導入（{len(dos['unadopted_df'])}社）",
+        mv_df = dos.get("movers_df") if isinstance(dos.get("movers_df"), pd.DataFrame) else pd.DataFrame()
+        dt1, dt2, dt3, dt4, dt5 = st.tabs([
+            f"🏢 購入全得意先（{len(dos['buyers_df'])}社・安売り検知付）",
+            f"📈📉 伸びた社 vs 落ちた社（{len(mv_df)}社）",
+            f"🎯 同カテゴリ未導入（{len(dos['unadopted_df'])}社）",
             f"📅 直近12ヶ月数値表（{len(dos['trend_df'])}ヶ月）",
             f"💡 関連する商品提案資料（{len(rel_props)}件）",
         ])
@@ -637,14 +658,19 @@ def render_sku_oneclick_tab(
             else:
                 st.info("対象期間の購入実績はありません。")
         with dt2:
+            if not mv_df.empty:
+                render_universal_table(mv_df.head(150), max_h=300)
+            else:
+                st.info("前年同期と比較した増減データはありません。")
+        with dt3:
             if not dos["unadopted_df"].empty:
                 render_universal_table(dos["unadopted_df"].head(100), max_h=300)
             else:
                 st.info("同カテゴリ購入社はすべて導入済み、または単体分析モードです。")
-        with dt3:
+        with dt4:
             if not dos["trend_df"].empty:
                 render_universal_table(dos["trend_df"], max_h=300)
-        with dt4:
+        with dt5:
             if not rel_props:
                 st.info(f"「{active_sk} / {dos['name'][:20]}」に一致する商品提案ダッシュボード資料はまだありません。")
             else:
