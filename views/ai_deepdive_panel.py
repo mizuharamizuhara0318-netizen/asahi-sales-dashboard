@@ -531,6 +531,11 @@ def render_sku_oneclick_tab(
     sb_key = f"ai_inline_sku_sb_{act_idx}"
     cmp_key = f"ai_cmp_skus_{act_idx}"
 
+    pending_sk = st.session_state.pop(f"_ai_pending_inline_sku_{act_idx}", None)
+    if pending_sk:
+        st.session_state[sel_key] = pending_sk
+        st.session_state[sb_key] = pending_sk
+
     default_sk = res_skus[0] if res_skus else (sku_pool[0] if sku_pool else "")
     if sel_key not in st.session_state or not st.session_state.get(sel_key):
         st.session_state[sel_key] = default_sk

@@ -5116,8 +5116,7 @@ def render_ai_assistant_view(ctx):
                             st.rerun()
                         elif raw_tok.startswith("SKU::"):
                             picked_sk_c = raw_tok[5:]
-                            st.session_state[f"_ai_inline_sku_{act_idx}"] = picked_sk_c
-                            st.session_state[f"ai_inline_sku_sb_{act_idx}"] = picked_sk_c
+                            st.session_state[f"_ai_pending_inline_sku_{act_idx}"] = picked_sk_c
                             st.toast(f"📦 「{picked_sk_c}」を上の『⚡ 品番1クリック深掘り（360°カルテ）』へセットしました！")
                             st.rerun()
             else:
