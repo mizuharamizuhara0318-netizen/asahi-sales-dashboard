@@ -3654,16 +3654,8 @@ def _render_proposal_docs_attachment_viewer(
 
         collapsed_key = f"_ai_prop_collapsed_{act_idx}"
         sel_pid_key = f"_ai_prop_sel_pid_{act_idx}"
-        if collapsed_key not in st.session_state:
-            top8_pids = {str(p.get("prop_id", "")) for p in parent_items[:8]}
-            st.session_state[collapsed_key] = {pid for pid in children_by_parent.keys() if pid not in top8_pids}
-        collapsed_parents = st.session_state[collapsed_key]
-        # 特定の年月やキーワードで絞ったときは配下を自動展開して見やすくする
-        auto_expand_filtered = (f_pym not in ("（すべて表示・全件）", "（すべて）") or f_pstaff != "（すべて）" or f_pstat != "（すべて）" or bool(f_pkw.strip()))
-        expanded_parents = {
-            pid for pid in children_by_parent.keys()
-            if (pid not in collapsed_parents) or (auto_expand_filtered and pid not in st.session_state.get(f"_ai_prop_manual_close_{act_idx}", set()))
-        }
+        collapsed_parents = st.session_state.setdefault(collapsed_key, set())
+        expanded_parents = {pid for pid in children_by_parent.keys() if pid not in collapsed_parents}
 
         def _match_filter(obj):
             if f_pym == "⚡ 直近2ヶ月（高速表示）":
@@ -3719,6 +3711,13 @@ def _render_proposal_docs_attachment_viewer(
                 "更新日時": p_obj.get("updated_at", ""),
             }
 
+        has_active_filter = (
+            f_pym not in ("（すべて表示・全件）", "（すべて）")
+            or f_pstaff != "（すべて）"
+            or f_pstat != "（すべて）"
+            or bool(f_pkw.strip())
+            or only_stale_chk
+        )
         tree_rows = []
         filtered_ids = []
         for p in parent_items:
@@ -3735,7 +3734,7 @@ def _render_proposal_docs_attachment_viewer(
             if not is_excel_par:
                 filtered_ids.append(pid_str)
             if pid_str in expanded_parents:
-                show_chs = matched_children if auto_expand_filtered else my_children
+                show_chs = matched_children if has_active_filter else my_children
                 for ch in show_chs:
                     tree_rows.append(_build_tree_row(ch, is_child=True, is_excel_parent=False))
                     filtered_ids.append(str(ch.get("prop_id", "")))
@@ -3774,13 +3773,10 @@ def _render_proposal_docs_attachment_viewer(
                         clicked_sku = str(clicked_prop["sku"])
                         if clicked_sku.startswith("TOGGLE::"):
                             t_pid = clicked_sku.replace("TOGGLE::", "", 1)
-                            m_close = st.session_state.setdefault(f"_ai_prop_manual_close_{act_idx}", set())
-                            if t_pid in expanded_parents:
-                                collapsed_parents.add(t_pid)
-                                m_close.add(t_pid)
+                            if t_pid in collapsed_parents:
+                                collapsed_parents.remove(t_pid)
                             else:
-                                collapsed_parents.discard(t_pid)
-                                m_close.discard(t_pid)
+                                collapsed_parents.add(t_pid)
                         else:
                             st.session_state[sel_pid_key] = clicked_sku
                             st.session_state["selected_prop_id"] = clicked_sku

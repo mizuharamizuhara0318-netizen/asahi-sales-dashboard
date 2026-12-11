@@ -2475,11 +2475,8 @@ def render_proposals_view(ctx):
         reverse=True,
     )
 
-    # 爆速化：初回は最新5ファイルだけ展開し、残りは折りたたみ状態に（4,280行の一斉DOM描画によるフリーズを完全解消！）
-    if "collapsed_prop_parents" not in st.session_state:
-        top5_pids = {str(p.get("prop_id", "")) for p in parent_items[:5]}
-        st.session_state["collapsed_prop_parents"] = {pid for pid in children_by_parent.keys() if pid not in top5_pids}
-    collapsed_parents = st.session_state["collapsed_prop_parents"]
+    # 無関係ファイル除外により全提案数が約380件台へ軽量化されたため、初期状態からすべて展開してシート名を一覧表示
+    collapsed_parents = st.session_state.setdefault("collapsed_prop_parents", set())
     expanded_parents = {pid for pid in children_by_parent.keys() if pid not in collapsed_parents}
 
     def _build_row_dict(p_obj, is_child=False, is_excel_parent=False):
