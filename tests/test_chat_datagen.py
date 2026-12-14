@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+"""
+core/chat_datagen.py のダミーデータ専用自動テスト
+（実データCSV/Parquet・認証情報は一切使用しない）
+"""
+import io
+import unittest
+
+import openpyxl
+import pandas as pd
+
+from core.chat_datagen import (
+    build_bulk_stock_check_df,
+    build_buyer_proposal_list_df,
+    build_clearance_special_price_df,
+    build_price_change_preview_rows,
+    generate_buyer_proposal_excel_bytes,
+    generate_clearance_excel_bytes,
+    lookup_historical_price_guides,
+    parse_natural_order_or_price_text,
+)
+
+
+class TestChatDatagen(unittest.TestCase):
+    def setUp(self):
+        self.all_skus = ["ABO-2830A", "ABO-2710A", "ABO-08PK", "ADC-312", "NEW-999", "OLD-777"]
+        self.companies = ["（手動入力）", "株式会社ナスコム", "株式会社丸藤商事", "和気産業株式会社"]
+        self.jan_map = {
+            "ABO-2830A": "4962644990001",
+            "ABO-2710A": "4962644990002",
+            "ABO-08PK": "4962644990003",
+            "ADC-312": "4962644990004",
+            "NEW-999": "4962644990005",
+            "OLD-777": "4962644990006",
+        }
+        self.title_map = {
+            "ABO-2830A": "災害時の緊急トイレ30回分",
+            "ABO-2710A": "抗菌消臭 緊急トイレ10回分",
+            "ABO-08PK": "防犯ブザー ピンク",
+            "ADC-312": "デジタル電池チェッカー",
+            "NEW-999": "新商品テストライト",
+            "OLD-777": "旧型不動ランタン",
+        }
+        self.cost_map = {
+            "ABO-2830A": 900,
+            "ABO-2710A": 300,
+            "ABO-08PK": 250,
+            "ADC-312": 400,
+            "NEW-999": 500,
+            "OLD-777": 600,
+        }
+        self.min_map = {
+            "ABO-2830A": 1300,
+            "ABO-2710A": 480,
+            "ABO-08PK": 400,
+            "ADC-312": 650,
+            "NEW-999": 850,
+            "OLD-777": 950,
+        }
+        self.std_map = {
+            "ABO-2830A": 2500,
+            "ABO-2710A": 1000,
+            "ABO-08PK": 800,
+            "ADC-312": 1500,
+            "NEW-999": 1800,
+            "OLD-777": 2000,
+        }
+
+    def test_parse_multiline_email_and_line_paste(self):
+        raw = (
+            "ナスコム様 いつもお世話になっております。お見積りお願いします。\n"
+            "・ABO-2830A 100個\n"
+            "・ABO-2710A × 50\n"
+            "・08PK 30個 450円\n"
+            "・デジタル電池チェッカー 20個\n"
+            "・UNKNOWN-999 10個\n"
+        )
+        res = parse_natural_order_or_price_text(
+            raw,
+            all_skus=self.all_skus,
+            company_candidates=self.companies,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+            mode="quote",
+        )
+        self.assertEqual(res["company"], "株式会社ナスコム")
+        by_sku = {it["sku"]: it for it in res["items"]}
+        self.assertEqual(by_sku["ABO-2830A"]["qty"], 100)
+        self.assertEqual(by_sku["ABO-2710A"]["qty"], 50)
+        self.assertEqual(by_sku["ABO-08PK"]["qty"], 30)
+        self.assertEqual(by_sku["ABO-08PK"]["price"], 450)
+        self.assertEqual(by_sku["ADC-312"]["qty"], 20)
+        self.assertEqual(len(res["unresolved_lines"]), 1)
+        self.assertIn("UNKNOWN-999", res["unresolved_lines"][0])
+
+    def test_bulk_stock_check_4_levels_and_safe_reply(self):
+        logi = {
+            "ABO-2830A": {"good_qty": 200, "aoyama_good": 120, "nagoya_good": 80, "uninspected_qty": 0, "incoming_qty": 0},
+            "ABO-2710A": {"good_qty": 30, "aoyama_good": 30, "nagoya_good": 0, "uninspected_qty": 40, "incoming_qty": 0},
+            "ABO-08PK": {"good_qty": 10, "aoyama_good": 10, "nagoya_good": 0, "uninspected_qty": 0, "incoming_qty": 100},
+            "ADC-312": {"good_qty": 5, "aoyama_good": 5, "nagoya_good": 0, "uninspected_qty": 0, "incoming_qty": 0},
+        }
+        yayoi = {"ABO-2830A": 50, "ABO-2710A": 10, "ABO-08PK": 0, "ADC-312": 0}
+        hacchu = {"ABO-08PK": {"incoming_date": "12/25"}, "ADC-312": {"discontinued": "処分品"}}
+        items = [
+            {"sku": "ABO-2830A", "qty": 100},  # 200-50=150 >= 100 -> 即納OK
+            {"sku": "ABO-2710A", "qty": 50},   # 30-10=20 < 50, +40=60 >= 50 -> 要検品確認
+            {"sku": "ABO-08PK", "qty": 50},    # 10 < 50, +100=110 >= 50 -> 入荷待ち・分納
+            {"sku": "ADC-312", "qty": 50},     # 5 < 50 -> 在庫不足
+        ]
+        df_stk, reply = build_bulk_stock_check_df(
+            items, logi_inv_map=logi, yayoi_kakuho_map=yayoi, hacchu_master_map=hacchu, jan_title_dict=self.title_map
+        )
+        judges = dict(zip(df_stk["商品コード"], df_stk["判定"]))
+        self.assertIn("即納OK", judges["ABO-2830A"])
+        self.assertIn("要検品", judges["ABO-2710A"])
+        self.assertIn("入荷待ち", judges["ABO-08PK"])
+        self.assertIn("在庫不足", judges["ADC-312"])
+        self.assertIn("12/25", reply)
+        self.assertNotIn("原価", reply)
+        self.assertNotIn("弥生", reply)
+
+    def test_historical_99999_price_guides_priority(self):
+        saved_est = [
+            {
+                "cust_comp": "株式会社ナスコム",
+                "q_date": "2026/11/10",
+                "q_no": "20261110-01",
+                "items": [
+                    {"商品コード": "ABO-2830A", "見積単価": 1450},
+                    {"商品コード": "ABO-2710A", "見積単価": 99999},  # 99999は無視されるべき
+                ],
+            }
+        ]
+        df_sales = pd.DataFrame([
+            {"年月": "2026年10月", "得意先名": "株式会社ナスコム", "商品コード": "ABO-2710A", "数量": 10, "金額": 5200},
+            {"年月": "2026年11月", "得意先名": "株式会社丸藤商事", "商品コード": "ADC-312", "数量": 20, "金額": 14000},
+        ])
+        guides = lookup_historical_price_guides(
+            "株式会社ナスコム",
+            ["ABO-2830A", "ABO-2710A", "ADC-312"],
+            saved_estimates=saved_est,
+            df=df_sales,
+            cost_master_dict=self.cost_map,
+            member_default_min_map=self.min_map,
+        )
+        g_map = {g["商品コード"]: g for g in guides}
+        self.assertEqual(g_map["ABO-2830A"]["推奨参考単価"], 1450)
+        self.assertIn("同社過去見積", g_map["ABO-2830A"]["採用根拠"])
+        self.assertEqual(g_map["ABO-2710A"]["推奨参考単価"], 520)
+        self.assertIn("同社過去売上", g_map["ABO-2710A"]["採用根拠"])
+        self.assertEqual(g_map["ADC-312"]["推奨参考単価"], 700)
+        self.assertIn("全社過去平均", g_map["ADC-312"]["採用根拠"])
+
+    def test_price_change_auto_nu_and_safety_warnings(self):
+        lot_map = {("株式会社ナスコム", "ABO-2830A"): 1500}
+        parsed_items = [
+            {"sku": "ABO-2830A", "price": 150},   # 既存→更新(u), 原価900割れ＋-90%桁ミス警告！
+            {"sku": "ABO-2710A", "price": 500},   # 未登録→新規(n), 正常
+        ]
+        prev_df, lot_recs, warn_cnt = build_price_change_preview_rows(
+            "株式会社ナスコム",
+            parsed_items,
+            member_cust_sku_map=lot_map,
+            cost_master_dict=self.cost_map,
+            member_default_min_map=self.min_map,
+            jan_title_dict=self.title_map,
+        )
+        self.assertEqual(warn_cnt, 1)
+        by_sk = {r["商品コード"]: r for r in lot_recs}
+        self.assertEqual(by_sk["ABO-2830A"]["登録区分"], "更新 (u)")
+        self.assertEqual(by_sk["ABO-2710A"]["登録区分"], "新規 (n)")
+        row_2830 = prev_df[prev_df["商品コード"] == "ABO-2830A"].iloc[0]
+        self.assertIn("原価割れ", row_2830["安全チェック"])
+        self.assertIn("桁ミス", row_2830["安全チェック"])
+
+    def test_clearance_stagnant_excludes_new_products_and_strips_cost_in_excel(self):
+        max_dt = pd.Timestamp("2026-12-15")
+        df_sales = pd.DataFrame([
+            # OLD-777: 1年前に売上あり、直近90日ゼロ → 不動在庫として抽出されるべき
+            {"日付_dt": pd.Timestamp("2025-11-01"), "得意先名": "株式会社ナスコム", "商品コード": "OLD-777", "数量": 50, "金額": 50000},
+            # NEW-999: 100日前に初登場（180日以内＝新商品）→ 不動在庫から除外されるべき
+            {"日付_dt": pd.Timestamp("2026-09-05"), "得意先名": "株式会社丸藤商事", "商品コード": "NEW-999", "数量": 5, "金額": 5000},
+            # ABO-2830A: 先月売れているが処分品フラグあり → 処分品として抽出されるべき
+            {"日付_dt": pd.Timestamp("2026-11-20"), "得意先名": "和気産業株式会社", "商品コード": "ABO-2830A", "数量": 10, "金額": 15000},
+        ])
+        logi = {
+            "OLD-777": {"good_qty": 100, "uninspected_qty": 0},
+            "NEW-999": {"good_qty": 80, "uninspected_qty": 0},
+            "ABO-2830A": {"good_qty": 50, "uninspected_qty": 0},
+        }
+        hacchu = {"ABO-2830A": {"discontinued": "処分品"}}
+        clr_df = build_clearance_special_price_df(
+            df_sales,
+            max_date=max_dt,
+            logi_inv_map=logi,
+            hacchu_master_map=hacchu,
+            cost_master_dict=self.cost_map,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+            jan_std_price_dict=self.std_map,
+            member_default_min_map=self.min_map,
+            pricing_mode="margin",
+            target_margin_pct=10.0,
+        )
+        skus_out = clr_df["商品コード"].tolist()
+        self.assertIn("OLD-777", skus_out)
+        self.assertIn("ABO-2830A", skus_out)
+        self.assertNotIn("NEW-999", skus_out)
+        # 在庫原価金額が大きい順（OLD-777: 100*600=60,000 > ABO-2830A: 50*900=45,000）
+        self.assertEqual(skus_out[0], "OLD-777")
+        # 利益率10%計算: ceil(600 / 0.9) = 667
+        self.assertEqual(int(clr_df[clr_df["商品コード"] == "OLD-777"]["特価単価"].iloc[0]), 667)
+
+        # 社外配布用Excelに原価・粗利・他社名が一切含まれないことを検証
+        xlsx_bytes = generate_clearance_excel_bytes(clr_df, customer_name="テスト販売株式会社")
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+        ws = wb.active
+        all_cells_text = " ".join(
+            str(cell.value) for row in ws.iter_rows() for cell in row if cell.value is not None
+        )
+        self.assertNotIn("原価", all_cells_text)
+        self.assertNotIn("粗利", all_cells_text)
+        self.assertNotIn("ナスコム", all_cells_text)
+        self.assertIn("OLD-777", all_cells_text)
+
+    def test_buyer_proposal_excel_cuts_internal_cost_and_margin(self):
+        def _fake_resolve(sk, rank_sel, cust):
+            return self.title_map[sk], self.jan_map[sk], self.min_map[sk], self.cost_map[sk], self.min_map[sk], "ロット単価"
+
+        int_df, ext_df = build_buyer_proposal_list_df(
+            "株式会社ナスコム",
+            ["ABO-2830A", "ABO-2710A"],
+            resolve_sku_details_fn=_fake_resolve,
+            jan_std_price_dict=self.std_map,
+            logi_inv_map={"ABO-2830A": {"good_qty": 50}, "ABO-2710A": {"good_qty": 0}},
+        )
+        self.assertIn("単価原価", int_df.columns)
+        self.assertNotIn("単価原価", ext_df.columns)
+        self.assertNotIn("粗利率", ext_df.columns)
+
+        bp_bytes = generate_buyer_proposal_excel_bytes(ext_df, customer_name="株式会社ナスコム")
+        wb = openpyxl.load_workbook(io.BytesIO(bp_bytes))
+        ws = wb.active
+        all_txt = " ".join(str(c.value) for r in ws.iter_rows() for c in r if c.value is not None)
+        self.assertNotIn("原価", all_txt)
+        self.assertNotIn("粗利", all_txt)
+        self.assertIn("ABO-2830A", all_txt)
+        self.assertIn("即納可", all_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

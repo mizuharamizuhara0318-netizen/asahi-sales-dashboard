@@ -4014,6 +4014,7 @@ def render_universal_table(df_data, max_h=600):
         "アクション提案", "前年主力商品", "定番リピート商品", "欠品リスク", "提案状況",
         "おすすめ理由", "提案理由", "提案ID", "元資料", "シート名", "最新コメント",
         "概要・メモ", "導入ギャップ", "未導入品番", "未導入の会社", "関連資料", "診断・アクション", "比較項目",
+        "安全チェック", "自動判定", "採用根拠", "原価判定", "過去購入先（提案候補）", "即納可否", "対象区分", "同社過去見積", "同社過去売上",
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -5954,6 +5955,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
     ensure_customer_master()
     ensure_hanko()
     ensure_raw_prod_title_map()
+    ensure_inventory_masters()
 elif view_type == '🚀 次回値上げ・価格改定シミュレーター':
     ensure_cost_master()
     ensure_member_price_master()
@@ -5988,6 +5990,7 @@ elif view_type == '🏛️ 営業会議ダッシュボード（統合版）':
 elif view_type == AI_ASSISTANT_VIEW_NAME:
     ensure_cost_master()
     ensure_member_price_master()
+    ensure_lotmember_and_group_masters()
     ensure_jan_master()
     ensure_customer_master()
     ensure_target_master()
@@ -6032,7 +6035,7 @@ else:
             st.write("")
             st.info(f"📦 ロジザード登録: **{len(logi_inv_map):,} 品番** | 🔒 弥生確保: **{len(yayoi_kakuho_map):,} 品番** | 📋 発注検討表: **{len(hacchu_master_map):,} 品番**")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
+        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME]:
             st.write("")
             quick_choice = '当月'
         else:
@@ -6228,10 +6231,19 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "cost_master_dict": cost_master_dict,
         "jan_master_dict": jan_master_dict,
         "jan_title_dict": jan_title_dict,
+        "jan_std_price_dict": jan_std_price_dict,
         "member_cust_sku_map": member_cust_sku_map,
         "member_default_min_map": member_default_min_map,
         "rank_price_master_map": rank_price_master_map,
         "est_cust_rank_map": est_cust_rank_map,
+        "est_cust_options": est_cust_options,
+        "member_group_master_dict": member_group_master_dict,
+        "lotmember_sku_meta_dict": lotmember_sku_meta_dict,
+        "lookup_group_info_by_comp": lookup_group_info_by_comp,
+        "create_lotmember_csv_bytes": create_lotmember_csv_bytes,
+        "max_date": max_date,
+        "EST_RANK_MULTIPLIERS": EST_RANK_MULTIPLIERS,
+        "_normalize_cust_rank_label": _normalize_cust_rank_label,
         "logi_inv_map": logi_inv_map,
         "yayoi_kakuho_map": yayoi_kakuho_map,
         "hacchu_master_map": hacchu_master_map,
@@ -6658,6 +6670,11 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         "get_next_smaregi_order_id": get_next_smaregi_order_id,
         "_consume_smaregi_order_id": _consume_smaregi_order_id,
         "create_smaregi_order_csv_bytes": create_smaregi_order_csv_bytes,
+        "logi_inv_map": logi_inv_map,
+        "yayoi_kakuho_map": yayoi_kakuho_map,
+        "hacchu_master_map": hacchu_master_map,
+        "max_date": max_date,
+        "render_universal_table": render_universal_table,
     })
 
 # ========================================================

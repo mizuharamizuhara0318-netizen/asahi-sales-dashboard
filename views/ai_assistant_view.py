@@ -21,6 +21,11 @@ except Exception:
     go = None
 import streamlit as st
 
+from core.chat_datagen import (
+    build_bulk_stock_check_df,
+    build_price_change_preview_rows,
+    parse_natural_order_or_price_text,
+)
 from core.normalizers import (
     _exclude_smilekids_cust,
     _now_jst_safe,
@@ -4198,6 +4203,94 @@ def render_ai_assistant_view(ctx):
         if st.button("📈📉 ここ1年で上がった・下がった同時比較", use_container_width=True, key="ai_q_both"):
             quick_trigger = "ここ1年で売上が上がったところと下がったところを確認したい"
             force_fresh_query = False
+
+    # 3段目（折りたたみ）：📋 メール／LINE丸ごとコピペ → 一括在庫チェック／見積・価格変更CSV・特価リストへ1タップ作成
+    with st.expander("📋 メール／LINE「丸ごとコピペ」＆データ作成（一括在庫チェック・見積転送・価格変更CSV・処分品特価・バイヤー提案Excel）", expanded=False):
+        ai_cp_txt = st.text_area(
+            "メール・LINEの依頼文を丸ごと貼り付け（会社名・品番・数量・単価を自動分解）",
+            key="ai_copilot_paste_txt",
+            height=84,
+            placeholder=(
+                "例：株式会社ナスコム様\n"
+                "ABO-2830A 100個\n"
+                "ABO-2710A × 50\n"
+                "（価格変更なら「株式会社ナスコム ABO-2830Aを1200円に変更」等もOK）"
+            ),
+            label_visibility="collapsed",
+        )
+        cp_b1, cp_b2, cp_b3, cp_b4 = st.columns(4)
+        with cp_b1:
+            btn_ai_stk = st.button("📦 この場で一括在庫チェック", type="primary", use_container_width=True, key="ai_cp_stk_btn")
+        with cp_b2:
+            btn_ai_q = st.button("📝 見積画面へ1タップ転送", use_container_width=True, key="ai_cp_quote_btn")
+        with cp_b3:
+            btn_ai_lot = st.button("🏷️ 価格変更CSV(n/u判定)へ転送", use_container_width=True, key="ai_cp_lot_btn")
+        with cp_b4:
+            btn_ai_sp = st.button("🔥 処分品特価・バイヤー提案Excelを開く", use_container_width=True, key="ai_cp_special_btn")
+
+        _est_cands = ctx.get("est_cust_options") or all_customers
+        _grp_cands = list((ctx.get("member_group_master_dict") or {}).keys()) or _est_cands
+
+        if btn_ai_sp:
+            st.session_state["_ai_transfer_to_quote"] = {"tab": "special"}
+            st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+            st.rerun()
+        elif btn_ai_stk or btn_ai_q or btn_ai_lot:
+            p_mode_ai = "price" if btn_ai_lot else "quote"
+            p_out = parse_natural_order_or_price_text(
+                ai_cp_txt,
+                all_skus=all_skus,
+                company_candidates=_grp_cands if btn_ai_lot else _est_cands,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                norm_comp_fn=_norm_comp_key_strict,
+                mode=p_mode_ai,
+            )
+            if not p_out["items"]:
+                st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個`）を含めて貼り付けてください。")
+            elif btn_ai_stk:
+                stk_df_ai, rep_ai = build_bulk_stock_check_df(
+                    p_out["items"],
+                    logi_inv_map=logi_inv_map,
+                    yayoi_kakuho_map=yayoi_kakuho_map,
+                    hacchu_master_map=hacchu_master_map,
+                    jan_title_dict=jan_title_dict,
+                )
+                st.session_state["_ai_cp_stock_result"] = {"df": stk_df_ai, "reply": rep_ai, "unresolved": p_out["unresolved_lines"]}
+            elif btn_ai_q:
+                st.session_state["_ai_transfer_to_quote"] = {
+                    "tab": "quote",
+                    "company": p_out["company"],
+                    "items": p_out["items"],
+                    "raw_text": ai_cp_txt,
+                }
+                st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                st.rerun()
+            elif btn_ai_lot:
+                tgt_c_ai = p_out["company"] or (_grp_cands[0] if _grp_cands else "")
+                _, lot_recs_ai, _ = build_price_change_preview_rows(
+                    tgt_c_ai,
+                    p_out["items"],
+                    member_cust_sku_map=member_cust_sku_map,
+                    cost_master_dict=cost_master_dict,
+                    member_default_min_map=member_default_min_map,
+                    jan_title_dict=jan_title_dict,
+                    norm_comp_fn=_norm_comp_key_strict,
+                )
+                st.session_state["_ai_transfer_to_quote"] = {
+                    "tab": "lot",
+                    "company": tgt_c_ai,
+                    "lot_records": lot_recs_ai,
+                }
+                st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                st.rerun()
+
+        _ai_stk_res = st.session_state.get("_ai_cp_stock_result")
+        if _ai_stk_res and isinstance(_ai_stk_res.get("df"), pd.DataFrame) and not _ai_stk_res["df"].empty:
+            render_universal_table(_ai_stk_res["df"], max_h=280)
+            st.code(_ai_stk_res["reply"], language="text")
+            if _ai_stk_res.get("unresolved"):
+                st.warning("⚠️ 読み取れなかった行：" + " / ".join(_ai_stk_res["unresolved"][:5]))
 
     # ==========================================================
     # クエリ実行＆履歴追加（追加後は最新をアクティブ表示）
