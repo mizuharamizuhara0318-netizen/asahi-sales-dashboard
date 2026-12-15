@@ -139,54 +139,54 @@ def render_instant_stock_chat_card(
                     price_basis = f"ランク({rk_n})"
 
     # ==========================================================
-    # スクロールゼロ 専用在庫即答ヒーローカード
+    # スクロールゼロ 専用在庫即答ヒーローカード（インデントゼロ結合でコードブロック化を構造上完全防止！）
     # ==========================================================
-    disc_badge = " <span style='background:#dc2626; color:#fff; padding:2px 7px; border-radius:4px; font-size:11px;'>処分品</span>" if info["is_discontinued"] else ""
-    req_txt = f"ご希望 {info['req_qty']:,}個 → " if info["req_qty"] > 1 else ""
-    st.markdown(
-        f"""
-        <div style="background:#ffffff; border:2px solid {info['status_color']}; border-radius:12px; padding:13px 16px; margin-bottom:10px; box-shadow:0 2px 6px rgba(15,23,42,0.08);">
-            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
-                <div>
-                    <span style="font-size:18px; font-weight:900; color:#0f172a;">📦 {_html.escape(info['sku'])}</span>
-                    <span style="font-size:14px; font-weight:700; color:#334155; margin-left:6px;">{_html.escape(info['name'])}</span>
-                    {disc_badge}
-                    <div style="font-size:11.5px; color:#64748b; margin-top:2px;">JAN: {_html.escape(jan_cd or '-')} ｜ 倉庫: {_html.escape(info['wh_str'])}</div>
-                </div>
-                <div style="background:{info['status_color']}; color:#ffffff; font-size:16px; font-weight:900; padding:6px 14px; border-radius:999px;">
-                    {_html.escape(req_txt + info['status_label'])}
-                </div>
-            </div>
-            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">
-                <div style="flex:1; min-width:130px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:11px; color:#166534; font-weight:700;">⚡ 疑似RT即納可能</div>
-                    <div style="font-size:20px; font-weight:900; color:#15803d;">{info['rt_imm_free']:,} 個</div>
-                    <div style="font-size:11px; color:#166534;">青山 {info['aoyama_avail']:,} / 名古屋 {info['nagoya_avail']:,}</div>
-                </div>
-                <div style="flex:1; min-width:120px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:11px; color:#92400e; font-weight:700;">🔍 未検品在庫</div>
-                    <div style="font-size:20px; font-weight:900; color:#b45309;">{info['uninspected_qty']:,} 個</div>
-                    <div style="font-size:11px; color:#92400e;">検品後計 {info['after_uninsp']:,}個</div>
-                </div>
-                <div style="flex:1; min-width:120px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:11px; color:#991b1b; font-weight:700;">🔒 弥生確保 / 当日B2B</div>
-                    <div style="font-size:20px; font-weight:900; color:#dc2626;">{info['yayoi_res']:,} / {info['b2b_net_deduct']:,}</div>
-                    <div style="font-size:11px; color:#991b1b;">B2B当日済{info['b2b_shipped_today']:,}・未出荷{info['b2b_unshipped']:,}</div>
-                </div>
-                <div style="flex:1; min-width:130px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:11px; color:#1e40af; font-weight:700;">🚢 次回入荷予定</div>
-                    <div style="font-size:20px; font-weight:900; color:#1d4ed8;">{info['incoming_qty']:,} 個</div>
-                    <div style="font-size:11px; color:#1e40af;">予定日: {_html.escape(info['incoming_date'] or '未定')}</div>
-                </div>
-            </div>
-            <div style="margin-top:8px; padding:5px 9px; background:#f8fafc; border-radius:6px; font-size:11.5px; color:#475569;">
-                📐 <b>計算根拠：</b>{_html.escape(info['formula_line'])}
-                {(' ｜ 📝 ' + _html.escape(info['decision_memo'][:35])) if info['decision_memo'] else ''}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    disc_badge = (
+        " <span style='background:#dc2626; color:#fff; padding:2px 7px; border-radius:4px; font-size:11px;'>処分品</span>"
+        if info["is_discontinued"] else ""
     )
+    req_txt = f"ご希望 {info['req_qty']:,}個 → " if info["req_qty"] > 1 else ""
+    memo_suffix = f" ｜ 📝 {_html.escape(info['decision_memo'][:35])}" if info.get("decision_memo") else ""
+    b2b_lbl = _html.escape(str(info.get("b2b_shipped_label") or "B2B当日済"))
+    hero_html = "".join([
+        f'<div style="background:#ffffff; border:2px solid {info["status_color"]}; border-radius:12px; padding:13px 16px; margin-bottom:10px; box-shadow:0 2px 6px rgba(15,23,42,0.08);">',
+        '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">',
+        '<div>',
+        f'<span style="font-size:18px; font-weight:900; color:#0f172a;">📦 {_html.escape(info["sku"])}</span>',
+        f'<span style="font-size:14px; font-weight:700; color:#334155; margin-left:6px;">{_html.escape(info["name"])}</span>',
+        disc_badge,
+        f'<div style="font-size:11.5px; color:#64748b; margin-top:2px;">JAN: {_html.escape(jan_cd or "-")} ｜ 倉庫: {_html.escape(info["wh_str"])}</div>',
+        '</div>',
+        f'<div style="background:{info["status_color"]}; color:#ffffff; font-size:16px; font-weight:900; padding:6px 14px; border-radius:999px;">{_html.escape(req_txt + info["status_label"])}</div>',
+        '</div>',
+        '<div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px;">',
+        '<div style="flex:1; min-width:130px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:8px 10px;">',
+        '<div style="font-size:11px; color:#166534; font-weight:700;">⚡ 疑似RT即納可能</div>',
+        f'<div style="font-size:20px; font-weight:900; color:#15803d;">{info["rt_imm_free"]:,} 個</div>',
+        f'<div style="font-size:11px; color:#166534;">朝出荷可能 青山 {info["aoyama_avail"]:,} / 名古屋 {info["nagoya_avail"]:,}</div>',
+        '</div>',
+        '<div style="flex:1; min-width:120px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:8px 10px;">',
+        '<div style="font-size:11px; color:#92400e; font-weight:700;">🔍 未検品在庫</div>',
+        f'<div style="font-size:20px; font-weight:900; color:#b45309;">{info["uninspected_qty"]:,} 個</div>',
+        f'<div style="font-size:11px; color:#92400e;">検品後計 {info["after_uninsp"]:,}個</div>',
+        '</div>',
+        '<div style="flex:1; min-width:120px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:8px 10px;">',
+        '<div style="font-size:11px; color:#991b1b; font-weight:700;">🔒 弥生確保 / B2B差引</div>',
+        f'<div style="font-size:20px; font-weight:900; color:#dc2626;">{info["yayoi_res"]:,} / {info["b2b_net_deduct"]:,}</div>',
+        f'<div style="font-size:11px; color:#991b1b;">{b2b_lbl}{info["b2b_shipped_today"]:,}・未出荷{info["b2b_unshipped"]:,}</div>',
+        '</div>',
+        '<div style="flex:1; min-width:130px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:8px 10px;">',
+        '<div style="font-size:11px; color:#1e40af; font-weight:700;">🚢 次回入荷予定</div>',
+        f'<div style="font-size:20px; font-weight:900; color:#1d4ed8;">{info["incoming_qty"]:,} 個</div>',
+        f'<div style="font-size:11px; color:#1e40af;">予定日: {_html.escape(info["incoming_date"] or "未定")}</div>',
+        '</div>',
+        '</div>',
+        '<div style="margin-top:8px; padding:5px 9px; background:#f8fafc; border-radius:6px; font-size:11.5px; color:#475569;">',
+        f'📐 <b>計算根拠：</b>{_html.escape(info["formula_line"])}{memo_suffix}',
+        '</div>',
+        '</div>',
+    ])
+    st.markdown(hero_html, unsafe_allow_html=True)
 
     # 気配り③：社名付き質問時の「御社確定単価＆JAN即答＋1タップ見積転送」
     if customer_name:
@@ -201,7 +201,7 @@ def render_instant_stock_chat_card(
                 st.session_state["_ai_transfer_to_quote"] = {
                     "tab": "quote",
                     "company": customer_name,
-                    "items": [{"sku": active_sk, "qty": info["req_qty"], "price": unit_price}],
+                    "items": [{"sku": active_sk, "qty": info["req_qty"], "price": None}],
                 }
                 st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
                 st.rerun()

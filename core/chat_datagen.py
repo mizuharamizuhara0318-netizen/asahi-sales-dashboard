@@ -554,13 +554,15 @@ def build_price_change_preview_rows(
     member_default_min_map=None,
     jan_title_dict=None,
     resolve_lot_price_fn=None,
+    resolve_sku_details_fn=None,
     norm_comp_fn=None,
+    unregistered_price=99999,
 ):
     """
     価格変更CSV（item_class_lotmember.csv）向けの
     ・新規(n) / 更新(u) 自動判定（現在のロット単価登録有無で自動決定）
-    ・新旧単価ビフォーアフター比較
-    ・原価割れ / ±30%超（桁ミス疑い） / 最低下代割れ警告
+    ・現行適用単価（ロット単価 ＞ 得意先ランク価格 ＞ どこにも登録なしは 99999 で明示！）
+    ・新旧単価ビフォーアフター比較 ＆ 原価割れ / ±30%超（桁ミス疑い） / 最低下代割れ警告
     を一括算出する純粋関数。
     """
     c_map = cost_master_dict or {}
@@ -580,25 +582,48 @@ def build_price_change_preview_rows(
             cur_lot = int(clean_num(resolve_lot_price_fn(target_comp, sk)))
         else:
             cur_lot = int(clean_num(lot_map.get((target_comp, sk), 0)))
+            if cur_lot <= 0 and target_comp:
+                c_nosp = re.sub(r'[\s\u3000\xa0]+', '', str(target_comp).strip())
+                cur_lot = int(clean_num(lot_map.get((c_nosp, sk), 0)))
             if cur_lot <= 0 and norm_comp_fn and target_comp:
                 cur_lot = int(clean_num(lot_map.get((norm_comp_fn(target_comp), sk), 0)))
 
-        new_p = int(it["price"]) if it.get("price") is not None else cur_lot
+        # 現行適用単価の解決：ロット単価 ＞ 得意先ランク価格 ＞ どこにも登録なしは 99999
+        cur_applied = cur_lot
+        cur_basis = "ロット単価" if cur_lot > 0 else "登録無し(99999)"
+        if cur_applied <= 0 and resolve_sku_details_fn:
+            try:
+                _, _, det_p, _, _, det_rk = resolve_sku_details_fn(sk, "AUTO", target_comp)
+                det_p_i = int(clean_num(det_p))
+                if det_p_i > 0 and det_p_i != int(unregistered_price):
+                    cur_applied = det_p_i
+                    cur_basis = f"ランク({det_rk})" if det_rk else "ランク価格"
+            except Exception:
+                pass
+        has_valid_cur = (cur_applied > 0 and cur_applied != int(unregistered_price))
+        disp_cur_price = cur_applied if has_valid_cur else int(unregistered_price)
+
+        if it.get("price") is not None:
+            new_p = int(it["price"])
+        else:
+            new_p = cur_applied if has_valid_cur else int(unregistered_price)
+
         cost_v = int(round(clean_num(c_map.get(sk, 0))))
         min_v = int(round(clean_num(m_map.get(sk, 0))))
         pname = str(t_map.get(sk) or sk)
 
+        # CSVの登録区分(n/u)は item_class_lotmember の既存ロット登録有無で厳密判定
         reg_type = "更新 (u)" if cur_lot > 0 else "新規 (n)"
-        diff_v = (new_p - cur_lot) if (cur_lot > 0 and new_p > 0) else 0
-        diff_pct = ((new_p - cur_lot) / cur_lot * 100.0) if (cur_lot > 0 and new_p > 0) else 0.0
+        diff_v = (new_p - cur_applied) if (has_valid_cur and new_p > 0 and new_p != int(unregistered_price)) else 0
+        diff_pct = ((new_p - cur_applied) / cur_applied * 100.0) if (has_valid_cur and new_p > 0 and new_p != int(unregistered_price)) else 0.0
 
         warns = []
-        if new_p <= 0:
+        if new_p <= 0 or new_p == int(unregistered_price):
             warns.append("⚠️ 単価未指定")
         else:
             if cost_v > 0 and new_p < cost_v:
                 warns.append("🚨 原価割れ")
-            if cur_lot > 0 and abs(diff_pct) >= 30.0:
+            if has_valid_cur and abs(diff_pct) >= 30.0:
                 warns.append(f"⚠️ 桁ミス/大幅変動({diff_pct:+.0f}%)")
             if min_v > 0 and new_p < min_v:
                 warns.append("⚠️ 最低下代割れ")
@@ -606,18 +631,19 @@ def build_price_change_preview_rows(
             warn_count += 1
         warn_str = " / ".join(warns) if warns else "✅ 正常"
 
-        u_prof = new_p - cost_v
-        mgn_s = f"{(u_prof / new_p * 100):.1f}%" if new_p > 0 else "-"
+        u_prof = (new_p - cost_v) if (new_p > 0 and new_p != int(unregistered_price)) else 0
+        mgn_s = f"{(u_prof / new_p * 100):.1f}%" if (new_p > 0 and new_p != int(unregistered_price)) else "-"
 
         preview_rows.append({
             "安全チェック": warn_str,
             "自動判定": reg_type,
             "商品コード": sk,
             "商品名": pname,
-            "現行単価": cur_lot if cur_lot > 0 else 0,
+            "現行根拠": cur_basis,
+            "現行単価": disp_cur_price,
             "変更後単価": new_p,
             "差額": diff_v,
-            "変動率": f"{diff_pct:+.1f}%" if cur_lot > 0 and new_p > 0 else "新規",
+            "変動率": f"{diff_pct:+.1f}%" if (has_valid_cur and new_p > 0 and new_p != int(unregistered_price)) else "新規(未登録)",
             "単価原価": cost_v,
             "粗利額": u_prof,
             "粗利率": mgn_s,
@@ -628,7 +654,7 @@ def build_price_change_preview_rows(
             "商品コード": sk,
             "商品名": pname,
             "最低下代": min_v,
-            "適用ランク": "手動入力" if new_p > 0 else "登録無し",
+            "適用ランク": "手動入力" if (new_p > 0 and new_p != int(unregistered_price)) else "登録無し",
             "登録単価": new_p,
             "単価原価": cost_v,
             "粗利額": u_prof,

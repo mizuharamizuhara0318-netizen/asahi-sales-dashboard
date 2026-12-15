@@ -154,9 +154,16 @@ class TestChatDatagen(unittest.TestCase):
 
     def test_price_change_auto_nu_and_safety_warnings(self):
         lot_map = {("株式会社ナスコム", "ABO-2830A"): 1500}
+        def _fake_det(sk, rk, cust):
+            # ABO-08PK はランク価格1100あり、ABO-2710A はどこにも登録なし(99999)
+            if sk == "ABO-08PK":
+                return self.title_map[sk], self.jan_map[sk], 1100, 250, 400, "1.1倍"
+            return self.title_map[sk], self.jan_map[sk], 99999, self.cost_map[sk], self.min_map[sk], "登録無し"
+
         parsed_items = [
-            {"sku": "ABO-2830A", "price": 150},   # 既存→更新(u), 原価900割れ＋-90%桁ミス警告！
-            {"sku": "ABO-2710A", "price": 500},   # 未登録→新規(n), 正常
+            {"sku": "ABO-2830A", "price": 150},    # 既存ロット→更新(u), 原価900割れ＋-90%桁ミス警告！
+            {"sku": "ABO-2710A", "price": 500},    # どこにも登録なし→現行単価99999・新規(n)・正常（99999で誤桁ミスしない！）
+            {"sku": "ABO-08PK", "price": 11000},   # ランク1100あり→現行単価1100・新規(n)・+900%桁ミス警告！
         ]
         prev_df, lot_recs, warn_cnt = build_price_change_preview_rows(
             "株式会社ナスコム",
@@ -165,14 +172,22 @@ class TestChatDatagen(unittest.TestCase):
             cost_master_dict=self.cost_map,
             member_default_min_map=self.min_map,
             jan_title_dict=self.title_map,
+            resolve_sku_details_fn=_fake_det,
         )
-        self.assertEqual(warn_cnt, 1)
+        self.assertEqual(warn_cnt, 2)
         by_sk = {r["商品コード"]: r for r in lot_recs}
         self.assertEqual(by_sk["ABO-2830A"]["登録区分"], "更新 (u)")
         self.assertEqual(by_sk["ABO-2710A"]["登録区分"], "新規 (n)")
+        self.assertEqual(by_sk["ABO-08PK"]["登録区分"], "新規 (n)")
         row_2830 = prev_df[prev_df["商品コード"] == "ABO-2830A"].iloc[0]
         self.assertIn("原価割れ", row_2830["安全チェック"])
         self.assertIn("桁ミス", row_2830["安全チェック"])
+        row_2710 = prev_df[prev_df["商品コード"] == "ABO-2710A"].iloc[0]
+        self.assertEqual(int(row_2710["現行単価"]), 99999)
+        self.assertEqual(row_2710["安全チェック"], "✅ 正常")
+        row_08pk = prev_df[prev_df["商品コード"] == "ABO-08PK"].iloc[0]
+        self.assertEqual(int(row_08pk["現行単価"]), 1100)
+        self.assertIn("桁ミス", row_08pk["安全チェック"])
 
     def test_clearance_stagnant_excludes_new_products_and_strips_cost_in_excel(self):
         max_dt = pd.Timestamp("2026-12-15")

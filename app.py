@@ -3989,7 +3989,7 @@ def render_universal_table(df_data, max_h=600):
         "アクション提案", "前年主力商品", "定番リピート商品", "欠品リスク", "提案状況",
         "おすすめ理由", "提案理由", "提案ID", "元資料", "シート名", "最新コメント",
         "概要・メモ", "導入ギャップ", "未導入品番", "未導入の会社", "関連資料", "診断・アクション", "比較項目",
-        "安全チェック", "自動判定", "採用根拠", "原価判定", "過去購入先（提案候補）", "即納可否", "対象区分", "同社過去見積", "同社過去売上",
+        "安全チェック", "自動判定", "現行根拠", "採用根拠", "原価判定", "過去購入先（提案候補）", "即納可否", "対象区分", "同社過去見積", "同社過去売上",
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -5348,8 +5348,18 @@ def ensure_hanko():
         _loaded_master_flags.add("hanko")
     return hanko_bytes, hanko_file_path
 
+@st.cache_data(show_spinner=False, ttl=60, max_entries=1)
+def _read_b2b_json_slim_cached(file_path, file_mtime):
+    try:
+        with open(file_path, "r", encoding="utf-8") as fp:
+            d = json.load(fp)
+        return {"orders_map": d.get("orders_map") or {}, "updated_at": d.get("updated_at") or file_mtime}
+    except Exception:
+        return {"orders_map": {}, "updated_at": ""}
+
+
 def _load_b2b_cache_for_stock_chat():
-    """在庫チャット疑似RT用の軽量B2Bキャッシュ読込（API非実行・ディスクのみ数ms）"""
+    """在庫チャット疑似RT用の軽量B2Bキャッシュ読込（API非実行・60秒キャッシュ）"""
     cands = [
         os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
         os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
@@ -5366,16 +5376,24 @@ def _load_b2b_cache_for_stock_chat():
                 pass
     if not best_p:
         return {"orders_map": {}, "updated_at": ""}
-    try:
-        with open(best_p, "r", encoding="utf-8") as fp:
-            d = json.load(fp)
-        return {"orders_map": d.get("orders_map") or {}, "updated_at": d.get("updated_at") or best_mt}
-    except Exception:
-        return {"orders_map": {}, "updated_at": ""}
+    return _read_b2b_json_slim_cached(best_p, best_mt)
 
 
 def _get_inv_files_meta_for_freshness():
-    """4ソース鮮度ガード用：青山・名古屋ロジザード／弥生確保／発注表の更新時刻を返す"""
+    """4ソース鮮度ガード用：青山・名古屋ロジザード／弥生確保／発注表の実更新時刻（Drive同期メタ優先）を返す"""
+    sync_meta_by_name = {}
+    meta_p = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
+    if os.path.exists(meta_p):
+        try:
+            with open(meta_p, "r", encoding="utf-8") as fp:
+                sm = json.load(fp)
+            if isinstance(sm, dict):
+                for _k, _v in sm.items():
+                    if isinstance(_v, dict) and _v.get("name") and _v.get("modifiedTime"):
+                        sync_meta_by_name[str(_v["name"])] = str(_v["modifiedTime"])
+        except Exception:
+            pass
+
     def _ts_of(info_tup):
         p, mt = info_tup if isinstance(info_tup, (list, tuple)) and len(info_tup) >= 2 else (None, 0)
         if not p or not os.path.exists(p):
@@ -5388,6 +5406,14 @@ def _get_inv_files_meta_for_freshness():
                     return txt
             except Exception:
                 pass
+        # クラウド同期フォルダのファイルは _sync_meta.json の実Drive modifiedTime を優先（DL時刻による偽最新を防止！）
+        try:
+            if os.path.abspath(p).startswith(os.path.abspath(GDRIVE_SYNC_DIR)):
+                bn = os.path.basename(p)
+                if bn in sync_meta_by_name:
+                    return sync_meta_by_name[bn]
+        except Exception:
+            pass
         return mt if mt and mt > 0 else os.path.getmtime(p)
     return {
         "aoyama_ts": _ts_of(ao_info),

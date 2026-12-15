@@ -552,6 +552,7 @@ def render_quotation_view(ctx):
             excluded_skus=EST_EXCLUDED_SKUS,
             norm_comp_fn=_norm_comp_key_strict,
             resolve_lot_price_fn=get_lot_price_for_comp_sku,
+            resolve_sku_details_fn=get_sku_details,
             render_universal_table_fn=render_universal_table,
             lot_items_key=lot_items_key,
             lot_ver_key=lot_ver_key,

@@ -32,6 +32,7 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
     """
     if ldf is None or ldf.empty:
         return logi_map
+    has_avail_col = "出荷可能数" in ldf.columns
     for _, r in ldf.iterrows():
         sku = clean_code_str(r.get("商品ID", ""))
         if not sku or sku in ("nan", "None"):
@@ -40,13 +41,14 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
         wh_short = "青山" if ("三重" in wh or "青山" in wh) else ("名古屋" if "名古屋" in wh else (wh or "その他"))
         q_id = int(clean_num(r.get("品質区分ID", 0)))
         qty = int(clean_num(r.get("在庫数(引当数を含む)", 0)))
-        avail = int(clean_num(r.get("出荷可能数", 0)))
+        avail = int(clean_num(r.get("出荷可能数", 0))) if has_avail_col else qty
         inc = int(clean_num(r.get("入荷予定数", 0)))
 
         if sku not in logi_map:
             logi_map[sku] = {
                 "name": str(r.get("商品名", "")).strip(),
                 "wh_set": set(),
+                "has_avail_col": has_avail_col,
                 "good_qty": 0,
                 "avail_qty": 0,
                 "uninspected_qty": 0,
@@ -62,6 +64,8 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
                 "nagoya_uninsp": 0,
             }
         rec = logi_map[sku]
+        if has_avail_col:
+            rec["has_avail_col"] = True
         if wh_short and wh_short != "その他":
             rec["wh_set"].add(wh_short)
 
@@ -94,20 +98,21 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
 
 
 def _parse_any_dt(val, ref_year=None):
-    """ISO文字列・YYYY/MM/DD・MM/DD・Unix timestamp 等を datetime(naive JST) へ安全変換"""
+    """ISO文字列・YYYY/MM/DD HH:MM:SS・YYYY/MM/DD・MM/DD・Unix timestamp 等を datetime(naive JST) へ安全変換"""
     if val is None or val == "":
         return None
     if isinstance(val, (int, float)):
         if val <= 0:
             return None
         try:
-            return datetime.fromtimestamp(float(val))
+            # Streamlit Cloud(UTC)でもローカル(JST)でも常にJSTに揃える
+            return datetime.utcfromtimestamp(float(val)) + timedelta(hours=9)
         except Exception:
             return None
     if isinstance(val, datetime):
         return val.replace(tzinfo=None)
     s = unicodedata.normalize("NFKC", str(val)).strip()
-    if not s or s in ("-", "nan", "None"):
+    if not s or s in ("-", "nan", "None") or s.startswith("0000"):
         return None
     # ISO 8601 UTC ("...Z") は JST (+9h) へ変換
     if s.endswith("Z") and "T" in s:
@@ -116,15 +121,23 @@ def _parse_any_dt(val, ref_year=None):
             return (dt_u + timedelta(hours=9)).replace(tzinfo=None)
         except Exception:
             pass
-    # MM/DD や M月D日 形式（発注検討表の入荷予定日）
-    m_md = re.search(r'(?<!\d)(1[0-2]|0?[1-9])\s*[/月\-]\s*(3[01]|[12]\d|0?[1-9])日?', s)
-    m_ymd = re.search(r'(20\d{2})\s*[/\-年]\s*(1[0-2]|0?[1-9])\s*[/\-月]\s*(3[01]|[12]\d|0?[1-9])', s)
-    if m_ymd:
+    # YYYY/MM/DD HH:MM(:SS) または YYYY-MM-DD HH:MM(:SS)（時刻を絶対に切り捨てない！）
+    m_ymdhms = re.search(
+        r'(20\d{2})\s*[/\-年]\s*(1[0-2]|0?[1-9])\s*[/\-月]\s*(3[01]|[12]\d|0?[1-9])日?'
+        r'(?:[\sT]+([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?)?',
+        s,
+    )
+    if m_ymdhms:
         try:
-            return datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)))
+            hh = int(m_ymdhms.group(4)) if m_ymdhms.group(4) is not None else 0
+            mi = int(m_ymdhms.group(5)) if m_ymdhms.group(5) is not None else 0
+            ss = int(m_ymdhms.group(6)) if m_ymdhms.group(6) is not None else 0
+            return datetime(int(m_ymdhms.group(1)), int(m_ymdhms.group(2)), int(m_ymdhms.group(3)), hh, mi, ss)
         except Exception:
             pass
-    if m_md and not m_ymd:
+    # MM/DD や M月D日 形式（発注検討表の入荷予定日）
+    m_md = re.search(r'(?<!\d)(1[0-2]|0?[1-9])\s*[/月\-]\s*(3[01]|[12]\d|0?[1-9])日?', s)
+    if m_md:
         yy = int(ref_year or _now_jst_safe().year)
         try:
             return datetime(yy, int(m_md.group(1)), int(m_md.group(2)))
@@ -191,9 +204,10 @@ def sanitize_b2b_orders_for_rt_stock(
     for _, od in (b2b_orders_map or {}).items():
         if not isinstance(od, dict):
             continue
-        st_cd = str(od.get("order_status", "") or "").strip()
+        st_cd = str(od.get("order_status", "") or "").strip().lower()
         st_nm = str(od.get("order_status_name", "") or "").strip()
-        if st_cd in ("3", "cancel", "cancelled") or "キャンセル" in st_nm or "取消" in st_nm:
+        # ★ 重要：番号 "3" のハードコード除外は廃止（店舗独自ステータス誤除外防止）。名称判定で厳密除外！
+        if st_cd in ("cancel", "cancelled") or "キャンセル" in st_nm or "取消" in st_nm:
             continue
         # 親まとめ注文の二重計上ガード
         if str(od.get("group_order_type", "0") or "0").strip() == "1":
@@ -201,7 +215,9 @@ def sanitize_b2b_orders_for_rt_stock(
 
         ec_id = str(od.get("ec_order_id", "") or "").strip()
         commit_s = str(od.get("commit_date", "") or "").strip()
-        order_s = str(od.get("plg_raku2_order_date", "") or "").strip()
+        order_s = str(
+            od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or ""
+        ).strip()
         commit_dt = _parse_any_dt(commit_s, ref_year=now.year)
         order_dt = _parse_any_dt(order_s, ref_year=now.year)
 
@@ -212,8 +228,9 @@ def sanitize_b2b_orders_for_rt_stock(
 
         bucket = None
         if commit_dt is not None:
-            # 基準日 D 以降に出荷完了した当日出荷分（朝8:30在庫CSVにはまだ含まれている分）
-            if commit_dt.date() >= anc_date:
+            # 基準日 D 以降に出荷完了した分（時刻付きなら日時比較、日付のみなら日付比較）
+            has_time = (":" in commit_s)
+            if (has_time and commit_dt >= anc) or ((not has_time) and commit_dt.date() >= anc_date):
                 bucket = today_shipped_map
         else:
             # 未出荷分：76日超ゾンビ注文は隔離
@@ -226,13 +243,14 @@ def sanitize_b2b_orders_for_rt_stock(
             continue
         active_order_count += 1
         for dt_row in (od.get("details") or []):
-            sk = clean_code_str(dt_row.get("product_code", ""))
+            sk = clean_code_str(dt_row.get("product_code") or dt_row.get("order_product_code") or "")
             if not sk or sk in ("nan", "None"):
                 continue
             q = int(clean_num(dt_row.get("product_quantity", 0)))
             if q > 0:
                 bucket[sk] = bucket.get(sk, 0) + q
 
+    is_same_day_anchor = (anc_date == now.date())
     return {
         "today_shipped_map": today_shipped_map,
         "unshipped_map": unshipped_map,
@@ -241,6 +259,7 @@ def sanitize_b2b_orders_for_rt_stock(
         "matched_linked_ids": matched_linked_ids,
         "shipped_linked_ids": shipped_linked_ids,
         "anchor_date_str": anc_date.strftime("%Y/%m/%d"),
+        "b2b_shipped_label": "B2B当日済" if is_same_day_anchor else f"B2B({anc_date.strftime('%m/%d')}以降済)",
     }
 
 
@@ -366,35 +385,38 @@ def compute_pseudo_rt_sku_stock(
     d_res = int(clean_num(dash_res.get(sk, 0)))
 
     # ★ バグ修正④：ロジザードCSV読込成功時は未掲載SKUを古い発注表へフォールバックせず 0 扱い
+    # ★ バグ修正②：avail_qty == 0（全数引当済）を絶対に good_qty へ誤フォールバックしない！
     if sk in logi:
         good_q = int(clean_num(l_inf.get("good_qty", 0)))
-        avail_raw = int(clean_num(l_inf.get("avail_qty", 0)))
-        # avail_qty がCSVに無い（0かつgood_q>0かつロジ引当想定なし）古い形式も安全救済
-        avail_q = avail_raw if ("avail_qty" in l_inf and (avail_raw > 0 or good_q == 0)) else good_q
+        if l_inf.get("has_avail_col") or ("avail_qty" in l_inf and l_inf.get("avail_qty") is not None):
+            avail_q = int(clean_num(l_inf.get("avail_qty", 0)))
+        else:
+            avail_q = good_q
         ao_good = int(clean_num(l_inf.get("aoyama_good", 0)))
         ng_good = int(clean_num(l_inf.get("nagoya_good", 0)))
         ao_avail = int(clean_num(l_inf.get("aoyama_avail", ao_good)))
         ng_avail = int(clean_num(l_inf.get("nagoya_avail", ng_good)))
         uninsp_q = int(clean_num(l_inf.get("uninspected_qty", 0)))
+        logi_res_q = int(clean_num(l_inf.get("reserved_logi", 0)))
         logi_inc = int(clean_num(l_inf.get("incoming_qty", 0)))
         wh_str = "/".join(sorted(list(l_inf.get("wh_set", set())))) or h_inf.get("center", "-")
     elif is_logi_loaded:
-        good_q = avail_q = ao_good = ng_good = ao_avail = ng_avail = uninsp_q = logi_inc = 0
+        good_q = avail_q = ao_good = ng_good = ao_avail = ng_avail = uninsp_q = logi_res_q = logi_inc = 0
         wh_str = h_inf.get("center", "-") or "-"
     else:
         good_q = avail_q = int(clean_num(h_inf.get("sheet_logi_stock", 0)))
         ao_good = ng_good = ao_avail = ng_avail = uninsp_q = logi_inc = 0
+        logi_res_q = int(clean_num(h_inf.get("sheet_logi_res", 0)))
         wh_str = h_inf.get("center", "-") or "-"
 
     inc_date = str(h_inf.get("incoming_date", "") or "").strip()
     valid_inc = resolve_valid_incoming_qty(logi_inc, h_inf.get("sheet_incoming", 0), inc_date, ref_dt=now_dt)
 
-    # 疑似RTのB2B差引（朝8:30既引当分との二重引き防止）
+    # 疑似RTのB2B差引：当日出荷済分は確実に差引、未出荷分のみ朝8:30既引当との重複を相殺
     b2b_shipped_today = int(clean_num((b2b.get("today_shipped_map") or {}).get(sk, 0)))
     b2b_unshipped = int(clean_num((b2b.get("unshipped_map") or {}).get(sk, 0)))
-    b2b_total = b2b_shipped_today + b2b_unshipped
     logi_allocated_at_anchor = max(0, good_q - avail_q)
-    b2b_net_deduct = max(0, b2b_total - logi_allocated_at_anchor)
+    b2b_net_deduct = b2b_shipped_today + max(0, b2b_unshipped - logi_allocated_at_anchor)
 
     tot_kakuho = y_res + d_res
     rt_imm_free = avail_q - b2b_net_deduct - tot_kakuho
@@ -430,10 +452,12 @@ def compute_pseudo_rt_sku_stock(
 
     formula_parts = [f"朝出荷可能 {avail_q:,}"]
     if tot_kakuho > 0:
-        formula_parts.append(f"確保 {tot_kakuho:,}")
+        formula_parts.append(f"弥生確保 {tot_kakuho:,}")
     if b2b_net_deduct > 0:
-        formula_parts.append(f"B2B当日/未出荷差引 {b2b_net_deduct:,}")
+        formula_parts.append(f"B2B差引 {b2b_net_deduct:,}")
     formula_line = " − ".join(formula_parts) + f" ＝ 疑似RT即納可能 {rt_imm_free:,}個"
+    if logi_res_q > 0:
+        formula_line += f"（参考：ロジ区分13確保 {logi_res_q:,}個）"
 
     split_plan = ""
     if status_code in ("INCOMING", "SHORT") and (rt_imm_free > 0 or valid_inc > 0):
@@ -467,6 +491,9 @@ def compute_pseudo_rt_sku_stock(
         "b2b_shipped_today": b2b_shipped_today,
         "b2b_unshipped": b2b_unshipped,
         "b2b_net_deduct": b2b_net_deduct,
+        "b2b_shipped_label": b2b.get("b2b_shipped_label", "B2B当日済"),
+        "reserved_logi": logi_res_q,
+        "order_point": int(round(clean_num(h_inf.get("order_point", 0)))),
         "incoming_qty": valid_inc,
         "incoming_date": inc_date,
         "rt_imm_free": rt_imm_free,
@@ -483,7 +510,8 @@ def compute_pseudo_rt_sku_stock(
 
 def find_same_series_skus(sku, all_skus, max_items=6):
     """
-    色違い・同シリーズ品番を抽出（例：ABO-08PK → ABO-08BL / ABO-08YE、ABO-2830A → ABO-2830N）
+    色違い・同シリーズ品番を厳密境界で抽出（例：ABO-08PK → ABO-08BL、ADS-001BK → ADS-001WH）
+    ※ADS-0010 のように数字桁が続く別品番は絶対に混ぜない！
     """
     sk = clean_code_str(sku)
     if not sk or not all_skus:
@@ -492,10 +520,17 @@ def find_same_series_skus(sku, all_skus, max_items=6):
     if not m:
         return []
     base = m.group(1)
-    siblings = [
-        str(s).strip() for s in all_skus
-        if str(s).strip() != sk and str(s).strip().upper().startswith(base)
-    ]
+    b_len = len(base)
+    siblings = []
+    for s in all_skus:
+        ss = str(s).strip()
+        su = ss.upper()
+        if not ss or ss == sk or not su.startswith(base):
+            continue
+        # 数字終わりの直後に数字が続く別品番（例：ADS-001 → ADS-0010）を厳密除外
+        if len(su) > b_len and su[b_len].isdigit():
+            continue
+        siblings.append(ss)
     return sorted(set(siblings))[:max_items]
 
 

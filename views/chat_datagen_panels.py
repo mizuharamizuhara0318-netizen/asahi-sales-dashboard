@@ -329,9 +329,10 @@ def render_lotmember_natural_input_bar(
     excluded_skus,
     norm_comp_fn,
     resolve_lot_price_fn,
-    render_universal_table_fn,
-    lot_items_key,
-    lot_ver_key,
+    resolve_sku_details_fn=None,
+    render_universal_table_fn=None,
+    lot_items_key="",
+    lot_ver_key="",
 ):
     """
     🏷️ 加盟店価格登録CSVタブ上部：
@@ -390,6 +391,7 @@ def render_lotmember_natural_input_bar(
                     member_default_min_map=member_default_min_map,
                     jan_title_dict=jan_title_dict,
                     resolve_lot_price_fn=resolve_lot_price_fn,
+                    resolve_sku_details_fn=resolve_sku_details_fn,
                     norm_comp_fn=norm_comp_fn,
                 )
                 st.session_state[prev_key] = {

@@ -21,7 +21,7 @@ from core.inventory_calc import (
     resolve_valid_incoming_qty,
     sanitize_b2b_orders_for_rt_stock,
 )
-from views.ai_assistant_view import parse_sales_query
+from views.ai_assistant_view import execute_inventory_query, parse_sales_query
 
 
 class TestInventoryCalcAndStockChat(unittest.TestCase):
@@ -63,12 +63,13 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
             "o3": {"order_status": "1", "order_status_name": "新規受付", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-08-01", "details": [{"product_code": "ABO-2830A", "product_quantity": 999}]},
             # ④ 親まとめ伝票(group_order_type=1) → 重複ガードで除外
             "o4": {"order_status": "1", "order_status_name": "新規受付", "group_order_type": "1", "commit_date": "", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 500}]},
-            # ⑤ キャンセル → 除外
-            "o5": {"order_status": "3", "order_status_name": "キャンセル", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 100}]},
         }
+        # ⑤ キャンセル → 名称で除外（番号"3"でも名称が有効ステータスなら除外しない！）
+        orders["o5"] = {"order_status": "3", "order_status_name": "キャンセル", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 100}]}
+        orders["o6"] = {"order_status": "3", "order_status_name": "発送準備中", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 5}]}
         res = sanitize_b2b_orders_for_rt_stock(orders, anchor_dt=anc, now_dt=now)
         self.assertEqual(res["today_shipped_map"].get("ABO-2830A"), 30)
-        self.assertEqual(res["unshipped_map"].get("ABO-2830A"), 20)
+        self.assertEqual(res["unshipped_map"].get("ABO-2830A"), 25)  # o2(20) + o6(5)
         self.assertEqual(res["zombie_order_count"], 1)
 
     def test_freshness_grade_c_locks_immediate_ok_and_no_stale_fallback(self):
@@ -157,6 +158,81 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
             diff = record_and_verify_rt_stock_log(lp, anchor_date_str="2026/12/15", sku_predictions={"ABO-2830A": 80}, actual_logi_map={"ABO-2830A": {"avail_qty": 80}}, now_dt=datetime(2026, 12, 15, 8, 35))
             self.assertEqual(diff["anomaly_count"], 1)
             self.assertEqual(diff["top_anomalies"][0]["delta"], -20)
+
+    def test_strict_sku_no_leak_ads001_and_abo2810_and_zero_avail(self):
+        all_skus = [
+            "ADS-001BK", "ADS-001WH", "ADS-0010", "ADS-003",
+            "ABO-2810A", "ABO-2810N", "ABO-28100", "ABO-3500", "ABO-1906",
+            "ABO-2830A", "ABO-28300", "ABO-12830", "ABO-08PK", "ABO-108PK",
+        ]
+        # 本番と同じく商品コード込みの正規化文字列を用意（ADS- / ABO- 誤爆の再現テスト）
+        prod_norms = [f"{s.lower()} ダミー商品名" for s in all_skus]
+        logi = {s: {"good_qty": 100, "avail_qty": 100, "has_avail_col": True, "aoyama_avail": 100, "nagoya_avail": 0} for s in all_skus}
+        logi["ADS-003"] = {"good_qty": 0, "avail_qty": 0, "has_avail_col": True, "incoming_qty": 3000}
+
+        # 1) ADS-001の在庫数 → ADS-001BK / ADS-001WH のみ（ADS-003, ADS-0010 は絶対混入しない！）
+        p_ads = parse_sales_query(
+            "ADS-001の在庫数",
+            all_customers=[], all_skus=all_skus, all_staffs=[],
+            valid_ym=["2026年12月"], latest_ym="2026年12月", fiscal_year=2026,
+            product_name_norms=prod_norms,
+        )
+        self.assertEqual(p_ads["intent"], "inventory")
+        self.assertEqual(p_ads["product_keywords"], [])
+        res_ads = execute_inventory_query(
+            p_ads["exact_skus"], p_ads["prefix_skus"], product_keywords=p_ads["product_keywords"],
+            logi_inv_map=logi, yayoi_kakuho_map={}, hacchu_master_map={}, jan_title_dict={},
+        )
+        self.assertEqual(set(res_ads["df"]["商品コード"].tolist()), {"ADS-001BK", "ADS-001WH"})
+
+        # 2) ABO-2810の在庫数 → ABO-2810A / ABO-2810N のみ（ABO-3500, ABO-1906, ABO-28100 は絶対混入しない！）
+        p_abo = parse_sales_query(
+            "ABO-2810の在庫数",
+            all_customers=[], all_skus=all_skus, all_staffs=[],
+            valid_ym=["2026年12月"], latest_ym="2026年12月", fiscal_year=2026,
+            product_name_norms=prod_norms,
+        )
+        self.assertEqual(p_abo["intent"], "inventory")
+        self.assertEqual(p_abo["product_keywords"], [])
+        res_abo = execute_inventory_query(
+            p_abo["exact_skus"], p_abo["prefix_skus"], product_keywords=p_abo["product_keywords"],
+            logi_inv_map=logi, yayoi_kakuho_map={}, hacchu_master_map={}, jan_title_dict={},
+        )
+        self.assertEqual(set(res_abo["df"]["商品コード"].tolist()), {"ABO-2810A", "ABO-2810N"})
+
+        # 3) うろ覚え「2830 500個いける？」→ ABO-2830A のみ（ABO-28300 / ABO-12830 は混入しない！）
+        p_2830 = parse_sales_query(
+            "2830 500個いける？",
+            all_customers=[], all_skus=all_skus, all_staffs=[],
+            valid_ym=["2026年12月"], latest_ym="2026年12月", fiscal_year=2026,
+            product_name_norms=prod_norms,
+        )
+        self.assertEqual(p_2830["exact_skus"], ["ABO-2830A"])
+        self.assertEqual(p_2830["product_keywords"], [])
+        self.assertEqual(p_2830["req_qty"], 500)
+
+        # 4) find_same_series_skus 境界チェック（ADS-0010 を混ぜない）
+        self.assertEqual(find_same_series_skus("ADS-001BK", all_skus), ["ADS-001WH"])
+
+        # 5) avail_qty == 0（全数引当済）が good_qty(100) へ誤フォールバックしないこと＆時刻付きB2B鮮度A判定
+        now = datetime(2026, 12, 15, 15, 0)
+        fresh_hms = evaluate_four_source_freshness(
+            aoyama_ts="2026/12/15 08:30:00",
+            nagoya_ts="2026/12/15 08:30:00",
+            b2b_updated_at="2026/12/15 14:30:00",
+            now_dt=now,
+        )
+        self.assertEqual(fresh_hms["grade"], "A")
+        info_zero = compute_pseudo_rt_sku_stock(
+            "ALL-ALLOC",
+            req_qty=10,
+            logi_inv_map={"ALL-ALLOC": {"good_qty": 100, "avail_qty": 0, "has_avail_col": True}},
+            freshness_info=fresh_hms,
+            now_dt=now,
+        )
+        self.assertEqual(info_zero["avail_qty"], 0)
+        self.assertEqual(info_zero["rt_imm_free"], 0)
+        self.assertEqual(info_zero["status_code"], "SHORT")
 
 
 if __name__ == "__main__":

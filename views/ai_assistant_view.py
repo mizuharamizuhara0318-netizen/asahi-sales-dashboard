@@ -27,6 +27,7 @@ from core.chat_datagen import (
     parse_natural_order_or_price_text,
 )
 from core.inventory_calc import (
+    compute_pseudo_rt_sku_stock,
     evaluate_four_source_freshness,
     record_and_verify_rt_stock_log,
     sanitize_b2b_orders_for_rt_stock,
@@ -246,8 +247,25 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
     return _make_ret(f"{fy:04d}年07月", lat, f"当期累計（{fy}年07月〜{lat}）")
 
 
+def _sku_matches_prefix_strict(sku_up, prefix_up):
+    """
+    SKU前方一致の厳密境界判定：
+    例：prefix_up="ADS-001" は ADS-001 / ADS-001BK / ADS-001WH / ADS-001-BK のみ一致。
+    直後に数字が続く別品番（ADS-0010 / ABO-28100 等）は絶対に混ぜない！
+    """
+    if not sku_up or not prefix_up or not sku_up.startswith(prefix_up):
+        return False
+    p_len = len(prefix_up)
+    if len(sku_up) == p_len:
+        return True
+    nxt = sku_up[p_len]
+    if prefix_up[-1].isdigit():
+        return (not nxt.isdigit()) and (nxt.isalpha() or nxt in ("-", "_"))
+    return True
+
+
 def _extract_skus_from_query(query, all_skus):
-    """クエリ文から英数字の商品コード候補（完全一致／シリーズ前方一致）を抽出する純粋関数"""
+    """クエリ文から英数字の商品コード候補（完全一致／厳密境界シリーズ前方一致）を抽出する純粋関数"""
     q_up = unicodedata.normalize("NFKC", str(query or "")).upper()
     sku_set = {str(s).strip().upper(): str(s).strip() for s in (all_skus or []) if str(s).strip()}
     raw_tokens = re.findall(r'(?<![A-Z0-9])[A-Z]{2,5}[-_]?[0-9]{1,5}[A-Z0-9]{0,5}(?![A-Z0-9])', q_up)
@@ -267,9 +285,12 @@ def _extract_skus_from_query(query, all_skus):
                 matched_exact.append(sku_set[alt_tok])
                 seen.add(sku_set[alt_tok])
             else:
-                pref_hits = [orig for up_k, orig in sku_set.items() if up_k.startswith(tok) or up_k.startswith(alt_tok)]
+                pref_hits = [
+                    orig for up_k, orig in sku_set.items()
+                    if _sku_matches_prefix_strict(up_k, tok) or _sku_matches_prefix_strict(up_k, alt_tok)
+                ]
                 if pref_hits:
-                    label = alt_tok if (alt_tok != tok and any(k.startswith(alt_tok) for k in sku_set)) else tok
+                    label = alt_tok if (alt_tok != tok and any(_sku_matches_prefix_strict(k, alt_tok) for k in sku_set)) else tok
                     matched_prefix.append((label, sorted(pref_hits)))
     return matched_exact, matched_prefix
 
@@ -379,7 +400,7 @@ _QUERY_STOP_PHRASES = sorted([
     "提案してるけど", "提案しているけど", "提案済みなのに", "提案済なのに", "提案したのに", "提案済み", "提案してる", "提案している",
     "導入していない", "導入してない", "買っていない", "買ってない", "未採用", "何を提案", "提案すべき", "提案ネタ", "提案商品", "提案する", "提案",
     "新商品", "新製品", "新作", "新規商品", "売れていない", "売れてない", "動いていない", "動いてない", "売れない", "苦戦", "おすすめ", "オススメ",
-    "在庫アラート", "確保割れ", "要発注", "フリー在庫", "入荷予定", "確保数", "発注点", "在庫", "確保", "発注", "欠品", "入荷",
+    "在庫アラート", "確保割れ", "要発注", "フリー在庫", "入荷予定", "未検品在庫", "在庫状況", "在庫確認", "在庫数", "確保数", "発注点", "未検品", "在庫", "確保", "発注", "欠品", "入荷", "即納", "納期", "いつ入る", "何個ある", "いくつある", "いける", "行ける", "足りる", "出せる",
     "Excel", "excel", "EXCEL", "エクセル", "データ", "資料", "ファイル", "メール", "下書き", "試算付き", "試算",
     "出して下さい", "出してください", "教えてください", "作って下さい", "作ってください", "まとめてください", "見せてください",
     "出して", "教えて", "作って", "まとめて", "見せて", "知りたい", "見たい", "ほしい", "欲しい", "お願い", "ください", "下さい", "したい", "できる",
@@ -430,7 +451,7 @@ def _split_compound_jp(word):
     return splits
 
 
-def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=None, prefix_skus=None, matched_customers=None, staff=""):
+def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=None, prefix_skus=None, matched_customers=None, staff="", extra_strip_tokens=None):
     """
     自然文クエリから日本語・英字の商品名キーワードを抽出する純粋関数。
     - 完全一致語だけでなく、「防災トイレ」→「(緊急/災害/防災/非常/簡易/携帯) AND トイレ」の複合語・言い換えを自動解決。
@@ -441,14 +462,27 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
     if not query or not product_name_norms:
         return [], [], [], []
     work = unicodedata.normalize("NFKC", str(query))
+
+    # ★ 最重要：SKU（ハイフン有無両対応）を裸数字除去より必ず先に消去（「ADS-001」→「ADS- 」破壊バグを根絶！）
+    for sk in (exact_skus or []):
+        pat_sk = "[-_]?".join(re.escape(p) for p in re.split(r'[-_]', unicodedata.normalize("NFKC", str(sk))))
+        work = re.sub(pat_sk, " ", work, flags=re.IGNORECASE)
+    for pref, _ in (prefix_skus or []):
+        pat_pf = "[-_]?".join(re.escape(p) for p in re.split(r'[-_]', unicodedata.normalize("NFKC", str(pref))))
+        work = re.sub(pat_pf, " ", work, flags=re.IGNORECASE)
+    for ext_t in (extra_strip_tokens or []):
+        if ext_t:
+            work = re.sub(re.escape(unicodedata.normalize("NFKC", str(ext_t))), " ", work, flags=re.IGNORECASE)
+
     work = re.sub(r'20\d{2}\s*[年/\-]\s*\d{1,2}\s*月?', ' ', work)
     work = re.sub(r'20\d{2}\s*年度?', ' ', work)
     work = re.sub(r'(?<!\d)\d{1,2}\s*月(?:度|分)?', ' ', work)
     # TOP10 / 上位10 / 数値条件（100個以下・50万円以上・30%以下等）を先に除去（ただし「10回分」「6L」「7枚入」「1連」「単3」等の仕様表記は残す！）
     work = re.sub(r'(?:上位|TOP|top|Top|トップ|ベスト)\s*\d{1,3}\s*(?:社|品番|品目|件|商品|個)?', ' ', work)
     work = re.sub(r'\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万円|千円|円|個|点|本|枚|社|%|％)\s*(?:以下|未満|以上|超え|超|以内|より少ない|より多い|より低い|より高い|下回る|上回る)', ' ', work)
+    work = re.sub(r'\d+(?:,\d{3})*\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース)', ' ', work)
     work = re.sub(r'\d+(?:\.\d+)?\s*(?:%|倍|件まで|社まで|品番まで|品目まで|位まで|件|社|品目|円|位|ヶ月|か月|カ月|年間)', ' ', work)
-    work = re.sub(r'(?<![0-9A-Za-z一-龠ァ-ヶぁ-ん])\d{1,4}(?![0-9A-Za-z回枚連LｌWｗ])', ' ', work)
+    work = re.sub(r'(?<![0-9A-Za-z\-_一-龠ァ-ヶぁ-ん])\d{1,4}(?![0-9A-Za-z回枚連LｌWｗ])', ' ', work)
 
     for c_nm in (matched_customers or []):
         if c_nm:
@@ -458,10 +492,6 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
                 work = re.sub(re.escape(core_c), " ", work, flags=re.IGNORECASE)
     if staff:
         work = work.replace(staff, " ")
-    for sk in (exact_skus or []):
-        work = re.sub(re.escape(sk), " ", work, flags=re.IGNORECASE)
-    for pref, _ in (prefix_skus or []):
-        work = re.sub(re.escape(pref), " ", work, flags=re.IGNORECASE)
 
     for sp in _QUERY_STOP_PHRASES:
         work = work.replace(sp, " ")
@@ -505,8 +535,8 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
     def _try_confirm_single(cand_str):
         c_clean = str(cand_str or "").strip()
         c_norm = _norm_search_text(c_clean)
-        # 裸の数字（「10」「20」等）は絶対に商品キーワードとして採用しない
-        if not c_norm or len(c_norm) < 2 or re.fullmatch(r'[\d\.\-_]+', c_norm):
+        # 裸の数字やハイフン終わり品番残骸（「ads-」「abo-」等）は絶対に商品キーワードとして採用しない
+        if not c_norm or len(c_norm) < 2 or re.fullmatch(r'[\d\.\-_]+', c_norm) or re.fullmatch(r'[a-z0-9\-_]+[-_]', c_norm):
             return False
         if _has_hit(c_clean):
             _add_clause(c_clean)
@@ -814,15 +844,6 @@ def parse_sales_query(
     exclude_sk = any(k in q for k in ("スマイルキッズ除外", "自社除外", "スマイルキッズを除"))
     period_explicit = _has_explicit_period(q)
 
-    product_keywords, resolution_notes, unresolved_terms, alt_keywords = _extract_product_keywords_from_query(
-        q,
-        product_name_norms or [],
-        exact_skus=exact_skus,
-        prefix_skus=prefix_skus,
-        matched_customers=matched_customers,
-        staff=staff,
-    )
-
     has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表"))
     has_inv_kw = any(k in q for k in (
         "在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "いつ入る",
@@ -830,29 +851,49 @@ def parse_sales_query(
         "出せる？", "出せる?", "何個ある", "いくつある",
     ))
 
-    # 外出先5秒即答 在庫チャット向け：希望数量（例：500個いける？）＆うろ覚え部分品番（2830 / 08PK）抽出
+    # 外出先5秒即答 在庫チャット向け：希望数量＆うろ覚え部分品番（2830 / 08PK）をキーワード抽出より前に厳密境界で抽出！
     req_qty = 1
     _m_rq = re.search(r'(?:[×xX\*]\s*([0-9,]+)|([0-9,]+)\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース)(?!\s*(?:以下|以上|未満|超|より)))', q)
     if _m_rq:
         _rq_s = (_m_rq.group(1) or _m_rq.group(2) or "").replace(",", "")
         if _rq_s.isdigit() and 1 <= int(_rq_s) <= 1_000_000:
             req_qty = int(_rq_s)
+    _partial_strip_tokens = []
     if has_inv_kw and (not exact_skus) and (not prefix_skus):
-        _q_no_rq = re.sub(r'(?:[×xX\*]\s*[0-9,]+|[0-9,]+\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース))', ' ', q.upper())
+        _q_no_rq = re.sub(r'20\d{2}\s*[年/\-]\s*\d{1,2}\s*月?', ' ', q.upper())
+        _q_no_rq = re.sub(r'20\d{2}\s*年度?', ' ', _q_no_rq)
+        _q_no_rq = re.sub(r'(?:[×xX\*]\s*[0-9,]+|[0-9,]+\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース))', ' ', _q_no_rq)
         _partial_toks = re.findall(r'(?<![A-Z0-9])(?:[0-9]{2,4}[A-Z]{1,3}|[0-9]{4,5})(?![A-Z0-9])', _q_no_rq)
         for _pt in _partial_toks:
+            # 仕様単位（10L / 500ML / 10CM / 100G 等）や西暦は除外
+            if re.fullmatch(r'20\d{2}', _pt) or re.fullmatch(r'\d{1,3}(?:ML|CM|MM|KG|L|W|G)', _pt):
+                continue
             _nd = re.sub(r'[-_\s]+', '', _pt)
-            _hits_p = [
-                str(s).strip() for s in (all_skus or [])
-                if _nd in re.sub(r'[-_\s]+', '', unicodedata.normalize("NFKC", str(s)).upper())
-            ]
+            if _nd[-1].isdigit():
+                _pat_p = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(_nd)}(?:$|[^0-9])')
+                _hits_p = [str(s).strip() for s in (all_skus or []) if _pat_p.match(unicodedata.normalize("NFKC", str(s)).strip().upper())]
+            else:
+                _pat_exact_suf = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(_nd)}$')
+                _hits_p = [str(s).strip() for s in (all_skus or []) if _pat_exact_suf.match(unicodedata.normalize("NFKC", str(s)).strip().upper())]
+                if not _hits_p:
+                    _pat_flex = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(_nd)}(?:[-_A-Z]|$)')
+                    _hits_p = [str(s).strip() for s in (all_skus or []) if _pat_flex.match(unicodedata.normalize("NFKC", str(s)).strip().upper())]
             if _hits_p:
                 _hits_p.sort(key=len)
+                _partial_strip_tokens.append(_pt)
                 for _hp in _hits_p[:6]:
                     if _hp not in exact_skus:
                         exact_skus.append(_hp)
-        if exact_skus:
-            unresolved_terms = [u for u in unresolved_terms if not any(t.lower() in u.lower() for t in _partial_toks)]
+
+    product_keywords, resolution_notes, unresolved_terms, alt_keywords = _extract_product_keywords_from_query(
+        q,
+        product_name_norms or [],
+        exact_skus=exact_skus,
+        prefix_skus=prefix_skus,
+        matched_customers=matched_customers,
+        staff=staff,
+        extra_strip_tokens=_partial_strip_tokens,
+    )
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
     has_risk_kw = any(k in q for k in ("ヤバい", "やばい", "離脱", "未発注", "ご無沙汰", "挽回", "攻める", "どこを攻め", "危ない", "フォロー先"))
     has_unproposed_kw = any(k in q for k in ("提案してない", "提案していない", "未提案", "まだ提案", "未導入", "導入してない", "導入していない", "買ってない", "買っていない", "未採用"))
@@ -2045,8 +2086,20 @@ def execute_staff_summary_query(
     }
 
 
-def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, logi_inv_map, yayoi_kakuho_map, hacchu_master_map, jan_title_dict):
-    """指定商品（品番・シリーズ・日本語キーワード／未指定時はアラート上位）の在庫・確保数・入荷予定を抽出"""
+def execute_inventory_query(
+    exact_skus,
+    prefix_skus,
+    *,
+    product_keywords=None,
+    logi_inv_map,
+    yayoi_kakuho_map,
+    hacchu_master_map,
+    jan_title_dict,
+    b2b_rt_summary=None,
+    freshness_info=None,
+    req_qty=1,
+):
+    """指定商品（品番・シリーズ・日本語キーワード／未指定時はアラート上位）の在庫・確保数・入荷予定を抽出（即答カードと完全同一の疑似RT計算エンジンを使用）"""
     logi = logi_inv_map or {}
     yayoi = yayoi_kakuho_map or {}
     hc = hacchu_master_map or {}
@@ -2058,7 +2111,8 @@ def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, l
         for h in hits:
             if h not in target_skus:
                 target_skus.append(h)
-    if product_keywords:
+    # ★ 重要：明示品番（exact_skus / prefix_skus）が1件でも確定していたら、product_keywordsによる無関係品番のOR混入を絶対に起こさない！
+    if (not target_skus) and product_keywords:
         norm_clauses = []
         for k in product_keywords:
             if isinstance(k, tuple):
@@ -2080,42 +2134,49 @@ def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, l
     for sk in pool:
         if not sk or sk in ("nan", "None"):
             continue
-        li = logi.get(sk, {})
-        hi = hc.get(sk, {})
-        good_q = int(li.get("good_qty", hi.get("sheet_logi_stock", 0)))
-        uninsp_q = int(li.get("uninspected_qty", 0))
-        inc_q = int(max(li.get("incoming_qty", 0), hi.get("sheet_incoming", 0)))
-        y_res = int(yayoi.get(sk, hi.get("sheet_yayoi_res", 0)))
-        ord_pt = int(round(clean_num(hi.get("order_point", 0))))
-        free_q = good_q + uninsp_q + inc_q - y_res
-        diff_pt = free_q - ord_pt
-        if hi.get("discontinued") == "処分品":
+        info = compute_pseudo_rt_sku_stock(
+            sk,
+            req_qty=req_qty,
+            logi_inv_map=logi,
+            yayoi_kakuho_map=yayoi,
+            hacchu_master_map=hc,
+            jan_title_dict=jt,
+            b2b_rt_summary=b2b_rt_summary,
+            freshness_info=freshness_info,
+        )
+        ord_pt = int(info.get("order_point", 0))
+        free_after_inc = int(info["after_inc"])
+        diff_pt = free_after_inc - ord_pt
+        if info["is_discontinued"]:
             st_lbl = "⏹️ 処分品"
-        elif free_q < 0:
+        elif free_after_inc < 0:
             st_lbl = "🚨 確保割れ"
         elif ord_pt > 0 and diff_pt < 0:
             st_lbl = "🚨 要発注"
         else:
-            st_lbl = "✅ 適正"
+            st_lbl = info["status_label"] if target_skus else "✅ 適正"
         if (not target_skus) and ("🚨" not in st_lbl):
             continue
         rows.append({
             "判定": st_lbl,
             "商品コード": sk,
-            "商品名": jt.get(sk) or li.get("name") or sk,
-            "良品在庫": good_q,
-            "青山": int(li.get("aoyama_good", 0)),
-            "名古屋": int(li.get("nagoya_good", 0)),
-            "未検品": uninsp_q,
-            "入荷予定": inc_q,
-            "弥生確保数": y_res,
-            "有効フリー在庫": free_q,
+            "商品名": info["name"],
+            "疑似RT即納可能": int(info["rt_imm_free"]),
+            "出荷可能数": int(info["avail_qty"]),
+            "青山": int(info["aoyama_avail"]),
+            "名古屋": int(info["nagoya_avail"]),
+            "未検品": int(info["uninspected_qty"]),
+            "弥生確保数": int(info["yayoi_res"]),
+            "B2B差引": int(info["b2b_net_deduct"]),
+            "入荷予定": int(info["incoming_qty"]),
+            "有効フリー在庫": free_after_inc,
+            "良品在庫": int(info["good_qty"]),
             "発注点": ord_pt,
-            "入荷予定日": hi.get("incoming_date", ""),
+            "入荷予定日": info["incoming_date"],
         })
     res_df = pd.DataFrame(rows)
     if not res_df.empty:
-        res_df = res_df.sort_values("有効フリー在庫", ascending=True).reset_index(drop=True)
+        res_df = res_df.sort_values(["疑似RT即納可能", "有効フリー在庫"], ascending=[True, True]).reset_index(drop=True)
         res_df.insert(0, "番号", range(1, len(res_df) + 1))
 
     short_cnt = int((res_df["判定"] == "🚨 確保割れ").sum()) if not res_df.empty else 0
@@ -4685,6 +4746,9 @@ def render_ai_assistant_view(ctx):
                 yayoi_kakuho_map=yayoi_kakuho_map,
                 hacchu_master_map=hacchu_master_map,
                 jan_title_dict=jan_title_dict,
+                b2b_rt_summary=b2b_rt_summary,
+                freshness_info=freshness_info,
+                req_qty=int(parsed.get("req_qty") or 1),
             )
         else:
             result = execute_staff_summary_query(
@@ -4850,6 +4914,10 @@ def render_ai_assistant_view(ctx):
     # ★ 外出先5秒即答 専用在庫チャットカード（intent == "inventory" かつ該当品番あり時はスクロールゼロで最上部即答！）
     if cur_parsed.get("intent") == "inventory":
         _stk_targets = list(cur_parsed.get("exact_skus") or [])
+        for _, _phits in (cur_parsed.get("prefix_skus") or []):
+            for _ph in _phits:
+                if _ph not in _stk_targets:
+                    _stk_targets.append(_ph)
         if not _stk_targets and isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty and "商品コード" in res["df"].columns:
             _stk_targets = res["df"]["商品コード"].dropna().astype(str).head(10).tolist()
         if _stk_targets:
@@ -4878,16 +4946,21 @@ def render_ai_assistant_view(ctx):
                 freshness_info=freshness_info,
                 render_universal_table_fn=render_universal_table,
             )
-            # 翌朝8:30自動答え合わせログ（予測スナップショット保存＆前日差分検証）
+            # 翌朝8:30自動答え合わせログ（即答カードと完全同一の compute_pseudo_rt_sku_stock で予測保存）
             _rt_log_dir = ctx.get("GDRIVE_SYNC_DIR") or ctx.get("BASE_DIR") or ""
             if _rt_log_dir and logi_inv_map:
                 try:
                     _pred_map = {}
                     for _psk in _stk_targets[:20]:
-                        _li_p = logi_inv_map.get(_psk, {})
-                        _av_p = int(clean_num(_li_p.get("avail_qty", _li_p.get("good_qty", 0))))
-                        _b2b_p = int(clean_num((b2b_rt_summary.get("today_shipped_map") or {}).get(_psk, 0))) + int(clean_num((b2b_rt_summary.get("unshipped_map") or {}).get(_psk, 0)))
-                        _pred_map[_psk] = max(0, _av_p - _b2b_p)
+                        _inf_p = compute_pseudo_rt_sku_stock(
+                            _psk,
+                            logi_inv_map=logi_inv_map,
+                            yayoi_kakuho_map=yayoi_kakuho_map,
+                            hacchu_master_map=hacchu_master_map,
+                            b2b_rt_summary=b2b_rt_summary,
+                            freshness_info=freshness_info,
+                        )
+                        _pred_map[_psk] = max(0, int(_inf_p["rt_imm_free"]))
                     record_and_verify_rt_stock_log(
                         os.path.join(_rt_log_dir, "_rt_stock_verify_log.json"),
                         anchor_date_str=b2b_rt_summary.get("anchor_date_str", ""),
