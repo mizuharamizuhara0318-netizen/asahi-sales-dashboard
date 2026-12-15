@@ -317,6 +317,89 @@ def render_quote_natural_input_bar(
                 st.warning("⚠️ 在庫チェックで品番特定できなかった行：" + " / ".join(stk_res["unresolved"][:5]))
 
 
+def render_parent_sku_color_replace_panel(
+    *,
+    s_key,
+    target_comp,
+    updated_records,
+    all_calc_codes,
+    jan_master_dict,
+    jan_title_dict,
+    logi_inv_map,
+    yayoi_kakuho_map,
+    get_sku_details_fn,
+    k_items,
+    k_ver,
+):
+    """
+    見積表の中に「JANなしの親品番（例：ADS-001 / ABO-08）」が入っている場合、
+    その場でカラー・仕様品番（例：ADS-001BK/WH、ABO-08PK/BL 等）を選んで1クリック置換できるパネル。
+    """
+    from core.chat_datagen import _strict_prefix_match
+
+    jmap = jan_master_dict or {}
+    parent_hits = []
+    for r_idx, rec in enumerate(updated_records or []):
+        sk = str(rec.get("商品コード", "")).strip()
+        if not sk or str(jmap.get(sk, "") or "").strip():
+            continue
+        sk_up = sk.upper()
+        children = sorted({
+            c for c in (all_calc_codes or [])
+            if c != sk and _strict_prefix_match(str(c).upper(), sk_up)
+        })
+        if len(children) >= 2:
+            parent_hits.append((r_idx, sk, max(1, int(clean_num(rec.get("数量", 1)))), children))
+
+    if not parent_hits:
+        return
+
+    with st.container(border=True):
+        st.markdown(
+            f"###### 🎨 カラー未選択の親品番が {len(parent_hits)} 件あります（`{', '.join(p[1] for p in parent_hits)}`）"
+            " — ここでカラーを選んで正式品番へ置き換えられます"
+        )
+        replace_map = {}
+        for p_idx, (r_idx, p_sk, p_qty, children) in enumerate(parent_hits):
+            def _fmt_c(sk_c):
+                nm_c = str((jan_title_dict or {}).get(sk_c, "") or "")[:24]
+                li_c = (logi_inv_map or {}).get(sk_c, {})
+                av_c = int(clean_num(li_c.get("avail_qty", li_c.get("good_qty", 0)))) - int(clean_num((yayoi_kakuho_map or {}).get(sk_c, 0)))
+                return f"{sk_c} ｜ {nm_c}（即納目安:{av_c:,}個）" if logi_inv_map else f"{sk_c} ｜ {nm_c}"
+
+            sel_cs = st.multiselect(
+                f"🎨 `{p_sk}`（数量 {p_qty}個）をどのカラー品番に置き換えますか？（複数色選択OK）",
+                children,
+                default=[children[0]],
+                format_func=_fmt_c,
+                key=f"quote_parent_rep_{s_key}_{p_idx}_{p_sk}",
+            )
+            if sel_cs:
+                replace_map[r_idx] = (p_qty, sel_cs)
+
+        if replace_map and st.button("⚡ 選択したカラー品番へ一括置き換え", type="primary", use_container_width=True, key=f"quote_parent_rep_go_{s_key}"):
+            new_all = []
+            for idx_o, rec_o in enumerate(st.session_state.get(k_items) or []):
+                if idx_o in replace_map:
+                    pq_v, c_skus = replace_map[idx_o]
+                    for c_sk in c_skus:
+                        pn, pj, pp, pc, pm, pr = get_sku_details_fn(c_sk, "AUTO", target_comp)
+                        tv = pq_v * int(pp)
+                        pf = tv - (pq_v * int(pc))
+                        new_all.append({
+                            "選択": False, "商品コード": c_sk, "商品名": pn, "JANコード": str(pj or ""),
+                            "最低下代": int(pm), "適用ランク": pr, "数量": pq_v, "見積単価": int(pp),
+                            "合計金額": tv, "単価原価": int(pc), "粗利額": pf,
+                            "粗利率": f"{(pf / tv * 100):.1f}%" if tv > 0 else "-",
+                        })
+                else:
+                    new_all.append(rec_o)
+            st.session_state[k_items] = new_all
+            st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
+            st.toast("✅ 選択したカラー品番へ置き換えました！")
+            st.rerun()
+
+
 def render_unregistered_99999_price_guide(
     *,
     s_key,

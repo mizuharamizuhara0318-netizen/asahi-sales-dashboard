@@ -228,37 +228,54 @@ def _strict_prefix_match(sku_up, pref_up):
     return True
 
 
-def _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list):
+def _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list, jan_master_dict=None):
     """
     1つの品番トークンから (確定1品番, カラー/仕様バリエーション候補リスト) を返す。
-    例：
-      - "ABO-08PK" → ("ABO-08PK", [])
-      - "ABO-08"   → ("", ["ABO-08BL", "ABO-08PK", "ABO-08YE"])  ※カラー選択対象！
-      - "ADS-001"  → ("", ["ADS-001BK", "ADS-001WH"])            ※カラー選択対象！
+    重要：
+      - "ABO-08" や "ADS-001" 自体が JANなしの親コードとしてマスタに存在する場合でも、
+        子カラー（ABO-08PK/BL/YE、ADS-001BK/WH 等）が2つ以上あれば単一確定せず
+        必ずカラー選択候補リストとして返す！
     """
-    if tok_up in exact_up:
-        return exact_up[tok_up], []
-    nd = re.sub(r'[-_\s]+', '', tok_up)
-    if nd in nodash_up:
-        return sorted(nodash_up[nd], key=len)[0], []
-
+    jmap = jan_master_dict or {}
     m_sp = re.match(r'^([A-Z]{2,5})([0-9].*)$', tok_up)
     alt_tok = f"{m_sp.group(1)}-{m_sp.group(2)}" if m_sp else tok_up
-    if alt_tok in exact_up:
-        return exact_up[alt_tok], []
 
-    # 厳密境界での前方一致（ABO-08 → ABO-08PK/BL/YE。ABO-080 は絶対に混ぜない！）
-    pref = sorted({
-        s for s in sku_list
-        if _strict_prefix_match(unicodedata.normalize("NFKC", s).upper(), tok_up)
-        or _strict_prefix_match(unicodedata.normalize("NFKC", s).upper(), alt_tok)
-    })
+    def _find_real_children(base_up, self_sku=""):
+        return sorted({
+            s for s in sku_list
+            if s != self_sku and (
+                _strict_prefix_match(unicodedata.normalize("NFKC", s).upper(), base_up)
+                or _strict_prefix_match(unicodedata.normalize("NFKC", s).upper(), alt_tok)
+            )
+        })
+
+    # 1) 完全一致チェック（ただし JANなしの親品番で子カラーが2色以上あればカラー選択へ！）
+    exact_hit = ""
+    if tok_up in exact_up:
+        exact_hit = exact_up[tok_up]
+    elif alt_tok in exact_up:
+        exact_hit = exact_up[alt_tok]
+    else:
+        nd = re.sub(r'[-_\s]+', '', tok_up)
+        if nd in nodash_up:
+            exact_hit = sorted(nodash_up[nd], key=len)[0]
+
+    if exact_hit:
+        has_jan = bool(str(jmap.get(exact_hit, "") or "").strip())
+        children = _find_real_children(unicodedata.normalize("NFKC", exact_hit).upper(), self_sku=exact_hit)
+        if (not has_jan) and len(children) >= 2:
+            return "", children
+        return exact_hit, []
+
+    # 2) 厳密境界での前方一致（ABO-08 → ABO-08PK/BL/YE。ABO-080 は絶対に混ぜない！）
+    pref = _find_real_children(tok_up)
     if len(pref) == 1:
         return pref[0], []
     if len(pref) >= 2:
         return "", pref
 
-    # 後方・部分一致（例：08PK → ABO-08PK、2830 → ABO-2830A / ABO-2830N）
+    # 3) 後方・部分一致（例：08PK → ABO-08PK、2830 → ABO-2830A / ABO-2830N）
+    nd = re.sub(r'[-_\s]+', '', tok_up)
     if len(nd) >= 4:
         if nd[-1].isdigit():
             pat_n = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(nd)}(?:$|[^0-9])')
@@ -277,8 +294,8 @@ def _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list):
     return "", []
 
 
-def _resolve_single_sku_token(tok_up, exact_up, nodash_up, sku_list):
-    sk, _ = _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list)
+def _resolve_single_sku_token(tok_up, exact_up, nodash_up, sku_list, jan_master_dict=None):
+    sk, _ = _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list, jan_master_dict=jan_master_dict)
     return sk
 
 
@@ -385,7 +402,7 @@ def parse_natural_order_or_price_text(
         for m in _SKU_FULL_RE.finditer(ln_up):
             if any(not (m.end() <= s0 or m.start() >= e0) for s0, e0, _, _, _ in found_spans):
                 continue
-            sk_f, v_cands = _resolve_sku_candidates_for_token(m.group(0), exact_up, nodash_up, sku_list)
+            sk_f, v_cands = _resolve_sku_candidates_for_token(m.group(0), exact_up, nodash_up, sku_list, jan_master_dict=jan_master_dict)
             if sk_f:
                 found_spans.append((m.start(), m.end(), sk_f, "品番一致", []))
             elif v_cands:
@@ -400,7 +417,7 @@ def parse_natural_order_or_price_text(
                 tok = m.group(0)
                 if tok.isdigit() and len(tok) < 4:
                     continue
-                sk_p, v_cands_p = _resolve_sku_candidates_for_token(tok, exact_up, nodash_up, sku_list)
+                sk_p, v_cands_p = _resolve_sku_candidates_for_token(tok, exact_up, nodash_up, sku_list, jan_master_dict=jan_master_dict)
                 if sk_p:
                     found_spans.append((m.start(), m.end(), sk_p, "部分品番一致", []))
                 elif v_cands_p:

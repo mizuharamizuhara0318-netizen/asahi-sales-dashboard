@@ -265,7 +265,12 @@ class TestChatDatagen(unittest.TestCase):
         self.assertIn("即納可", all_txt)
 
     def test_variant_color_choices_abo08_and_japanese_fuzzy_search(self):
-        skus_var = ["ABO-08PK", "ABO-08BL", "ABO-08YE", "ABO-080", "ADS-001BK", "ADS-001WH", "AKS-101"]
+        # 本番と同じく親コード "ABO-08" / "ADS-001" が JAN無しで all_skus に混ざっている状態でもカラー選択へ回ること！
+        skus_var = ["ABO-08", "ABO-08PK", "ABO-08BL", "ABO-08YE", "ABO-080", "ADS-001", "ADS-001BK", "ADS-001WH", "AKS-101"]
+        jans_var = {
+            "ABO-08PK": "4962644111111", "ABO-08BL": "4962644111112", "ABO-08YE": "4962644111113",
+            "ADS-001BK": "4962644222221", "ADS-001WH": "4962644222222", "AKS-101": "4962644333331",
+        }
         titles_var = {
             "ABO-08PK": "防犯ブザー ピンク",
             "ABO-08BL": "防犯ブザー ブルー",
@@ -275,20 +280,23 @@ class TestChatDatagen(unittest.TestCase):
             "ADS-001WH": "段ボールストッカー",
             "AKS-101": "簡単取付 ドアレバー",
         }
-        # 1) ABO-08 50個 → カラー選択候補が3色のみ出て、ABO-080 は絶対に混入しない！
+        # 1) 親コード ADS-001 / ABO-08 がマスタに存在しても JAN無し＆子カラー2色以上 → 必ず variant_choices へ！
         res_v = parse_natural_order_or_price_text(
-            "株式会社ナスコム様\nABO-08 50個",
+            "株式会社ナスコム様\nADS-001 100個\nABO-08 50個",
             all_skus=skus_var,
             company_candidates=self.companies,
+            jan_master_dict=jans_var,
             jan_title_dict=titles_var,
             mode="quote",
         )
         self.assertEqual(res_v["company"], "株式会社ナスコム")
-        self.assertEqual(len(res_v["variant_choices"]), 1)
-        vc0 = res_v["variant_choices"][0]
-        self.assertEqual(vc0["base_code"], "ABO-08")
-        self.assertEqual(vc0["qty"], 50)
-        self.assertEqual(vc0["candidates"], ["ABO-08BL", "ABO-08PK", "ABO-08YE"])
+        self.assertEqual(res_v["items"], [])
+        self.assertEqual(len(res_v["variant_choices"]), 2)
+        by_b = {v["base_code"]: v for v in res_v["variant_choices"]}
+        self.assertEqual(by_b["ABO-08"]["candidates"], ["ABO-08BL", "ABO-08PK", "ABO-08YE"])
+        self.assertEqual(by_b["ABO-08"]["qty"], 50)
+        self.assertEqual(by_b["ADS-001"]["candidates"], ["ADS-001BK", "ADS-001WH"])
+        self.assertEqual(by_b["ADS-001"]["qty"], 100)
 
         # 2) 日本語商品名のあいまい検索（ダンボールストッカー・ぶざー・どあのぶればー）
         fz1 = [s for s, _ in fuzzy_match_skus_by_jp_name("ダンボールストッカー", titles_var)]

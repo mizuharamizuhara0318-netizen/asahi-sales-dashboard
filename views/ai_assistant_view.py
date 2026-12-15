@@ -26,6 +26,7 @@ from core.chat_datagen import (
     build_price_change_preview_rows,
     fuzzy_match_skus_by_jp_name,
     parse_natural_order_or_price_text,
+    to_hiragana_norm,
 )
 from core.inventory_calc import (
     compute_pseudo_rt_sku_stock,
@@ -2139,9 +2140,15 @@ def execute_inventory_query(
                 if kn:
                     norm_clauses.append(kn)
         if norm_clauses:
+            hira_clauses = [
+                tuple(to_hiragana_norm(x) for x in cl) if isinstance(cl, tuple) else to_hiragana_norm(cl)
+                for cl in norm_clauses
+            ]
             for sk in all_keys:
-                blob = _norm_search_text(f"{sk} {jt.get(sk, '')} {(logi.get(sk) or {}).get('name', '')}")
-                if _match_clauses_on_blob(blob, norm_clauses) and sk not in target_skus:
+                raw_blob = f"{sk} {jt.get(sk, '')} {(logi.get(sk) or {}).get('name', '')}"
+                blob = _norm_search_text(raw_blob)
+                blob_h = to_hiragana_norm(raw_blob)
+                if (_match_clauses_on_blob(blob, norm_clauses) or _match_clauses_on_blob(blob_h, hira_clauses)) and sk not in target_skus:
                     target_skus.append(sk)
 
     pool = target_skus if target_skus else all_keys
@@ -4019,8 +4026,8 @@ def _suggest_similar_product_terms(unresolved_terms, df):
 
 
 @st.cache_data(show_spinner=False, max_entries=1)
-def _build_ai_search_index_cached(df_len, jan_len, _df, _jan_title_dict):
-    """商品名・品番の正規化検索インデックスを1回だけキャッシュ構築（売上分析画面と完全同一基準）"""
+def _build_ai_search_index_cached(df_len, jan_len, logi_len, _df, _jan_title_dict, _logi_inv_map):
+    """商品名・品番の正規化検索インデックスを1回だけキャッシュ構築（売上＋JAN＋ロジザード在庫を横断）"""
     sku_norm_pairs = []
     pname_norm_pairs = []
     if _df is not None and not _df.empty:
@@ -4035,6 +4042,10 @@ def _build_ai_search_index_cached(df_len, jan_len, _df, _jan_title_dict):
     for sk, jt_nm in (_jan_title_dict or {}).items():
         if jt_nm:
             sku_norm_pairs.append((sk, _norm_search_text(f"{sk} {jt_nm}")))
+    for sk, l_inf in (_logi_inv_map or {}).items():
+        l_nm = str((l_inf or {}).get("name", "") or "").strip()
+        if l_nm:
+            sku_norm_pairs.append((sk, _norm_search_text(f"{sk} {l_nm}")))
     all_norms = list({b for _, b in sku_norm_pairs} | {b for _, b in pname_norm_pairs})
     return sku_norm_pairs, pname_norm_pairs, all_norms
 
@@ -4222,7 +4233,7 @@ def render_ai_assistant_view(ctx):
     )
 
     sku_norm_pairs, pname_norm_pairs, all_prod_norms = _build_ai_search_index_cached(
-        len(df), len(jan_title_dict or {}), df, jan_title_dict
+        len(df), len(jan_title_dict or {}), len(logi_inv_map or {}), df, jan_title_dict, logi_inv_map
     )
     all_customers = sorted(
         set(df["得意先名"].dropna().astype(str).unique().tolist() if not df.empty else [])
@@ -4797,6 +4808,40 @@ def render_ai_assistant_view(ctx):
                 freshness_info=freshness_info,
                 req_qty=int(parsed.get("req_qty") or 1),
             )
+            # ★ 商品名指定の在庫検索で0件だった場合：日本語あいまい検索で自動救済（ダンボールストッカー・ドアノブレバー等）
+            if (
+                isinstance(result.get("df"), pd.DataFrame)
+                and result["df"].empty
+                and not parsed.get("exact_skus")
+                and not parsed.get("prefix_skus")
+            ):
+                _q_for_fz = unicodedata.normalize("NFKC", str(active_prompt or ""))
+                for _sp_f in _QUERY_STOP_PHRASES:
+                    _q_for_fz = _q_for_fz.replace(_sp_f, " ")
+                _q_for_fz = re.sub(r'[のをとがにはでもへや?!！？、。\s]+', ' ', _q_for_fz).strip()
+                if len(_q_for_fz) >= 2:
+                    _inv_title_pool = {}
+                    for _sk_i in set(list((logi_inv_map or {}).keys()) + list((jan_title_dict or {}).keys()) + list((hacchu_master_map or {}).keys())):
+                        _nm_i = str((jan_title_dict or {}).get(_sk_i) or (logi_inv_map or {}).get(_sk_i, {}).get("name") or "").strip()
+                        if _nm_i:
+                            _inv_title_pool[_sk_i] = _nm_i
+                    _fz_inv_hits = fuzzy_match_skus_by_jp_name(_q_for_fz, _inv_title_pool, min_score=0.50, max_results=10)
+                    if _fz_inv_hits:
+                        parsed["exact_skus"] = [_sh for _sh, _ in _fz_inv_hits]
+                        parsed["resolution_notes"] = list(parsed.get("resolution_notes") or []) + [
+                            f"💡 商品名のあいまい検索で「{_q_for_fz}」から {len(_fz_inv_hits)}品番を抽出しました"
+                        ]
+                        result = execute_inventory_query(
+                            parsed["exact_skus"], [],
+                            product_keywords=[],
+                            logi_inv_map=logi_inv_map,
+                            yayoi_kakuho_map=yayoi_kakuho_map,
+                            hacchu_master_map=hacchu_master_map,
+                            jan_title_dict=jan_title_dict,
+                            b2b_rt_summary=b2b_rt_summary,
+                            freshness_info=freshness_info,
+                            req_qty=int(parsed.get("req_qty") or 1),
+                        )
         else:
             result = execute_staff_summary_query(
                 parsed["staff"], df,

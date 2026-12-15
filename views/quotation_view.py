@@ -22,6 +22,7 @@ from views.chat_datagen_panels import (
     _apply_customer_info_to_quote_state,
     render_clearance_and_proposal_studio,
     render_lotmember_natural_input_bar,
+    render_parent_sku_color_replace_panel,
     render_quote_natural_input_bar,
     render_unregistered_99999_price_guide,
 )
@@ -1011,6 +1012,20 @@ def render_quotation_view(ctx):
             q_tot_margin = (q_tot_profit / q_tot_sales * 100) if q_tot_sales > 0 else 0.0
             q_tax = int(round((q_tot_sales + q_shipping_fee) * 0.10))
             q_grand_total = q_tot_sales + q_shipping_fee + q_tax
+
+            render_parent_sku_color_replace_panel(
+                s_key=s_key,
+                target_comp=q_cust_comp,
+                updated_records=updated_records,
+                all_calc_codes=all_calc_codes,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                get_sku_details_fn=get_sku_details,
+                k_items=k_items,
+                k_ver=k_ver,
+            )
 
             _unreg_skus = [
                 str(r["商品コード"]) for r in updated_records
