@@ -470,6 +470,10 @@ LOCAL_QUOTES_FILE = os.path.join(BASE_DIR, "saved_estimates.json")
 SAVED_MEETING_FILE = os.path.join(BASE_SHARE, "saved_meeting_sheet.json")
 LOCAL_MEETING_FILE = os.path.join(BASE_DIR, "saved_meeting_sheet.json")
 
+from core.inventory_calc import (
+    parse_logizard_dataframe_into_map,
+    resolve_valid_incoming_qty,
+)
 from core.normalizers import (
     STAFF_MAP,
     DEFAULT_STAFF_TARGETS,
@@ -2114,36 +2118,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
             for enc in ["cp932", "shift_jis", "utf-8-sig", "utf-8"]:
                 try:
                     ldf = pd.read_csv(p, encoding=enc, low_memory=False)
-                    for _, r in ldf.iterrows():
-                        sku = str(r.get("商品ID", "")).strip()
-                        if not sku or sku in ["nan", "None"]: continue
-                        wh = str(r.get("倉庫名", "")).strip()
-                        wh_short = "青山" if ("三重" in wh or "青山" in wh) else ("名古屋" if "名古屋" in wh else wh)
-                        q_id = int(clean_num(r.get("品質区分ID", 0)))
-                        qty = int(clean_num(r.get("在庫数(引当数を含む)", 0)))
-                        avail = int(clean_num(r.get("出荷可能数", 0)))
-                        inc = int(clean_num(r.get("入荷予定数", 0)))
-                        if sku not in logi_map:
-                            logi_map[sku] = {
-                                "name": str(r.get("商品名", "")).strip(),
-                                "wh_set": set(),
-                                "good_qty": 0, "avail_qty": 0, "uninspected_qty": 0,
-                                "reserved_logi": 0, "defective_qty": 0, "incoming_qty": 0,
-                                "aoyama_good": 0, "nagoya_good": 0
-                            }
-                        if wh_short: logi_map[sku]["wh_set"].add(wh_short)
-                        logi_map[sku]["incoming_qty"] += inc
-                        if q_id == 1:
-                            logi_map[sku]["good_qty"] += qty
-                            logi_map[sku]["avail_qty"] += avail
-                            if wh_short == "青山": logi_map[sku]["aoyama_good"] += qty
-                            elif wh_short == "名古屋": logi_map[sku]["nagoya_good"] += qty
-                        elif q_id == 2:
-                            logi_map[sku]["uninspected_qty"] += qty
-                        elif q_id == 13:
-                            logi_map[sku]["reserved_logi"] += qty
-                        elif q_id in [3, 4, 7]:
-                            logi_map[sku]["defective_qty"] += qty
+                    parse_logizard_dataframe_into_map(ldf, logi_map)
                     break
                 except Exception: continue
 
@@ -2161,7 +2136,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
                     break
             kdf = pd.read_excel(p_kk, header=h_idx)
             for _, r in kdf.iterrows():
-                sku = str(r.get("商品コード", "")).strip()
+                sku = clean_code_str(r.get("商品コード", ""))
                 if not sku or sku in ["nan", "None", ""]: continue
                 rem_qty = int(clean_num(r.get("受注残数", r.get("数量", 0))))
                 if rem_qty == 0 and int(clean_num(r.get("数量", 0))) == 0: continue
@@ -2202,7 +2177,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
             c_l = next((c for c in hdf.columns if "77期" in str(c)), None)
 
             for _, r in hdf.iterrows():
-                sku = str(r.get("品番", "")).strip()
+                sku = clean_code_str(r.get("品番", ""))
                 if not sku or sku in ["nan", "None"]: continue
                 hacchu_map[sku] = {
                     "center": str(r.get("商品センター", "")).strip() if pd.notna(r.get("商品センター")) else "",
@@ -5373,6 +5348,55 @@ def ensure_hanko():
         _loaded_master_flags.add("hanko")
     return hanko_bytes, hanko_file_path
 
+def _load_b2b_cache_for_stock_chat():
+    """在庫チャット疑似RT用の軽量B2Bキャッシュ読込（API非実行・ディスクのみ数ms）"""
+    cands = [
+        os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
+        os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
+        os.path.join(BASE_DIR, "b2b_orders_cache.json"),
+    ]
+    best_p, best_mt = None, -1.0
+    for cp in cands:
+        if cp and os.path.exists(cp):
+            try:
+                mt = os.path.getmtime(cp)
+                if mt > best_mt:
+                    best_mt, best_p = mt, cp
+            except Exception:
+                pass
+    if not best_p:
+        return {"orders_map": {}, "updated_at": ""}
+    try:
+        with open(best_p, "r", encoding="utf-8") as fp:
+            d = json.load(fp)
+        return {"orders_map": d.get("orders_map") or {}, "updated_at": d.get("updated_at") or best_mt}
+    except Exception:
+        return {"orders_map": {}, "updated_at": ""}
+
+
+def _get_inv_files_meta_for_freshness():
+    """4ソース鮮度ガード用：青山・名古屋ロジザード／弥生確保／発注表の更新時刻を返す"""
+    def _ts_of(info_tup):
+        p, mt = info_tup if isinstance(info_tup, (list, tuple)) and len(info_tup) >= 2 else (None, 0)
+        if not p or not os.path.exists(p):
+            return None
+        marker = str(p) + ".drive_mtime"
+        if os.path.exists(marker):
+            try:
+                txt = open(marker, "r", encoding="utf-8").read().strip()
+                if txt:
+                    return txt
+            except Exception:
+                pass
+        return mt if mt and mt > 0 else os.path.getmtime(p)
+    return {
+        "aoyama_ts": _ts_of(ao_info),
+        "nagoya_ts": _ts_of(ng_info),
+        "kakuho_ts": _ts_of(kk_info),
+        "hacchu_ts": _ts_of(hc_info),
+    }
+
+
 def ensure_inventory_masters():
     global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
     if "inventory" not in _loaded_master_flags:
@@ -5756,6 +5780,10 @@ VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
 _qp_view_raw = st.query_params.get("view", "")
 _qp_view = _qp_view_raw[0] if isinstance(_qp_view_raw, list) else str(_qp_view_raw)
+if _qp_view.strip().lower() in ("stock", "在庫", "在庫チャット"):
+    _qp_view = AI_ASSISTANT_VIEW_NAME
+    st.session_state["_ai_stock_quick_mode"] = True
+    st.session_state["active_view_mode"] = AI_ASSISTANT_VIEW_NAME
 if _qp_view == '🚚 Amazon FBA出荷実績（SP-API）':
     _qp_view = '📦 Amazon注文・FBA出荷実績（SP-API）'
 if st.session_state.get("active_view_mode") == '🚚 Amazon FBA出荷実績（SP-API）':
@@ -6246,7 +6274,11 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "_normalize_cust_rank_label": _normalize_cust_rank_label,
         "logi_inv_map": logi_inv_map,
         "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
+        "inv_files_meta": _get_inv_files_meta_for_freshness(),
+        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "is_mobile_view": is_mobile_view,
         "_norm_comp_key_strict": _norm_comp_key_strict,
         "render_universal_table": render_universal_table,
         "BASE_DIR": BASE_DIR,
@@ -6672,7 +6704,11 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         "create_smaregi_order_csv_bytes": create_smaregi_order_csv_bytes,
         "logi_inv_map": logi_inv_map,
         "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
+        "inv_files_meta": _get_inv_files_meta_for_freshness(),
+        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "is_mobile_view": is_mobile_view,
         "max_date": max_date,
         "render_universal_table": render_universal_table,
     })
@@ -7134,7 +7170,11 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         "yayoi_kakuho_df": yayoi_kakuho_df,
         "logi_inv_map": logi_inv_map,
         "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
+        "inv_files_meta": _get_inv_files_meta_for_freshness(),
+        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "is_mobile_view": is_mobile_view,
         "clear_all_app_caches": clear_all_app_caches,
         "_norm_ymd10_global": _norm_ymd10_global,
         "_get_b2b_unship_for_period": _get_b2b_unship_for_period,

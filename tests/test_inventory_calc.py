@@ -1,0 +1,163 @@
+# -*- coding: utf-8 -*-
+"""
+core/inventory_calc.py および外出先5秒即答在庫チャットのダミーデータ専用自動テスト
+（実データ・認証情報は一切使用しない）
+"""
+from datetime import datetime
+import os
+import tempfile
+import unittest
+
+import pandas as pd
+
+from core.inventory_calc import (
+    build_stock_quick_reply_and_internal_memo,
+    compute_pseudo_rt_sku_stock,
+    evaluate_four_source_freshness,
+    find_instock_alternative_skus,
+    find_same_series_skus,
+    parse_logizard_dataframe_into_map,
+    record_and_verify_rt_stock_log,
+    resolve_valid_incoming_qty,
+    sanitize_b2b_orders_for_rt_stock,
+)
+from views.ai_assistant_view import parse_sales_query
+
+
+class TestInventoryCalcAndStockChat(unittest.TestCase):
+    def test_logizard_incoming_qty_no_duplicate_addition_and_avail_split(self):
+        # 同一倉庫(青山)で品質区分1/2/13の3行に同じ入荷予定数300が入っていても 300 になること（900にならない！）
+        # 別倉庫(名古屋)の入荷予定数200は合算され 300 + 200 = 500 になること
+        ldf = pd.DataFrame([
+            {"商品ID": "ABO-2830A", "商品名": "緊急トイレ30回分", "倉庫名": "三重青山倉庫", "品質区分ID": 1, "在庫数(引当数を含む)": 120, "出荷可能数": 100, "入荷予定数": 300},
+            {"商品ID": "ABO-2830A", "商品名": "緊急トイレ30回分", "倉庫名": "三重青山倉庫", "品質区分ID": 2, "在庫数(引当数を含む)": 40, "出荷可能数": 0, "入荷予定数": 300},
+            {"商品ID": "ABO-2830A", "商品名": "緊急トイレ30回分", "倉庫名": "三重青山倉庫", "品質区分ID": 13, "在庫数(引当数を含む)": 20, "出荷可能数": 0, "入荷予定数": 300},
+            {"商品ID": "ABO-2830A", "商品名": "緊急トイレ30回分", "倉庫名": "名古屋倉庫", "品質区分ID": 1, "在庫数(引当数を含む)": 80, "出荷可能数": 70, "入荷予定数": 200},
+        ])
+        lmap = {}
+        parse_logizard_dataframe_into_map(ldf, lmap)
+        rec = lmap["ABO-2830A"]
+        self.assertEqual(rec["incoming_qty"], 500)
+        self.assertEqual(rec["good_qty"], 200)
+        self.assertEqual(rec["avail_qty"], 170)
+        self.assertEqual(rec["aoyama_avail"], 100)
+        self.assertEqual(rec["nagoya_avail"], 70)
+        self.assertEqual(rec["uninspected_qty"], 40)
+
+    def test_resolve_valid_incoming_qty_blocks_past_date_double_count(self):
+        ref = datetime(2026, 12, 15, 10, 0)
+        # 12/05（過去日）の発注表入荷500は既に入庫済みとみなし加算しない
+        self.assertEqual(resolve_valid_incoming_qty(0, 500, "12/05", ref_dt=ref), 0)
+        # 12/25（未来日）の発注表入荷500は有効
+        self.assertEqual(resolve_valid_incoming_qty(100, 500, "12/25", ref_dt=ref), 500)
+
+    def test_b2b_sanitize_deducts_today_shipped_and_isolates_zombies_and_parents(self):
+        now = datetime(2026, 12, 15, 15, 0)
+        anc = datetime(2026, 12, 15, 8, 30)
+        orders = {
+            # ① 当日出荷済（14:00出荷完了）→ 朝8:30在庫から差し引くべき
+            "o1": {"order_status": "5", "order_status_name": "出荷済", "group_order_type": "0", "commit_date": "2026-12-15", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 30}]},
+            # ② アクティブ未出荷 → 差し引くべき
+            "o2": {"order_status": "1", "order_status_name": "新規受付", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-12-14", "details": [{"product_code": "ABO-2830A", "product_quantity": 20}]},
+            # ③ 76日超ゾンビ未出荷 → 隔離されるべき
+            "o3": {"order_status": "1", "order_status_name": "新規受付", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-08-01", "details": [{"product_code": "ABO-2830A", "product_quantity": 999}]},
+            # ④ 親まとめ伝票(group_order_type=1) → 重複ガードで除外
+            "o4": {"order_status": "1", "order_status_name": "新規受付", "group_order_type": "1", "commit_date": "", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 500}]},
+            # ⑤ キャンセル → 除外
+            "o5": {"order_status": "3", "order_status_name": "キャンセル", "group_order_type": "0", "commit_date": "", "plg_raku2_order_date": "2026-12-15", "details": [{"product_code": "ABO-2830A", "product_quantity": 100}]},
+        }
+        res = sanitize_b2b_orders_for_rt_stock(orders, anchor_dt=anc, now_dt=now)
+        self.assertEqual(res["today_shipped_map"].get("ABO-2830A"), 30)
+        self.assertEqual(res["unshipped_map"].get("ABO-2830A"), 20)
+        self.assertEqual(res["zombie_order_count"], 1)
+
+    def test_freshness_grade_c_locks_immediate_ok_and_no_stale_fallback(self):
+        now = datetime(2026, 12, 15, 15, 0)
+        fresh_a = evaluate_four_source_freshness(
+            aoyama_ts=datetime(2026, 12, 15, 8, 30),
+            nagoya_ts=datetime(2026, 12, 15, 8, 30),
+            b2b_updated_at=datetime(2026, 12, 15, 14, 30),
+            kakuho_ts=datetime(2026, 12, 15, 8, 30),
+            now_dt=now,
+        )
+        self.assertEqual(fresh_a["grade"], "A")
+        self.assertFalse(fresh_a["lock_immediate_ok"])
+
+        fresh_c = evaluate_four_source_freshness(
+            aoyama_ts=datetime(2026, 12, 10, 8, 30),  # 5日前（古い）
+            nagoya_ts=datetime(2026, 12, 15, 8, 30),
+            b2b_updated_at=datetime(2026, 12, 15, 14, 30),
+            now_dt=now,
+        )
+        self.assertEqual(fresh_c["grade"], "C")
+        self.assertTrue(fresh_c["lock_immediate_ok"])
+
+        logi = {"ABO-2830A": {"good_qty": 200, "avail_qty": 200, "aoyama_avail": 150, "nagoya_avail": 50, "uninspected_qty": 0, "incoming_qty": 0}}
+        hacchu = {"MISSING-SKU": {"sheet_logi_stock": 999}}
+        # 確信度Cなら在庫十分でも🟢即納OKを強制ロック！
+        info_c = compute_pseudo_rt_sku_stock("ABO-2830A", req_qty=50, logi_inv_map=logi, freshness_info=fresh_c, now_dt=now)
+        self.assertTrue(info_c["locked_by_freshness"])
+        self.assertEqual(info_c["status_code"], "WARN_STALE")
+
+        # ロジザード読込成功時は未掲載SKUを古い発注表(999)へフォールバックせず0扱い
+        info_miss = compute_pseudo_rt_sku_stock("MISSING-SKU", req_qty=10, logi_inv_map=logi, hacchu_master_map=hacchu, logi_loaded=True, freshness_info=fresh_a, now_dt=now)
+        self.assertEqual(info_miss["avail_qty"], 0)
+        self.assertEqual(info_miss["status_code"], "SHORT")
+
+    def test_fuzzy_stock_chat_routing_and_4_helpers(self):
+        all_skus = ["ABO-2830A", "ABO-2830N", "ABO-08PK", "ABO-08BL", "ABO-2710A"]
+        p1 = parse_sales_query(
+            "2830 500個いける？",
+            all_customers=["株式会社ナスコム"],
+            all_skus=all_skus,
+            all_staffs=["水原"],
+            valid_ym=["2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+        )
+        self.assertEqual(p1["intent"], "inventory")
+        self.assertEqual(p1["req_qty"], 500)
+        self.assertIn("ABO-2830A", p1["exact_skus"])
+
+        p2 = parse_sales_query(
+            "08PKある？",
+            all_customers=["株式会社ナスコム"],
+            all_skus=all_skus,
+            all_staffs=["水原"],
+            valid_ym=["2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+        )
+        self.assertEqual(p2["intent"], "inventory")
+        self.assertIn("ABO-08PK", p2["exact_skus"])
+
+        self.assertEqual(find_same_series_skus("ABO-08PK", all_skus), ["ABO-08BL"])
+        alts = find_instock_alternative_skus(
+            "ABO-08PK",
+            all_skus=all_skus,
+            jan_title_dict={"ABO-08PK": "防犯ブザー ピンク", "ABO-08BL": "防犯ブザー ブルー"},
+            logi_inv_map={"ABO-08BL": {"avail_qty": 80}},
+        )
+        self.assertEqual(alts[0]["sku"], "ABO-08BL")
+
+        info_ok = compute_pseudo_rt_sku_stock(
+            "ABO-2830A", req_qty=100,
+            logi_inv_map={"ABO-2830A": {"good_qty": 200, "avail_qty": 200, "aoyama_avail": 150, "nagoya_avail": 50}},
+            freshness_info={"grade": "A", "lock_immediate_ok": False},
+        )
+        reply, memo = build_stock_quick_reply_and_internal_memo(info_ok, customer_name="株式会社ナスコム", unit_price=1350, staff_name="水原")
+        self.assertIn("即納可能", reply)
+        self.assertIn("¥1,350", reply)
+        self.assertNotIn("弥生", reply)
+        self.assertIn("【在庫確保依頼】", memo)
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = os.path.join(td, "rt_verify.json")
+            record_and_verify_rt_stock_log(lp, anchor_date_str="2026/12/14", sku_predictions={"ABO-2830A": 100}, now_dt=datetime(2026, 12, 14, 17, 0))
+            diff = record_and_verify_rt_stock_log(lp, anchor_date_str="2026/12/15", sku_predictions={"ABO-2830A": 80}, actual_logi_map={"ABO-2830A": {"avail_qty": 80}}, now_dt=datetime(2026, 12, 15, 8, 35))
+            self.assertEqual(diff["anomaly_count"], 1)
+            self.assertEqual(diff["top_anomalies"][0]["delta"], -20)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,6 +26,11 @@ from core.chat_datagen import (
     build_price_change_preview_rows,
     parse_natural_order_or_price_text,
 )
+from core.inventory_calc import (
+    evaluate_four_source_freshness,
+    record_and_verify_rt_stock_log,
+    sanitize_b2b_orders_for_rt_stock,
+)
 from core.normalizers import (
     _exclude_smilekids_cust,
     _now_jst_safe,
@@ -49,6 +54,7 @@ from views.ai_deepdive_panel import (
     render_multi_sku_compare_tab,
     render_sku_oneclick_tab,
 )
+from views.stock_chat_card import render_instant_stock_chat_card
 from views.proposals_view import (
     PROPOSAL_POINT_MAP,
     PROPOSAL_STATUS_LIST,
@@ -818,7 +824,35 @@ def parse_sales_query(
     )
 
     has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表"))
-    has_inv_kw = any(k in q for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー"))
+    has_inv_kw = any(k in q for k in (
+        "在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "いつ入る",
+        "ある？", "ある?", "いける？", "いける?", "行ける？", "行ける?", "足りる？", "足りる?",
+        "出せる？", "出せる?", "何個ある", "いくつある",
+    ))
+
+    # 外出先5秒即答 在庫チャット向け：希望数量（例：500個いける？）＆うろ覚え部分品番（2830 / 08PK）抽出
+    req_qty = 1
+    _m_rq = re.search(r'(?:[×xX\*]\s*([0-9,]+)|([0-9,]+)\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース)(?!\s*(?:以下|以上|未満|超|より)))', q)
+    if _m_rq:
+        _rq_s = (_m_rq.group(1) or _m_rq.group(2) or "").replace(",", "")
+        if _rq_s.isdigit() and 1 <= int(_rq_s) <= 1_000_000:
+            req_qty = int(_rq_s)
+    if has_inv_kw and (not exact_skus) and (not prefix_skus):
+        _q_no_rq = re.sub(r'(?:[×xX\*]\s*[0-9,]+|[0-9,]+\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース))', ' ', q.upper())
+        _partial_toks = re.findall(r'(?<![A-Z0-9])(?:[0-9]{2,4}[A-Z]{1,3}|[0-9]{4,5})(?![A-Z0-9])', _q_no_rq)
+        for _pt in _partial_toks:
+            _nd = re.sub(r'[-_\s]+', '', _pt)
+            _hits_p = [
+                str(s).strip() for s in (all_skus or [])
+                if _nd in re.sub(r'[-_\s]+', '', unicodedata.normalize("NFKC", str(s)).upper())
+            ]
+            if _hits_p:
+                _hits_p.sort(key=len)
+                for _hp in _hits_p[:6]:
+                    if _hp not in exact_skus:
+                        exact_skus.append(_hp)
+        if exact_skus:
+            unresolved_terms = [u for u in unresolved_terms if not any(t.lower() in u.lower() for t in _partial_toks)]
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
     has_risk_kw = any(k in q for k in ("ヤバい", "やばい", "離脱", "未発注", "ご無沙汰", "挽回", "攻める", "どこを攻め", "危ない", "フォロー先"))
     has_unproposed_kw = any(k in q for k in ("提案してない", "提案していない", "未提案", "まだ提案", "未導入", "導入してない", "導入していない", "買ってない", "買っていない", "未採用"))
@@ -990,12 +1024,12 @@ def parse_sales_query(
     elif has_low_mgn_kw and not has_prod_target and not metric_filters:
         intent = "low_margin_audit"
         def_p = "fy"
+    elif has_inv_kw and has_prod_target:
+        intent = "inventory"
+        def_p = "month"
     elif has_price_kw and matched_customers and not metric_filters:
         intent = "customer_price"
         def_p = "1y"
-    elif has_inv_kw and has_prod_target and not metric_filters:
-        intent = "inventory"
-        def_p = "month"
     elif metric_filters:
         intent = "metric_filter"
         def_p = "fy"
@@ -1059,6 +1093,7 @@ def parse_sales_query(
         "ly_e_ym": ly_e_ym,
         "period_label": period_label,
         "period_explicit": period_explicit,
+        "req_qty": req_qty,
     }
 
 
@@ -4046,9 +4081,26 @@ def render_ai_assistant_view(ctx):
     est_cust_rank_map = ctx["est_cust_rank_map"]
     logi_inv_map = ctx["logi_inv_map"]
     yayoi_kakuho_map = ctx["yayoi_kakuho_map"]
+    yayoi_kakuho_df = ctx.get("yayoi_kakuho_df")
     hacchu_master_map = ctx["hacchu_master_map"]
+    inv_files_meta = ctx.get("inv_files_meta") or {}
+    b2b_cache_dict = ctx.get("b2b_cache_dict") or {}
+    is_mobile_view = bool(ctx.get("is_mobile_view", False))
     _norm_comp_key_strict = ctx["_norm_comp_key_strict"]
     render_universal_table = ctx["render_universal_table"]
+
+    # 4ソース鮮度ガード ＆ 疑似RT用B2Bキャッシュ集計（数ms・API非実行）
+    freshness_info = evaluate_four_source_freshness(
+        aoyama_ts=inv_files_meta.get("aoyama_ts"),
+        nagoya_ts=inv_files_meta.get("nagoya_ts"),
+        b2b_updated_at=b2b_cache_dict.get("updated_at"),
+        kakuho_ts=inv_files_meta.get("kakuho_ts"),
+        hacchu_ts=inv_files_meta.get("hacchu_ts"),
+    )
+    b2b_rt_summary = sanitize_b2b_orders_for_rt_stock(
+        b2b_cache_dict.get("orders_map") or {},
+        anchor_dt=freshness_info.get("anchor_dt"),
+    )
 
     # 商品提案・進捗管理ダッシュボード連携用コンテキスト＆データ読込（未反映の12月追加・削除も初回自動同期）
     prop_ctx = None
@@ -4126,6 +4178,23 @@ def render_ai_assistant_view(ctx):
             "top_customers": (active_item_pre.get("result") or {}).get("top_customers") or [],
             "top_skus": (active_item_pre.get("result") or {}).get("top_skus") or [],
         }
+
+    # スマホ直通 `?view=stock&mobile=1` またはクイック在庫チャットモード表示
+    is_stock_quick_mode = bool(st.session_state.get("_ai_stock_quick_mode")) or is_mobile_view
+    if is_stock_quick_mode:
+        sq1, sq2 = st.columns([3.5, 1.1])
+        with sq1:
+            st.markdown(
+                f"<div style='background:#ecfdf5; border:1px solid #6ee7b7; border-radius:10px; padding:8px 12px; font-size:12.5px; color:#065f46; margin-bottom:8px;'>"
+                f"📱 <b>外出先5秒即答 在庫チャットモード</b>（うろ覚え品番・大口数量OK：例 <code>2830 500個いける？</code> / <code>08PKある？</code>）<br>"
+                f"<span style='font-size:11px;'>📡 {freshness_info.get('summary_line', '')}</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        with sq2:
+            if st.button("🖥️ 通常AI表示へ", key="ai_exit_stock_quick_btn", use_container_width=True):
+                st.session_state["_ai_stock_quick_mode"] = False
+                st.rerun()
 
     # ==========================================================
     # 上部コマンドバー（下に溜まらない！常に画面最上段から即指示）
@@ -4778,6 +4847,61 @@ def render_ai_assistant_view(ctx):
     if cur_parsed.get("inherited_note"):
         st.caption(f"🔗 {cur_parsed['inherited_note']}（期間：{cur_parsed.get('period_label', '')}）")
 
+    # ★ 外出先5秒即答 専用在庫チャットカード（intent == "inventory" かつ該当品番あり時はスクロールゼロで最上部即答！）
+    if cur_parsed.get("intent") == "inventory":
+        _stk_targets = list(cur_parsed.get("exact_skus") or [])
+        if not _stk_targets and isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty and "商品コード" in res["df"].columns:
+            _stk_targets = res["df"]["商品コード"].dropna().astype(str).head(10).tolist()
+        if _stk_targets:
+            _stk_cust = (cur_parsed.get("customers") or [""])[0]
+            render_instant_stock_chat_card(
+                _stk_targets,
+                req_qty=int(cur_parsed.get("req_qty") or 1),
+                customer_name=_stk_cust,
+                staff_name=active_bookmark_staff or "",
+                act_idx=act_idx,
+                all_skus=all_skus,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                yayoi_kakuho_df=yayoi_kakuho_df,
+                hacchu_master_map=hacchu_master_map,
+                jan_title_dict=jan_title_dict,
+                jan_master_dict=jan_master_dict,
+                member_cust_sku_map=member_cust_sku_map,
+                member_default_min_map=member_default_min_map,
+                est_cust_rank_map=est_cust_rank_map,
+                rank_price_master_map=rank_price_master_map,
+                rank_multipliers=ctx.get("EST_RANK_MULTIPLIERS"),
+                norm_comp_fn=_norm_comp_key_strict,
+                normalize_rank_fn=ctx.get("_normalize_cust_rank_label"),
+                b2b_rt_summary=b2b_rt_summary,
+                freshness_info=freshness_info,
+                render_universal_table_fn=render_universal_table,
+            )
+            # 翌朝8:30自動答え合わせログ（予測スナップショット保存＆前日差分検証）
+            _rt_log_dir = ctx.get("GDRIVE_SYNC_DIR") or ctx.get("BASE_DIR") or ""
+            if _rt_log_dir and logi_inv_map:
+                try:
+                    _pred_map = {}
+                    for _psk in _stk_targets[:20]:
+                        _li_p = logi_inv_map.get(_psk, {})
+                        _av_p = int(clean_num(_li_p.get("avail_qty", _li_p.get("good_qty", 0))))
+                        _b2b_p = int(clean_num((b2b_rt_summary.get("today_shipped_map") or {}).get(_psk, 0))) + int(clean_num((b2b_rt_summary.get("unshipped_map") or {}).get(_psk, 0)))
+                        _pred_map[_psk] = max(0, _av_p - _b2b_p)
+                    record_and_verify_rt_stock_log(
+                        os.path.join(_rt_log_dir, "_rt_stock_verify_log.json"),
+                        anchor_date_str=b2b_rt_summary.get("anchor_date_str", ""),
+                        sku_predictions=_pred_map,
+                        actual_logi_map=logi_inv_map,
+                    )
+                except Exception:
+                    pass
+            # 在庫即答時は重いPPTX生成をスキップし、全件一覧表は折りたたみにして超高速＆スクロールゼロ！
+            if isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty:
+                with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=(len(_stk_targets) > 1 and not is_stock_quick_mode)):
+                    render_universal_table(res["df"].head(200), max_h=340)
+            st.stop()
+
     # 1) 4つのKPIカード
     _render_kpi_cards_html(res.get("kpis") or [])
 
@@ -5123,16 +5247,23 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_prompt"] = " ".join(parts) + "にして"
                     st.rerun()
 
-    # 4) 📑 資料作成フォローセンター（会議用PPTX・商談提案書PPTX・グラフ付Excel・コピー用ドキュメント）
+    # 4) 📑 資料作成フォローセンター（PPTX・Excelはセッションキャッシュで2回目以降0ms高速化！）
     if tabs_data:
-        pptx_meeting = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
-        pptx_proposal = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="proposal")
-        excel_bytes = generate_multisheet_excel_bytes(
-            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
-            summary_rows=res.get("summary_rows"),
-            insights=insights,
-            sort_by=res.get("sort_by", "sales"),
-        )
+        _dl_sig = f"{cur_item['query']}|{cur_item['ts']}|{len(tabs_data)}"
+        _dl_cache = st.session_state.setdefault("_ai_dl_bytes_cache", {})
+        if _dl_cache.get("sig") != _dl_sig:
+            _dl_cache["sig"] = _dl_sig
+            _dl_cache["pptx_m"] = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
+            _dl_cache["pptx_p"] = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="proposal")
+            _dl_cache["xlsx"] = generate_multisheet_excel_bytes(
+                [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
+                summary_rows=res.get("summary_rows"),
+                insights=insights,
+                sort_by=res.get("sort_by", "sales"),
+            )
+        pptx_meeting = _dl_cache["pptx_m"]
+        pptx_proposal = _dl_cache["pptx_p"]
+        excel_bytes = _dl_cache["xlsx"]
         safe_fn = re.sub(r'[\\/*?:"<>|]', '_', str(res.get("title", "営業資料")))[:55]
 
         dl1, dl2, dl3 = st.columns(3)

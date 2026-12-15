@@ -8,6 +8,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
+from core.inventory_calc import resolve_valid_incoming_qty
 from core.normalizers import clean_product_name
 from exports.excel_export import generate_excel_bytes
 
@@ -19,7 +20,7 @@ INV_ALERT_COLS = [
 ]
 
 MOBILE_INV_COLS = [
-    "番号", "判定", "商品コード", "商品名", "良品在庫", "弥生確保数", "有効フリー在庫", "発注検討差",
+    "番号", "判定", "商品コード", "商品名", "良品在庫", "未検品", "入荷予定", "入荷予定日", "弥生確保数", "有効フリー在庫", "発注検討差",
 ]
 
 KAKUHO_DETAIL_COLS = [
@@ -82,14 +83,14 @@ def build_inventory_alert_df(
             uninsp_q = l_info.get("uninspected_qty", 0)
             total_logi_q = good_q + uninsp_q
             logi_res_q = l_info.get("reserved_logi", 0)
-            inc_q = max(l_info.get("incoming_qty", 0), h_info.get("sheet_incoming", 0))
+            inc_q = resolve_valid_incoming_qty(l_info.get("incoming_qty", 0), h_info.get("sheet_incoming", 0), h_info.get("incoming_date", ""))
             wh_str = "/".join(sorted(list(l_info.get("wh_set", set())))) or h_info.get("center", "-")
         else:
             good_q = h_info.get("sheet_logi_stock", 0)
             uninsp_q = 0
             total_logi_q = good_q
             logi_res_q = h_info.get("sheet_logi_res", 0)
-            inc_q = h_info.get("sheet_incoming", 0)
+            inc_q = resolve_valid_incoming_qty(0, h_info.get("sheet_incoming", 0), h_info.get("incoming_date", ""))
             wh_str = h_info.get("center", "-")
 
         p_name = code_to_name_map.get(sku, h_info.get("category", clean_product_name(l_info.get("name", sku))))
