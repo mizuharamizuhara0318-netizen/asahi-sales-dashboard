@@ -5,6 +5,7 @@
 """
 from datetime import datetime
 import hashlib
+import html as _html
 import math
 import re
 
@@ -153,6 +154,11 @@ def render_quote_natural_input_bar(
                 st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個` やカラー選択用の `ABO-08 50個`）を含めてお試しください。")
             else:
                 if p_variants:
+                    # 前回のチェック状態が残らないよう対象キーを初期化
+                    for _vi_old, _vc_old in enumerate(p_variants):
+                        for _sk_old in _vc_old.get("candidates", []):
+                            st.session_state.pop(f"qnat_vchk_{s_key}_{_vi_old}_{_sk_old}", None)
+                            st.session_state.pop(f"qnat_vqty_{s_key}_{_vi_old}_{_sk_old}", None)
                     st.session_state[f"_qnat_variants_{s_key}"] = {
                         "company": p_comp,
                         "mode": "stock" if btn_stock_chk else ("replace" if btn_set_replace else "append"),
@@ -160,6 +166,7 @@ def render_quote_natural_input_bar(
                         "replaced_done": bool(p_items and btn_set_replace),
                         "variants": p_variants,
                         "unresolved": p_unres,
+                        "_open_modal": True,
                     }
                 else:
                     st.session_state.pop(f"_qnat_variants_{s_key}", None)
@@ -221,10 +228,43 @@ def render_quote_natural_input_bar(
                     st.session_state[f"_pending_quote_comp_{s_key}"] = p_comp
                     st.rerun()
 
-        # 🎨 カラー・バリエーション選択パネル（例：ABO-08 → ABO-08PK / ABO-08BL 等を選んで見積・在庫チェックへ追加！）
-        var_state = st.session_state.get(f"_qnat_variants_{s_key}")
-        if var_state and var_state.get("variants"):
-            st.info("🎨 **カラー・バリエーション展開のある商品が見つかりました！** ご希望のカラーを選んでセットしてください（複数色同時選択OK）：")
+        last_msg = st.session_state.get(f"_qnat_last_msg_{s_key}")
+        if last_msg:
+            comp_note = f" ／ 提出先：**{last_msg['company']}** を自動セット" if last_msg.get("company") else ""
+            st.success(f"✅ **{last_msg['count']} 品目** を下の見積リストへ自動セットしました！{comp_note}")
+            if last_msg.get("unresolved"):
+                st.warning("⚠️ 読み取れなかった行（手動でご確認ください）：" + " / ".join(last_msg["unresolved"][:5]))
+
+        stk_res = st.session_state.get(f"_qnat_stock_res_{s_key}")
+        if stk_res and isinstance(stk_res.get("df"), pd.DataFrame) and not stk_res["df"].empty:
+            st.markdown("###### 📦 一括在庫チェック結果（即納・青山/名古屋別・未検品・弥生確保・次回入荷）")
+            if render_universal_table_fn:
+                render_universal_table_fn(stk_res["df"], max_h=300)
+            else:
+                st.dataframe(stk_res["df"], use_container_width=True, hide_index=True)
+            with st.expander("✉️ お客様への回答テキスト（社外秘マスク済み・コピー用）", expanded=False):
+                st.code(stk_res["reply"], language="text")
+            if stk_res.get("unresolved"):
+                st.warning("⚠️ 在庫チェックで品番特定できなかった行：" + " / ".join(stk_res["unresolved"][:5]))
+
+    # ==========================================================
+    # 🎨 案1：カラー・バリエーション選択ポップアップ（モーダル）＆ 閉じた後の再表示バー
+    # ==========================================================
+    var_state = st.session_state.get(f"_qnat_variants_{s_key}")
+    if var_state and var_state.get("variants"):
+        @st.dialog("🎨 カラー・バリエーションを選択してください", width="large")
+        def _open_quote_variant_modal():
+            tgt_c_v = var_state.get("company") or current_comp
+            comp_badge = f"🏢 提出先：<b>{_html.escape(str(tgt_c_v))}</b> ／ " if tgt_c_v else ""
+            st.markdown(
+                "".join([
+                    '<div style="background:#fffbeb; border:1px solid #f59e0b; border-left:5px solid #d97706; border-radius:8px; padding:9px 13px; font-size:13px; color:#78350f; margin-bottom:10px;">',
+                    f'{comp_badge}カラー展開のある商品が見つかりました。<b>ご希望のカラーにチェック</b>を入れ、数量を確認して確定してください（色ごとに数量変更もOK）。',
+                    '</div>',
+                ]),
+                unsafe_allow_html=True,
+            )
+
             chosen_variant_items = []
             for vi, vc in enumerate(var_state["variants"]):
                 b_code = vc["base_code"]
@@ -232,45 +272,87 @@ def render_quote_natural_input_bar(
                 def_q = max(1, int(vc.get("qty") or 1))
                 def_p = vc.get("price")
 
-                def _fmt_var(sk_v):
-                    nm_v = str((jan_title_dict or {}).get(sk_v, "") or "")[:24]
-                    li_v = (logi_inv_map or {}).get(sk_v, {})
-                    raw_av = li_v.get("avail_qty") if (li_v.get("has_avail_col") or li_v.get("avail_qty") is not None) else li_v.get("good_qty", 0)
-                    y_v = (yayoi_kakuho_map or {}).get(sk_v, (hacchu_master_map or {}).get(sk_v, {}).get("sheet_yayoi_res", 0))
-                    av_v = int(clean_num(raw_av)) - int(clean_num(y_v))
-                    stk_s = f"（即納目安:{av_v:,}個）" if logi_inv_map else ""
-                    return f"{sk_v} ｜ {nm_v}{stk_s}"
+                def _set_all_chks(vi_t=vi, cands_t=cands, flag=True):
+                    for _sk_t in cands_t:
+                        st.session_state[f"qnat_vchk_{s_key}_{vi_t}_{_sk_t}"] = flag
 
-                vc1, vc2 = st.columns([3.0, 1.0])
-                with vc1:
-                    picked_skus = st.multiselect(
-                        f"🎨 `{b_code}` のカラー・仕様を選択（候補 {len(cands)}色）",
-                        cands,
-                        default=[cands[0]],
-                        format_func=_fmt_var,
-                        key=f"qnat_var_pick_{s_key}_{vi}_{b_code}",
-                    )
-                with vc2:
-                    picked_qty = st.number_input(
-                        f"各色の数量",
-                        min_value=1,
-                        value=def_q,
-                        step=1,
-                        key=f"qnat_var_qty_{s_key}_{vi}_{b_code}",
-                    )
-                for psk in picked_skus:
-                    chosen_variant_items.append({"sku": psk, "qty": int(picked_qty), "price": def_p})
+                with st.container(border=True):
+                    hd1, hd2, hd3 = st.columns([3.2, 0.95, 0.75])
+                    with hd1:
+                        st.markdown(f"**📦 `{b_code}` のカラー・仕様候補（全 {len(cands)} 色 ／ ご指定：{def_q:,}個）**")
+                    with hd2:
+                        st.button(
+                            "✅ 全色を選択",
+                            key=f"qnat_vall_on_{s_key}_{vi}_{b_code}",
+                            use_container_width=True,
+                            on_click=_set_all_chks,
+                            kwargs={"vi_t": vi, "cands_t": cands, "flag": True},
+                        )
+                    with hd3:
+                        st.button(
+                            "解除",
+                            key=f"qnat_vall_off_{s_key}_{vi}_{b_code}",
+                            use_container_width=True,
+                            on_click=_set_all_chks,
+                            kwargs={"vi_t": vi, "cands_t": cands, "flag": False},
+                        )
 
-            vb1, vb2, vb3 = st.columns([1.8, 1.4, 0.8])
+                    h_c1, h_c2, h_c3 = st.columns([2.5, 1.5, 1.0])
+                    h_c1.caption("☑ カラー品番・商品名")
+                    h_c2.caption("📦 即納在庫目安 ／ 単価目安")
+                    h_c3.caption("🔢 数量（個）")
+
+                    for sk_v in cands:
+                        chk_k = f"qnat_vchk_{s_key}_{vi}_{sk_v}"
+                        qty_k = f"qnat_vqty_{s_key}_{vi}_{sk_v}"
+                        if chk_k not in st.session_state:
+                            st.session_state[chk_k] = False
+                        if qty_k not in st.session_state:
+                            st.session_state[qty_k] = def_q
+
+                        nm_v = str((jan_title_dict or {}).get(sk_v, "") or sk_v)
+                        li_v = (logi_inv_map or {}).get(sk_v, {})
+                        raw_av = li_v.get("avail_qty") if (li_v.get("has_avail_col") or li_v.get("avail_qty") is not None) else li_v.get("good_qty", 0)
+                        y_v = (yayoi_kakuho_map or {}).get(sk_v, (hacchu_master_map or {}).get(sk_v, {}).get("sheet_yayoi_res", 0))
+                        av_v = int(clean_num(raw_av)) - int(clean_num(y_v))
+                        _, _, est_p_v, _, _, _ = get_sku_details_fn(sk_v, "AUTO", tgt_c_v)
+                        disp_p_v = f"¥{int(def_p):,}" if (def_p and int(def_p) > 0) else (
+                            "未登録(¥99,999)" if int(est_p_v) == 99999 else f"¥{int(est_p_v):,}"
+                        )
+
+                        rc1, rc2, rc3 = st.columns([2.5, 1.5, 1.0])
+                        with rc1:
+                            is_chk = st.checkbox(f"**{sk_v}** ｜ {nm_v[:24]}", key=chk_k)
+                        with rc3:
+                            q_val = st.number_input("数量", min_value=1, step=1, key=qty_k, label_visibility="collapsed")
+                        with rc2:
+                            if logi_inv_map:
+                                stk_icon = "🟢" if av_v >= int(q_val) else ("🟡" if av_v > 0 else "🔴")
+                                stk_col = "#15803d" if av_v >= int(q_val) else ("#b45309" if av_v > 0 else "#dc2626")
+                                stk_txt = f"{stk_icon} 即納 <b>{av_v:,}</b>個"
+                            else:
+                                stk_col = "#475569"
+                                stk_txt = "在庫未読込"
+                            st.markdown(
+                                f"<div style='font-size:12.5px; color:{stk_col}; padding-top:6px;'>{stk_txt} <span style='color:#64748b;'>／ {disp_p_v}</span></div>",
+                                unsafe_allow_html=True,
+                            )
+                        if is_chk:
+                            chosen_variant_items.append({"sku": sk_v, "qty": int(q_val), "price": def_p})
+
+            tot_sel_qty = sum(int(x["qty"]) for x in chosen_variant_items)
+            if not chosen_variant_items:
+                st.caption("👆 上の一覧からセットしたいカラーにチェックを入れてください（複数色同時OK）。")
+
             _do_replace_var = (var_state.get("mode") == "replace") and (not var_state.get("replaced_done"))
             _btn_lbl_var = (
-                f"⚡ 選択した {len(chosen_variant_items)}色 を見積フォームへセット（入替）"
+                f"⚡ 選択した {len(chosen_variant_items)}色（計 {tot_sel_qty:,}個）を見積フォームへセット（入替）"
                 if _do_replace_var
-                else f"⚡ 選択した {len(chosen_variant_items)}色 を見積フォームへ追加セット"
+                else f"⚡ 選択した {len(chosen_variant_items)}色（計 {tot_sel_qty:,}個）を見積フォームへ追加セット"
             )
+            vb1, vb2, vb3 = st.columns([2.1, 1.35, 0.75])
             with vb1:
                 if st.button(_btn_lbl_var, type="primary", use_container_width=True, key=f"qnat_var_apply_{s_key}", disabled=not chosen_variant_items):
-                    tgt_c_v = var_state.get("company") or current_comp
                     add_rows = []
                     for vit in chosen_variant_items:
                         sk = vit["sku"]
@@ -294,11 +376,11 @@ def render_quote_natural_input_bar(
                     else:
                         st.session_state[k_items] = list(st.session_state.get(k_items) or []) + add_rows
                     st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
-                    st.session_state[f"_qnat_last_msg_{s_key}"] = {"count": len(add_rows), "company": var_state.get("company", ""), "unresolved": []}
+                    st.session_state[f"_qnat_last_msg_{s_key}"] = {"count": len(add_rows), "company": var_state.get("company", ""), "unresolved": var_state.get("unresolved") or []}
                     st.session_state.pop(f"_qnat_variants_{s_key}", None)
                     st.rerun()
             with vb2:
-                if st.button("📦 選択カラーを一括在庫チェック", use_container_width=True, key=f"qnat_var_stk_{s_key}", disabled=not chosen_variant_items):
+                if st.button("📦 選択カラーを在庫チェック", use_container_width=True, key=f"qnat_var_stk_{s_key}", disabled=not chosen_variant_items):
                     combined_stk_items = list(var_state.get("base_items") or []) + list(chosen_variant_items)
                     stk_df_v, rep_v = build_bulk_stock_check_df(
                         combined_stk_items,
@@ -308,29 +390,30 @@ def render_quote_natural_input_bar(
                         jan_title_dict=jan_title_dict,
                     )
                     st.session_state[f"_qnat_stock_res_{s_key}"] = {"company": var_state.get("company", ""), "df": stk_df_v, "reply": rep_v, "unresolved": var_state.get("unresolved") or []}
+                    st.session_state.pop(f"_qnat_variants_{s_key}", None)
+                    st.rerun()
             with vb3:
-                if st.button("閉じる", use_container_width=True, key=f"qnat_var_close_{s_key}"):
+                if st.button("キャンセル", use_container_width=True, key=f"qnat_var_close_{s_key}"):
                     st.session_state.pop(f"_qnat_variants_{s_key}", None)
                     st.rerun()
 
-        last_msg = st.session_state.get(f"_qnat_last_msg_{s_key}")
-        if last_msg:
-            comp_note = f" ／ 提出先：**{last_msg['company']}** を自動セット" if last_msg.get("company") else ""
-            st.success(f"✅ **{last_msg['count']} 品目** を下の見積リストへ自動セットしました！{comp_note}")
-            if last_msg.get("unresolved"):
-                st.warning("⚠️ 読み取れなかった行（手動でご確認ください）：" + " / ".join(last_msg["unresolved"][:5]))
-
-        stk_res = st.session_state.get(f"_qnat_stock_res_{s_key}")
-        if stk_res and isinstance(stk_res.get("df"), pd.DataFrame) and not stk_res["df"].empty:
-            st.markdown("###### 📦 一括在庫チェック結果（即納・青山/名古屋別・未検品・弥生確保・次回入荷）")
-            if render_universal_table_fn:
-                render_universal_table_fn(stk_res["df"], max_h=300)
-            else:
-                st.dataframe(stk_res["df"], use_container_width=True, hide_index=True)
-            with st.expander("✉️ お客様への回答テキスト（社外秘マスク済み・コピー用）", expanded=False):
-                st.code(stk_res["reply"], language="text")
-            if stk_res.get("unresolved"):
-                st.warning("⚠️ 在庫チェックで品番特定できなかった行：" + " / ".join(stk_res["unresolved"][:5]))
+        if var_state.get("_open_modal"):
+            var_state["_open_modal"] = False
+            _open_quote_variant_modal()
+        else:
+            # 右上の「×」でポップアップを閉じた場合でも迷子にならない目立つ再表示バー
+            _pend_codes = ", ".join(str(v.get("base_code", "")) for v in var_state["variants"])
+            rb1, rb2, rb3 = st.columns([2.8, 1.4, 0.8])
+            with rb1:
+                st.warning(f"🎨 カラー未選択の商品が保留中です（`{_pend_codes}`）— まだ見積リストに入っていません。")
+            with rb2:
+                if st.button("🎨 カラー選択ポップアップを開く", type="primary", use_container_width=True, key=f"qnat_reopen_modal_{s_key}"):
+                    var_state["_open_modal"] = True
+                    st.rerun()
+            with rb3:
+                if st.button("破棄", use_container_width=True, key=f"qnat_discard_modal_{s_key}"):
+                    st.session_state.pop(f"_qnat_variants_{s_key}", None)
+                    st.rerun()
 
 
 def render_parent_sku_color_replace_panel(
@@ -602,11 +685,16 @@ def render_lotmember_natural_input_bar(
                 st.warning("品番と単価を読み取れませんでした。例：`株式会社ナスコム ABO-2830Aを1200円に変更`")
             else:
                 if p_vars_lot:
+                    for _lvi_old, _lvc_old in enumerate(p_vars_lot):
+                        for _lsk_old in _lvc_old.get("candidates", []):
+                            st.session_state.pop(f"lot_vchk_{s_key}_{_lvi_old}_{_lsk_old}", None)
                     st.session_state[f"_lot_nat_variants_{s_key}"] = {
                         "company": tgt_comp,
                         "base_items": list(p_items),
                         "variants": p_vars_lot,
                         "unresolved": parsed["unresolved_lines"],
+                        "direct": bool(btn_direct),
+                        "_open_modal": True,
                     }
                 else:
                     st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
@@ -636,44 +724,6 @@ def render_lotmember_natural_input_bar(
                         st.session_state[lot_ver_key] = int(st.session_state.get(lot_ver_key, 0)) + 1
                         st.toast(f"✅ {tgt_comp} 向けに {len(lot_recs)}品目を反映しました（要確認 {warn_cnt}件）")
                         st.rerun()
-
-        # 🎨 価格変更CSVのカラー選択パネル（例：ABO-08を450円に変更 → 対象カラーを選択！）
-        lot_var_st = st.session_state.get(f"_lot_nat_variants_{s_key}")
-        if lot_var_st and lot_var_st.get("variants"):
-            st.info("🎨 **カラー展開のある品番が指定されました！** 価格変更を適用するカラーを選択してください（全色まとめもOK）：")
-            picked_lot_items = []
-            for lvi, lvc in enumerate(lot_var_st["variants"]):
-                b_cd = lvc["base_code"]
-                lcands = lvc["candidates"]
-                lp_val = lvc.get("price")
-                sel_lc = st.multiselect(
-                    f"🎨 `{b_cd}` の対象カラー（指定単価：{f'¥{lp_val:,}' if lp_val else '未指定'}）",
-                    lcands,
-                    default=lcands,
-                    format_func=lambda sk_l: f"{sk_l} ｜ {str((jan_title_dict or {}).get(sk_l, ''))[:24]}",
-                    key=f"lot_var_pick_{s_key}_{lvi}_{b_cd}",
-                )
-                for sl_sk in sel_lc:
-                    picked_lot_items.append({"sku": sl_sk, "price": lp_val})
-            lvb1, lvb2 = st.columns([2.4, 1.0])
-            with lvb1:
-                if st.button(f"🔍 選択した {len(picked_lot_items)}色 の価格変更をチェック", type="primary", use_container_width=True, key=f"lot_var_go_{s_key}", disabled=not picked_lot_items):
-                    tc_l = lot_var_st.get("company") or sel_lot_comp
-                    combined_lot_items = list(lot_var_st.get("base_items") or []) + list(picked_lot_items)
-                    p_df_v, l_recs_v, w_cnt_v = build_price_change_preview_rows(
-                        tc_l, combined_lot_items,
-                        member_cust_sku_map=member_cust_sku_map, cost_master_dict=cost_master_dict,
-                        member_default_min_map=member_default_min_map, jan_title_dict=jan_title_dict,
-                        resolve_lot_price_fn=resolve_lot_price_fn, resolve_sku_details_fn=resolve_sku_details_fn,
-                        norm_comp_fn=norm_comp_fn,
-                    )
-                    st.session_state[prev_key] = {"company": tc_l, "preview_df": p_df_v, "records": l_recs_v, "warn_cnt": w_cnt_v, "unresolved": lot_var_st.get("unresolved") or []}
-                    st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
-                    st.rerun()
-            with lvb2:
-                if st.button("閉じる", use_container_width=True, key=f"lot_var_clr_{s_key}"):
-                    st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
-                    st.rerun()
 
         prev_obj = st.session_state.get(prev_key)
         if prev_obj and isinstance(prev_obj.get("preview_df"), pd.DataFrame) and not prev_obj["preview_df"].empty:
@@ -706,6 +756,113 @@ def render_lotmember_natural_input_bar(
                         st.session_state[f"_pending_lot_comp_{s_key}"] = p_comp
                     st.session_state[lot_items_key] = list(st.session_state.get(lot_items_key) or []) + list(prev_obj["records"])
                     st.session_state[lot_ver_key] = int(st.session_state.get(lot_ver_key, 0)) + 1
+                    st.rerun()
+
+    # 🎨 価格変更CSVのカラー選択ポップアップ（モーダル）＆ 閉じた後の再表示バー
+    lot_var_st = st.session_state.get(f"_lot_nat_variants_{s_key}")
+    if lot_var_st and lot_var_st.get("variants"):
+        @st.dialog("🎨 価格変更の対象カラーを選択してください", width="large")
+        def _open_lot_variant_modal():
+            tc_l = lot_var_st.get("company") or sel_lot_comp
+            st.markdown(
+                "".join([
+                    '<div style="background:#eff6ff; border:1px solid #93c5fd; border-left:5px solid #2563eb; border-radius:8px; padding:9px 13px; font-size:13px; color:#1e3a8a; margin-bottom:10px;">',
+                    f'🏢 対象会社：<b>{_html.escape(str(tc_l))}</b> ／ カラー展開のある品番が指定されました。価格変更を適用するカラーにチェックを入れて確定してください。',
+                    '</div>',
+                ]),
+                unsafe_allow_html=True,
+            )
+            picked_lot_items = []
+            for lvi, lvc in enumerate(lot_var_st["variants"]):
+                b_cd = lvc["base_code"]
+                lcands = lvc["candidates"]
+                lp_val = lvc.get("price")
+
+                def _set_all_lot_chks(lvi_t=lvi, lcands_t=lcands, flag=True):
+                    for _lsk_t in lcands_t:
+                        st.session_state[f"lot_vchk_{s_key}_{lvi_t}_{_lsk_t}"] = flag
+
+                with st.container(border=True):
+                    lh1, lh2, lh3 = st.columns([3.2, 0.95, 0.75])
+                    with lh1:
+                        p_lbl = f"¥{int(lp_val):,}" if lp_val else "単価未指定"
+                        st.markdown(f"**🏷️ `{b_cd}` の対象カラー（全 {len(lcands)} 色 ／ 変更後単価：{p_lbl}）**")
+                    with lh2:
+                        st.button(
+                            "✅ 全色を選択",
+                            key=f"lot_vall_on_{s_key}_{lvi}_{b_cd}",
+                            use_container_width=True,
+                            on_click=_set_all_lot_chks,
+                            kwargs={"lvi_t": lvi, "lcands_t": lcands, "flag": True},
+                        )
+                    with lh3:
+                        st.button(
+                            "解除",
+                            key=f"lot_vall_off_{s_key}_{lvi}_{b_cd}",
+                            use_container_width=True,
+                            on_click=_set_all_lot_chks,
+                            kwargs={"lvi_t": lvi, "lcands_t": lcands, "flag": False},
+                        )
+
+                    for sk_l in lcands:
+                        lchk_k = f"lot_vchk_{s_key}_{lvi}_{sk_l}"
+                        if lchk_k not in st.session_state:
+                            # 価格変更は全色同額変更が多いため初期ON（不要色は1クリックで外せる）
+                            st.session_state[lchk_k] = True
+                        nm_l = str((jan_title_dict or {}).get(sk_l, "") or sk_l)
+                        cur_lp = int(clean_num(resolve_lot_price_fn(tc_l, sk_l))) if resolve_lot_price_fn else 0
+                        reg_badge = f"🔄 更新(u) 現行ロット ¥{cur_lp:,}" if cur_lp > 0 else "🆕 新規(n) ロット未登録"
+                        lc1, lc2 = st.columns([2.6, 1.6])
+                        with lc1:
+                            if st.checkbox(f"**{sk_l}** ｜ {nm_l[:26]}", key=lchk_k):
+                                picked_lot_items.append({"sku": sk_l, "price": lp_val})
+                        with lc2:
+                            st.markdown(f"<div style='font-size:12.5px; color:#334155; padding-top:6px;'>{reg_badge}</div>", unsafe_allow_html=True)
+
+            lvb1, lvb2 = st.columns([2.6, 0.9])
+            with lvb1:
+                _lot_btn_txt = (
+                    f"⚡ 選択した {len(picked_lot_items)}色 をチェックして下のCSV表へ反映"
+                    if lot_var_st.get("direct")
+                    else f"🔍 選択した {len(picked_lot_items)}色 の価格変更をチェック（n/u・桁ミス確認）"
+                )
+                if st.button(_lot_btn_txt, type="primary", use_container_width=True, key=f"lot_var_go_{s_key}", disabled=not picked_lot_items):
+                    combined_lot_items = list(lot_var_st.get("base_items") or []) + list(picked_lot_items)
+                    p_df_v, l_recs_v, w_cnt_v = build_price_change_preview_rows(
+                        tc_l, combined_lot_items,
+                        member_cust_sku_map=member_cust_sku_map, cost_master_dict=cost_master_dict,
+                        member_default_min_map=member_default_min_map, jan_title_dict=jan_title_dict,
+                        resolve_lot_price_fn=resolve_lot_price_fn, resolve_sku_details_fn=resolve_sku_details_fn,
+                        norm_comp_fn=norm_comp_fn,
+                    )
+                    st.session_state[prev_key] = {"company": tc_l, "preview_df": p_df_v, "records": l_recs_v, "warn_cnt": w_cnt_v, "unresolved": lot_var_st.get("unresolved") or []}
+                    if lot_var_st.get("direct"):
+                        if tc_l and tc_l in grp_comp_list:
+                            st.session_state[f"_pending_lot_comp_{s_key}"] = tc_l
+                        st.session_state[lot_items_key] = l_recs_v
+                        st.session_state[lot_ver_key] = int(st.session_state.get(lot_ver_key, 0)) + 1
+                    st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
+                    st.rerun()
+            with lvb2:
+                if st.button("キャンセル", use_container_width=True, key=f"lot_var_clr_{s_key}"):
+                    st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
+                    st.rerun()
+
+        if lot_var_st.get("_open_modal"):
+            lot_var_st["_open_modal"] = False
+            _open_lot_variant_modal()
+        else:
+            _l_pend = ", ".join(str(v.get("base_code", "")) for v in lot_var_st["variants"])
+            lrb1, lrb2, lrb3 = st.columns([2.8, 1.4, 0.8])
+            with lrb1:
+                st.warning(f"🎨 カラー未確定の価格変更が保留中です（`{_l_pend}`）")
+            with lrb2:
+                if st.button("🎨 カラー選択ポップアップを開く", type="primary", use_container_width=True, key=f"lot_reopen_modal_{s_key}"):
+                    lot_var_st["_open_modal"] = True
+                    st.rerun()
+            with lrb3:
+                if st.button("破棄", use_container_width=True, key=f"lot_discard_modal_{s_key}"):
+                    st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
                     st.rerun()
 
 

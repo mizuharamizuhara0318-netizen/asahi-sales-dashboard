@@ -473,6 +473,7 @@ def render_quotation_view(ctx):
                     "base_items": list(_ai_xfer.get("items") or []),
                     "variants": list(_ai_xfer["variant_choices"]),
                     "unresolved": [],
+                    "_open_modal": True,
                 }
             if _ai_xfer.get("lot_records"):
                 st.session_state[f"lotmember_items_{s_key}"] = list(_ai_xfer["lot_records"])
@@ -490,9 +491,12 @@ def render_quotation_view(ctx):
             if _ai_xfer.get("variant_choices"):
                 st.session_state[f"_qnat_variants_{s_key}"] = {
                     "company": str(_ai_xfer.get("company") or ""),
-                    "mode": "append",
+                    "mode": "replace" if not _ai_xfer.get("items") else "append",
+                    "base_items": list(_ai_xfer.get("items") or []),
+                    "replaced_done": bool(_ai_xfer.get("items")),
                     "variants": list(_ai_xfer["variant_choices"]),
                     "unresolved": [],
+                    "_open_modal": True,
                 }
             if _ai_xfer.get("items"):
                 _xfer_rows = []
