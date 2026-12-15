@@ -10,6 +10,7 @@
   5. 処分品＆3ヶ月以上不動在庫（新商品除く）特価リスト算出＆社外配布用Excel生成
   6. バイヤー提出用「商品提案リストExcel（原価・粗利完全自動カット）」生成
 """
+from difflib import SequenceMatcher
 import io
 import math
 import re
@@ -44,6 +45,84 @@ def _norm_loose(text):
     s = unicodedata.normalize("NFKC", str(text)).strip().lower()
     s = re.sub(r'[\s\u3000\xa0・･\-‐ー（）()「」『』【】、,。.:：/／]+', '', s)
     return s
+
+
+def to_hiragana_norm(text):
+    """カタカナをひらがなへ統一し、記号・空白を除去したあいまい検索用正規化文字列を返す"""
+    if text is None:
+        return ""
+    s = unicodedata.normalize("NFKC", str(text)).strip().lower()
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        if 0x30A1 <= cp <= 0x30F6:
+            out.append(chr(cp - 0x60))
+        else:
+            out.append(ch)
+    h = "".join(out)
+    h = re.sub(r'[\s\u3000\xa0・･\-‐ー（）()「」『』【】、,。.:：/／?!！？]+', '', h)
+    return h
+
+
+def fuzzy_match_skus_by_jp_name(query_terms, sku_name_map, *, min_score=0.52, max_results=12):
+    """
+    日本語の商品名あいまい検索（純粋関数）：
+    - 例：「ダンボールストッカー」→「段ボールストッカー」、「ドアノブレバー」→「簡単取付 ドアレバー」、
+      「ぶざー」→「防犯ブザー」、「といれ」→「緊急トイレ」等をカタカナ/ひらがな統一＋連続一致＋類似度で救済。
+    - 品番指定クエリでは呼ばず、日本語商品名が通常一致0件だった時のみ使用する安全設計。
+    Returns: [(sku, score), ...] 降順
+    """
+    if not query_terms or not sku_name_map:
+        return []
+    raw_q = " ".join(str(t).strip() for t in (query_terms if isinstance(query_terms, (list, tuple)) else [query_terms]) if str(t).strip())
+    q_h = to_hiragana_norm(raw_q)
+    if len(q_h) < 2:
+        return []
+
+    # 2文字バイグラム集合（日本語あいまい一致に強い）
+    def _bigrams(s):
+        return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else ({s} if s else set())
+
+    q_bg = _bigrams(q_h)
+    scored = []
+    for sk, nm in sku_name_map.items():
+        nm_s = str(nm or "").strip()
+        if not nm_s:
+            continue
+        nm_h = to_hiragana_norm(nm_s)
+        if len(nm_h) < 2:
+            continue
+
+        # 1) ひらがな統一の完全包含（最優先：例「ぶざー」∈「ぼうはんぶざー」、「だんぼーるすとっかー」等）
+        if q_h in nm_h:
+            score = 0.95 + min(0.04, len(q_h) / max(len(nm_h), 1) * 0.04)
+            scored.append((sk, score))
+            continue
+
+        # 2) 最長共通部分列（LCS）＆ バイグラム再現率（例：「だんぼーるすとっかー」vs「段ぼーるすとっかー」→「ぼーるすとっかー」が8文字一致！）
+        sm = SequenceMatcher(None, q_h, nm_h)
+        longest_blk = max((b.size for b in sm.get_matching_blocks()), default=0)
+        lcs_cov = longest_blk / max(len(q_h), 1)
+        nm_bg = _bigrams(nm_h)
+        bg_recall = (len(q_bg & nm_bg) / max(len(q_bg), 1)) if q_bg else 0.0
+        # 全一致ブロックの合計文字数カバー率（例：「どあのぶればー」vs「かんたんとりつけどあればー」→「どあ」+「ればー」=5/7文字一致！）
+        total_match_chars = sum(b.size for b in sm.get_matching_blocks() if b.size >= 2)
+        char_cov = total_match_chars / max(len(q_h), 1)
+
+        score = max(lcs_cov * 0.92, char_cov * 0.85, bg_recall * 0.88, sm.ratio() * 0.90)
+        if longest_blk >= 4 and lcs_cov >= 0.50:
+            score = max(score, 0.72 + lcs_cov * 0.2)
+        if score >= float(min_score):
+            scored.append((sk, round(score, 4)))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda x: x[1], reverse=True)
+    top_sc = scored[0][1]
+    # トップ候補から大きく離れた無関係品は切り捨て（例：「段ボールストッカー」0.88 vs 「ダンボールクリップ」0.45）
+    cutoff = max(float(min_score), top_sc - 0.14)
+    filtered = [(sk, sc) for sk, sc in scored if sc >= cutoff]
+    return filtered[:max_results]
 
 
 def _strip_corp(text):
@@ -137,25 +216,70 @@ def _build_sku_lookup_index(all_skus, jan_master_dict=None, jan_title_dict=None,
     return exact_up, nodash_up, sku_list, jan_to_sku, name_pairs
 
 
-def _resolve_single_sku_token(tok_up, exact_up, nodash_up, sku_list):
+def _strict_prefix_match(sku_up, pref_up):
+    if not sku_up or not pref_up or not sku_up.startswith(pref_up):
+        return False
+    p_len = len(pref_up)
+    if len(sku_up) == p_len:
+        return True
+    nxt = sku_up[p_len]
+    if pref_up[-1].isdigit():
+        return (not nxt.isdigit()) and (nxt.isalpha() or nxt in ("-", "_"))
+    return True
+
+
+def _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list):
+    """
+    1つの品番トークンから (確定1品番, カラー/仕様バリエーション候補リスト) を返す。
+    例：
+      - "ABO-08PK" → ("ABO-08PK", [])
+      - "ABO-08"   → ("", ["ABO-08BL", "ABO-08PK", "ABO-08YE"])  ※カラー選択対象！
+      - "ADS-001"  → ("", ["ADS-001BK", "ADS-001WH"])            ※カラー選択対象！
+    """
     if tok_up in exact_up:
-        return exact_up[tok_up]
+        return exact_up[tok_up], []
     nd = re.sub(r'[-_\s]+', '', tok_up)
     if nd in nodash_up:
-        return sorted(nodash_up[nd], key=len)[0]
-    # 前方一致（例：ABO-2830 → ABO-2830A）
-    pref = [s for s in sku_list if unicodedata.normalize("NFKC", s).upper().startswith(tok_up)]
+        return sorted(nodash_up[nd], key=len)[0], []
+
+    m_sp = re.match(r'^([A-Z]{2,5})([0-9].*)$', tok_up)
+    alt_tok = f"{m_sp.group(1)}-{m_sp.group(2)}" if m_sp else tok_up
+    if alt_tok in exact_up:
+        return exact_up[alt_tok], []
+
+    # 厳密境界での前方一致（ABO-08 → ABO-08PK/BL/YE。ABO-080 は絶対に混ぜない！）
+    pref = sorted({
+        s for s in sku_list
+        if _strict_prefix_match(unicodedata.normalize("NFKC", s).upper(), tok_up)
+        or _strict_prefix_match(unicodedata.normalize("NFKC", s).upper(), alt_tok)
+    })
     if len(pref) == 1:
-        return pref[0]
-    # 後方・部分一致（例：08PK → ABO-08PK、2830A → ABO-2830A、2830 → ABO-2830A）
+        return pref[0], []
+    if len(pref) >= 2:
+        return "", pref
+
+    # 後方・部分一致（例：08PK → ABO-08PK、2830 → ABO-2830A / ABO-2830N）
     if len(nd) >= 4:
-        ends = [s for s in sku_list if re.sub(r'[-_\s]+', '', unicodedata.normalize("NFKC", s).upper()).endswith(nd)]
-        if ends:
-            return sorted(ends, key=len)[0]
-        cont = [s for s in sku_list if nd in re.sub(r'[-_\s]+', '', unicodedata.normalize("NFKC", s).upper())]
-        if cont:
-            return sorted(cont, key=len)[0]
-    return ""
+        if nd[-1].isdigit():
+            pat_n = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(nd)}(?:$|[^0-9])')
+            hits_n = sorted({s for s in sku_list if pat_n.match(unicodedata.normalize("NFKC", s).upper())})
+            if len(hits_n) == 1:
+                return hits_n[0], []
+            if len(hits_n) >= 2:
+                return "", hits_n
+        else:
+            pat_s = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(nd)}$')
+            hits_s = sorted({s for s in sku_list if pat_s.match(unicodedata.normalize("NFKC", s).upper())})
+            if len(hits_s) == 1:
+                return hits_s[0], []
+            if len(hits_s) >= 2:
+                return "", hits_s
+    return "", []
+
+
+def _resolve_single_sku_token(tok_up, exact_up, nodash_up, sku_list):
+    sk, _ = _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list)
+    return sk
 
 
 def _parse_segment_qty_and_price(seg_text, mode="quote", matched_sku=""):
@@ -227,16 +351,18 @@ def parse_natural_order_or_price_text(
     """
     text = unicodedata.normalize("NFKC", str(raw_text or "")).strip()
     if not text:
-        return {"company": "", "items": [], "unresolved_lines": []}
+        return {"company": "", "items": [], "variant_choices": [], "unresolved_lines": []}
 
     company = resolve_company_from_text(text, company_candidates or [], norm_comp_fn=norm_comp_fn)
     exact_up, nodash_up, sku_list, jan_to_sku, name_pairs = _build_sku_lookup_index(
         all_skus, jan_master_dict=jan_master_dict, jan_title_dict=jan_title_dict, excluded_skus=excluded_skus
     )
+    sku_title_map = {sk: str((jan_title_dict or {}).get(sk, "") or "") for sk in sku_list if (jan_title_dict or {}).get(sk)}
 
     # 1行の中に「、」「,」「と」で複数品番が入っている場合も分割して処理
     raw_lines = [ln.strip() for ln in re.split(r'[\r\n]+', text) if ln.strip()]
     items = []
+    variant_choices = []
     unresolved_lines = []
 
     for ln in raw_lines:
@@ -245,62 +371,72 @@ def parse_natural_order_or_price_text(
         if not ln_clean:
             continue
 
-        # 1行内に複数の品番トークンがあるかチェック（例：「ABO-2830Aを50個とABO-2710Aを30個」）
+        # 1行内に複数の品番トークンがあるかチェック（例：「ABO-2830Aを50個とABO-08を30個」）
         ln_up = ln_clean.upper()
-        found_spans = []
+        found_spans = []  # (start, end, sku_or_base, match_type, variant_list)
 
         # JAN13桁
         for m in _JAN_13_RE.finditer(ln_clean):
             sk_j = jan_to_sku.get(m.group(1), "")
             if sk_j:
-                found_spans.append((m.start(), m.end(), sk_j, "JAN一致"))
+                found_spans.append((m.start(), m.end(), sk_j, "JAN一致", []))
 
-        # 英数字品番
+        # 英数字品番（単一確定 OR カラー/仕様バリエーション候補）
         for m in _SKU_FULL_RE.finditer(ln_up):
-            if any(not (m.end() <= s0 or m.start() >= e0) for s0, e0, _, _ in found_spans):
+            if any(not (m.end() <= s0 or m.start() >= e0) for s0, e0, _, _, _ in found_spans):
                 continue
-            sk_f = _resolve_single_sku_token(m.group(0), exact_up, nodash_up, sku_list)
+            sk_f, v_cands = _resolve_sku_candidates_for_token(m.group(0), exact_up, nodash_up, sku_list)
             if sk_f:
-                found_spans.append((m.start(), m.end(), sk_f, "品番一致"))
+                found_spans.append((m.start(), m.end(), sk_f, "品番一致", []))
+            elif v_cands:
+                found_spans.append((m.start(), m.end(), m.group(0), "カラー選択", v_cands))
 
-        # 省略・うろ覚え品番（例：08PK、2830A）※フル品番や価格・数量と重ならない部分のみ
+        # 省略・うろ覚え品番（例：08PK、2830）※フル品番や価格・数量と重ならない部分のみ
         if not found_spans:
             ln_no_price_qty = _DATE_OR_TEL_RE.sub(" ", ln_up)
             ln_no_price_qty = _PRICE_RE.sub(" ", ln_no_price_qty)
             ln_no_price_qty = _QTY_EXPLICIT_RE.sub(" ", ln_no_price_qty)
             for m in _SKU_PARTIAL_RE.finditer(ln_no_price_qty):
                 tok = m.group(0)
-                # 純数字のみの場合は4桁以上かつ既存品番に唯一または明確に一致するものだけ採用
                 if tok.isdigit() and len(tok) < 4:
                     continue
-                sk_p = _resolve_single_sku_token(tok, exact_up, nodash_up, sku_list)
+                sk_p, v_cands_p = _resolve_sku_candidates_for_token(tok, exact_up, nodash_up, sku_list)
                 if sk_p:
-                    found_spans.append((m.start(), m.end(), sk_p, "部分品番一致"))
+                    found_spans.append((m.start(), m.end(), sk_p, "部分品番一致", []))
+                elif v_cands_p:
+                    found_spans.append((m.start(), m.end(), tok, "カラー選択", v_cands_p))
 
         found_spans.sort(key=lambda x: x[0])
 
         if found_spans:
-            for i_sp, (st_i, en_i, sk_hit, m_kind) in enumerate(found_spans):
+            for i_sp, (st_i, en_i, sk_hit, m_kind, v_cands) in enumerate(found_spans):
                 next_st = found_spans[i_sp + 1][0] if i_sp + 1 < len(found_spans) else len(ln_clean)
                 seg = ln_clean[en_i:next_st]
-                # 後ろに数字が無ければ直前も参照（例：「50個 ABO-2830A」）
                 qty_v, price_v = _parse_segment_qty_and_price(seg, mode=mode, matched_sku=sk_hit)
                 if qty_v is None and price_v is None and st_i > 0:
                     prev_en = found_spans[i_sp - 1][1] if i_sp > 0 else 0
                     qty_v, price_v = _parse_segment_qty_and_price(ln_clean[prev_en:st_i], mode=mode, matched_sku=sk_hit)
-                items.append({
-                    "sku": sk_hit,
-                    "qty": max(1, int(qty_v)) if qty_v is not None else 1,
-                    "price": int(price_v) if price_v is not None else None,
-                    "raw_line": ln,
-                    "match_type": m_kind,
-                })
+                if v_cands:
+                    variant_choices.append({
+                        "base_code": sk_hit,
+                        "candidates": list(v_cands),
+                        "qty": max(1, int(qty_v)) if qty_v is not None else 1,
+                        "price": int(price_v) if price_v is not None else None,
+                        "raw_line": ln,
+                    })
+                else:
+                    items.append({
+                        "sku": sk_hit,
+                        "qty": max(1, int(qty_v)) if qty_v is not None else 1,
+                        "price": int(price_v) if price_v is not None else None,
+                        "raw_line": ln,
+                        "match_type": m_kind,
+                    })
             continue
 
-        # 品番が見つからない行：商品名キーワード一致を試みる（数量または単価がある場合のみ誤爆防止）
+        # 品番が見つからない行：商品名キーワード一致（＋あいまい検索救済）を試みる
         qty_v, price_v = _parse_segment_qty_and_price(ln_clean, mode=mode)
         if qty_v is not None or price_v is not None:
-            # 会社名や単位・数字を削って商品名候補を抽出
             rem = _PRICE_RE.sub(" ", ln_clean)
             rem = _QTY_EXPLICIT_RE.sub(" ", rem)
             if company:
@@ -308,25 +444,37 @@ def parse_natural_order_or_price_text(
                 c_core = _strip_corp(company)
                 if len(c_core) >= 2:
                     rem = re.sub(re.escape(c_core), " ", rem, flags=re.IGNORECASE)
-            rem_norm = _norm_loose(re.sub(r'(?:見積|価格|単価|変更|お願い|します|ください|に|を|へ|の|で|と|株式会社|様|御中|\d+)', '', rem))
-            best_sk = ""
+            rem_clean = re.sub(r'(?:見積|価格|単価|変更|お願い|します|ください|に|を|へ|の|で|と|株式会社|様|御中|\d+)', '', rem).strip()
+            rem_norm = _norm_loose(rem_clean)
+            hit_skus_nm = []
             if len(rem_norm) >= 3:
                 hits_nm = [(sk, nm_n) for sk, nm_n in name_pairs if rem_norm in nm_n]
                 if hits_nm:
                     hits_nm.sort(key=lambda x: len(x[1]))
-                    best_sk = hits_nm[0][0]
-            if best_sk:
+                    min_len = len(hits_nm[0][1])
+                    hit_skus_nm = [sk for sk, nm_n in hits_nm if len(nm_n) <= min_len + 4][:8]
+                else:
+                    fz = fuzzy_match_skus_by_jp_name(rem_clean, sku_title_map, min_score=0.58, max_results=6)
+                    hit_skus_nm = [sk for sk, _ in fz]
+            if len(hit_skus_nm) == 1:
                 items.append({
-                    "sku": best_sk,
+                    "sku": hit_skus_nm[0],
                     "qty": max(1, int(qty_v)) if qty_v is not None else 1,
                     "price": int(price_v) if price_v is not None else None,
                     "raw_line": ln,
                     "match_type": "商品名一致",
                 })
+            elif len(hit_skus_nm) >= 2:
+                variant_choices.append({
+                    "base_code": rem_clean[:16] or "候補選択",
+                    "candidates": hit_skus_nm,
+                    "qty": max(1, int(qty_v)) if qty_v is not None else 1,
+                    "price": int(price_v) if price_v is not None else None,
+                    "raw_line": ln,
+                })
             else:
                 unresolved_lines.append(ln)
         else:
-            # 英数字らしきコードが書いてあるのに見つからなかった行だけ未解決リストへ
             if _SKU_FULL_RE.search(ln_up):
                 unresolved_lines.append(ln)
 
@@ -348,7 +496,7 @@ def parse_natural_order_or_price_text(
             idx_by_sku[sk] = len(merged)
             merged.append(dict(it))
 
-    return {"company": company, "items": merged, "unresolved_lines": unresolved_lines}
+    return {"company": company, "items": merged, "variant_choices": variant_choices, "unresolved_lines": unresolved_lines}
 
 
 def build_bulk_stock_check_df(

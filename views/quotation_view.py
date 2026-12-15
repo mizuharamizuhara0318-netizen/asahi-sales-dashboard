@@ -477,6 +477,13 @@ def render_quotation_view(ctx):
                 st.session_state[f"_pending_quote_nat_txt_{s_key}"] = str(_ai_xfer["raw_text"])
             if _ai_xfer.get("company"):
                 st.session_state[f"_pending_quote_comp_{s_key}"] = str(_ai_xfer["company"])
+            if _ai_xfer.get("variant_choices"):
+                st.session_state[f"_qnat_variants_{s_key}"] = {
+                    "company": str(_ai_xfer.get("company") or ""),
+                    "mode": "append",
+                    "variants": list(_ai_xfer["variant_choices"]),
+                    "unresolved": [],
+                }
             if _ai_xfer.get("items"):
                 _xfer_rows = []
                 _xc = str(_ai_xfer.get("company") or "")

@@ -24,6 +24,7 @@ import streamlit as st
 from core.chat_datagen import (
     build_bulk_stock_check_df,
     build_price_change_preview_rows,
+    fuzzy_match_skus_by_jp_name,
     parse_natural_order_or_price_text,
 )
 from core.inventory_calc import (
@@ -4390,11 +4391,15 @@ def render_ai_assistant_view(ctx):
                 norm_comp_fn=_norm_comp_key_strict,
                 mode=p_mode_ai,
             )
-            if not p_out["items"]:
-                st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個`）を含めて貼り付けてください。")
+            if not p_out["items"] and not p_out.get("variant_choices"):
+                st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個` や `ABO-08 50個`）を含めて貼り付けてください。")
             elif btn_ai_stk:
+                stk_items_ai = list(p_out["items"])
+                for _vc_ai in (p_out.get("variant_choices") or []):
+                    for _vc_sk in _vc_ai["candidates"]:
+                        stk_items_ai.append({"sku": _vc_sk, "qty": _vc_ai["qty"]})
                 stk_df_ai, rep_ai = build_bulk_stock_check_df(
-                    p_out["items"],
+                    stk_items_ai,
                     logi_inv_map=logi_inv_map,
                     yayoi_kakuho_map=yayoi_kakuho_map,
                     hacchu_master_map=hacchu_master_map,
@@ -4406,6 +4411,7 @@ def render_ai_assistant_view(ctx):
                     "tab": "quote",
                     "company": p_out["company"],
                     "items": p_out["items"],
+                    "variant_choices": p_out.get("variant_choices") or [],
                     "raw_text": ai_cp_txt,
                 }
                 st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
@@ -4463,6 +4469,29 @@ def render_ai_assistant_view(ctx):
         )
 
         intent = parsed["intent"]
+        # ★ 日本語商品名のあいまい検索救済（品番未指定かつ通常一致0件の時のみ発動：ダンボールストッカー・ぶざー・といれ等の表記ゆれで0件を防ぐ！）
+        _no_prod_hit = (not parsed.get("exact_skus")) and (not parsed.get("prefix_skus")) and (not parsed.get("product_keywords"))
+        _unres_terms = parsed.get("unresolved_terms") or []
+        if _no_prod_hit and _unres_terms and intent in ("not_found", "inventory"):
+            _sku_title_pool = {}
+            for _sk_f in all_skus:
+                _nm_f = str((jan_title_dict or {}).get(_sk_f) or (logi_inv_map or {}).get(_sk_f, {}).get("name") or "").strip()
+                if _nm_f:
+                    _sku_title_pool[_sk_f] = _nm_f
+            if df is not None and not df.empty and "商品コード" in df.columns and "商品名" in df.columns:
+                for _sk_d, _nm_d in df.dropna(subset=["商品コード", "商品名"]).drop_duplicates("商品コード")[["商品コード", "商品名"]].values:
+                    if str(_sk_d) not in _sku_title_pool:
+                        _sku_title_pool[str(_sk_d)] = str(_nm_d)
+            _fz_hits = fuzzy_match_skus_by_jp_name(_unres_terms, _sku_title_pool, min_score=0.52, max_results=10)
+            if _fz_hits:
+                parsed["exact_skus"] = [_sk_h for _sk_h, _ in _fz_hits]
+                parsed["resolution_notes"] = list(parsed.get("resolution_notes") or []) + [
+                    f"💡 商品名のあいまい検索で「{' / '.join(_unres_terms)}」から {len(_fz_hits)}品番を自動抽出しました"
+                ]
+                _has_inv_hint = any(k in active_prompt for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "ある？", "ある?", "いける", "行ける", "足りる", "出せる"))
+                intent = "inventory" if (intent == "inventory" or _has_inv_hint or is_stock_quick_mode) else "product_sales"
+                parsed["intent"] = intent
+
         # 外出先在庫チャットモード中は、商品名だけ入力（「ダンボールストッカー」「ドアノブレバー」等）でも在庫照会へ直行！
         if is_stock_quick_mode and intent == "product_sales" and not any(k in active_prompt for k in ("売上", "販売金額", "売れ数", "ランキング", "推移", "前年")):
             intent = "inventory"
