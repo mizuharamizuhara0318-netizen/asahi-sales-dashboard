@@ -5067,6 +5067,36 @@ def render_ai_assistant_view(ctx):
                     render_universal_table(res["df"].head(200), max_h=340)
             st.stop()
 
+    # ★ 在庫照会で1件もヒットしなかった場合：原因診断を必ず表示（無言で何も出ない状態をなくす）
+    if cur_parsed.get("intent") == "inventory":
+        _inv_df_chk = res.get("df")
+        if not (isinstance(_inv_df_chk, pd.DataFrame) and not _inv_df_chk.empty):
+            _kw_lbl = " / ".join(_format_clause_label(k) for k in (cur_parsed.get("product_keywords") or [])) or "（なし）"
+            st.error("🔎 該当する在庫品番が見つかりませんでした。")
+            st.markdown(
+                f"- 解釈した検索条件：`{_kw_lbl}` ／ 品番：`{', '.join(cur_parsed.get('exact_skus') or []) or '（なし）'}`\n"
+                f"- 照合対象：ロジザード登録 **{len(logi_inv_map or {}):,}品番** ／ 商品名マスタ **{len(jan_title_dict or {}):,}品番**\n"
+                f"- 商品名の一部（例：`ストッカー`）や、品番（例：`ADS-001`）でもお試しください。"
+            )
+            _pool_dbg = {}
+            for _sk_d in set(list((logi_inv_map or {}).keys()) + list((jan_title_dict or {}).keys())):
+                _nm_d = str((jan_title_dict or {}).get(_sk_d) or (logi_inv_map or {}).get(_sk_d, {}).get("name") or "").strip()
+                if _nm_d:
+                    _pool_dbg[_sk_d] = _nm_d
+            _q_dbg = re.sub(r'(在庫数|在庫確認|在庫|の|は|？|\?|\s)+', '', unicodedata.normalize("NFKC", cur_item["query"]))
+            _near = fuzzy_match_skus_by_jp_name(_q_dbg, _pool_dbg, min_score=0.35, max_results=8)
+            if _near:
+                st.caption("💡 近い商品候補（クリックで在庫確認）：")
+                _nc = st.columns(min(len(_near), 4))
+                for _ni, (_nsk, _nsc) in enumerate(_near[:8]):
+                    with _nc[_ni % len(_nc)]:
+                        if st.button(f"{_nsk} {_pool_dbg.get(_nsk, '')[:14]}", key=f"ai_inv_near_{act_idx}_{_ni}", use_container_width=True):
+                            st.session_state["_ai_override_sku"] = _nsk
+                            st.session_state["_ai_pending_prompt"] = f"{_nsk} の在庫数"
+                            st.session_state["_ai_pending_fresh"] = True
+                            st.rerun()
+            st.stop()
+
     # 1) 4つのKPIカード
     _render_kpi_cards_html(res.get("kpis") or [])
 
