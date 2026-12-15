@@ -409,15 +409,22 @@ _QUERY_STOP_PHRASES = sorted([
     "以下", "未満", "以上", "超え", "より少ない", "より多い", "より低い", "より高い", "下回る", "上回る", "以内",
 ], key=len, reverse=True)
 
-# 営業現場でよく使われる言い換え・修飾語グループ（例：「防災トイレ」→「防災/緊急/災害/非常/簡易/携帯 × トイレ」）
+# 営業現場でよく使われる言い換え・修飾語グループ（例：「防災トイレ」「ダンボールストッカー」「ドアノブレバー」）
 _SYNONYM_GROUPS = [
     ("防災", "緊急", "災害", "非常", "非常用", "災害用", "簡易", "携帯", "避難"),
+    ("ダンボール", "段ボール", "だんぼーる"),
+    ("ドアノブレバー", "ドアレバー", "ドアノブ"),
     ("ろうそく", "ローソク", "ロウソク", "キャンドル"),
     ("線香", "せんこう", "お線香"),
     ("ライト", "ランタン", "懐中電灯", "ランプ"),
     ("電池", "乾電池", "バッテリー"),
     ("ウォーター", "給水", "水のう"),
     ("はさみ", "ハサミ", "鋏"),
+    ("しっぷ", "シップ", "湿布"),
+    ("まごの手", "孫の手", "まごのて"),
+    ("ほこり", "ホコリ", "埃"),
+    ("すべり止め", "滑り止め", "スベリ止め"),
+    ("マグネット", "磁石", "まぐねっと"),
 ]
 
 
@@ -435,8 +442,13 @@ def _split_compound_jp(word):
     if len(w) < 4:
         return []
     splits = []
-    # 1) 既知の修飾語接頭辞
-    prefixes = ("非常用", "災害用", "防災用", "携帯用", "家庭用", "業務用", "防臭", "抗菌", "消臭", "防災", "緊急", "災害", "非常", "簡易", "携帯", "避難", "電気", "充電", "乾電池", "ソーラー", "ミニ", "LED", "led")
+    # 1) 既知の修飾語接頭辞（カタカナ複合語「ダンボールストッカー」「ドアノブレバー」等も確実に分解）
+    prefixes = (
+        "非常用", "災害用", "防災用", "携帯用", "家庭用", "業務用", "防臭", "抗菌", "消臭",
+        "ダンボール", "段ボール", "だんぼーる", "ドアノブ", "ドア", "コンセント", "マグネット",
+        "スマホ", "タブレット", "キッチン", "トイレ", "テレビ", "エアコン", "冷蔵庫", "洗濯機",
+        "防災", "緊急", "災害", "非常", "簡易", "携帯", "避難", "電気", "充電", "乾電池", "ソーラー", "ミニ", "LED", "led",
+    )
     for pf in prefixes:
         if w.lower().startswith(pf.lower()) and len(w) - len(pf) >= 2:
             splits.append((w[:len(pf)], w[len(pf):]))
@@ -495,6 +507,8 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
 
     for sp in _QUERY_STOP_PHRASES:
         work = work.replace(sp, " ")
+    # 「ドアノブレバーある？」「電池チェッカーありますか？」等の文末語を安全に除去
+    work = re.sub(r'(?:ありますか|ありませんか|あるかな|あるか|ある|ですか|ますか)(?=$|[\s\u3000?!！？、。])', ' ', work)
 
     raw_chunks = re.split(r'[\s\u3000,、。・/／「」『』（）()【】?!！？]+', work)
     confirmed = []
@@ -4449,6 +4463,10 @@ def render_ai_assistant_view(ctx):
         )
 
         intent = parsed["intent"]
+        # 外出先在庫チャットモード中は、商品名だけ入力（「ダンボールストッカー」「ドアノブレバー」等）でも在庫照会へ直行！
+        if is_stock_quick_mode and intent == "product_sales" and not any(k in active_prompt for k in ("売上", "販売金額", "売れ数", "ランキング", "推移", "前年")):
+            intent = "inventory"
+            parsed["intent"] = "inventory"
         cand_customers = parsed["customers"]
         result = None
 
@@ -4969,9 +4987,9 @@ def render_ai_assistant_view(ctx):
                     )
                 except Exception:
                     pass
-            # 在庫即答時は重いPPTX生成をスキップし、全件一覧表は折りたたみにして超高速＆スクロールゼロ！
+            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！
             if isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty:
-                with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=(len(_stk_targets) > 1 and not is_stock_quick_mode)):
+                with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=True):
                     render_universal_table(res["df"].head(200), max_h=340)
             st.stop()
 

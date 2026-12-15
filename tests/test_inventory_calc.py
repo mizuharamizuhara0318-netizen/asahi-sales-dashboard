@@ -234,6 +234,45 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
         self.assertEqual(info_zero["rt_imm_free"], 0)
         self.assertEqual(info_zero["status_code"], "SHORT")
 
+    def test_japanese_name_stock_aliases_cardboard_stocker_and_door_lever(self):
+        all_skus = ["ADS-001BK", "ADS-001WH", "ADS-003", "AKS-101"]
+        titles = {
+            "ADS-001BK": "段ボールストッカー",
+            "ADS-001WH": "段ボールストッカー",
+            "ADS-003": "書いて消せるダンボールクリップ",
+            "AKS-101": "簡単取付 ドアレバー",
+        }
+        prod_norms = [f"{sk.lower()} {nm.lower()}" for sk, nm in titles.items()]
+        logi = {sk: {"good_qty": 100, "avail_qty": 100, "has_avail_col": True} for sk in all_skus}
+
+        # 「ダンボールストッカーの在庫」→「段ボールストッカー」2品番のみヒット（ダンボールクリップは混ざらない！）
+        p_ds = parse_sales_query(
+            "ダンボールストッカーの在庫",
+            all_customers=[], all_skus=all_skus, all_staffs=[],
+            valid_ym=["2026年12月"], latest_ym="2026年12月", fiscal_year=2026,
+            product_name_norms=prod_norms,
+        )
+        self.assertEqual(p_ds["intent"], "inventory")
+        r_ds = execute_inventory_query(
+            p_ds["exact_skus"], p_ds["prefix_skus"], product_keywords=p_ds["product_keywords"],
+            logi_inv_map=logi, yayoi_kakuho_map={}, hacchu_master_map={}, jan_title_dict=titles,
+        )
+        self.assertEqual(set(r_ds["df"]["商品コード"].tolist()), {"ADS-001BK", "ADS-001WH"})
+
+        # 「ドアノブレバーある？」→「簡単取付 ドアレバー」(AKS-101) がヒット！
+        p_dl = parse_sales_query(
+            "ドアノブレバーある？",
+            all_customers=[], all_skus=all_skus, all_staffs=[],
+            valid_ym=["2026年12月"], latest_ym="2026年12月", fiscal_year=2026,
+            product_name_norms=prod_norms,
+        )
+        self.assertEqual(p_dl["intent"], "inventory")
+        r_dl = execute_inventory_query(
+            p_dl["exact_skus"], p_dl["prefix_skus"], product_keywords=p_dl["product_keywords"],
+            logi_inv_map=logi, yayoi_kakuho_map={}, hacchu_master_map={}, jan_title_dict=titles,
+        )
+        self.assertEqual(set(r_dl["df"]["商品コード"].tolist()), {"AKS-101"})
+
 
 if __name__ == "__main__":
     unittest.main()

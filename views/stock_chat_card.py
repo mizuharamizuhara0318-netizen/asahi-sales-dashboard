@@ -252,15 +252,38 @@ def render_instant_stock_chat_card(
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
 
-    # 気配り④：1タップ返信文（社外秘マスク済み）＆ 社内確保依頼メモ ＆ 誰の確保か明細
+    # 気配り④：1タップ返信文（社外秘マスク済み）＆ 社内確保依頼メモ ＆ 誰の確保か明細（複数ヒット時は全ヒット品番を商品コード付きで一覧表示！）
     cust_reply, int_memo = build_stock_quick_reply_and_internal_memo(
         info, customer_name=customer_name, unit_price=unit_price, staff_name=staff_name
     )
-    sub_k_df = build_sku_kakuho_detail_df(yayoi_kakuho_df, active_sk)
+    kakuho_cols_with_sku = ["商品コード", "商品名", "受注日", "受注番号", "得意先名", "担当者", "倉庫", "確保残数", "納入期日", "備考"]
+    if yayoi_kakuho_df is not None and not yayoi_kakuho_df.empty and "商品コード" in yayoi_kakuho_df.columns:
+        sub_k_raw = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].astype(str).str.strip().isin(skus)].copy()
+        if not sub_k_raw.empty:
+            if "商品名" not in sub_k_raw.columns:
+                sub_k_raw["商品名"] = sub_k_raw["商品コード"].map(lambda s: str((jan_title_dict or {}).get(str(s).strip(), "")))
+            else:
+                sub_k_raw["商品名"] = sub_k_raw.apply(
+                    lambda r: str(r["商品名"]).strip() or str((jan_title_dict or {}).get(str(r["商品コード"]).strip(), "")),
+                    axis=1,
+                )
+            sort_cols = [c for c in ("商品コード", "受注日", "受注番号") if c in sub_k_raw.columns]
+            sort_asc = [True if c == "商品コード" else False for c in sort_cols]
+            sub_k_df = sub_k_raw.sort_values(by=sort_cols, ascending=sort_asc).reset_index(drop=True)
+            sub_k_df = sub_k_df[[c for c in kakuho_cols_with_sku if c in sub_k_df.columns]]
+        else:
+            sub_k_df = pd.DataFrame(columns=kakuho_cols_with_sku)
+    else:
+        sub_k_df = pd.DataFrame(columns=kakuho_cols_with_sku)
+
+    kakuho_tab_lbl = (
+        f"🔒 誰の確保か？（全{len(skus)}品番・{len(sub_k_df)}件）" if len(skus) > 1
+        else f"🔒 誰の確保か？（{len(sub_k_df)}件）"
+    )
     ex1, ex2, ex3 = st.tabs([
         "✉️ お客様返信文（社外秘マスク済）",
         "📌 社内確保依頼メモ",
-        f"🔒 誰の確保か？（{len(sub_k_df)}件）",
+        kakuho_tab_lbl,
     ])
     with ex1:
         st.code(cust_reply, language="text")
@@ -269,8 +292,8 @@ def render_instant_stock_chat_card(
     with ex3:
         if not sub_k_df.empty:
             if render_universal_table_fn:
-                render_universal_table_fn(sub_k_df, max_h=220)
+                render_universal_table_fn(sub_k_df, max_h=240)
             else:
                 st.dataframe(sub_k_df, use_container_width=True, hide_index=True)
         else:
-            st.info(f"現在 `{active_sk}` の弥生・在庫確保明細はありません。")
+            st.info(f"現在該当品番（{', '.join(skus[:5])}）の弥生・在庫確保明細はありません。")
