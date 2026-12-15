@@ -44,9 +44,13 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
         avail = int(clean_num(r.get("出荷可能数", 0))) if has_avail_col else qty
         inc = int(clean_num(r.get("入荷予定数", 0)))
 
+        raw_nm = r.get("商品名", "")
+        clean_nm = "" if (raw_nm is None or (isinstance(raw_nm, float) and pd.isna(raw_nm))) else str(raw_nm).strip()
+        if clean_nm.lower() in ("nan", "none"):
+            clean_nm = ""
         if sku not in logi_map:
             logi_map[sku] = {
-                "name": str(r.get("商品名", "")).strip(),
+                "name": clean_nm,
                 "wh_set": set(),
                 "has_avail_col": has_avail_col,
                 "good_qty": 0,
@@ -64,6 +68,8 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
                 "nagoya_uninsp": 0,
             }
         rec = logi_map[sku]
+        if (not rec.get("name")) and clean_nm:
+            rec["name"] = clean_nm
         if has_avail_col:
             rec["has_avail_col"] = True
         if wh_short and wh_short != "その他":
@@ -99,7 +105,7 @@ def parse_logizard_dataframe_into_map(ldf, logi_map):
 
 def _parse_any_dt(val, ref_year=None):
     """ISO文字列・YYYY/MM/DD HH:MM:SS・YYYY/MM/DD・MM/DD・Unix timestamp 等を datetime(naive JST) へ安全変換"""
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         if val <= 0:
@@ -110,15 +116,24 @@ def _parse_any_dt(val, ref_year=None):
         except Exception:
             return None
     if isinstance(val, datetime):
+        if val.tzinfo is not None:
+            from datetime import timezone
+            jst = timezone(timedelta(hours=9))
+            return val.astimezone(jst).replace(tzinfo=None)
         return val.replace(tzinfo=None)
     s = unicodedata.normalize("NFKC", str(val)).strip()
     if not s or s in ("-", "nan", "None") or s.startswith("0000"):
         return None
-    # ISO 8601 UTC ("...Z") は JST (+9h) へ変換
-    if s.endswith("Z") and "T" in s:
+    # ISO 8601 TZ付き ("...Z" / "+00:00" / "+09:00" / 小数秒あり) はすべて正確に JST へ変換
+    if "T" in s and (s.endswith("Z") or re.search(r'[+-]\d{2}:?\d{2}$', s)):
         try:
-            dt_u = datetime.fromisoformat(s.replace("Z", "+00:00"))
-            return (dt_u + timedelta(hours=9)).replace(tzinfo=None)
+            from datetime import timezone
+            s_iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            # Python 3.10 互換：小数秒が1〜6桁以外のとき6桁へ丸め
+            s_iso = re.sub(r'\.(\d{1,9})([+-])', lambda m: "." + (m.group(1) + "000000")[:6] + m.group(2), s_iso)
+            dt_u = datetime.fromisoformat(s_iso)
+            jst = timezone(timedelta(hours=9))
+            return dt_u.astimezone(jst).replace(tzinfo=None)
         except Exception:
             pass
     # YYYY/MM/DD HH:MM(:SS) または YYYY-MM-DD HH:MM(:SS)（時刻を絶対に切り捨てない！）
@@ -146,6 +161,9 @@ def _parse_any_dt(val, ref_year=None):
     try:
         ts = pd.to_datetime(s, errors="coerce")
         if pd.notna(ts):
+            if getattr(ts, "tzinfo", None) is not None:
+                from datetime import timezone
+                return ts.to_pydatetime().astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None)
             return ts.to_pydatetime().replace(tzinfo=None)
     except Exception:
         pass
@@ -162,11 +180,16 @@ def resolve_valid_incoming_qty(logi_inc, sheet_inc, inc_date_str, ref_dt=None):
     if s_q <= 0:
         return l_q
     ref = ref_dt or _now_jst_safe()
-    inc_dt = _parse_any_dt(inc_date_str, ref_year=ref.year)
+    raw_s = unicodedata.normalize("NFKC", str(inc_date_str or "")).strip()
+    has_explicit_year = bool(re.search(r'20\d{2}', raw_s))
+    inc_dt = _parse_any_dt(raw_s, ref_year=ref.year)
     if inc_dt is not None:
-        # 年またぎ補正（12月に「1/15」が書かれていたら翌年扱い）
-        if (ref.month >= 11 and inc_dt.month <= 2) and inc_dt < ref - timedelta(days=180):
-            inc_dt = inc_dt.replace(year=ref.year + 1)
+        # 年またぎ補正は年省略（MM/DD）のときのみ適用（明示年ありの過去日を翌年へ書き換えない！）
+        if not has_explicit_year:
+            if (ref.month >= 11 and inc_dt.month <= 2) and inc_dt < ref - timedelta(days=180):
+                inc_dt = inc_dt.replace(year=ref.year + 1)
+            elif (ref.month <= 2 and inc_dt.month >= 11) and inc_dt > ref + timedelta(days=180):
+                inc_dt = inc_dt.replace(year=ref.year - 1)
         if inc_dt.date() < (ref.date() - timedelta(days=2)):
             return l_q
     return max(l_q, s_q)
@@ -228,9 +251,9 @@ def sanitize_b2b_orders_for_rt_stock(
 
         bucket = None
         if commit_dt is not None:
-            # 基準日 D 以降に出荷完了した分（時刻付きなら日時比較、日付のみなら日付比較）
-            has_time = (":" in commit_s)
-            if (has_time and commit_dt >= anc) or ((not has_time) and commit_dt.date() >= anc_date):
+            # 基準日 D 以降に出荷完了した分（時刻付きなら日時比較、日付のみ／00:00:00 ゼロ埋めなら日付比較）
+            has_nonzero_time = (":" in commit_s) and not (commit_dt.hour == 0 and commit_dt.minute == 0 and commit_dt.second == 0)
+            if (has_nonzero_time and commit_dt >= anc) or ((not has_nonzero_time) and commit_dt.date() >= anc_date):
                 bucket = today_shipped_map
         else:
             # 未出荷分：76日超ゾンビ注文は隔離
@@ -310,7 +333,8 @@ def evaluate_four_source_freshness(
             reasons.append("青山倉庫CSVが未取得")
         if dt_ng is None:
             reasons.append("名古屋倉庫CSVが未取得")
-        if dt_ao is not None and dt_ng is not None and abs((dt_ao - dt_ng).total_seconds()) > 24 * 3600:
+        wh_gap_over_24h = (dt_ao is not None and dt_ng is not None and abs((dt_ao - dt_ng).total_seconds()) > 24 * 3600)
+        if wh_gap_over_24h:
             reasons.append("青山と名古屋で更新日時に24時間以上のズレあり")
         if logi_h is not None and logi_h > 48:
             reasons.append(f"ロジザード在庫が {int(logi_h)}時間前のデータです")
@@ -318,10 +342,12 @@ def evaluate_four_source_freshness(
             reasons.append("B2Bリアルタイム受注キャッシュ未取得（当日注文の差引なし）")
         elif b2b_h > 24:
             reasons.append(f"B2B受注キャッシュが {int(b2b_h)}時間前です")
+        if kk_h is not None and kk_h > 48:
+            reasons.append(f"弥生在庫確保ファイルが {int(kk_h)}時間前です")
 
         if (dt_ao is None or dt_ng is None) or (logi_h is not None and logi_h > 48) or (b2b_h is not None and b2b_h > 36):
             grade = "C"
-        elif (logi_h is not None and logi_h <= 26) and (b2b_h is not None and b2b_h <= 6):
+        elif (not wh_gap_over_24h) and (logi_h is not None and logi_h <= 26) and (b2b_h is not None and b2b_h <= 6):
             grade = "A"
         else:
             grade = "B"
@@ -412,11 +438,11 @@ def compute_pseudo_rt_sku_stock(
     inc_date = str(h_inf.get("incoming_date", "") or "").strip()
     valid_inc = resolve_valid_incoming_qty(logi_inc, h_inf.get("sheet_incoming", 0), inc_date, ref_dt=now_dt)
 
-    # 疑似RTのB2B差引：当日出荷済分は確実に差引、未出荷分のみ朝8:30既引当との重複を相殺
+    # 疑似RTのB2B差引：当日出荷済＋アクティブ未出荷の合計から、朝8:30時点でロジザード既引当済みの分を相殺（14:00出荷時の二重控除を完全防止！）
     b2b_shipped_today = int(clean_num((b2b.get("today_shipped_map") or {}).get(sk, 0)))
     b2b_unshipped = int(clean_num((b2b.get("unshipped_map") or {}).get(sk, 0)))
     logi_allocated_at_anchor = max(0, good_q - avail_q)
-    b2b_net_deduct = b2b_shipped_today + max(0, b2b_unshipped - logi_allocated_at_anchor)
+    b2b_net_deduct = max(0, (b2b_shipped_today + b2b_unshipped) - logi_allocated_at_anchor)
 
     tot_kakuho = y_res + d_res
     rt_imm_free = avail_q - b2b_net_deduct - tot_kakuho
@@ -542,11 +568,14 @@ def find_instock_alternative_skus(
     logi_inv_map=None,
     yayoi_kakuho_map=None,
     hacchu_master_map=None,
+    b2b_rt_summary=None,
+    freshness_info=None,
     min_free=1,
     max_items=5,
 ):
     """
     不足・処分品時のみ、同シリーズまたは商品名キーワード一致で即納可能な代替品を提案する純粋関数。
+    即答カードと完全同一の compute_pseudo_rt_sku_stock で即納数を算出する。
     """
     sk = clean_code_str(sku)
     titles = jan_title_dict or {}
@@ -560,7 +589,7 @@ def find_instock_alternative_skus(
         cands.append((2, sib))
     # 2) 同じカテゴリ・品番プレフィックス（例：ABO-28...）または商品名コア語一致
     my_name = str(titles.get(sk, "") or "")
-    core_words = [w for w in ("トイレ", "ライト", "チェッカー", "ブザー", "カバー", "電池", "ランタン", "バッグ", "ハンガー") if w in my_name]
+    core_words = [w for w in ("トイレ", "ライト", "チェッカー", "ブザー", "カバー", "電池", "ランタン", "バッグ", "ハンガー", "ストッカー", "レバー") if w in my_name]
     pref3 = sk.split("-")[0] if "-" in sk else sk[:3]
     for other in (all_skus or []):
         o = str(other).strip()
@@ -576,12 +605,19 @@ def find_instock_alternative_skus(
     for prio, o_sk in cands:
         if (hacchu.get(o_sk) or {}).get("discontinued") == "処分品":
             continue
-        l_inf = logi.get(o_sk, {})
-        av = int(clean_num(l_inf.get("avail_qty", l_inf.get("good_qty", 0))))
-        yr = int(clean_num(yayoi.get(o_sk, 0)))
-        free_q = av - yr
+        inf_o = compute_pseudo_rt_sku_stock(
+            o_sk,
+            req_qty=1,
+            logi_inv_map=logi,
+            yayoi_kakuho_map=yayoi,
+            hacchu_master_map=hacchu,
+            jan_title_dict=titles,
+            b2b_rt_summary=b2b_rt_summary,
+            freshness_info=freshness_info,
+        )
+        free_q = int(inf_o["rt_imm_free"])
         if free_q >= max(1, int(min_free)):
-            results.append((prio, free_q, o_sk, str(titles.get(o_sk) or o_sk)))
+            results.append((prio, free_q, o_sk, inf_o["name"]))
     results.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [{"sku": r[2], "name": r[3], "free_qty": r[1]} for r in results[:max_items]]
 
@@ -684,7 +720,13 @@ def record_and_verify_rt_stock_log(
                 data["diffs"] = data["diffs"][-30:]
 
     if sku_predictions:
-        data["snapshots"][today_s] = {str(k): int(v) for k, v in list(sku_predictions.items())[:200]}
+        day_snap = dict(data["snapshots"].get(today_s) or {})
+        for k, v in sku_predictions.items():
+            day_snap[str(k)] = int(v)
+        # 1日あたり最大200品番まで保持（同日複数回の照会を上書き消去せずマージ）
+        if len(day_snap) > 200:
+            day_snap = dict(list(day_snap.items())[-200:])
+        data["snapshots"][today_s] = day_snap
         # 最新14日分だけ保持して肥大化防止
         keep_keys = sorted(data["snapshots"].keys())[-14:]
         data["snapshots"] = {k: data["snapshots"][k] for k in keep_keys}

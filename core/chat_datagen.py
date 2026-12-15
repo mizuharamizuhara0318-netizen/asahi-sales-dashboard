@@ -20,7 +20,8 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import pandas as pd
 
-from core.normalizers import clean_num, clean_product_name
+from core.inventory_calc import compute_pseudo_rt_sku_stock
+from core.normalizers import clean_code_str, clean_num, clean_product_name
 
 
 _CORP_SUFFIXES = (
@@ -32,11 +33,16 @@ _CORP_SUFFIXES = (
 _SKU_FULL_RE = re.compile(r'(?<![A-Z0-9])[A-Z]{2,5}[-_]?[0-9]{1,5}[A-Z0-9]{0,6}(?![A-Z0-9])')
 _SKU_PARTIAL_RE = re.compile(r'(?<![A-Z0-9])(?:[0-9]{2,4}[A-Z]{1,3}|[0-9]{4,5})(?![A-Z0-9])')
 _JAN_13_RE = re.compile(r'(?<!\d)(4[59]\d{11})(?!\d)')
-_PRICE_RE = re.compile(r'(?:[@＠¥￥]\s*([0-9,]+)|([0-9,]+)\s*円)')
+_PRICE_RE = re.compile(r'(?:[@＠¥￥]\s*(\d[\d,]*)(?!\.\d)|(\d[\d,]*)(?!\.\d)\s*円)')
 _QTY_EXPLICIT_RE = re.compile(
-    r'(?:[×xX\*]\s*([0-9,]+)|([0-9,]+)\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース|入|袋|足|巻|缶|冊|パック|(?:cs|CS|P)(?![A-Za-z])))'
+    r'(?:[×xX\*]\s*(\d[\d,]*)|(\d[\d,]*)\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース|入|袋|足|巻|缶|冊|パック|(?:cs|CS|P)(?![A-Za-z])))'
 )
-_DATE_OR_TEL_RE = re.compile(r'(?:20\d{2}[/\-年]\d{1,2}[/\-月]?\d{0,2}日?|0\d{1,4}-\d{1,4}-\d{3,4}|〒\s*\d{3}-?\d{4})')
+_DATE_OR_TEL_RE = re.compile(
+    r'(?:[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}'
+    r'|20\d{2}[/\-年]\d{1,2}[/\-月]?\d{0,2}日?'
+    r'|(?<!\d)(?:1[0-2]|0?[1-9])[/月](?:3[01]|[12]\d|0?[1-9])日?(?!\d)'
+    r'|0\d{1,4}-\d{1,4}-\d{3,4}|〒\s*\d{3}-?\d{4})'
+)
 
 
 def _norm_loose(text):
@@ -265,6 +271,8 @@ def _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list, jan
         children = _find_real_children(unicodedata.normalize("NFKC", exact_hit).upper(), self_sku=exact_hit)
         if (not has_jan) and len(children) >= 2:
             return "", children
+        if (not has_jan) and len(children) == 1:
+            return children[0], []
         return exact_hit, []
 
     # 2) 厳密境界での前方一致（ABO-08 → ABO-08PK/BL/YE。ABO-080 は絶対に混ぜない！）
@@ -312,26 +320,31 @@ def _parse_segment_qty_and_price(seg_text, mode="quote", matched_sku=""):
     price = None
     qty = None
 
-    m_p = _PRICE_RE.search(s)
-    if m_p:
-        p_raw = m_p.group(1) or m_p.group(2)
-        if p_raw:
-            pv = int(p_raw.replace(",", ""))
+    price_matches = list(_PRICE_RE.finditer(s))
+    if price_matches:
+        # priceモードで「1200円から1000円に変更」「1200円→1000円」とある場合は末尾（変更後）を採用！
+        chosen_mp = price_matches[-1] if mode == "price" else price_matches[0]
+        p_raw = (chosen_mp.group(1) or chosen_mp.group(2) or "").replace(",", "")
+        if p_raw.isdigit():
+            pv = int(p_raw)
             if 1 <= pv <= 10_000_000:
                 price = pv
-        s = s[:m_p.start()] + " " + s[m_p.end():]
+        for mp_rm in reversed(price_matches):
+            s = s[:mp_rm.start()] + " " + s[mp_rm.end():]
 
     m_q = _QTY_EXPLICIT_RE.search(s)
     if m_q:
-        q_raw = m_q.group(1) or m_q.group(2)
-        if q_raw:
-            qv = int(q_raw.replace(",", ""))
+        q_raw = (m_q.group(1) or m_q.group(2) or "").replace(",", "")
+        if q_raw.isdigit():
+            qv = int(q_raw)
             if 1 <= qv <= 10_000_000:
                 qty = qv
         s = s[:m_q.start()] + " " + s[m_q.end():]
 
+    # 小数（120.5等）は整数部分だけ誤抽出しないよう先に除外
+    s = re.sub(r'\d+\.\d+', ' ', s)
     # 単位なしの裸数字（タブ区切り・スペース区切り貼り付け等）
-    bare_nums = [int(n.replace(",", "")) for n in re.findall(r'(?<![A-Za-z0-9])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,6})(?![A-Za-z0-9])', s)]
+    bare_nums = [int(n.replace(",", "")) for n in re.findall(r'(?<![A-Za-z0-9])(\d{1,3}(?:,\d{3})+|\d{1,6})(?![A-Za-z0-9])', s)]
     bare_nums = [n for n in bare_nums if 1 <= n <= 10_000_000]
     if bare_nums:
         if mode == "price":
@@ -408,11 +421,12 @@ def parse_natural_order_or_price_text(
             elif v_cands:
                 found_spans.append((m.start(), m.end(), m.group(0), "カラー選択", v_cands))
 
-        # 省略・うろ覚え品番（例：08PK、2830）※フル品番や価格・数量と重ならない部分のみ
+        # 省略・うろ覚え品番（例：08PK、2830）※フル品番や価格・数量と重ならない部分のみ（文字長保持でスライスズレを完全防止！）
         if not found_spans:
-            ln_no_price_qty = _DATE_OR_TEL_RE.sub(" ", ln_up)
-            ln_no_price_qty = _PRICE_RE.sub(" ", ln_no_price_qty)
-            ln_no_price_qty = _QTY_EXPLICIT_RE.sub(" ", ln_no_price_qty)
+            _mask_fn = lambda m: " " * len(m.group(0))
+            ln_no_price_qty = _DATE_OR_TEL_RE.sub(_mask_fn, ln_up)
+            ln_no_price_qty = _PRICE_RE.sub(_mask_fn, ln_no_price_qty)
+            ln_no_price_qty = _QTY_EXPLICIT_RE.sub(_mask_fn, ln_no_price_qty)
             for m in _SKU_PARTIAL_RE.finditer(ln_no_price_qty):
                 tok = m.group(0)
                 if tok.isdigit() and len(tok) < 4:
@@ -430,9 +444,13 @@ def parse_natural_order_or_price_text(
                 next_st = found_spans[i_sp + 1][0] if i_sp + 1 < len(found_spans) else len(ln_clean)
                 seg = ln_clean[en_i:next_st]
                 qty_v, price_v = _parse_segment_qty_and_price(seg, mode=mode, matched_sku=sk_hit)
-                if qty_v is None and price_v is None and st_i > 0:
+                if (qty_v is None or price_v is None) and st_i > 0:
                     prev_en = found_spans[i_sp - 1][1] if i_sp > 0 else 0
-                    qty_v, price_v = _parse_segment_qty_and_price(ln_clean[prev_en:st_i], mode=mode, matched_sku=sk_hit)
+                    pq_v, pp_v = _parse_segment_qty_and_price(ln_clean[prev_en:st_i], mode=mode, matched_sku=sk_hit)
+                    if qty_v is None and pq_v is not None:
+                        qty_v = pq_v
+                    if price_v is None and pp_v is not None:
+                        price_v = pp_v
                 if v_cands:
                     variant_choices.append({
                         "base_code": sk_hit,
@@ -523,49 +541,64 @@ def build_bulk_stock_check_df(
     yayoi_kakuho_map=None,
     hacchu_master_map=None,
     jan_title_dict=None,
+    b2b_rt_summary=None,
+    freshness_info=None,
 ):
     """
     コピペ解析した複数品番×希望数量に対し、一括在庫チェック表と社外秘マスク済み回答テキストを返す純粋関数。
+    即答カードと完全同一の compute_pseudo_rt_sku_stock を使用して画面間の数値ズレをゼロにする。
     """
     logi = logi_inv_map or {}
     yayoi = yayoi_kakuho_map or {}
     hacchu = hacchu_master_map or {}
     titles = jan_title_dict or {}
+    cols_bulk = [
+        "No.", "判定", "商品コード", "商品名", "希望数量", "即納可能数",
+        "青山出荷可能", "名古屋出荷可能", "未検品", "弥生確保", "B2B差引",
+        "入荷予定", "次回入荷日", "有効フリー在庫", "備考",
+    ]
 
     rows = []
     reply_lines = ["在庫状況を確認いたしました。以下の通りです。", ""]
-    for idx, it in enumerate(parsed_items or [], 1):
-        sk = str(it.get("sku", "")).strip()
+    row_no = 0
+    for it in (parsed_items or []):
+        sk = clean_code_str(it.get("sku", ""))
+        if not sk or sk in ("nan", "None"):
+            continue
+        row_no += 1
         req_qty = max(1, int(clean_num(it.get("qty", 1))))
-        l_inf = logi.get(sk, {})
-        h_inf = hacchu.get(sk, {})
-        y_res = int(clean_num(yayoi.get(sk, h_inf.get("sheet_yayoi_res", 0))))
+        info = compute_pseudo_rt_sku_stock(
+            sk,
+            req_qty=req_qty,
+            logi_inv_map=logi,
+            yayoi_kakuho_map=yayoi,
+            hacchu_master_map=hacchu,
+            jan_title_dict=titles,
+            b2b_rt_summary=b2b_rt_summary,
+            freshness_info=freshness_info,
+        )
+        imm_free = int(info["rt_imm_free"])
+        ao_q = int(info["aoyama_avail"])
+        ng_q = int(info["nagoya_avail"])
+        uninsp_q = int(info["uninspected_qty"])
+        y_res = int(info["yayoi_res"])
+        b2b_d = int(info["b2b_net_deduct"])
+        inc_q = int(info["incoming_qty"])
+        after_inc = int(info["after_inc"])
+        inc_date = str(info["incoming_date"] or "").strip()
+        pname = info["name"]
+        st_cd = info["status_code"]
 
-        if sk in logi:
-            good_q = int(clean_num(l_inf.get("good_qty", 0)))
-            ao_q = int(clean_num(l_inf.get("aoyama_good", 0)))
-            ng_q = int(clean_num(l_inf.get("nagoya_good", 0)))
-            uninsp_q = int(clean_num(l_inf.get("uninspected_qty", 0)))
-            inc_q = max(int(clean_num(l_inf.get("incoming_qty", 0))), int(clean_num(h_inf.get("sheet_incoming", 0))))
-        else:
-            good_q = int(clean_num(h_inf.get("sheet_logi_stock", 0)))
-            ao_q, ng_q, uninsp_q = 0, 0, 0
-            inc_q = int(clean_num(h_inf.get("sheet_incoming", 0)))
-
-        imm_free = good_q - y_res
-        after_uninsp = (good_q + uninsp_q) - y_res
-        after_inc = (good_q + uninsp_q + inc_q) - y_res
-        inc_date = str(h_inf.get("incoming_date", "") or "").strip()
-        disc_flag = str(h_inf.get("discontinued", "") or "").strip()
-        pname = str(titles.get(sk) or clean_product_name(l_inf.get("name", sk)) or sk)
-
-        if imm_free >= req_qty:
+        if st_cd == "OK":
             judge = "🟢 即納OK"
             reply_st = f"即納可能（ご希望 {req_qty:,}個）"
-        elif after_uninsp >= req_qty:
+        elif st_cd == "WARN_STALE":
+            judge = "🟡 要確認（鮮度C）"
+            reply_st = f"在庫確認のうえ回答いたします（現在即納目安 {max(0, imm_free):,}個）"
+        elif st_cd == "UNINSPECTED":
             judge = "🟡 要検品確認"
             reply_st = f"在庫ございますが検品確認後の出荷となります（即納可能 {max(0, imm_free):,}個）"
-        elif after_inc >= req_qty:
+        elif st_cd == "INCOMING":
             judge = "🟠 入荷待ち・分納"
             eta_s = f"（次回入荷予定：{inc_date}）" if inc_date else "（次回入荷予定あり）"
             reply_st = f"即納分 {max(0, imm_free):,}個、残数は次回入荷後のお届けとなります{eta_s}"
@@ -574,18 +607,19 @@ def build_bulk_stock_check_df(
             eta_s = f"・次回入荷予定：{inc_date}（{inc_q:,}個）" if inc_date else ""
             reply_st = f"現在在庫不足のため納期調整が必要です（現在ご案内可能数：{max(0, imm_free):,}個{eta_s}）"
 
-        memo_s = "処分品" if disc_flag == "処分品" else (str(h_inf.get("decision", "") or "")[:24])
+        memo_s = "処分品" if info["is_discontinued"] else (str(info.get("decision_memo") or "")[:24])
         rows.append({
-            "No.": idx,
+            "No.": row_no,
             "判定": judge,
             "商品コード": sk,
             "商品名": pname,
             "希望数量": req_qty,
             "即納可能数": imm_free,
-            "青山良品": ao_q,
-            "名古屋良品": ng_q,
+            "青山出荷可能": ao_q,
+            "名古屋出荷可能": ng_q,
             "未検品": uninsp_q,
             "弥生確保": y_res,
+            "B2B差引": b2b_d,
             "入荷予定": inc_q,
             "次回入荷日": inc_date or "-",
             "有効フリー在庫": after_inc,
@@ -595,7 +629,7 @@ def build_bulk_stock_check_df(
 
     reply_lines.append("")
     reply_lines.append("※在庫は日々変動いたしますため、ご注文確定時点での確保となります。")
-    return pd.DataFrame(rows), "\n".join(reply_lines)
+    return (pd.DataFrame(rows) if rows else pd.DataFrame(columns=cols_bulk)), "\n".join(reply_lines)
 
 
 def lookup_historical_price_guides(
@@ -616,7 +650,7 @@ def lookup_historical_price_guides(
     ③他社含む過去見積・全社平均単価・参考最低下代
     を一括検索して参考ガイドを返す純粋関数。
     """
-    skus = [str(s).strip() for s in (unreg_skus or []) if str(s).strip()]
+    skus = list(dict.fromkeys(str(s).strip() for s in (unreg_skus or []) if str(s).strip()))
     if not skus:
         return []
 
@@ -631,7 +665,12 @@ def lookup_historical_price_guides(
     for est in sorted(saved_estimates or [], key=lambda e: str(e.get("created_at") or e.get("q_date") or ""), reverse=True):
         e_comp = str(est.get("cust_comp", "") or "").strip()
         e_norm = norm_comp_fn(e_comp) if norm_comp_fn else _strip_corp(e_comp)
-        is_same = bool(comp_norm and e_norm and (comp_norm == e_norm or comp_norm in e_norm or e_norm in comp_norm))
+        is_same = bool(
+            comp_norm and e_norm and (
+                comp_norm == e_norm
+                or (min(len(comp_norm), len(e_norm)) >= 4 and (comp_norm in e_norm or e_norm in comp_norm))
+            )
+        )
         q_dt = str(est.get("q_date") or est.get("created_at") or "")[:10]
         q_no = str(est.get("q_no") or "")
         for it in (est.get("items") or []):
@@ -667,7 +706,12 @@ def lookup_historical_price_guides(
                         m_same = g_pos["得意先名"].map(lambda x: _strip_corp(x) == comp_norm)
                     gs = g_pos[m_same]
                     if not gs.empty:
-                        gs_s = gs.sort_values("年月") if "年月" in gs.columns else gs
+                        if "日付_dt" in gs.columns:
+                            gs_s = gs.sort_values("日付_dt")
+                        elif "年月" in gs.columns:
+                            gs_s = gs.sort_values("年月")
+                        else:
+                            gs_s = gs
                         last_row = gs_s.iloc[-1]
                         lq = float(last_row["数量"])
                         la = float(last_row["金額"])
@@ -768,7 +812,8 @@ def build_price_change_preview_rows(
         has_valid_cur = (cur_applied > 0 and cur_applied != int(unregistered_price))
         disp_cur_price = cur_applied if has_valid_cur else int(unregistered_price)
 
-        if it.get("price") is not None:
+        price_specified = (it.get("price") is not None)
+        if price_specified:
             new_p = int(it["price"])
         else:
             new_p = cur_applied if has_valid_cur else int(unregistered_price)
@@ -783,7 +828,9 @@ def build_price_change_preview_rows(
         diff_pct = ((new_p - cur_applied) / cur_applied * 100.0) if (has_valid_cur and new_p > 0 and new_p != int(unregistered_price)) else 0.0
 
         warns = []
-        if new_p <= 0 or new_p == int(unregistered_price):
+        if not price_specified:
+            warns.append("⚠️ 新単価未指定（現行維持）" if has_valid_cur else "⚠️ 単価未指定")
+        elif new_p <= 0 or new_p == int(unregistered_price):
             warns.append("⚠️ 単価未指定")
         else:
             if cost_v > 0 and new_p < cost_v:
@@ -891,6 +938,7 @@ def build_clearance_special_price_df(
                     str(c).replace("株式会社", "㈱")[:12] for c in gb["得意先名"].head(3).tolist()
                 )
 
+    is_logi_loaded = bool(logi)
     all_skus = sorted(set(list(logi.keys()) + list(hacchu.keys())))
     rows = []
     for sk in all_skus:
@@ -898,10 +946,19 @@ def build_clearance_special_price_df(
             continue
         l_inf = logi.get(sk, {})
         h_inf = hacchu.get(sk, {})
-        good_q = int(clean_num(l_inf.get("good_qty", 0))) if sk in logi else int(clean_num(h_inf.get("sheet_logi_stock", 0)))
-        uninsp_q = int(clean_num(l_inf.get("uninspected_qty", 0))) if sk in logi else 0
+        if sk in logi:
+            if l_inf.get("has_avail_col") or ("avail_qty" in l_inf and l_inf.get("avail_qty") is not None):
+                base_q = int(clean_num(l_inf.get("avail_qty", 0)))
+            else:
+                base_q = int(clean_num(l_inf.get("good_qty", 0)))
+            uninsp_q = int(clean_num(l_inf.get("uninspected_qty", 0)))
+        elif is_logi_loaded:
+            base_q, uninsp_q = 0, 0
+        else:
+            base_q = int(clean_num(h_inf.get("sheet_logi_stock", 0)))
+            uninsp_q = 0
         y_res = int(clean_num(yayoi.get(sk, h_inf.get("sheet_yayoi_res", 0))))
-        free_q = max(0, (good_q + uninsp_q) - y_res)
+        free_q = max(0, (base_q + uninsp_q) - y_res)
         if free_q <= 0:
             continue
 
@@ -993,16 +1050,16 @@ def generate_clearance_excel_bytes(df_selected, *, title_text="特価セール�
     fill_h = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
     fill_alt = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
 
-    ws.merge_cells("A1:G1")
-    ws["A1"] = f"{customer_name} 様　{title_text}" if customer_name else title_text
-    ws["A1"].font = f_title
-    ws["A2"] = "※在庫限り・先着順でのご案内となります。すべて税抜単価です。"
-    ws["A2"].font = f_sub
-
     headers = ["No.", "商品コード", "商品名", "JANコード"]
     if include_std_price:
         headers.append("参考上代(税抜)")
     headers.extend(["特別ご提供単価(税抜)", "ご案内可能数", "備考"])
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    ws["A1"] = f"{customer_name} 様　{title_text}" if customer_name else title_text
+    ws["A1"].font = f_title
+    ws["A2"] = "※在庫限り・先着順でのご案内となります。すべて税抜単価です。"
+    ws["A2"].font = f_sub
 
     for ci, h in enumerate(headers, 1):
         c = ws.cell(row=4, column=ci, value=h)
@@ -1026,7 +1083,7 @@ def generate_clearance_excel_bytes(df_selected, *, title_text="特価セール�
         sp = int(clean_num(row.get("特価単価", 0)))
         qty = int(clean_num(row.get("有効在庫数", 0)))
         note = "在庫限り特価" if "処分品" in str(row.get("対象区分", "")) else "数量限定特価"
-        vals.extend([sp, qty, note])
+        vals.extend([sp if sp > 0 else "要お見積り", qty, note])
 
         for ci, v in enumerate(vals, 1):
             c = ws.cell(row=r_cur, column=ci, value=v)
@@ -1091,20 +1148,24 @@ def build_buyer_proposal_list_df(
         p_name, p_jan, p_price, p_cost, p_min, p_rank = resolve_sku_details_fn(sk, "AUTO", target_comp)
         std_v = int(clean_num(stds.get(sk, 0)))
 
-        l_inf = logi.get(sk, {})
-        h_inf = hacchu.get(sk, {})
-        good_q = int(clean_num(l_inf.get("good_qty", 0))) if sk in logi else int(clean_num(h_inf.get("sheet_logi_stock", 0)))
-        uninsp_q = int(clean_num(l_inf.get("uninspected_qty", 0))) if sk in logi else 0
-        inc_q = max(int(clean_num(l_inf.get("incoming_qty", 0))), int(clean_num(h_inf.get("sheet_incoming", 0))))
-        y_res = int(clean_num(yayoi.get(sk, h_inf.get("sheet_yayoi_res", 0))))
-        imm_free = good_q - y_res
-        inc_date = str(h_inf.get("incoming_date", "") or "").strip()
+        stk_inf = compute_pseudo_rt_sku_stock(
+            sk,
+            req_qty=1,
+            logi_inv_map=logi,
+            yayoi_kakuho_map=yayoi,
+            hacchu_master_map=hacchu,
+            jan_title_dict={sk: p_name},
+        )
+        imm_free = int(stk_inf["rt_imm_free"])
+        after_uninsp = int(stk_inf["after_uninsp"])
+        after_inc = int(stk_inf["after_inc"])
+        inc_date = str(stk_inf["incoming_date"] or "").strip()
 
         if imm_free > 0:
             stock_status = "🟢 即納可"
-        elif (good_q + uninsp_q) - y_res > 0:
+        elif after_uninsp > 0:
             stock_status = "🟡 要確認（検品中）"
-        elif inc_q > 0:
+        elif after_inc > 0:
             stock_status = f"🟠 入荷予定（{inc_date}）" if inc_date else "🟠 次回入荷予定"
         else:
             stock_status = "🔴 納期要相談"

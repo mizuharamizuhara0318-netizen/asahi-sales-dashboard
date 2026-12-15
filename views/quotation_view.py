@@ -463,8 +463,17 @@ def render_quotation_view(ctx):
         _x_tab = _ai_xfer.get("tab", "quote")
         if _x_tab == "lot":
             st.session_state["est_active_tab_v3"] = tab_opt_lot
+            if _ai_xfer.get("raw_text"):
+                st.session_state[f"_pending_lot_nat_txt_{s_key}"] = str(_ai_xfer["raw_text"])
             if _ai_xfer.get("company"):
                 st.session_state[f"_pending_lot_comp_{s_key}"] = _ai_xfer["company"]
+            if _ai_xfer.get("variant_choices"):
+                st.session_state[f"_lot_nat_variants_{s_key}"] = {
+                    "company": str(_ai_xfer.get("company") or ""),
+                    "base_items": list(_ai_xfer.get("items") or []),
+                    "variants": list(_ai_xfer["variant_choices"]),
+                    "unresolved": [],
+                }
             if _ai_xfer.get("lot_records"):
                 st.session_state[f"lotmember_items_{s_key}"] = list(_ai_xfer["lot_records"])
                 st.session_state[f"lotmember_ver_{s_key}"] = int(st.session_state.get(f"lotmember_ver_{s_key}", 0)) + 1
@@ -538,9 +547,27 @@ def render_quotation_view(ctx):
         _pend_lot_c = st.session_state.pop(f"_pending_lot_comp_{s_key}", None)
         if _pend_lot_c and _pend_lot_c in grp_comp_list:
             st.session_state[f"lot_comp_sel_{s_key}"] = _pend_lot_c
+
+        def _on_lot_comp_change():
+            new_lc = st.session_state.get(f"lot_comp_sel_{s_key}", "")
+            if st.session_state.get(lot_items_key):
+                for _it_lc in st.session_state[lot_items_key]:
+                    _sk_lc = str(_it_lc.get("商品コード", "")).strip()
+                    if not _sk_lc:
+                        continue
+                    _cur_lp = int(clean_num(get_lot_price_for_comp_sku(new_lc, _sk_lc)))
+                    _it_lc["登録区分"] = "更新 (u)" if _cur_lp > 0 else "新規 (n)"
+                st.session_state[lot_ver_key] = int(st.session_state.get(lot_ver_key, 0)) + 1
+
         c_lot1, c_lot2, c_lot3 = st.columns([2.2, 1.0, 1.0])
         with c_lot1:
-            sel_lot_comp = st.selectbox("🏢 登録対象の会社名（加盟店グループ管理マスタ）", grp_comp_list if grp_comp_list else ["株式会社ナスコム"], index=default_nascom_idx, key=f"lot_comp_sel_{s_key}")
+            sel_lot_comp = st.selectbox(
+                "🏢 登録対象の会社名（加盟店グループ管理マスタ）",
+                grp_comp_list if grp_comp_list else ["株式会社ナスコム"],
+                index=default_nascom_idx,
+                key=f"lot_comp_sel_{s_key}",
+                on_change=_on_lot_comp_change,
+            )
         grp_info = lookup_group_info_by_comp(sel_lot_comp, member_group_master_dict)
         with c_lot2:
             in_grp_no = st.text_input("F列：グループ連番（自動反映）", value=grp_info.get("group_no", ""), key=f"lot_grp_no_{sel_lot_comp}_{s_key}")
@@ -694,6 +721,21 @@ def render_quotation_view(ctx):
             st.session_state[lot_items_key] = updated_lot_records
 
         if updated_lot_records:
+            render_parent_sku_color_replace_panel(
+                s_key=s_key,
+                target_comp=sel_lot_comp,
+                updated_records=updated_lot_records,
+                all_calc_codes=all_calc_codes,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                get_sku_details_fn=get_sku_details,
+                k_items=lot_items_key,
+                k_ver=lot_ver_key,
+                is_lot_mode=True,
+                resolve_lot_price_fn=get_lot_price_for_comp_sku,
+            )
             l_df = pd.DataFrame(updated_lot_records)
             avg_margin = (l_df["粗利額"].sum() / l_df["登録単価"].sum() * 100) if l_df["登録単価"].sum() > 0 else 0.0
             st.markdown(f"""
@@ -1027,10 +1069,10 @@ def render_quotation_view(ctx):
                 k_ver=k_ver,
             )
 
-            _unreg_skus = [
+            _unreg_skus = list(dict.fromkeys(
                 str(r["商品コード"]) for r in updated_records
                 if r.get("適用ランク") == EST_UNREGISTERED_LABEL or int(clean_num(r.get("見積単価", 0))) == EST_UNREGISTERED_PRICE
-            ]
+            ))
             if _unreg_skus:
                 st.warning(
                     f"⚠️ **価格未登録（`登録無し` / `¥99,999`）の商品が {len(_unreg_skus)} 品目あります：** `{', '.join(_unreg_skus)}`  \n"

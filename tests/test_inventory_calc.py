@@ -21,7 +21,7 @@ from core.inventory_calc import (
     resolve_valid_incoming_qty,
     sanitize_b2b_orders_for_rt_stock,
 )
-from views.ai_assistant_view import execute_inventory_query, parse_sales_query
+from views.ai_assistant_view import _clean_query_for_fuzzy, execute_inventory_query, parse_sales_query
 
 
 class TestInventoryCalcAndStockChat(unittest.TestCase):
@@ -272,6 +272,96 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
             logi_inv_map=logi, yayoi_kakuho_map={}, hacchu_master_map={}, jan_title_dict=titles,
         )
         self.assertEqual(set(r_dl["df"]["商品コード"].tolist()), {"AKS-101"})
+
+    def test_regression_audit_fixes_customer_boundary_b2b_deduct_dates_and_no_alert_leak(self):
+        # 1) 短い会社名（「株式会社ダン」「有限会社カー」）が「ダンボールストッカーの在庫数」に誤爆しないこと！
+        all_skus = ["ADS-001BK", "ADS-001WH", "ADS-003"]
+        titles = {"ADS-001BK": "段ボールストッカー", "ADS-001WH": "段ボールストッカー", "ADS-003": "書いて消せるダンボールクリップ"}
+        prod_norms = [f"{sk.lower()} {nm.lower()}" for sk, nm in titles.items()]
+        p_ds2 = parse_sales_query(
+            "ダンボールストッカーの在庫数",
+            all_customers=["株式会社ダン", "有限会社カー", "株式会社ボール"],
+            all_skus=all_skus, all_staffs=[],
+            valid_ym=["2026年12月"], latest_ym="2026年12月", fiscal_year=2026,
+            product_name_norms=prod_norms,
+        )
+        self.assertEqual(p_ds2["customers"], [])
+        self.assertEqual(p_ds2["intent"], "inventory")
+        self.assertTrue(bool(p_ds2["product_keywords"]))
+
+        # 2) 商品名指定で0件のとき、allow_alert_fallback=False なら絶対に全社アラート一覧を返さない！
+        logi_alert = {"SHORT-01": {"good_qty": 0, "avail_qty": 0, "has_avail_col": True}}
+        r_empty = execute_inventory_query(
+            [], [], product_keywords=["存在しない商品"],
+            logi_inv_map=logi_alert, yayoi_kakuho_map={"SHORT-01": 50},
+            hacchu_master_map={}, jan_title_dict={"SHORT-01": "欠品テスト"},
+            allow_alert_fallback=False,
+        )
+        self.assertTrue(r_empty["df"].empty)
+
+        # 3) _clean_query_for_fuzzy が語中ひらがな（「はさみ」「まごの手」）を壊さないこと！
+        self.assertEqual(_clean_query_for_fuzzy("はさみの在庫数"), "はさみ")
+        self.assertEqual(_clean_query_for_fuzzy("まごの手の在庫数"), "まごの手")
+        self.assertEqual(_clean_query_for_fuzzy("ダンボールストッカーの在庫数"), "ダンボールストッカー")
+
+        # 4) 朝8:30既引当(good=100, avail=70 → 既引当30)のB2B注文が14:00出荷完了しても二重控除しないこと！
+        now_14 = datetime(2026, 12, 15, 14, 30)
+        anc_0830 = datetime(2026, 12, 15, 8, 30)
+        b2b_14 = sanitize_b2b_orders_for_rt_stock(
+            {
+                "o_ship00": {
+                    "order_status": "5", "order_status_name": "出荷済", "group_order_type": "0",
+                    "commit_date": "2026-12-15 00:00:00",  # 00:00:00 ゼロ埋め形式でも当日出荷として捕捉！
+                    "plg_raku2_order_date": "2026-12-14",
+                    "details": [{"product_code": "ADS-001BK", "product_quantity": 30}],
+                }
+            },
+            anchor_dt=anc_0830, now_dt=now_14,
+        )
+        self.assertEqual(b2b_14["today_shipped_map"].get("ADS-001BK"), 30)
+        info_no_dbl = compute_pseudo_rt_sku_stock(
+            "ADS-001BK", req_qty=50,
+            logi_inv_map={"ADS-001BK": {"good_qty": 100, "avail_qty": 70, "has_avail_col": True}},
+            b2b_rt_summary=b2b_14,
+            freshness_info={"grade": "A", "lock_immediate_ok": False},
+            now_dt=now_14,
+        )
+        self.assertEqual(info_no_dbl["b2b_net_deduct"], 0)
+        self.assertEqual(info_no_dbl["rt_imm_free"], 70)
+
+        # 5) 入荷予定日の年またぎ：明示年あり過去日(2026/01/15)は翌年化せず0、1月基準の年省略(12/20)は前年扱いで0
+        self.assertEqual(resolve_valid_incoming_qty(0, 500, "2026/01/15", ref_dt=datetime(2026, 12, 15, 10, 0)), 0)
+        self.assertEqual(resolve_valid_incoming_qty(0, 500, "12/20", ref_dt=datetime(2027, 1, 5, 10, 0)), 0)
+        self.assertEqual(resolve_valid_incoming_qty(0, 500, "01/15", ref_dt=datetime(2026, 12, 15, 10, 0)), 500)
+
+        # 6) 青山と名古屋で24時間超ズレがある場合は確信度Aにしない
+        fresh_gap = evaluate_four_source_freshness(
+            aoyama_ts="2026-12-13T23:30:00Z",  # JST 12/14 08:30 (25h超前)
+            nagoya_ts="2026-12-15T00:00:00Z",  # JST 12/15 09:00
+            b2b_updated_at="2026-12-15T05:00:00Z",
+            now_dt=datetime(2026, 12, 15, 14, 30),
+        )
+        self.assertNotEqual(fresh_gap["grade"], "A")
+
+        # 7) 代替品チップも b2b_rt_summary を控除して即答カードと一致すること
+        alts_b2b = find_instock_alternative_skus(
+            "ADS-001BK",
+            all_skus=["ADS-001BK", "ADS-001WH"],
+            jan_title_dict=titles,
+            logi_inv_map={"ADS-001WH": {"good_qty": 50, "avail_qty": 50, "has_avail_col": True}},
+            b2b_rt_summary={"today_shipped_map": {"ADS-001WH": 20}, "unshipped_map": {}},
+        )
+        self.assertEqual(alts_b2b[0]["free_qty"], 30)
+
+        # 8) 答え合わせログが同日複数回の照会をマージ保持すること
+        with tempfile.TemporaryDirectory() as td:
+            lp = os.path.join(td, "rt_merge.json")
+            record_and_verify_rt_stock_log(lp, anchor_date_str="2026/12/15", sku_predictions={"ADS-001BK": 100}, now_dt=datetime(2026, 12, 15, 10, 0))
+            record_and_verify_rt_stock_log(lp, anchor_date_str="2026/12/15", sku_predictions={"ADS-001WH": 200}, now_dt=datetime(2026, 12, 15, 11, 0))
+            import json
+            with open(lp, "r", encoding="utf-8") as fp:
+                saved = json.load(fp)
+            self.assertEqual(saved["snapshots"]["2026-12-15"], {"ADS-001BK": 100, "ADS-001WH": 200})
 
 
 if __name__ == "__main__":

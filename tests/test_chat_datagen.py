@@ -306,6 +306,56 @@ class TestChatDatagen(unittest.TestCase):
         fz3 = [s for s, _ in fuzzy_match_skus_by_jp_name("どあのぶればー", titles_var)]
         self.assertEqual(fz3, ["AKS-101"])
 
+    def test_regression_audit_fixes_price_parse_edge_cases_and_bulk_rt_stock(self):
+        # 1) カンマのみ(,円/,個)でValueErrorクラッシュせず、1200円→1000円の新単価(末尾)を取得すること
+        raw_p = (
+            "株式会社ナスコム test@1234.co.jp 12/25予定\n"
+            "ABO-2830A 1200円から1000円に変更 ,円\n"
+            "450円 08PK 30個\n"
+        )
+        r_p = parse_natural_order_or_price_text(
+            raw_p, all_skus=self.all_skus, company_candidates=self.companies,
+            jan_master_dict=self.jan_map, jan_title_dict=self.title_map, mode="price",
+        )
+        by_sk_p = {it["sku"]: it for it in r_p["items"]}
+        self.assertEqual(by_sk_p["ABO-2830A"]["price"], 1000)
+        self.assertEqual(by_sk_p["ABO-08PK"]["price"], 450)
+        self.assertEqual(by_sk_p["ABO-08PK"]["qty"], 30)
+
+        # 2) build_bulk_stock_check_df が B2B差引・鮮度Cロック・過去日ガードを反映すること
+        logi = {"ABO-2830A": {"good_qty": 100, "avail_qty": 100, "has_avail_col": True, "aoyama_avail": 100, "nagoya_avail": 0}}
+        df_c, _ = build_bulk_stock_check_df(
+            [{"sku": "ABO-2830A", "qty": 50}],
+            logi_inv_map=logi,
+            b2b_rt_summary={"today_shipped_map": {"ABO-2830A": 20}, "unshipped_map": {}},
+            freshness_info={"grade": "C", "lock_immediate_ok": True},
+        )
+        self.assertEqual(int(df_c.iloc[0]["即納可能数"]), 80)
+        self.assertIn("鮮度C", df_c.iloc[0]["判定"])
+
+        # 3) 単価未指定（price=None）の価格変更は警告カウントされること
+        _, _, w_none = build_price_change_preview_rows(
+            "株式会社ナスコム",
+            [{"sku": "ABO-2830A", "price": None}],
+            member_cust_sku_map={("株式会社ナスコム", "ABO-2830A"): 1500},
+            cost_master_dict=self.cost_map,
+            member_default_min_map=self.min_map,
+            jan_title_dict=self.title_map,
+        )
+        self.assertEqual(w_none, 1)
+
+        # 4) 特価単価0円の社外Excelは「要お見積り」出力＆8列タイトル結合が一致すること
+        df_zero = pd.DataFrame([{
+            "商品コード": "OLD-777", "商品名": "旧型", "JANコード": "4962644990006",
+            "参考上代": 2000, "特価単価": 0, "有効在庫数": 10, "対象区分": "🔴 処分品",
+        }])
+        xb = generate_clearance_excel_bytes(df_zero, include_std_price=True)
+        wb = openpyxl.load_workbook(io.BytesIO(xb))
+        ws = wb.active
+        self.assertIn("A1:H1", [str(rng) for rng in ws.merged_cells.ranges])
+        vals_row5 = [ws.cell(row=5, column=c).value for c in range(1, 9)]
+        self.assertIn("要お見積り", vals_row5)
+
 
 if __name__ == "__main__":
     unittest.main()

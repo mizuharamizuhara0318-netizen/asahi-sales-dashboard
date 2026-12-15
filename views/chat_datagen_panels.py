@@ -4,6 +4,7 @@
 (views/quotation_view.py から呼び出して使用)
 """
 from datetime import datetime
+import hashlib
 import math
 import re
 
@@ -129,6 +130,7 @@ def render_quote_natural_input_bar(
                 st.session_state[pending_txt_key] = ""
                 st.session_state.pop(f"_qnat_stock_res_{s_key}", None)
                 st.session_state.pop(f"_qnat_last_msg_{s_key}", None)
+                st.session_state.pop(f"_qnat_variants_{s_key}", None)
                 st.rerun()
 
         if btn_set_replace or btn_set_append or btn_stock_chk:
@@ -154,6 +156,8 @@ def render_quote_natural_input_bar(
                     st.session_state[f"_qnat_variants_{s_key}"] = {
                         "company": p_comp,
                         "mode": "stock" if btn_stock_chk else ("replace" if btn_set_replace else "append"),
+                        "base_items": list(p_items),
+                        "replaced_done": bool(p_items and btn_set_replace),
                         "variants": p_variants,
                         "unresolved": p_unres,
                     }
@@ -231,7 +235,9 @@ def render_quote_natural_input_bar(
                 def _fmt_var(sk_v):
                     nm_v = str((jan_title_dict or {}).get(sk_v, "") or "")[:24]
                     li_v = (logi_inv_map or {}).get(sk_v, {})
-                    av_v = int(clean_num(li_v.get("avail_qty", li_v.get("good_qty", 0)))) - int(clean_num((yayoi_kakuho_map or {}).get(sk_v, 0)))
+                    raw_av = li_v.get("avail_qty") if (li_v.get("has_avail_col") or li_v.get("avail_qty") is not None) else li_v.get("good_qty", 0)
+                    y_v = (yayoi_kakuho_map or {}).get(sk_v, (hacchu_master_map or {}).get(sk_v, {}).get("sheet_yayoi_res", 0))
+                    av_v = int(clean_num(raw_av)) - int(clean_num(y_v))
                     stk_s = f"（即納目安:{av_v:,}個）" if logi_inv_map else ""
                     return f"{sk_v} ｜ {nm_v}{stk_s}"
 
@@ -256,8 +262,14 @@ def render_quote_natural_input_bar(
                     chosen_variant_items.append({"sku": psk, "qty": int(picked_qty), "price": def_p})
 
             vb1, vb2, vb3 = st.columns([1.8, 1.4, 0.8])
+            _do_replace_var = (var_state.get("mode") == "replace") and (not var_state.get("replaced_done"))
+            _btn_lbl_var = (
+                f"⚡ 選択した {len(chosen_variant_items)}色 を見積フォームへセット（入替）"
+                if _do_replace_var
+                else f"⚡ 選択した {len(chosen_variant_items)}色 を見積フォームへ追加セット"
+            )
             with vb1:
-                if st.button(f"⚡ 選択した {len(chosen_variant_items)}色 を見積フォームへ追加セット", type="primary", use_container_width=True, key=f"qnat_var_apply_{s_key}", disabled=not chosen_variant_items):
+                if st.button(_btn_lbl_var, type="primary", use_container_width=True, key=f"qnat_var_apply_{s_key}", disabled=not chosen_variant_items):
                     tgt_c_v = var_state.get("company") or current_comp
                     add_rows = []
                     for vit in chosen_variant_items:
@@ -277,21 +289,25 @@ def render_quote_natural_input_bar(
                         })
                     if var_state.get("company"):
                         st.session_state[f"_pending_quote_comp_{s_key}"] = var_state["company"]
-                    st.session_state[k_items] = list(st.session_state.get(k_items) or []) + add_rows
+                    if _do_replace_var:
+                        st.session_state[k_items] = add_rows
+                    else:
+                        st.session_state[k_items] = list(st.session_state.get(k_items) or []) + add_rows
                     st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
                     st.session_state[f"_qnat_last_msg_{s_key}"] = {"count": len(add_rows), "company": var_state.get("company", ""), "unresolved": []}
                     st.session_state.pop(f"_qnat_variants_{s_key}", None)
                     st.rerun()
             with vb2:
                 if st.button("📦 選択カラーを一括在庫チェック", use_container_width=True, key=f"qnat_var_stk_{s_key}", disabled=not chosen_variant_items):
+                    combined_stk_items = list(var_state.get("base_items") or []) + list(chosen_variant_items)
                     stk_df_v, rep_v = build_bulk_stock_check_df(
-                        chosen_variant_items,
+                        combined_stk_items,
                         logi_inv_map=logi_inv_map,
                         yayoi_kakuho_map=yayoi_kakuho_map,
                         hacchu_master_map=hacchu_master_map,
                         jan_title_dict=jan_title_dict,
                     )
-                    st.session_state[f"_qnat_stock_res_{s_key}"] = {"company": var_state.get("company", ""), "df": stk_df_v, "reply": rep_v, "unresolved": []}
+                    st.session_state[f"_qnat_stock_res_{s_key}"] = {"company": var_state.get("company", ""), "df": stk_df_v, "reply": rep_v, "unresolved": var_state.get("unresolved") or []}
             with vb3:
                 if st.button("閉じる", use_container_width=True, key=f"qnat_var_close_{s_key}"):
                     st.session_state.pop(f"_qnat_variants_{s_key}", None)
@@ -330,9 +346,11 @@ def render_parent_sku_color_replace_panel(
     get_sku_details_fn,
     k_items,
     k_ver,
+    is_lot_mode=False,
+    resolve_lot_price_fn=None,
 ):
     """
-    見積表の中に「JANなしの親品番（例：ADS-001 / ABO-08）」が入っている場合、
+    見積表・価格変更CSV表の中に「JANなしの親品番（例：ADS-001 / ABO-08）」が入っている場合、
     その場でカラー・仕様品番（例：ADS-001BK/WH、ABO-08PK/BL 等）を選んで1クリック置換できるパネル。
     """
     from core.chat_datagen import _strict_prefix_match
@@ -348,50 +366,66 @@ def render_parent_sku_color_replace_panel(
             c for c in (all_calc_codes or [])
             if c != sk and _strict_prefix_match(str(c).upper(), sk_up)
         })
-        if len(children) >= 2:
-            parent_hits.append((r_idx, sk, max(1, int(clean_num(rec.get("数量", 1)))), children))
+        if len(children) >= 1:
+            parent_hits.append((r_idx, sk, max(1, int(clean_num(rec.get("数量", 1)))), children, rec))
 
     if not parent_hits:
         return
 
+    mode_pfx = "lot" if is_lot_mode else "quote"
     with st.container(border=True):
         st.markdown(
-            f"###### 🎨 カラー未選択の親品番が {len(parent_hits)} 件あります（`{', '.join(p[1] for p in parent_hits)}`）"
+            f"###### 🎨 カラー未選択（JAN無し）の親品番が {len(parent_hits)} 件あります（`{', '.join(p[1] for p in parent_hits)}`）"
             " — ここでカラーを選んで正式品番へ置き換えられます"
         )
         replace_map = {}
-        for p_idx, (r_idx, p_sk, p_qty, children) in enumerate(parent_hits):
+        for p_idx, (r_idx, p_sk, p_qty, children, orig_rec) in enumerate(parent_hits):
             def _fmt_c(sk_c):
                 nm_c = str((jan_title_dict or {}).get(sk_c, "") or "")[:24]
                 li_c = (logi_inv_map or {}).get(sk_c, {})
-                av_c = int(clean_num(li_c.get("avail_qty", li_c.get("good_qty", 0)))) - int(clean_num((yayoi_kakuho_map or {}).get(sk_c, 0)))
+                raw_av = li_c.get("avail_qty") if (li_c.get("has_avail_col") or li_c.get("avail_qty") is not None) else li_c.get("good_qty", 0)
+                av_c = int(clean_num(raw_av)) - int(clean_num((yayoi_kakuho_map or {}).get(sk_c, 0)))
                 return f"{sk_c} ｜ {nm_c}（即納目安:{av_c:,}個）" if logi_inv_map else f"{sk_c} ｜ {nm_c}"
 
+            lbl_hint = f"（登録単価 ¥{int(clean_num(orig_rec.get('登録単価', 0))):,}）" if is_lot_mode else f"（数量 {p_qty}個）"
             sel_cs = st.multiselect(
-                f"🎨 `{p_sk}`（数量 {p_qty}個）をどのカラー品番に置き換えますか？（複数色選択OK）",
+                f"🎨 `{p_sk}`{lbl_hint} をどのカラー品番に置き換えますか？（複数色選択OK）",
                 children,
-                default=[children[0]],
+                default=children if is_lot_mode else [children[0]],
                 format_func=_fmt_c,
-                key=f"quote_parent_rep_{s_key}_{p_idx}_{p_sk}",
+                key=f"{mode_pfx}_parent_rep_{s_key}_{p_idx}_{p_sk}",
             )
             if sel_cs:
-                replace_map[r_idx] = (p_qty, sel_cs)
+                replace_map[r_idx] = (p_qty, sel_cs, orig_rec)
 
-        if replace_map and st.button("⚡ 選択したカラー品番へ一括置き換え", type="primary", use_container_width=True, key=f"quote_parent_rep_go_{s_key}"):
+        if replace_map and st.button("⚡ 選択したカラー品番へ一括置き換え", type="primary", use_container_width=True, key=f"{mode_pfx}_parent_rep_go_{s_key}"):
             new_all = []
             for idx_o, rec_o in enumerate(st.session_state.get(k_items) or []):
                 if idx_o in replace_map:
-                    pq_v, c_skus = replace_map[idx_o]
+                    pq_v, c_skus, orig_r = replace_map[idx_o]
                     for c_sk in c_skus:
                         pn, pj, pp, pc, pm, pr = get_sku_details_fn(c_sk, "AUTO", target_comp)
-                        tv = pq_v * int(pp)
-                        pf = tv - (pq_v * int(pc))
-                        new_all.append({
-                            "選択": False, "商品コード": c_sk, "商品名": pn, "JANコード": str(pj or ""),
-                            "最低下代": int(pm), "適用ランク": pr, "数量": pq_v, "見積単価": int(pp),
-                            "合計金額": tv, "単価原価": int(pc), "粗利額": pf,
-                            "粗利率": f"{(pf / tv * 100):.1f}%" if tv > 0 else "-",
-                        })
+                        if is_lot_mode:
+                            man_p = int(clean_num(orig_r.get("登録単価", 0)))
+                            use_p = man_p if (man_p > 0 and man_p != 99999) else int(pp)
+                            cur_lot_p = int(clean_num(resolve_lot_price_fn(target_comp, c_sk))) if resolve_lot_price_fn else 0
+                            reg_t = "更新 (u)" if cur_lot_p > 0 else "新規 (n)"
+                            u_pf = use_p - int(pc)
+                            new_all.append({
+                                "選択": False, "登録区分": reg_t, "商品コード": c_sk, "商品名": pn,
+                                "最低下代": int(pm), "適用ランク": "手動入力" if (man_p > 0 and man_p != 99999) else pr,
+                                "登録単価": use_p, "単価原価": int(pc), "粗利額": u_pf,
+                                "粗利率": f"{(u_pf / use_p * 100):.1f}%" if use_p > 0 else "-",
+                            })
+                        else:
+                            tv = pq_v * int(pp)
+                            pf = tv - (pq_v * int(pc))
+                            new_all.append({
+                                "選択": False, "商品コード": c_sk, "商品名": pn, "JANコード": str(pj or ""),
+                                "最低下代": int(pm), "適用ランク": pr, "数量": pq_v, "見積単価": int(pp),
+                                "合計金額": tv, "単価原価": int(pc), "粗利額": pf,
+                                "粗利率": f"{(pf / tv * 100):.1f}%" if tv > 0 else "-",
+                            })
                 else:
                     new_all.append(rec_o)
             st.session_state[k_items] = new_all
@@ -517,6 +551,9 @@ def render_lotmember_natural_input_bar(
     『💬 言葉入力＆コピペで価格変更CSV一括セット（新規n/更新u自動判定＋原価割れ・±30%桁ミス警告）』バー
     """
     txt_key = f"lot_nat_txt_{s_key}"
+    pending_lot_txt_key = f"_pending_lot_nat_txt_{s_key}"
+    if pending_lot_txt_key in st.session_state:
+        st.session_state[txt_key] = st.session_state.pop(pending_lot_txt_key)
     prev_key = f"_lot_nat_preview_{s_key}"
 
     with st.container(border=True):
@@ -542,7 +579,9 @@ def render_lotmember_natural_input_bar(
             btn_direct = st.button("⚡ チェックしてそのまま下の表へ反映", use_container_width=True, key=f"lot_nat_go_{s_key}")
         with b3:
             if st.button("クリア", use_container_width=True, key=f"lot_nat_clr_{s_key}"):
+                st.session_state[pending_lot_txt_key] = ""
                 st.session_state.pop(prev_key, None)
+                st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
                 st.rerun()
 
         if btn_preview or btn_direct:
@@ -563,7 +602,12 @@ def render_lotmember_natural_input_bar(
                 st.warning("品番と単価を読み取れませんでした。例：`株式会社ナスコム ABO-2830Aを1200円に変更`")
             else:
                 if p_vars_lot:
-                    st.session_state[f"_lot_nat_variants_{s_key}"] = {"company": tgt_comp, "variants": p_vars_lot}
+                    st.session_state[f"_lot_nat_variants_{s_key}"] = {
+                        "company": tgt_comp,
+                        "base_items": list(p_items),
+                        "variants": p_vars_lot,
+                        "unresolved": parsed["unresolved_lines"],
+                    }
                 else:
                     st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
                 if p_items:
@@ -615,14 +659,15 @@ def render_lotmember_natural_input_bar(
             with lvb1:
                 if st.button(f"🔍 選択した {len(picked_lot_items)}色 の価格変更をチェック", type="primary", use_container_width=True, key=f"lot_var_go_{s_key}", disabled=not picked_lot_items):
                     tc_l = lot_var_st.get("company") or sel_lot_comp
+                    combined_lot_items = list(lot_var_st.get("base_items") or []) + list(picked_lot_items)
                     p_df_v, l_recs_v, w_cnt_v = build_price_change_preview_rows(
-                        tc_l, picked_lot_items,
+                        tc_l, combined_lot_items,
                         member_cust_sku_map=member_cust_sku_map, cost_master_dict=cost_master_dict,
                         member_default_min_map=member_default_min_map, jan_title_dict=jan_title_dict,
                         resolve_lot_price_fn=resolve_lot_price_fn, resolve_sku_details_fn=resolve_sku_details_fn,
                         norm_comp_fn=norm_comp_fn,
                     )
-                    st.session_state[prev_key] = {"company": tc_l, "preview_df": p_df_v, "records": l_recs_v, "warn_cnt": w_cnt_v, "unresolved": []}
+                    st.session_state[prev_key] = {"company": tc_l, "preview_df": p_df_v, "records": l_recs_v, "warn_cnt": w_cnt_v, "unresolved": lot_var_st.get("unresolved") or []}
                     st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
                     st.rerun()
             with lvb2:
@@ -772,7 +817,8 @@ def render_clearance_and_proposal_studio(
                 ].reset_index(drop=True)
 
             st.caption("👇 **「採用」チェック** と **「特価単価」** は表の中で直接手動修正できます（在庫原価金額が大きい順に並んでいます）。")
-            ed_sig = f"{p_mode}_{tgt_mgn}_{disc_pct}_{stag_days}_{inc_disc}_{inc_stag}_{inc_never}_{len(clr_df)}"
+            _clr_sku_hash = hashlib.md5(",".join(clr_df["商品コード"].head(300).astype(str).tolist()).encode("utf-8")).hexdigest()[:8]
+            ed_sig = f"{p_mode}_{tgt_mgn}_{disc_pct}_{stag_days}_{inc_disc}_{inc_stag}_{inc_never}_{_clr_sku_hash}"
             edited_clr = st.data_editor(
                 clr_df.head(300),
                 column_config={
@@ -854,7 +900,11 @@ def render_clearance_and_proposal_studio(
                     clr_parsed_for_csv = [
                         {"sku": str(r["商品コード"]), "price": int(r["特価単価"])}
                         for _, r in sel_clr.iterrows()
+                        if int(r["特価単価"]) > 0
                     ]
+                    zero_p_cnt = len(sel_clr) - len(clr_parsed_for_csv)
+                    if zero_p_cnt > 0:
+                        st.warning(f"⚠️ 特価単価が ¥0 の {zero_p_cnt} 品目は誤登録防止のためCSV出力対象から除外しました（上の表で単価を入力すると出力されます）。")
                     _, clr_lot_recs, _ = build_price_change_preview_rows(
                         csv_comp,
                         clr_parsed_for_csv,
@@ -863,6 +913,7 @@ def render_clearance_and_proposal_studio(
                         member_default_min_map=member_default_min_map,
                         jan_title_dict=jan_title_dict,
                         resolve_lot_price_fn=resolve_lot_price_fn,
+                        resolve_sku_details_fn=get_sku_details_fn,
                         norm_comp_fn=norm_comp_fn,
                     )
                     clr_csv_bytes = create_lotmember_csv_bytes_fn(
@@ -931,6 +982,10 @@ def render_clearance_and_proposal_studio(
                 mode="quote",
             )
             found_skus = [it["sku"] for it in p_res["items"]]
+            for _vc_bp in (p_res.get("variant_choices") or []):
+                for _c_sk in _vc_bp["candidates"]:
+                    if _c_sk not in found_skus:
+                        found_skus.append(_c_sk)
             # 2) 品番直接ヒットが少なければ商品名・品番横断AND検索
             if not found_skus:
                 kws = [k.strip().lower() for k in re.split(r'[\s\u3000,、]+', bp_kw.strip()) if k.strip()]
@@ -969,6 +1024,7 @@ def render_clearance_and_proposal_studio(
                 hacchu_master_map=hacchu_master_map,
             )
             st.caption("👇 **社内確認表**（チェックを入れた商品だけが社外提出Excelに出力されます。単価原価・粗利率は自動で完全カットされます）")
+            _bp_hash = hashlib.md5(",".join(str(x) for x in cur_bp_skus).encode("utf-8")).hexdigest()[:8]
             ed_bp = st.data_editor(
                 int_df,
                 column_config={
@@ -986,7 +1042,7 @@ def render_clearance_and_proposal_studio(
                 },
                 use_container_width=True,
                 hide_index=True,
-                key=f"bp_ed_{s_key}_{bp_comp_clean}_{len(cur_bp_skus)}",
+                key=f"bp_ed_{s_key}_{bp_comp_clean}_{_bp_hash}",
             )
             sel_bp = ed_bp[ed_bp["採用"] == True].copy()
             if not sel_bp.empty:
@@ -999,7 +1055,7 @@ def render_clearance_and_proposal_studio(
                         "商品名": str(r["商品名"]),
                         "JANコード": str(r["JANコード"]),
                         "参考上代(税抜)": std_v if std_v > 0 else "-",
-                        "御社ご提供単価(税抜)": up_v if up_v > 0 else "要お見積り",
+                        "御社ご提供単価(税抜)": up_v if (up_v > 0 and up_v != 99999) else "要お見積り",
                         "即納可否": str(r["即納可否"]),
                         "備考": "",
                     })
