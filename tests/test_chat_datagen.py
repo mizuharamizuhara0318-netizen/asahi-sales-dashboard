@@ -19,6 +19,7 @@ from core.chat_datagen import (
     generate_clearance_excel_bytes,
     lookup_historical_price_guides,
     parse_natural_order_or_price_text,
+    search_skus_for_buyer_proposal,
 )
 
 
@@ -355,6 +356,85 @@ class TestChatDatagen(unittest.TestCase):
         self.assertIn("A1:H1", [str(rng) for rng in ws.merged_cells.ranges])
         vals_row5 = [ws.cell(row=5, column=c).value for c in range(1, 9)]
         self.assertIn("要お見積り", vals_row5)
+
+    def test_buyer_proposal_multi_category_and_fuzzy_search(self):
+        skus_bp = [
+            "ADS-001", "ADS-001BK", "ADS-001WH",
+            "ABO-2830A", "ABO-2710A", "ABO-999",
+            "ABO-08", "ABO-08PK", "ADC-205",
+            "AKS-101", "ADC-312",
+        ]
+        jans_bp = {
+            "ADS-001BK": "4962644222221",
+            "ADS-001WH": "4962644222222",
+            "ABO-2830A": "4962644990001",
+            "ABO-2710A": "4962644990002",
+            "ABO-999": "4962644990099",
+            "ABO-08PK": "4962644990003",
+            "ADC-205": "4962644990205",
+            "AKS-101": "4962644333331",
+            "ADC-312": "4962644990004",
+        }
+        titles_bp = {
+            "ADS-001BK": "段ボールストッカー ブラック",
+            "ADS-001WH": "段ボールストッカー ホワイト",
+            "ABO-2830A": "災害時の緊急トイレ30回分",
+            "ABO-2710A": "簡易便座セット",
+            "ABO-999": "非常用ウォーターバッグ",
+            "ABO-08PK": "防犯ブザー ピンク",
+            "ADC-205": "屋外用ダミーカメラ",
+            "AKS-101": "簡単取付 ドアレバー",
+            "ADC-312": "デジタル電池チェッカー",
+        }
+        raw_titles_bp = {
+            "ABO-999": "【防災】非常用ウォーターバッグ",
+        }
+
+        # 1) 画像と同じ「ダンボールストッカー」→ 表記ゆれ「段ボールストッカー」2色がヒットし、JAN無し親ADS-001は混ざらないこと
+        r_dan = search_skus_for_buyer_proposal(
+            "ダンボールストッカー",
+            all_skus=skus_bp,
+            jan_title_dict=titles_bp,
+            jan_master_dict=jans_bp,
+        )
+        self.assertEqual(set(r_dan["skus"]), {"ADS-001BK", "ADS-001WH"})
+        self.assertNotIn("ADS-001", r_dan["skus"])
+
+        # 2) 「防災　防犯　トイレ」複数カテゴリ（全角スペース区切り）で防災・防犯・トイレ全商品がまとめてOR抽出されること
+        r_multi = search_skus_for_buyer_proposal(
+            "防災　防犯　トイレ",
+            all_skus=skus_bp,
+            jan_title_dict=titles_bp,
+            raw_prod_title_map=raw_titles_bp,
+            jan_master_dict=jans_bp,
+            combine_mode="or",
+        )
+        self.assertEqual(
+            set(r_multi["skus"]),
+            {"ABO-2830A", "ABO-2710A", "ABO-999", "ABO-08PK", "ADC-205"},
+        )
+        # 防災×トイレの両方に該当する ABO-2830A が最上位に来ること
+        self.assertEqual(r_multi["skus"][0], "ABO-2830A")
+
+        # 3) AND絞り込みモード（「防災 トイレ」）では両方該当する ABO-2830A のみに絞られること
+        r_and = search_skus_for_buyer_proposal(
+            "防災 トイレ",
+            all_skus=skus_bp,
+            jan_title_dict=titles_bp,
+            raw_prod_title_map=raw_titles_bp,
+            jan_master_dict=jans_bp,
+            combine_mode="and",
+        )
+        self.assertEqual(r_and["skus"], ["ABO-2830A"])
+
+        # 4) あいまい商品名＋親品番＋カテゴリの混在入力でも一括抽出できること
+        r_mix = search_skus_for_buyer_proposal(
+            "どあのぶればー ADS-001 電池",
+            all_skus=skus_bp,
+            jan_title_dict=titles_bp,
+            jan_master_dict=jans_bp,
+        )
+        self.assertEqual(set(r_mix["skus"]), {"AKS-101", "ADS-001BK", "ADS-001WH", "ADC-312"})
 
 
 if __name__ == "__main__":

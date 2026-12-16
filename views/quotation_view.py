@@ -795,6 +795,8 @@ def render_quotation_view(ctx):
             render_universal_table_fn=render_universal_table,
             lot_items_key=lot_items_key,
             lot_ver_key=lot_ver_key,
+            code_to_name_map=code_to_name_map,
+            raw_prod_title_map=raw_prod_title_map,
         )
 
     elif tab_choice.startswith("📝"):

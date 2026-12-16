@@ -1117,6 +1117,331 @@ def generate_clearance_excel_bytes(df_selected, *, title_text="特価セール�
     return out.getvalue()
 
 
+# 双方向の表記ゆれ同義語グループ（どちらで検索しても相互にヒットさせる）
+_BUYER_PROPOSAL_SYNONYM_GROUPS = (
+    ("ダンボール", "段ボール", "だんぼーる"),
+    ("ドアノブレバー", "ドアレバー", "ドアノブ"),
+    ("ろうそく", "ローソク", "ロウソク", "キャンドル"),
+    ("線香", "せんこう", "お線香"),
+    ("はさみ", "ハサミ", "鋏"),
+    ("しっぷ", "シップ", "湿布"),
+    ("まごの手", "孫の手", "まごのて"),
+    ("ほこり", "ホコリ", "埃"),
+    ("すべり止め", "滑り止め", "スベリ止め"),
+    ("マグネット", "磁石", "まぐねっと"),
+)
+
+# 親カテゴリ名 → 傘下キーワード展開マップ（片方向：カテゴリ名入力時に商品名へその2文字が無くても関連品を漏れなく抽出）
+_BUYER_PROPOSAL_CATEGORY_MAP = {
+    "防災": ("防災", "緊急", "災害", "非常", "非常用", "災害用", "避難", "停電", "地震", "断水", "給水", "水のう", "救難"),
+    "災害": ("防災", "緊急", "災害", "非常", "非常用", "災害用", "避難", "断水", "給水", "水のう", "救難"),
+    "非常用": ("防災", "緊急", "災害", "非常", "非常用", "災害用", "避難"),
+    "防犯": ("防犯", "ダミーカメラ", "警報", "アラーム", "空き巣", "ひったくり", "センサーライト", "チャイム"),
+    "トイレ": ("トイレ", "便座", "汚物", "凝固剤"),
+    "仏具": ("仏具", "神仏", "お墓", "墓参", "ろうそく", "ローソク", "ロウソク", "燭台", "線香", "お線香", "りん", "数珠", "念珠"),
+    "神仏": ("仏具", "神仏", "神棚", "お墓", "墓参", "ろうそく", "ローソク", "ロウソク", "燭台", "線香", "お線香", "りん", "数珠", "念珠"),
+    "介護": ("介護", "シニア", "福祉", "杖", "ステッキ", "軟膏", "しっぷ", "シップ", "湿布", "点眼", "目薬", "おくすり", "服薬", "靴べら", "ソックスエイド", "まごの手", "孫の手", "拡声器", "集音"),
+    "シニア": ("介護", "シニア", "福祉", "杖", "ステッキ", "軟膏", "しっぷ", "シップ", "湿布", "点眼", "目薬", "おくすり", "服薬", "靴べら", "ソックスエイド", "まごの手", "孫の手", "拡声器", "集音"),
+    "照明": ("照明", "ライト", "ランタン", "懐中電灯", "ランプ", "常夜灯"),
+    "ライト": ("ライト", "ランタン", "懐中電灯", "ランプ"),
+    "電池": ("電池", "乾電池", "バッテリー"),
+    "キッチン": ("キッチン", "台所", "調理", "レンジ", "冷蔵庫"),
+    "収納": ("収納", "ストッカー", "ハンガー", "フック", "ラック", "ホルダー"),
+    "キッズ": ("キッズ", "ベビー", "子供", "こども", "子ども", "赤ちゃん", "幼児", "ランドセル"),
+    "子供": ("キッズ", "ベビー", "子供", "こども", "子ども", "赤ちゃん", "幼児", "ランドセル"),
+    "ペット": ("ペット", "犬", "猫", "わん", "にゃん"),
+}
+
+
+def _expand_proposal_term_variants(word, *, for_compound_modifier=False):
+    """単語の表記ゆれ同義語およびカテゴリ傘下語を正規化ペア (norm_loose, hira_norm) のリストで返す"""
+    w = str(word or "").strip()
+    if not w:
+        return []
+    wn = _norm_loose(w)
+    wh = to_hiragana_norm(w)
+    raw_terms = [w]
+
+    for grp in _BUYER_PROPOSAL_SYNONYM_GROUPS:
+        if any(_norm_loose(g) == wn or to_hiragana_norm(g) == wh for g in grp):
+            raw_terms.extend(grp)
+
+    for cat_k, cat_vals in _BUYER_PROPOSAL_CATEGORY_MAP.items():
+        if _norm_loose(cat_k) == wn or to_hiragana_norm(cat_k) == wh:
+            raw_terms.extend(cat_vals)
+            if for_compound_modifier and cat_k in ("防災", "災害", "非常用"):
+                raw_terms.extend(("簡易", "携帯"))
+
+    out = []
+    seen = set()
+    for t in raw_terms:
+        tn = _norm_loose(t)
+        th = to_hiragana_norm(t)
+        if tn and (tn, th) not in seen:
+            seen.add((tn, th))
+            out.append((tn, th))
+    return out
+
+
+def _split_proposal_compound_jp(word):
+    """複合商品名（例: 'ダンボールストッカー'・'防災トイレ'・'ドアノブレバー'）を (左語, 右語) 候補へ分解"""
+    w = str(word or "").strip()
+    if len(w) < 4:
+        return []
+    splits = []
+    prefixes = (
+        "非常用", "災害用", "防災用", "携帯用", "家庭用", "業務用", "防臭", "抗菌", "消臭",
+        "ダンボール", "段ボール", "だんぼーる", "ドアノブ", "ドア", "コンセント", "マグネット",
+        "スマホ", "タブレット", "キッチン", "トイレ", "テレビ", "エアコン", "冷蔵庫", "洗濯機",
+        "防災", "緊急", "災害", "非常", "簡易", "携帯", "避難", "防犯", "介護", "仏具",
+        "電気", "充電", "乾電池", "電池", "ソーラー", "センサー", "ミニ", "LED", "led",
+    )
+    for pf in prefixes:
+        if w.lower().startswith(pf.lower()) and len(w) - len(pf) >= 2:
+            pair = (w[:len(pf)], w[len(pf):])
+            if pair not in splits:
+                splits.append(pair)
+    seg = re.findall(r'[一-龠々]+|[ァ-ヶー]+|[ぁ-ん]+|[A-Za-z0-9]+', w)
+    if len(seg) >= 2:
+        for i in range(1, len(seg)):
+            left = "".join(seg[:i])
+            right = "".join(seg[i:])
+            if len(left) >= 2 and len(right) >= 2 and (left, right) not in splits:
+                splits.append((left, right))
+    return splits
+
+
+def search_skus_for_buyer_proposal(
+    raw_query,
+    *,
+    all_skus,
+    jan_title_dict=None,
+    code_to_name_map=None,
+    raw_prod_title_map=None,
+    jan_master_dict=None,
+    hacchu_master_map=None,
+    logi_inv_map=None,
+    excluded_skus=None,
+    combine_mode="or",
+    max_results=150,
+):
+    """
+    📊 バイヤー提出用「商品提案リストExcel」向けのマルチカテゴリ・あいまい検索エンジン（純粋関数）。
+    - 「防災　防犯　トイレ」のようにスペース/読点/カンマ/スラッシュ区切りで複数カテゴリ・商品名・品番を
+      入力した際、各キーワードの一致商品をすべてまとめて一括抽出（combine_mode='or'）または絞り込み（'and'）。
+    - 「ダンボールストッカー」→「段ボールストッカー」、「どあのぶればー」→「簡単取付 ドアレバー」等の
+      表記ゆれ・複合語分解・ひらがな統一・あいまい検索（fuzzy_match_skus_by_jp_name）に標準対応。
+    - マスタ生タイトルの【防災】【防犯】タグや発注検討表の商品区分も横断検索し、JAN無しの架空親品番は自動除外。
+    """
+    q_clean = unicodedata.normalize("NFKC", str(raw_query or "")).strip()
+    if not q_clean or not all_skus:
+        return {"skus": [], "token_hits": [], "unresolved_tokens": []}
+
+    titles = jan_title_dict or {}
+    c2n = code_to_name_map or {}
+    raw_titles = raw_prod_title_map or {}
+    jans = jan_master_dict or {}
+    hacchu = hacchu_master_map or {}
+    logi = logi_inv_map or {}
+    ex_set = set(excluded_skus or ())
+
+    exact_up, nodash_up, sku_list, jan_to_sku, _ = _build_sku_lookup_index(
+        all_skus, jan_master_dict=jans, jan_title_dict=titles, excluded_skus=ex_set
+    )
+
+    # JAN無しの親コード（例: ADS-001, ABO-08）で子カラー品番が存在するものは検索結果から除外して子品番へ統一
+    parent_only_skus = set()
+    if jans:
+        upper_pairs = [(sk, unicodedata.normalize("NFKC", sk).upper()) for sk in sku_list]
+        for sk, sk_up in upper_pairs:
+            if str(jans.get(sk, "") or "").strip():
+                continue
+            if any(o_sk != sk and _strict_prefix_match(o_up, sk_up) for o_sk, o_up in upper_pairs):
+                parent_only_skus.add(sk)
+
+    searchable_skus = [sk for sk in sku_list if sk not in parent_only_skus]
+    sku_disp_name = {}
+    sku_norm_blob = {}
+    sku_hira_blob = {}
+    sku_has_stock = {}
+
+    for sk in searchable_skus:
+        l_inf = logi.get(sk, {})
+        h_inf = hacchu.get(sk, {})
+        disp = (
+            str(titles.get(sk, "") or "").strip()
+            or str(c2n.get(sk, "") or "").strip()
+            or clean_product_name(str(l_inf.get("name", "") or "")).strip()
+            or str(h_inf.get("category", "") or "").strip()
+        )
+        if disp and disp != sk:
+            sku_disp_name[sk] = disp
+        blob_parts = [
+            sk,
+            disp,
+            str(raw_titles.get(sk, "") or ""),
+            str(c2n.get(sk, "") or ""),
+            str(h_inf.get("category", "") or ""),
+            str(h_inf.get("color", "") or ""),
+        ]
+        full_blob = " ".join(p for p in blob_parts if p)
+        sku_norm_blob[sk] = _norm_loose(full_blob)
+        sku_hira_blob[sk] = to_hiragana_norm(full_blob)
+        av_q = l_inf.get("avail_qty") if (l_inf.get("has_avail_col") or l_inf.get("avail_qty") is not None) else l_inf.get("good_qty", 0)
+        sku_has_stock[sk] = 1 if int(clean_num(av_q)) > 0 else 0
+
+    raw_tokens = [t.strip() for t in re.split(r'[\s\u3000,、/／\r\n]+', q_clean) if t.strip()]
+    if not raw_tokens:
+        return {"skus": [], "token_hits": [], "unresolved_tokens": []}
+
+    def _blob_has_pair(sk, tn, th):
+        if tn and tn in sku_norm_blob[sk]:
+            return True
+        if th and len(th) >= 2 and th in sku_hira_blob[sk]:
+            return True
+        return False
+
+    def _match_single_token(tok):
+        scores = {}
+        tok_up = tok.upper()
+
+        # 1) JAN 13桁・英数字品番（親コード指定時は自動で全カラー候補へ展開）
+        m_jan = _JAN_13_RE.fullmatch(tok)
+        if m_jan and m_jan.group(1) in jan_to_sku:
+            sk_j = jan_to_sku[m_jan.group(1)]
+            if sk_j not in ex_set and sk_j not in parent_only_skus:
+                scores[sk_j] = 1.0
+                return scores
+
+        if _SKU_FULL_RE.fullmatch(tok_up) or (_SKU_PARTIAL_RE.fullmatch(tok_up) and (not tok_up.isdigit() or len(tok_up) >= 4)):
+            sk_one, v_cands = _resolve_sku_candidates_for_token(tok_up, exact_up, nodash_up, sku_list, jan_master_dict=jans)
+            if sk_one and sk_one not in parent_only_skus:
+                scores[sk_one] = 1.0
+            for vc in (v_cands or []):
+                if vc not in parent_only_skus:
+                    scores[vc] = 1.0
+            if scores:
+                return scores
+
+        # 2) 直接部分一致 ＋ カテゴリ展開・表記ゆれ同義語一致（両方合算し直接一致を上位スコア化）
+        tn_direct = _norm_loose(tok)
+        th_direct = to_hiragana_norm(tok)
+        variants = _expand_proposal_term_variants(tok, for_compound_modifier=False)
+        for sk in searchable_skus:
+            if _blob_has_pair(sk, tn_direct, th_direct):
+                scores[sk] = 1.0
+            elif len(variants) > 1 and any(_blob_has_pair(sk, vn, vh) for vn, vh in variants[1:]):
+                scores[sk] = 0.92
+
+        # 3) 複合語分解＋同義語展開（例: 「ダンボールストッカー」→「段ボール」×「ストッカー」、「防災トイレ」→「緊急/簡易」×「トイレ」も漏れなく合算）
+        if len(tok) >= 4:
+            for left, right in _split_proposal_compound_jp(tok):
+                l_vars = _expand_proposal_term_variants(left, for_compound_modifier=True)
+                r_vars = _expand_proposal_term_variants(right, for_compound_modifier=False)
+                if not l_vars or not r_vars:
+                    continue
+                hit_comp = False
+                for sk in searchable_skus:
+                    if any(_blob_has_pair(sk, ln, lh) for ln, lh in l_vars) and any(_blob_has_pair(sk, rn, rh) for rn, rh in r_vars):
+                        scores[sk] = max(scores.get(sk, 0.0), 0.96)
+                        hit_comp = True
+                if hit_comp:
+                    break
+
+        # 4) 日本語あいまい検索（ひらがな統一・連続一致・バイグラム類似度で表記ゆれ・うろ覚えを救済）
+        if not scores and len(th_direct) >= 2:
+            fz_hits = fuzzy_match_skus_by_jp_name(tok, sku_disp_name, min_score=0.54, max_results=24)
+            for sk_f, sc_f in fz_hits:
+                if sk_f not in parent_only_skus:
+                    scores[sk_f] = float(sc_f)
+
+        return scores
+
+    token_hits = []
+    token_score_maps = []
+    unresolved_tokens = []
+
+    for tok in raw_tokens:
+        sc_map = _match_single_token(tok)
+        if sc_map:
+            ordered_t = sorted(
+                sc_map.keys(),
+                key=lambda s: (-sc_map[s], -sku_has_stock.get(s, 0), s),
+            )
+            token_hits.append((tok, ordered_t))
+            token_score_maps.append(sc_map)
+        else:
+            unresolved_tokens.append(tok)
+
+    if not token_score_maps:
+        return {"skus": [], "token_hits": [], "unresolved_tokens": unresolved_tokens}
+
+    mode_low = str(combine_mode or "or").strip().lower()
+    if mode_low == "and" and len(token_score_maps) >= 2:
+        # 入力トークンすべて（未解決語がある場合はAND不成立のため0件）を同時に満たすSKUのみ抽出
+        if unresolved_tokens:
+            return {"skus": [], "token_hits": token_hits, "unresolved_tokens": unresolved_tokens}
+        common_skus = set(token_score_maps[0].keys())
+        for sm in token_score_maps[1:]:
+            common_skus &= set(sm.keys())
+        ranked_and = sorted(
+            common_skus,
+            key=lambda s: (
+                -sum(sm[s] for sm in token_score_maps),
+                -sku_has_stock.get(s, 0),
+                s,
+            ),
+        )
+        return {
+            "skus": ranked_and[: int(max_results)],
+            "token_hits": token_hits,
+            "unresolved_tokens": unresolved_tokens,
+        }
+
+    # デフォルト OR 統合：複数カテゴリ（防災 防犯 トイレ等）をすべて漏れなく集め、
+    # ①複数キーワード同時一致品 → ②各キーワード順（カテゴリごとにまとまる）× スコア順 × 在庫あり優先 で整列
+    sku_hit_cnt = {}
+    sku_first_tok = {}
+    sku_best_sc = {}
+    for t_idx, sm in enumerate(token_score_maps):
+        for sk, sc in sm.items():
+            sku_hit_cnt[sk] = sku_hit_cnt.get(sk, 0) + 1
+            if sk not in sku_first_tok:
+                sku_first_tok[sk] = t_idx
+            if sc > sku_best_sc.get(sk, 0.0):
+                sku_best_sc[sk] = sc
+
+    all_hit_skus = list(sku_hit_cnt.keys())
+    # 上限超過時に先頭カテゴリだけで枠が埋まらないよう、各トークンから均等枠を先に確保してから残りを追加
+    if len(all_hit_skus) > int(max_results) and len(token_hits) >= 2:
+        per_quota = max(10, int(max_results) // len(token_hits))
+        guaranteed = set()
+        for _, t_skus in token_hits:
+            for s in t_skus[:per_quota]:
+                guaranteed.add(s)
+        rest = [s for s in all_hit_skus if s not in guaranteed]
+        rest.sort(key=lambda s: (-sku_hit_cnt[s], -sku_best_sc[s], -sku_has_stock.get(s, 0), sku_first_tok[s], s))
+        pool = list(guaranteed) + rest[: max(0, int(max_results) - len(guaranteed))]
+    else:
+        pool = all_hit_skus
+
+    ranked_or = sorted(
+        pool,
+        key=lambda s: (
+            -sku_hit_cnt[s],
+            sku_first_tok[s],
+            -sku_best_sc[s],
+            -sku_has_stock.get(s, 0),
+            s,
+        ),
+    )
+    return {
+        "skus": ranked_or[: int(max_results)],
+        "token_hits": token_hits,
+        "unresolved_tokens": unresolved_tokens,
+    }
+
+
 def build_buyer_proposal_list_df(
     target_comp,
     target_skus,

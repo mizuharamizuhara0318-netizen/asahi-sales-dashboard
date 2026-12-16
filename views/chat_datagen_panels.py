@@ -21,6 +21,7 @@ from core.chat_datagen import (
     generate_clearance_excel_bytes,
     lookup_historical_price_guides,
     parse_natural_order_or_price_text,
+    search_skus_for_buyer_proposal,
 )
 from core.normalizers import _now_jst_safe, clean_num
 
@@ -895,6 +896,8 @@ def render_clearance_and_proposal_studio(
     render_universal_table_fn,
     lot_items_key,
     lot_ver_key,
+    code_to_name_map=None,
+    raw_prod_title_map=None,
 ):
     """
     🏷️ 特価リスト（処分品・3ヶ月不動在庫）＆ 📊 バイヤー提出用商品提案リスト（原価自動カット）スタジオ
@@ -1101,10 +1104,10 @@ def render_clearance_and_proposal_studio(
     with sub_t2:
         st.markdown(
             "##### 📊 バイヤー提出用『商品提案リストExcel（自社原価・粗利 完全自動カット）』"
-            "&nbsp;<span style='font-size:12px; color:#0f766e;'>［試作テスト版］</span>",
+            "&nbsp;<span style='font-size:12px; color:#0f766e;'>［あいまい・複数カテゴリ検索対応］</span>",
             unsafe_allow_html=True,
         )
-        bp1, bp2 = st.columns([1.8, 2.2])
+        bp1, bp2 = st.columns([1.6, 2.4])
         with bp1:
             bp_comp = st.selectbox(
                 "🏢 提出先の得意先名（御社確定下代を自動計算）",
@@ -1112,47 +1115,65 @@ def render_clearance_and_proposal_studio(
                 key=f"bp_comp_{s_key}",
             )
             bp_comp_clean = "" if bp_comp == "（手動入力）" else bp_comp
-        with bp2:
-            bp_kw = st.text_input(
-                "🔍 提案したいカテゴリ・商品名・品番を入力（スペース区切り／品番複数OK）",
-                placeholder="例: 緊急トイレ / 電池チェッカー / ABO-2830A ABO-2710A",
-                key=f"bp_kw_{s_key}",
+            btn_bp_unprop = st.button(
+                "💡 この会社の『未導入×在庫あり売れ筋TOP20』を自動抽出",
+                use_container_width=True,
+                key=f"bp_go_unprop_{s_key}",
+                disabled=not bp_comp_clean,
             )
-
-        bp_b1, bp_b2 = st.columns([1.5, 1.5])
-        with bp_b1:
-            btn_bp_search = st.button("🔍 キーワード・品番から抽出", type="primary", use_container_width=True, key=f"bp_go_kw_{s_key}")
-        with bp_b2:
-            btn_bp_unprop = st.button("💡 この会社の『未導入×在庫あり売れ筋TOP20』を自動抽出", use_container_width=True, key=f"bp_go_unprop_{s_key}", disabled=not bp_comp_clean)
+        with bp2:
+            # st.form 化により、テキスト入力直後の1クリック目空振り（blur rerun競合）を完全に防止（Enterキー送信にも対応）
+            with st.form(key=f"bp_kw_search_form_{s_key}", border=False):
+                bp_kw = st.text_input(
+                    "🔍 提案したいカテゴリ・商品名・品番を入力（スペース区切りで複数OK／あいまい検索対応）",
+                    placeholder="例: 防災 防犯 トイレ / ダンボールストッカー / ABO-2830A ABO-08",
+                    key=f"bp_kw_{s_key}",
+                )
+                f_c1, f_c2 = st.columns([1.35, 1.45])
+                with f_c1:
+                    btn_bp_search = st.form_submit_button(
+                        "🔍 キーワード・品番から抽出",
+                        type="primary",
+                        use_container_width=True,
+                    )
+                with f_c2:
+                    bp_comb_lbl = st.radio(
+                        "複数ワード入力時の検索方法",
+                        ["まとめて抽出（OR）", "すべて含む（AND）"],
+                        index=0,
+                        horizontal=True,
+                        key=f"bp_comb_mode_{s_key}",
+                        label_visibility="collapsed",
+                    )
+                bp_combine_mode = "and" if "AND" in bp_comb_lbl else "or"
 
         bp_skus_key = f"_bp_target_skus_{s_key}"
-        if btn_bp_search and bp_kw.strip():
-            # 1) まず品番・コピペ解析
-            p_res = parse_natural_order_or_price_text(
-                bp_kw,
-                all_skus=all_calc_codes,
-                company_candidates=est_cust_options,
-                jan_master_dict=jan_master_dict,
-                jan_title_dict=jan_title_dict,
-                excluded_skus=excluded_skus,
-                norm_comp_fn=norm_comp_fn,
-                mode="quote",
-            )
-            found_skus = [it["sku"] for it in p_res["items"]]
-            for _vc_bp in (p_res.get("variant_choices") or []):
-                for _c_sk in _vc_bp["candidates"]:
-                    if _c_sk not in found_skus:
-                        found_skus.append(_c_sk)
-            # 2) 品番直接ヒットが少なければ商品名・品番横断AND検索
-            if not found_skus:
-                kws = [k.strip().lower() for k in re.split(r'[\s\u3000,、]+', bp_kw.strip()) if k.strip()]
-                for sk in all_calc_codes:
-                    blob = f"{sk} {(jan_title_dict or {}).get(sk, '')}".lower()
-                    if all(k in blob for k in kws):
-                        found_skus.append(sk)
-                        if len(found_skus) >= 40:
-                            break
-            st.session_state[bp_skus_key] = found_skus
+        bp_meta_key = f"_bp_search_meta_{s_key}"
+        if btn_bp_search:
+            if not bp_kw.strip():
+                st.warning("提案したいカテゴリ名・商品名または品番を入力してから「抽出」を押してください。")
+            else:
+                s_res = search_skus_for_buyer_proposal(
+                    bp_kw,
+                    all_skus=all_calc_codes,
+                    jan_title_dict=jan_title_dict,
+                    code_to_name_map=code_to_name_map,
+                    raw_prod_title_map=raw_prod_title_map,
+                    jan_master_dict=jan_master_dict,
+                    hacchu_master_map=hacchu_master_map,
+                    logi_inv_map=logi_inv_map,
+                    excluded_skus=excluded_skus,
+                    combine_mode=bp_combine_mode,
+                    max_results=150,
+                )
+                st.session_state[bp_skus_key] = s_res["skus"]
+                st.session_state[bp_meta_key] = {
+                    "type": "kw",
+                    "query": bp_kw.strip(),
+                    "combine_mode": bp_combine_mode,
+                    "token_hits": [(tk, len(sks)) for tk, sks in s_res["token_hits"]],
+                    "unresolved": s_res["unresolved_tokens"],
+                }
         elif btn_bp_unprop and bp_comp_clean and df is not None and not df.empty:
             c_norm = norm_comp_fn(bp_comp_clean) if norm_comp_fn else bp_comp_clean
             bought_set = set(df[df["得意先名"].map(lambda x: norm_comp_fn(x) == c_norm if norm_comp_fn else x == bp_comp_clean)]["商品コード"].astype(str).unique().tolist())
@@ -1168,9 +1189,19 @@ def render_clearance_and_proposal_studio(
                 if len(picked) >= 20:
                     break
             st.session_state[bp_skus_key] = picked
+            st.session_state[bp_meta_key] = {"type": "unprop", "company": bp_comp_clean}
 
         cur_bp_skus = st.session_state.get(bp_skus_key) or []
+        bp_meta = st.session_state.get(bp_meta_key) or {}
         if cur_bp_skus:
+            if bp_meta.get("type") == "kw" and bp_meta.get("token_hits"):
+                hit_parts = " ／ ".join(f"「{tk}」({cnt}件)" for tk, cnt in bp_meta["token_hits"])
+                mode_tag = "AND絞り込み" if bp_meta.get("combine_mode") == "and" else "複数まとめて抽出"
+                st.success(f"✅ **{len(cur_bp_skus)} 品目** を抽出しました（{mode_tag}：{hit_parts}）")
+                if bp_meta.get("unresolved"):
+                    st.caption("⚠️ 一致する商品が見つからなかったキーワード：" + " / ".join(bp_meta["unresolved"]))
+            elif bp_meta.get("type") == "unprop":
+                st.success(f"✅ **{bp_meta.get('company', '')}** の未導入×在庫あり売れ筋 **{len(cur_bp_skus)} 品目** を自動抽出しました。")
             int_df, ext_df = build_buyer_proposal_list_df(
                 bp_comp_clean,
                 cur_bp_skus,
@@ -1240,4 +1271,8 @@ def render_clearance_and_proposal_studio(
                         else:
                             st.dataframe(safe_ext_df, use_container_width=True, hide_index=True)
         else:
-            st.info("提出先の会社名を選び、キーワード・品番を入力して「抽出」するか、「未導入×在庫あり売れ筋TOP20」を押してください。")
+            if bp_meta.get("type") == "kw" and bp_meta.get("query"):
+                mode_hint = "（「まとめて抽出（OR）」に切り替えるとヒットする場合があります）" if bp_meta.get("combine_mode") == "and" else ""
+                st.warning(f"⚠️ 「{bp_meta['query']}」に一致する商品が見つかりませんでした。別のカテゴリ名・商品名・品番でお試しください。{mode_hint}")
+            else:
+                st.info("提出先の会社名を選び、キーワード・品番を入力して「抽出」するか、「未導入×在庫あり売れ筋TOP20」を押してください。")
