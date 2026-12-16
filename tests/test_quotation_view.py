@@ -3,7 +3,7 @@
 views/quotation_view.py のダミーデータ単体テスト（Step 3-8）
 ※実データCSV/Parquet・認証情報は一切読み取らない
 """
-from datetime import date
+from datetime import date, datetime
 import io
 import re
 import unicodedata
@@ -22,6 +22,8 @@ from views.quotation_view import (
     resolve_rank_price_for_sku,
     resolve_sku_details,
     generate_quote_excel_bytes,
+    format_quote_address_expander_label,
+    format_inventory_freshness_badge,
 )
 
 
@@ -178,6 +180,63 @@ class TestQuotationView(unittest.TestCase):
         # 税込合計金額行 (row 32)
         self.assertEqual(ws["D32"].value, "税込合計金額")
         self.assertEqual(ws["F32"].value, 7260)
+
+    def test_format_quote_address_expander_label(self):
+        self.assertEqual(
+            format_quote_address_expander_label("アスクル株式会社（NB口座）"),
+            "📮 宛先・お届け先（アスクル株式会社（NB口座））",
+        )
+        self.assertEqual(
+            format_quote_address_expander_label("  株式会社テスト  "),
+            "📮 宛先・お届け先（株式会社テスト）",
+        )
+        self.assertEqual(
+            format_quote_address_expander_label(""),
+            "📮 宛先・お届け先を確認・編集（未入力）",
+        )
+        self.assertEqual(
+            format_quote_address_expander_label(None),
+            "📮 宛先・お届け先を確認・編集（未入力）",
+        )
+
+    def test_format_inventory_freshness_badge(self):
+        now = datetime(2026, 12, 16, 14, 0, 0)
+        # ロジザード（青山・名古屋のうち古い方）＋同日B2B
+        s_same = format_inventory_freshness_badge(
+            {"aoyama_ts": "2026-12-16 08:30:00", "nagoya_ts": "2026-12-16 08:35:00"},
+            {"updated_at": "2026-12-16 13:00:00"},
+            now_dt=now,
+        )
+        self.assertEqual(s_same, "在庫更新: **12/16 08:30** (B2B 13:00)")
+
+        # ロジザードと別日B2B
+        s_diff = format_inventory_freshness_badge(
+            {"aoyama_ts": "2026-12-15 08:30:00", "nagoya_ts": "2026-12-15 08:30:00"},
+            {"updated_at": "2026-12-16 13:00:00"},
+            now_dt=now,
+        )
+        self.assertEqual(s_diff, "在庫更新: **12/15 08:30** (B2B 12/16 13:00)")
+
+        # ロジザードのみ
+        s_logi_only = format_inventory_freshness_badge(
+            {"aoyama_ts": "2026-12-16 08:30:00"},
+            {},
+            now_dt=now,
+        )
+        self.assertEqual(s_logi_only, "在庫更新: **12/16 08:30**")
+
+        # B2Bのみ
+        s_b2b_only = format_inventory_freshness_badge(
+            {},
+            {"updated_at": "2026-12-16 13:00:00"},
+            now_dt=now,
+        )
+        self.assertEqual(s_b2b_only, "在庫更新: **12/16 13:00** (B2B)")
+
+        # 未取得・異常値でもエラーにならず安全表示
+        self.assertEqual(format_inventory_freshness_badge({}, {}, now_dt=now), "在庫更新: 未取得")
+        self.assertEqual(format_inventory_freshness_badge(None, None, now_dt=now), "在庫更新: 未取得")
+        self.assertEqual(format_inventory_freshness_badge("invalid", "invalid", now_dt=now), "在庫更新: 未取得")
 
 
 if __name__ == "__main__":

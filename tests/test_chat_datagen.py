@@ -14,11 +14,14 @@ from core.chat_datagen import (
     build_buyer_proposal_list_df,
     build_clearance_special_price_df,
     build_price_change_preview_rows,
+    build_quote_copilot_response,
+    evaluate_quote_stock_shortage,
     fuzzy_match_skus_by_jp_name,
     generate_buyer_proposal_excel_bytes,
     generate_clearance_excel_bytes,
     lookup_historical_price_guides,
     parse_natural_order_or_price_text,
+    resolve_company_candidates_from_text,
     search_skus_for_buyer_proposal,
 )
 
@@ -435,6 +438,146 @@ class TestChatDatagen(unittest.TestCase):
             jan_master_dict=jans_bp,
         )
         self.assertEqual(set(r_mix["skus"]), {"AKS-101", "ADS-001BK", "ADS-001WH", "ADC-312"})
+
+    def test_quote_copilot_stock_aggregation_no_data_and_margin_exclusions(self):
+        # 1) 同一商品コード複数行合算（ABO-2830A: 50+60=110 vs 在庫100 -> 不足 -10）
+        # 2) 在庫データに存在しない品番（NO-STK-001）-> 不足ではなく「要確認（在庫データなし）」
+        # 3) ¥99,999（登録無し）と単価原価=0（原価未登録）は粗利改善で警告抽出し集計から完全除外
+        quote_ctx = {
+            "staff": "テスト担当",
+            "cust_comp": "株式会社サンプル商事",
+            "cust_person": "山田 様",
+            "q_no": "20261216-01",
+            "q_date": "2026-12-16",
+            "q_exp_date": "2027-01-15",
+            "q_payment": "銀行振込",
+            "shipping_fee": 0,
+            "items": [
+                # ABO-2830A を2行に分割（50個 + 60個 = 計110個）
+                {"商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 50, "見積単価": 1200, "単価原価": 900, "最低下代": 1300, "適用ランク": "ロット単価", "合計金額": 60000, "粗利額": 15000, "粗利率": "25.0%"},
+                {"商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 60, "見積単価": 1200, "単価原価": 900, "最低下代": 1300, "適用ランク": "ロット単価", "合計金額": 72000, "粗利額": 18000, "粗利率": "25.0%"},
+                # 充足品番（良好粗利）
+                {"商品コード": "ABO-2710A", "商品名": "抗菌消臭 緊急トイレ10回分", "数量": 20, "見積単価": 600, "単価原価": 300, "最低下代": 480, "適用ランク": "1.2倍", "合計金額": 12000, "粗利額": 6000, "粗利率": "50.0%"},
+                # 在庫マスタ未登録品番 かつ 価格未登録 ¥99,999
+                {"商品コード": "NO-STK-001", "商品名": "特注テスト品", "数量": 10, "見積単価": 99999, "単価原価": 500, "最低下代": 0, "適用ランク": "登録無し", "合計金額": 999990, "粗利額": 994990, "粗利率": "99.5%"},
+                # 原価未登録（単価原価=0）
+                {"商品コード": "ABO-08PK", "商品名": "防犯ブザー ピンク", "数量": 10, "見積単価": 500, "単価原価": 0, "最低下代": 400, "適用ランク": "手動入力", "合計金額": 5000, "粗利額": 5000, "粗利率": "100.0%"},
+            ],
+            "totals": {"tot_qty": 150, "tot_sales": 1148990, "tax": 114899, "grand_total": 1263889, "tot_profit": 1038990, "tot_margin": 90.4},
+        }
+        logi_map = {
+            "ABO-2830A": {"good_qty": 100, "avail_qty": 100, "has_avail_col": True, "aoyama_avail": 100, "nagoya_avail": 0, "uninspected_qty": 0, "incoming_qty": 0},
+            "ABO-2710A": {"good_qty": 50, "avail_qty": 50, "has_avail_col": True, "aoyama_avail": 50, "nagoya_avail": 0, "uninspected_qty": 0, "incoming_qty": 0},
+            "ABO-08PK": {"good_qty": 30, "avail_qty": 30, "has_avail_col": True, "aoyama_avail": 30, "nagoya_avail": 0, "uninspected_qty": 0, "incoming_qty": 0},
+        }
+
+        ev = evaluate_quote_stock_shortage(
+            quote_ctx,
+            logi_inv_map=logi_map,
+            jan_title_dict=self.title_map,
+        )
+        by_sk = {r["sku"]: r for r in ev["rows"]}
+        # 重複行合算チェック：50+60=110個 vs 在庫100個 -> 不足(-10)
+        self.assertEqual(by_sk["ABO-2830A"]["line_count"], 2)
+        self.assertEqual(by_sk["ABO-2830A"]["req_qty"], 110)
+        self.assertEqual(by_sk["ABO-2830A"]["diff_qty"], -10)
+        self.assertEqual(by_sk["ABO-2830A"]["judge_group"], "shortage")
+        self.assertIn("不足", by_sk["ABO-2830A"]["judge_label"])
+        # 充足チェック
+        self.assertEqual(by_sk["ABO-2710A"]["judge_group"], "ok")
+        self.assertEqual(by_sk["ABO-2710A"]["diff_qty"], 30)
+        # 在庫データなし品番は不足ではなく「要確認（在庫データなし）」
+        self.assertEqual(by_sk["NO-STK-001"]["status_code"], "NO_DATA")
+        self.assertEqual(by_sk["NO-STK-001"]["judge_group"], "check")
+        self.assertIn("要確認（在庫データなし）", by_sk["NO-STK-001"]["judge_label"])
+        self.assertEqual(ev["summary"]["no_data_count"], 1)
+        self.assertEqual(ev["summary"]["shortage_count"], 1)
+        self.assertEqual(ev["summary"]["ok_count"], 2)
+
+        # アクション1：📦 在庫・欠品チェック
+        res_stk = build_quote_copilot_response("stock_check", quote_ctx, stock_eval=ev)
+        self.assertFalse(res_stk["is_empty"])
+        self.assertIn("2行合算", " ".join(res_stk["insights"]))
+        self.assertIn("在庫データなし", " ".join(res_stk["insights"]))
+
+        # アクション2：✉️ 見積案内メール作成（社外秘非混入＆¥99,999安全置換＆在庫突合反映）
+        res_mail = build_quote_copilot_response("quote_mail", quote_ctx, stock_eval=ev)
+        self.assertNotIn("原価", res_mail["draft_text"])
+        self.assertNotIn("粗利", res_mail["draft_text"])
+        self.assertNotIn("弥生", res_mail["draft_text"])
+        self.assertNotIn("99,999", res_mail["draft_text"])
+        self.assertIn("別途お見積り", res_mail["draft_text"])
+        self.assertIn("ABO-2830A", res_mail["draft_text"])
+
+        # アクション3：💰 粗利アップ改善案（¥99,999と原価0円は警告抽出し集計から除外）
+        res_mgn = build_quote_copilot_response("margin_improve", quote_ctx, stock_eval=ev)
+        self.assertEqual(res_mgn["valid_summary"]["valid_count"], 3)
+        self.assertEqual(res_mgn["valid_summary"]["excluded_count"], 2)
+        # 有効3行のみ合計：60,000 + 72,000 + 12,000 = 144,000（999,990や5,000は絶対に含まれない！）
+        self.assertEqual(res_mgn["valid_summary"]["sales"], 144000)
+        # 有効3行のみ粗利：15,000 + 18,000 + 6,000 = 39,000
+        self.assertEqual(res_mgn["valid_summary"]["profit"], 39000)
+        excl_skus = {r["商品コード"] for r in res_mgn["excluded_warning_rows"]}
+        self.assertEqual(excl_skus, {"NO-STK-001", "ABO-08PK"})
+
+        # アクション4：🗣️ 商談トーク・想定Q&A
+        res_talk = build_quote_copilot_response("sales_talk", quote_ctx, stock_eval=ev)
+        self.assertIn("想定Q&A", res_talk["draft_text"])
+        self.assertIn("株式会社サンプル商事", res_talk["draft_text"])
+
+        # 空明細時の安全ハンドリング（エラーにならず案内メッセージを返す）
+        res_empty = build_quote_copilot_response("stock_check", {"items": []})
+        self.assertTrue(res_empty["is_empty"])
+        self.assertIn("先に見積明細を入力してください", res_empty["summary_md"])
+
+    def test_company_partial_match_single_multi_and_unmatched(self):
+        # 1) 1件一致：略称「アスクル」→ 括弧付きマスタ「アスクル株式会社（NB口座）」へ自動一致
+        cands_single = ["（手動入力）", "アスクル株式会社（NB口座）", "株式会社ナスコム"]
+        m1, h1 = resolve_company_candidates_from_text("アスクル\nABO-2830A 100個", cands_single)
+        self.assertEqual(m1, ["アスクル株式会社（NB口座）"])
+        self.assertEqual(h1, "")
+        p1 = parse_natural_order_or_price_text(
+            "アスクル\nABO-2830A 100個",
+            all_skus=self.all_skus,
+            company_candidates=cands_single,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+        )
+        self.assertEqual(p1["company"], "アスクル株式会社（NB口座）")
+        self.assertEqual(p1["company_matches"], ["アスクル株式会社（NB口座）"])
+
+        # 法人格表記ゆれ・半角カナ・スペース吸収
+        m_norm, _ = resolve_company_candidates_from_text("（株） ﾅｽｺﾑ 様\nABO-2830A 10個", cands_single)
+        self.assertEqual(m_norm, ["株式会社ナスコム"])
+
+        # 2) 複数件一致：口座が複数ある場合は全候補を返し、フル指定なら1社確定
+        cands_multi = ["（手動入力）", "アスクル株式会社（NB口座）", "アスクル株式会社（PB口座）", "株式会社ナスコム"]
+        m2, h2 = resolve_company_candidates_from_text("アスクル\nABO-2830A 100個", cands_multi)
+        self.assertEqual(m2, ["アスクル株式会社（NB口座）", "アスクル株式会社（PB口座）"])
+        self.assertEqual(h2, "")
+        p2 = parse_natural_order_or_price_text(
+            "アスクル\nABO-2830A 100個",
+            all_skus=self.all_skus,
+            company_candidates=cands_multi,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+        )
+        self.assertEqual(p2["company"], "")
+        self.assertEqual(len(p2["company_matches"]), 2)
+
+        m2_exact, _ = resolve_company_candidates_from_text("アスクル株式会社（PB口座）\nABO-2830A 100個", cands_multi)
+        self.assertEqual(m2_exact, ["アスクル株式会社（PB口座）"])
+
+        # 3) 0件一致：マスタ未登録の社名は company_matches=[] かつ company_hint に仮社名を返す
+        m3, h3 = resolve_company_candidates_from_text("未登録テスト商事株式会社様\nABO-2830A 10個", cands_multi)
+        self.assertEqual(m3, [])
+        self.assertEqual(h3, "未登録テスト商事株式会社")
+
+        # 4) 末尾コード付き社名（例：アズワン株式会社-6636）に略称「アズワン」で1発一致すること
+        cands_code = ["（手動入力）", "アズワン株式会社-6636", "株式会社ナスコム"]
+        m4, h4 = resolve_company_candidates_from_text("アズワン ASH-10BL 860円", cands_code)
+        self.assertEqual(m4, ["アズワン株式会社-6636"])
+        self.assertEqual(h4, "")
 
 
 if __name__ == "__main__":

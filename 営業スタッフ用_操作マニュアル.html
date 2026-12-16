@@ -1,0 +1,1232 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>営業スタッフ用 操作マニュアル＆困ったとき解決ガイド｜売上管理＆営業分析表</title>
+<style>
+  :root {
+    --primary: #1e40af;
+    --primary-light: #eff6ff;
+    --primary-border: #bfdbfe;
+    --teal: #0f766e;
+    --teal-light: #f0fdfa;
+    --amber: #b45309;
+    --amber-light: #fffbeb;
+    --red: #b91c1c;
+    --red-light: #fef2f2;
+    --green: #15803d;
+    --green-light: #f0fdf4;
+    --slate-900: #0f172a;
+    --slate-700: #334155;
+    --slate-500: #64748b;
+    --slate-200: #e2e8f0;
+    --slate-100: #f1f5f9;
+    --slate-50: #f8fafc;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: "Yu Gothic UI", "Yu Gothic", "Meiryo", "Hiragino Sans", sans-serif;
+    color: var(--slate-900);
+    background: #f4f7fb;
+    line-height: 1.65;
+    font-size: 14.5px;
+  }
+
+  /* ヘッダー */
+  .hero {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 60%, #1d4ed8 100%);
+    color: #fff;
+    padding: 24px 20px 20px;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
+  }
+  .hero-inner {
+    max-width: 1080px;
+    margin: 0 auto;
+  }
+  .hero-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .hero h1 {
+    margin: 0 0 6px;
+    font-size: 23px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+  }
+  .hero-sub {
+    margin: 0;
+    font-size: 13.5px;
+    color: #dbeafe;
+  }
+  .hero-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    background: rgba(255,255,255,0.14);
+    border: 1px solid rgba(255,255,255,0.25);
+    color: #fff;
+  }
+  .btn-print {
+    background: #fff;
+    color: var(--primary);
+    border: none;
+    border-radius: 8px;
+    padding: 9px 15px;
+    font-weight: 800;
+    font-size: 13px;
+    cursor: pointer;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.18);
+    transition: transform 0.1s;
+  }
+  .btn-print:hover { transform: translateY(-1px); background: #f8fafc; }
+
+  /* 固定検索＆ナビバー */
+  .sticky-bar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--slate-200);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+  }
+  .sticky-inner {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .search-wrap {
+    flex: 1 1 280px;
+    position: relative;
+  }
+  .search-input {
+    width: 100%;
+    padding: 9px 36px 9px 36px;
+    border: 2px solid #cbd5e1;
+    border-radius: 9px;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  .search-input:focus { border-color: #2563eb; }
+  .search-icon {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 15px;
+  }
+  .search-clear {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: #e2e8f0;
+    border: none;
+    border-radius: 50%;
+    width: 22px;
+    height: 22px;
+    font-size: 12px;
+    cursor: pointer;
+    display: none;
+    color: var(--slate-700);
+  }
+  .nav-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .nav-pill {
+    text-decoration: none;
+    color: var(--slate-700);
+    background: var(--slate-100);
+    padding: 6px 11px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 700;
+    transition: all 0.12s;
+  }
+  .nav-pill:hover { background: var(--primary-light); color: var(--primary); }
+  .search-status {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 0 20px 8px;
+    font-size: 12.5px;
+    color: var(--primary);
+    font-weight: 700;
+    display: none;
+  }
+
+  /* コンテナ */
+  .container {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+
+  /* 安心ルールバナー */
+  .safe-banner {
+    background: var(--green-light);
+    border: 1px solid #86efac;
+    border-left: 5px solid var(--green);
+    border-radius: 10px;
+    padding: 13px 16px;
+    margin-bottom: 20px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+  }
+  .safe-banner strong { color: #166534; }
+
+  /* セクション見出し */
+  .sec-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 30px 0 14px;
+    padding: 11px 16px;
+    border-radius: 10px;
+    color: #fff;
+    font-size: 18px;
+    font-weight: 800;
+    scroll-margin-top: 76px;
+  }
+  .sec-quick { background: linear-gradient(90deg, #0f766e, #0d9488); }
+  .sec-ai    { background: linear-gradient(90deg, #1e3a8a, #2563eb); }
+  .sec-quote { background: linear-gradient(90deg, #7c2d12, #d97706); }
+  .sec-faq   { background: linear-gradient(90deg, #7f1d1d, #dc2626); }
+
+  /* やりたいこと逆引きグリッド */
+  .quick-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .quick-card {
+    display: block;
+    text-decoration: none;
+    color: inherit;
+    background: #fff;
+    border: 1px solid var(--slate-200);
+    border-top: 4px solid #2563eb;
+    border-radius: 10px;
+    padding: 13px 14px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+    transition: transform 0.12s, box-shadow 0.12s;
+  }
+  .quick-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 14px rgba(15, 23, 42, 0.1);
+  }
+  .quick-card.q-orange { border-top-color: #d97706; }
+  .quick-card.q-teal   { border-top-color: #0d9488; }
+  .quick-card.q-red    { border-top-color: #dc2626; }
+  .quick-scene {
+    font-size: 14.5px;
+    font-weight: 800;
+    color: var(--slate-900);
+    margin-bottom: 5px;
+  }
+  .quick-route {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--primary);
+    background: var(--primary-light);
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    margin-bottom: 6px;
+  }
+  .q-orange .quick-route { color: #9a3412; background: #ffedd5; }
+  .q-teal   .quick-route { color: #115e59; background: #ccfbf1; }
+  .quick-desc {
+    font-size: 12.5px;
+    color: var(--slate-500);
+    margin: 0;
+  }
+
+  /* 機能カード */
+  .card {
+    background: #fff;
+    border: 1px solid var(--slate-200);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+    scroll-margin-top: 76px;
+  }
+  .card-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 10px;
+    padding-bottom: 8px;
+    border-bottom: 2px solid var(--slate-100);
+  }
+  .card-title h3 {
+    margin: 0;
+    font-size: 16.5px;
+    color: var(--slate-900);
+  }
+  .menu-path {
+    font-size: 12px;
+    font-weight: 700;
+    background: var(--slate-100);
+    color: var(--slate-700);
+    padding: 3px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--slate-200);
+  }
+
+  /* ステップ手順 */
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+    margin: 12px 0;
+  }
+  .step-box {
+    background: var(--slate-50);
+    border: 1px solid var(--slate-200);
+    border-radius: 9px;
+    padding: 11px 13px;
+  }
+  .step-num {
+    display: inline-block;
+    background: var(--primary);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 800;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 5px;
+  }
+  .step-num.s-orange { background: #d97706; }
+  .step-num.s-teal   { background: #0f766e; }
+  .step-box h4 {
+    margin: 0 0 4px;
+    font-size: 13.5px;
+  }
+  .step-box p {
+    margin: 0;
+    font-size: 12.8px;
+    color: var(--slate-700);
+  }
+
+  /* コピー可能例文ボックス */
+  .sample-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .sample-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #2563eb;
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  .sample-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--slate-500);
+    display: block;
+    margin-bottom: 2px;
+  }
+  .sample-code {
+    font-family: "Consolas", "Meiryo", monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--slate-900);
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .copy-btn {
+    flex-shrink: 0;
+    background: #fff;
+    border: 1px solid #94a3b8;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--slate-700);
+    cursor: pointer;
+  }
+  .copy-btn:hover { background: var(--primary-light); border-color: #2563eb; color: var(--primary); }
+  .copy-btn.copied { background: var(--green); border-color: var(--green); color: #fff; }
+
+  /* テーブル */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+    font-size: 13.2px;
+  }
+  th, td {
+    border: 1px solid var(--slate-200);
+    padding: 8px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+  th {
+    background: var(--slate-100);
+    font-weight: 800;
+    color: var(--slate-900);
+  }
+
+  /* 判定バッジ・コールアウト */
+  .callout {
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin: 10px 0;
+    font-size: 13.3px;
+  }
+  .callout-tip  { background: var(--primary-light); border: 1px solid var(--primary-border); border-left: 4px solid #2563eb; }
+  .callout-warn { background: var(--amber-light); border: 1px solid #fcd34d; border-left: 4px solid #d97706; }
+  .callout-ok   { background: var(--green-light); border: 1px solid #86efac; border-left: 4px solid #16a34a; }
+  .callout-red  { background: var(--red-light); border: 1px solid #fca5a5; border-left: 4px solid #dc2626; }
+
+  .pill-inline {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 800;
+  }
+  .p-green  { background: #dcfce7; color: #166534; }
+  .p-yellow { background: #fef3c7; color: #92400e; }
+  .p-orange { background: #ffedd5; color: #9a3412; }
+  .p-red    { background: #fee2e2; color: #991b1b; }
+
+  /* 2カラム比較 */
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+    margin: 10px 0;
+  }
+  .mini-panel {
+    background: var(--slate-50);
+    border: 1px solid var(--slate-200);
+    border-radius: 9px;
+    padding: 12px 14px;
+  }
+  .mini-panel h4 { margin: 0 0 6px; font-size: 14px; color: var(--primary); }
+  .mini-panel ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .mini-panel li { margin-bottom: 4px; }
+
+  /* FAQアコーディオン */
+  details.faq-item {
+    background: #fff;
+    border: 1px solid var(--slate-200);
+    border-radius: 9px;
+    margin-bottom: 9px;
+    overflow: hidden;
+  }
+  details.faq-item summary {
+    padding: 12px 15px;
+    font-weight: 800;
+    font-size: 14px;
+    cursor: pointer;
+    background: #fff;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  details.faq-item summary::-webkit-details-marker { display: none; }
+  details.faq-item summary::after {
+    content: "＋";
+    font-size: 16px;
+    color: var(--primary);
+    font-weight: 800;
+  }
+  details.faq-item[open] summary {
+    background: var(--primary-light);
+    color: var(--primary);
+    border-bottom: 1px solid var(--primary-border);
+  }
+  details.faq-item[open] summary::after { content: "－"; }
+  .faq-body {
+    padding: 12px 16px;
+    font-size: 13.5px;
+    color: var(--slate-700);
+  }
+  .faq-body p { margin: 0 0 7px; }
+  .faq-body p:last-child { margin-bottom: 0; }
+
+  /* 検索ヒットなし */
+  .hidden-by-search { display: none !important; }
+  .no-hit-box {
+    display: none;
+    text-align: center;
+    padding: 28px;
+    background: #fff;
+    border: 2px dashed #cbd5e1;
+    border-radius: 12px;
+    color: var(--slate-500);
+    margin: 16px 0;
+  }
+
+  /* 画面の区切り・フッター */
+  footer {
+    text-align: center;
+    color: var(--slate-500);
+    font-size: 12px;
+    padding: 24px 16px 40px;
+  }
+
+  /* 印刷・PDF保存最適化 */
+  @media print {
+    body { background: #fff; font-size: 11.5px; }
+    .sticky-bar, .btn-print, .copy-btn { display: none !important; }
+    .hero { background: #1e3a8a !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; padding: 14px; }
+    .sec-header, .pill-inline, .callout, .safe-banner, .step-num { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .card, details.faq-item { break-inside: avoid; box-shadow: none; }
+    details.faq-item .faq-body { display: block !important; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="hero-inner">
+    <div class="hero-top">
+      <div>
+        <h1>📘 営業スタッフ用 操作マニュアル ＆ 困ったとき解決ガイド</h1>
+        <p class="hero-sub">売上管理＆営業分析表（🤖 AI営業アシスタント ／ 🧮 簡易見積＆利益シミュレーター 完全対応）</p>
+      </div>
+      <button class="btn-print" onclick="printAll()">🖨️ 印刷 ／ PDF保存</button>
+    </div>
+    <div class="hero-badges">
+      <span class="badge">📅 最終更新：2026年12月16日</span>
+      <span class="badge">🔒 社外データ送信ゼロ・完全社内処理</span>
+      <span class="badge">🛡️ 社外提出Excel/パワポは原価・粗利を自動カット</span>
+      <span class="badge">📱 スマホ外出先5秒即答対応</span>
+    </div>
+  </div>
+</header>
+
+<div class="sticky-bar">
+  <div class="sticky-inner">
+    <div class="search-wrap">
+      <span class="search-icon">🔍</span>
+      <input id="manualSearch" class="search-input" type="text" placeholder="困ったこと・やりたいことを検索（例：99999 / 在庫 / LINE / 防災 / カラー / スマホ）">
+      <button id="clearSearch" class="search-clear" title="クリア">×</button>
+    </div>
+    <nav class="nav-pills">
+      <a class="nav-pill" href="#sec-quick">🎯 やりたいこと逆引き</a>
+      <a class="nav-pill" href="#sec-ai">🤖 AI営業アシスタント</a>
+      <a class="nav-pill" href="#sec-quote">🧮 見積・価格CSV・提案表</a>
+      <a class="nav-pill" href="#sec-faq">🆘 困ったとき辞典</a>
+    </nav>
+  </div>
+  <div id="searchStatus" class="search-status"></div>
+</div>
+
+<main class="container">
+
+  <div class="safe-banner">
+    <div>
+      <strong>💡 最初に覚えておくことは「2つだけ」です！</strong><br>
+      ① <strong>調べる・聞く・資料を作る</strong> ➔ 左メニュー <strong>「🤖 AI営業アシスタント」</strong> ／
+      ② <strong>見積・価格CSV・特価表・提案Excelを作る</strong> ➔ 左メニュー <strong>「🧮 簡易見積＆利益シミュレーター」</strong><br>
+      <span style="font-size:12.5px; color:#334155;">※ 迷ったら上の「🔍 検索ボックス」に言葉を入れるだけで、該当するやり方と解決策がすぐ出ます。</span>
+    </div>
+  </div>
+
+  <div id="noHitBox" class="no-hit-box">
+    一致する項目が見つかりませんでした。別の言葉（例：<code>在庫</code>、<code>見積</code>、<code>99999</code>、<code>カラー</code>、<code>防災</code>、<code>CSV</code>、<code>スマホ</code>）でお試しください。
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- セクション0：やりたいこと逆引き早見表 -->
+  <!-- ===================================================================== -->
+  <div id="sec-quick" class="sec-header sec-quick">🎯 まずはここ！「やりたいこと」から1秒で探す早見表</div>
+
+  <div class="quick-grid">
+    <a class="quick-card q-teal searchable" href="#ai-stock" data-tags="在庫 電話 外出 スマホ 何個 即納 ロジザード 確保 入荷 代替品">
+      <div class="quick-scene">📞 「今すぐ何個ある？」に5秒で答えたい</div>
+      <div class="quick-route">🤖 AI営業アシスタント（在庫チャット）</div>
+      <p class="quick-desc">青山/名古屋の即納数・未検品・誰の確保か・次回入荷日・大口可否を1画面で即答。</p>
+    </a>
+
+    <a class="quick-card q-orange searchable" href="#quote-paste" data-tags="メール LINE コピペ 見積 一括 在庫チェック カラー 親品番 99999">
+      <div class="quick-scene">💬 メール・LINEの依頼から見積を作りたい</div>
+      <div class="quick-route">🧮 簡易見積 ＞ 📝 新規見積作成</div>
+      <p class="quick-desc">文章を丸ごと貼るだけで自動分解！カラー選択ポップアップ＆過去単価ガイド付き。</p>
+    </a>
+
+    <a class="quick-card q-orange searchable" href="#quote-buyer" data-tags="バイヤー 提案リスト Excel 防災 防犯 トイレ カテゴリ あいまい ダンボール 未導入">
+      <div class="quick-scene">📊 バイヤー提出用の提案リストExcelを作りたい</div>
+      <div class="quick-route">🧮 簡易見積 ＞ 🔥 特価＆バイヤー提案</div>
+      <p class="quick-desc">「防災 防犯 トイレ」複数カテゴリ一括抽出＆あいまい検索。原価・粗利は完全カット。</p>
+    </a>
+
+    <a class="quick-card q-orange searchable" href="#quote-lot" data-tags="価格変更 単価変更 CSV 楽楽B2B スマレジ item_class_lotmember 新規 更新 桁ミス">
+      <div class="quick-scene">🏷️ 得意先の登録単価を変えたい（CSV作成）</div>
+      <div class="quick-route">🧮 簡易見積 ＞ 🏷️ 加盟店価格登録CSV</div>
+      <p class="quick-desc">言葉で入力するだけ！新規(n)/更新(u)を自動判定し、原価割れ・±30%桁ミスを自動警告。</p>
+    </a>
+
+    <a class="quick-card q-orange searchable" href="#quote-clearance" data-tags="処分品 不動在庫 特価 セール 利益率 10% 在庫処分 現金化">
+      <div class="quick-scene">🔥 処分品・不動在庫の特価リストを作りたい</div>
+      <div class="quick-route">🧮 簡易見積 ＞ 🔥 特価＆バイヤー提案</div>
+      <p class="quick-desc">新商品を自動保護しつつ利益率10%等で1発試算。社外セールExcel＆特価CSVを同時作成。</p>
+    </a>
+
+    <a class="quick-card searchable" href="#ai-ace" data-tags="商談 準備 1分ブリーフ 安売り 単価バラつき ついで買い クロスセル 季節">
+      <div class="quick-scene">🔥 明日の商談準備を1分で終わらせたい</div>
+      <div class="quick-route">🤖 AI営業アシスタント（商談1分ブリーフ）</div>
+      <p class="quick-desc">得意先の売上推移・主力品・落ちた品・未提案おすすめ・安売りチェックを1発出力。</p>
+    </a>
+
+    <a class="quick-card searchable" href="#ai-sales" data-tags="売上 増減 上がった 下がった 粗利率 売れ数 新商品 提案済 未稼働 ランキング">
+      <div class="quick-scene">📈 売上が伸びた先・落ちた先を調べたい</div>
+      <div class="quick-route">🤖 AI営業アシスタント（売上・増減分析）</div>
+      <p class="quick-desc">「ここ1年で上がった所と下がった所」「粗利35%以下」など話し言葉で深掘りOK。</p>
+    </a>
+
+    <a class="quick-card searchable" href="#ai-export" data-tags="パワポ PowerPoint スライド Excel 会議資料 提案書 NotebookLM">
+      <div class="quick-scene">📑 会議用・商談用のパワポ／Excelを作りたい</div>
+      <div class="quick-route">🤖 AI営業アシスタント（資料自動生成）</div>
+      <p class="quick-desc">分析結果から社内会議パワポ・社外提案パワポ（原価非表示）・グラフ付Excelを1クリック出力。</p>
+    </a>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- セクション1：AI営業アシスタント -->
+  <!-- ===================================================================== -->
+  <div id="sec-ai" class="sec-header sec-ai">🤖 第1部：AI営業アシスタント（チャット抽出）の使い方</div>
+
+  <!-- 1-1 在庫チャット -->
+  <section id="ai-stock" class="card searchable" data-tags="在庫 電話 外出 スマホ 何個 即納 青山 名古屋 未検品 確保 弥生 ロジザード 入荷 代替品 分納 確信度 鮮度 あいまい ダンボール ドアノブレバー ブックマーク URL">
+    <div class="card-title">
+      <h3>1-1. 外出先・電話中に5秒即答！「在庫・確保・次回入荷チャット」</h3>
+      <span class="menu-path">左メニュー ＞ 🤖 AI営業アシスタント</span>
+    </div>
+    <p>ロジザードを開いたり会社へ電話確認しなくても、<strong>「今すぐ出せる数（青山/名古屋別）・未検品・誰の確保か・次回入荷日＆数・大口可否」</strong>を5秒で回答します。表記ゆれやあいまい商品名でもOKです。</p>
+
+    <div class="sample-list">
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">あいまい商品名で聞く（表記ゆれOK）</span>
+          <span class="sample-code">ダンボールストッカーの在庫数</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">大口注文が足りるか聞く（品番・省略品番OK）</span>
+          <span class="sample-code">ABO-2830A 500個いける？</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">うろ覚え商品名・短い品番で聞く</span>
+          <span class="sample-code">ドアノブレバーある？</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">得意先の確定単価・JANも同時に聞く</span>
+          <span class="sample-code">〇〇商事 ABO-2830A 100個いける？</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:160px;">判定アイコン</th>
+          <th>意味・お客様への案内目安</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="pill-inline p-green">🟢 即納OK</span></td>
+          <td>青山＋名古屋の出荷可能数から、当日B2B出荷・未出荷・弥生確保を引いても希望数が出せます。</td>
+        </tr>
+        <tr>
+          <td><span class="pill-inline p-yellow">🟡 要検品・確認</span></td>
+          <td>未検品在庫を足せば足りる状態、またはデータ鮮度が「確信度C」のため出荷前に社内確認が必要です。</td>
+        </tr>
+        <tr>
+          <td><span class="pill-inline p-orange">🟠 入荷待ち・分納OK</span></td>
+          <td>今の即納分＋次回入荷予定数で足ります（即納分と次回入荷日の分納目安もカードに表示されます）。</td>
+        </tr>
+        <tr>
+          <td><span class="pill-inline p-red">🔴 在庫不足</span></td>
+          <td>次回入荷を足しても不足するため、納期調整またはカード下の「即納できる代替品チップ」をご案内ください。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="mini-panel">
+        <h4>💡 在庫カードの便利機能</h4>
+        <ul>
+          <li><strong>色違い1タップ切替</strong>：別カラーの在庫へワンクリック移動。</li>
+          <li><strong>「誰の確保か？」一覧</strong>：弥生確保の得意先・担当者・残数を品番付きで表示。</li>
+          <li><strong>返信文ワンクリックコピー</strong>：社外秘（原価・弥生・社内メモ）を自動マスクしたお客様返信文＆社内確保依頼メモを作成。</li>
+          <li><strong>見積画面へ1タップ転送</strong>：社名付きで聞いた場合、確定単価＆JAN付きでそのまま見積作成へ送れます。</li>
+        </ul>
+      </div>
+      <div class="mini-panel">
+        <h4>📱 スマホ専用「直通ブックマーク」の作り方</h4>
+        <ul>
+          <li>ダッシュボードのURL末尾に <code>?view=stock&amp;mobile=1</code> を付けてスマホで開きます。</li>
+          <li>iPhoneは「共有 ＞ ホーム画面に追加」、Androidは「メニュー ＞ ホーム画面に追加」でアプリ化！</li>
+          <li>外出先でアイコンをタップするだけで<strong>スマホ用クイック在庫チャット</strong>が直接開きます。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="callout callout-warn">
+      <strong>🛡️ 鮮度ガード（確信度 A / B / C）について：</strong>カード上部にロジザード（青山・名古屋）・B2B・確保・発注表の更新時刻が出ます。ロジザード更新が古い<strong>「確信度C」</strong>の時は、誤案内を防ぐため自動で「🟢即納OK」がロックされます。
+    </div>
+  </section>
+
+  <!-- 1-2 売上・増減分析 -->
+  <section id="ai-sales" class="card searchable" data-tags="売上 増減 上がった 下がった 会話 引き継ぎ 2手目 100個以下 粗利率 35% 新商品 提案済 未稼働 リピート切れ 今日の作戦 値上げ試算">
+    <div class="card-title">
+      <h3>1-2. 話し言葉でOK！「売上・増減・営業分析チャット」</h3>
+      <span class="menu-path">左メニュー ＞ 🤖 AI営業アシスタント</span>
+    </div>
+    <p>Excelのピボットや複雑なフィルタ操作は不要です。そのまま日本語で質問でき、<strong>2回目の質問では前の話題（商品名・会社名）を自動で引き継ぎます</strong>。</p>
+
+    <div class="sample-list">
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">会話の引き継ぎ（1回目 → 2回目）</span>
+          <span class="sample-code">① 電池チェッカー
+② ここ1年で売上が上がったところと下がったところを確認したい</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">数値条件で絞り込む</span>
+          <span class="sample-code">今期で売れ数が100個以下の商品を出して</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">低粗利商品の洗い出し</span>
+          <span class="sample-code">今期で粗利率が35%以下の商品を調べて</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">新商品・提案済みなのに売れてない診断</span>
+          <span class="sample-code">〇〇株式会社 で提案済みなのに売れてない新商品を出して</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">朝の営業チェック・リピート切れ発掘</span>
+          <span class="sample-code">今日の作戦を教えて</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">値上げ試算</span>
+          <span class="sample-code">〇〇株式会社 の現状の価格登録データを出して（10%値上げ試算）</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+    </div>
+
+    <div class="callout callout-tip">
+      <strong>💡 迷ったらボタンを押すだけ！</strong>回答の下に出てくる <strong>「💬 会話を広げる（次の2手目）」</strong> ボタンをクリックすれば、文字を打たなくても関連分析へ次々進めます。
+    </div>
+  </section>
+
+  <!-- 1-3 エース4大機能・360°カルテ -->
+  <section id="ai-ace" class="card searchable" data-tags="商談 1分ブリーフ 単価バラつき 安売り ついで買い クロスセル 併売 季節 先取り ヒット予告 360 カルテ クリック 複数比較 スタジオ">
+    <div class="card-title">
+      <h3>1-3. 営業エースの4大分析機能 ＆ クリック「360°攻略カルテ」</h3>
+      <span class="menu-path">左メニュー ＞ 🤖 AI営業アシスタント</span>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:210px;">機能名</th>
+          <th>わかること・現場での使い方</th>
+          <th style="width:290px;">入力例</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>🔥 商談前「1分ブリーフ」</strong></td>
+          <td>訪問・商談前に、その得意先の売上状況・減少品・未提案おすすめ・低粗利品を1分で総点検。</td>
+          <td><code>〇〇株式会社 の商談準備（1分ブリーフ）を作って</code></td>
+        </tr>
+        <tr>
+          <td><strong>💰 単価バラつき・安売りチェック</strong></td>
+          <td>全社平均より10%以上安く売っている先を自動発見し、価格改定した時の粗利改善額を試算。</td>
+          <td><code>ここ1年の単価バラつき・安売りしてる得意先をチェックして</code></td>
+        </tr>
+        <tr>
+          <td><strong>🔗 ついで買い・クロスセル</strong></td>
+          <td>一緒に買われやすいセット商品と「片方しか買っていない未導入先リスト」を自動抽出。</td>
+          <td><code>ABO-2830A と一緒に売れる商品を発掘して</code></td>
+        </tr>
+        <tr>
+          <td><strong>📅 季節先取りヒット予告</strong></td>
+          <td>昨年の来月・再来月に売れた商品を先読みし、フリー在庫と欠品リスク付きで一覧化。</td>
+          <td><code>来月・再来月の季節先取りヒット予告を出して</code></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="mini-panel">
+        <h4>👆 表をクリックするだけで「360°カルテ」が開く</h4>
+        <ul>
+          <li>結果表の <strong>「🏢 得意先名」</strong> をクリック ➔ 購入内訳・リピート切れ・提案済未稼働・未提案TOP20・12ヶ月推移をその場で展開！</li>
+          <li><strong>「📦 商品コード」</strong> をクリック ➔ 伸びた社 vs 落ちた社・平均比単価・関連提案資料へ即切替！</li>
+        </ul>
+      </div>
+      <div class="mini-panel">
+        <h4>🔬 エース深掘り ＆ 見比べスタジオ</h4>
+        <ul>
+          <li>結果画面内のタブから、親の分析結果を消さずに <strong>複数品番の横並び比較</strong> や <strong>複数会社の徹底比較</strong> ができます。</li>
+          <li>期間・並び順（数量順／金額順／粗利順）の切替も1クリックです。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 1-4 資料自動作成 -->
+  <section id="ai-export" class="card searchable" data-tags="パワポ PowerPoint pptx Excel グラフ 会議資料 商談提案書 社外秘 原価カット NotebookLM md">
+    <div class="card-title">
+      <h3>1-4. 会議・商談資料の1クリック自動作成</h3>
+      <span class="menu-path">🤖 AI営業アシスタント ＞ 分析結果画面</span>
+    </div>
+    <div class="two-col">
+      <div class="mini-panel">
+        <h4>🏢 社内会議・分析用（原価・粗利あり）</h4>
+        <ul>
+          <li><strong>📊 会議用 PowerPoint（.pptx）</strong>：KPI・所見・ランキング表をスライド自動整形。</li>
+          <li><strong>📥 グラフ付き多シート Excel（.xlsx）</strong>：全分析タブを1つのExcelブックで保存。</li>
+          <li><strong>📘 NotebookLM用（.md）</strong>：確定数値のままAIへ読み込ませて企画書・メール作成に活用。</li>
+        </ul>
+      </div>
+      <div class="mini-panel">
+        <h4>🤝 取引先へそのまま渡せる社外用（原価カット済）</h4>
+        <ul>
+          <li><strong>🤝 社外提出用 商談提案書 PowerPoint（.pptx）</strong>：<strong>自社原価・粗利・他社名を自動で完全非表示</strong>にして出力するため、そのまま商談資料として使えます。</li>
+          <li>さらに、会議報告・トーク台本・営業メール文面のたたき台も自動生成されます。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- セクション2：簡易見積＆利益シミュレーター -->
+  <!-- ===================================================================== -->
+  <div id="sec-quote" class="sec-header sec-quote">🧮 第2部：簡易見積＆利益シミュレーターの使い方</div>
+
+  <div class="callout callout-tip">
+    <strong>👤 最初に確認：</strong>画面右上の <strong>「👤 担当者（バッティング防止）」</strong> で自分の名前を選んでから作業すると、他の営業スタッフの入力中の見積と混ざらず安全です。
+  </div>
+
+  <!-- 2-1 コピペ見積＆カラーポップアップ＆99999ガイド -->
+  <section id="quote-paste" class="card searchable" data-tags="メール LINE コピペ 見積 一括セット 在庫チェック カラー バリエーション ポップアップ 親品番 ABO-08 ADS-001 全色 99999 過去単価 過去見積 角印 注文CSV">
+    <div class="card-title">
+      <h3>2-1. 📝 新規見積作成：メール／LINE「丸ごとコピペ」一括見積 ＆ 一括在庫チェック</h3>
+      <span class="menu-path">機能メニュー ＞ 📝 新規見積作成・シミュレーター</span>
+    </div>
+    <p>取引先から届いたメールやLINEの依頼文をそのまま貼り付けるだけで、10品目以上でも打ち込みゼロで見積明細＆在庫チェックが完了します。</p>
+
+    <div class="steps">
+      <div class="step-box">
+        <span class="step-num s-orange">STEP 1</span>
+        <h4>依頼文をそのまま貼り付け</h4>
+        <p>挨拶文が混ざっていてもOK。会社名・品番・省略品番・JAN・商品名・数量・指定単価を自動で読み取ります。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-num s-orange">STEP 2</span>
+        <h4>目的のボタンを1クリック</h4>
+        <p><strong>「⚡ 見積フォームへ一括セット（入替）」</strong>・<strong>「➕ 追加セット」</strong>・<strong>「📦 一括在庫チェック」</strong>から選択。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-num s-orange">STEP 3</span>
+        <h4>確認して角印付Excel保存</h4>
+        <p>カラー選択や未登録単価を確認後、下のボタンから<strong>角印付き御見積書（.xlsx）</strong>を保存・見積保存できます。</p>
+      </div>
+    </div>
+
+    <div class="sample-list">
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">メール・LINE丸ごとコピペの例</span>
+          <span class="sample-code">〇〇株式会社様 見積お願いします
+ABO-2830A 100個
+ABO-08 50個
+08PK 30個 450円
+ダンボールストッカー 20個</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">一括在庫チェックでできること</span>
+          <span class="sample-code">複数品番の即納数・青山/名古屋別・未検品・確保・次回入荷日を一気に見える化 ＋ お客様回答文（社外秘マスク済）を自動作成！</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="mini-panel">
+        <h4>🎨 カラー選択ポップアップの使い方（重要）</h4>
+        <ul>
+          <li><code>ABO-08 50個</code> や <code>ADS-001 100個</code> など<strong>カラー展開のある親品番</strong>を入れると、画面中央にポップアップが自動で開きます。</li>
+          <li>各カラーの<strong>即納在庫目安</strong>と<strong>単価目安</strong>を見ながら欲しい色にチェック（色ごとの数量変更や<strong>「✅ 全色を選択」</strong>もOK）。</li>
+          <li>うっかり右上の「×」で閉じてしまっても、画面上に<strong>「🎨 カラー選択ポップアップを開く」</strong>バーが残るので安心です。</li>
+          <li>表の中に親品番が入ってしまった場合も、表の下の置換パネルから1クリックで正式カラー品番へ変換できます。</li>
+        </ul>
+      </div>
+      <div class="mini-panel">
+        <h4>💡 単価が「¥99,999（登録無し）」になった時</h4>
+        <ul>
+          <li>その会社にロット単価もランク価格も未登録の商品は、誤見積防止のため自動で <code>¥99,999</code> になります。</li>
+          <li>表の下に <strong>「💡 過去見積・過去売上 参考単価ガイド」</strong> が自動表示されます（優先順：同社過去見積 ＞ 同社過去売上 ＞ 他社見積 ＞ 全社平均 ＞ 最低下代）。</li>
+          <li><strong>「⚡ 推奨参考単価を一括採用」</strong>または個別ボタンを1クリックするだけで単価が反映されます。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2-2 価格変更CSV -->
+  <section id="quote-lot" class="card searchable" data-tags="価格変更 単価変更 CSV 楽楽B2B スマレジ item_class_lotmember 新規 更新 n u 桁ミス 原価割れ 30% ビフォーアフター 言葉入力">
+    <div class="card-title">
+      <h3>2-2. 🏷️ 加盟店価格登録CSV（item_class_lotmember.csv）の言葉入力＆安全チェック</h3>
+      <span class="menu-path">機能メニュー ＞ 🏷️ 加盟店価格登録CSV作成</span>
+    </div>
+    <p>楽楽B2B（スマレジ）にアップロードする価格変更CSVを、言葉やコピペからミスなく作成できます。<strong>ゼロの打ち間違いや原価割れを自動検知</strong>します。</p>
+
+    <div class="sample-list">
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">言葉入力の例（新旧両方書いても変更後を自動採用）</span>
+          <span class="sample-code">〇〇株式会社 ABO-2830Aを1200円、ABO-2710Aを480円に変更</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">親品番（全色一括変更）の例</span>
+          <span class="sample-code">〇〇株式会社 ABO-08を450円に変更</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+    </div>
+
+    <div class="steps">
+      <div class="step-box">
+        <span class="step-num s-orange">STEP 1</span>
+        <h4>入力して「変更内容をチェック」</h4>
+        <p><strong>新規(n) / 更新(u)</strong> を自動判定し、現行単価（ロット単価 ＞ ランク価格 ＞ 未登録99999）と新単価のビフォーアフターを表示します。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-num s-orange">STEP 2</span>
+        <h4>安全アラートを確認</h4>
+        <p><span class="pill-inline p-red">🚨 原価割れ</span>・<span class="pill-inline p-yellow">⚠️ ±30%桁ミス疑い</span>・<span class="pill-inline p-yellow">⚠️ 最低下代割れ</span> が無いか確認します。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-num s-orange">STEP 3</span>
+        <h4>CSV表へ反映 → ダウンロード</h4>
+        <p>「📥 下のCSV表へ反映」→「📥 item_class_lotmember.csv をダウンロード」で完了です。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2-3 特価リスト＆バイヤー提案Excel -->
+  <section id="quote-clearance" class="card searchable" data-tags="処分品 不動在庫 3ヶ月 特価リスト セール 利益率 10% 最低下代 原価トントン 現金化 特価CSV 新商品保護">
+    <div class="card-title">
+      <h3>2-3. 🏷️ 処分品＆3ヶ月不動在庫「特価リストExcel ＆ 特価CSV」一括作成</h3>
+      <span class="menu-path">機能メニュー ＞ 🔥 特価リスト＆バイヤー提案Excel ＞ 左タブ</span>
+    </div>
+    <p>処分品や直近3ヶ月以上出荷ゼロの不動在庫を在庫原価金額が大きい順に洗い出し、<strong>社外配布用の特価案内Excel</strong> と <strong>特定社向けの特価CSV</strong> を一括作成できます。</p>
+    <div class="steps">
+      <div class="step-box">
+        <span class="step-num s-teal">STEP 1</span>
+        <h4>対象＆特価ルールを選ぶ</h4>
+        <p>処分品／不動期間（90・120・180日）と計算ルール（<strong>利益率10%等／最低下代と同一／原価トントン／最低下代から割引%</strong>）を選択。<br><small>※ 初登場180日以内の新商品は自動で除外・保護されます。</small></p>
+      </div>
+      <div class="step-box">
+        <span class="step-num s-teal">STEP 2</span>
+        <h4>表の中でチェック＆単価調整</h4>
+        <p>「採用」チェックのON/OFFや「✏️ 特価単価」を直接修正できます。回収キャッシュ見込・見込粗利総額・原価割れ件数が即時更新されます。</p>
+      </div>
+      <div class="step-box">
+        <span class="step-num s-teal">STEP 3</span>
+        <h4>社外Excel ＆ 特価CSVを出力</h4>
+        <p><strong>①社外配布用Excel</strong>（原価・粗利・他社名は完全カット）と、<strong>②特定得意先向け特価CSV</strong>（n/u自動判定済）をそのまま保存できます。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="quote-buyer" class="card searchable" data-tags="バイヤー 提案リスト Excel 原価カット 防災 防犯 トイレ カテゴリ 複数 OR AND あいまい ダンボールストッカー 未導入 売れ筋 TOP20 要お見積り">
+    <div class="card-title">
+      <h3>2-4. 📊 バイヤー提出用「商品提案リストExcel（原価自動カット）」</h3>
+      <span class="menu-path">機能メニュー ＞ 🔥 特価リスト＆バイヤー提案Excel ＞ 右タブ</span>
+    </div>
+    <p>商談やバイヤー案内用に、<strong>「商品コード・商品名・JAN・参考上代・御社ご提供単価・即納可否」</strong>だけの綺麗な提案リストExcelを数秒で作成できます。</p>
+
+    <div class="sample-list">
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">複数カテゴリまとめて抽出（スペース区切り・OR）</span>
+          <span class="sample-code">防災　防犯　トイレ</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">あいまい商品名検索（表記ゆれ・ひらがなOK）</span>
+          <span class="sample-code">ダンボールストッカー</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">カテゴリ・商品名・品番の混在入力もOK</span>
+          <span class="sample-code">防災 どあのぶればー ABO-2830A ADS-001</span>
+        </div>
+        <button class="copy-btn" onclick="copySample(this)">📋 コピー</button>
+      </div>
+      <div class="sample-item">
+        <div>
+          <span class="sample-label">おまかせ抽出（左側のボタン）</span>
+          <span class="sample-code">「💡 この会社の『未導入×在庫あり売れ筋TOP20』を自動抽出」を押すだけ！</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="callout callout-ok">
+      <strong>✅ 使い分け＆安心ポイント：</strong>
+      <ul style="margin:5px 0 0; padding-left:18px;">
+        <li>初期設定は <strong>「まとめて抽出（OR）」</strong> のため、<code>防災　防犯　トイレ</code> で3カテゴリの関連商品をすべて一括抽出します（マスタの <code>【防災】【防犯】</code> タグや緊急・非常用・ダミーカメラ等も自動で拾います）。絞り込みたい時だけ <strong>「すべて含む（AND）」</strong> に切り替えてください。</li>
+        <li>入力欄で <strong>Enterキー</strong> または <strong>「🔍 キーワード・品番から抽出」</strong> を押すと、下の社内確認表で原価・粗利率を確認しながら単価や採用品を調整できます。</li>
+        <li><strong>社外提出Excelには原価・粗利率が一切入らず</strong>、単価未登録（<code>99999</code> や <code>0円</code>）も自動で <strong>「要お見積り」</strong> として出力されるため、社外秘流出ゼロで安全です。</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ===================================================================== -->
+  <!-- セクション3：困ったとき・エラー解決辞典 -->
+  <!-- ===================================================================== -->
+  <div id="sec-faq" class="sec-header sec-faq">🆘 第3部：困ったとき・トラブル解決辞典（ここを見れば解決！）</div>
+
+  <details class="faq-item searchable" open data-tags="99999 登録無し 単価 未登録 見積 過去単価 ガイド 要お見積り">
+    <summary>Q1. 見積や価格表で単価が「¥99,999（登録無し）」と出てしまいます</summary>
+    <div class="faq-body">
+      <p><strong>原因：</strong>その得意先に「ロット単価」も「加盟店ランク価格」も登録されていない商品です。誤って極端に安い・高い単価で提出しないための安全ロック表示です。</p>
+      <p><strong>解決法：</strong></p>
+      <p>① <strong>新規見積タブ</strong>では、表のすぐ下に自動表示される <strong>「💡 過去見積・過去売上 参考単価ガイド」</strong> から1クリックで過去実績単価を採用できます（表の中で直接手入力もOK）。</p>
+      <p>② <strong>バイヤー提出用Excel</strong>では、そのまま出力しても <code>99999</code> は外に出ず自動で <strong>「要お見積り」</strong> に変換されます。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="カラー ポップアップ 消えた 閉じた × 親品番 ABO-08 ADS-001 選択">
+    <summary>Q2. カラー選択ポップアップをうっかり「×」で閉じてしまい、見積に入りません</summary>
+    <div class="faq-body">
+      <p><strong>解決法：</strong>大丈夫です！コピペ欄のすぐ下に黄色い <strong>「🎨 カラー未選択の商品が保留中です」</strong> バーと <strong>「🎨 カラー選択ポップアップを開く」</strong> ボタンが表示されています。そこを押せばいつでも開き直せます。</p>
+      <p>また、すでに表の中に親品番（JAN無し）が入ってしまった場合も、表の下に <strong>「カラー品番へ一括置き換え」</strong> パネルが自動で出ます。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="在庫 見つからない 0件 ヒットしない あいまい 候補 品番 商品名">
+    <summary>Q3. 在庫チャットやバイヤー提案で商品が見つかりません</summary>
+    <div class="faq-body">
+      <p><strong>解決法：</strong></p>
+      <p>① 短いキーワード（例：<code>ストッカー</code>、<code>トイレ</code>、<code>ブザー</code>）や、品番の一部（例：<code>ADS-001</code>、<code>2830</code>、<code>08PK</code>）でお試しください。</p>
+      <p>② 在庫チャットで0件だった場合、画面下に <strong>「💡 近い商品候補」</strong> ボタンが出るので、それをクリックすれば即確認できます。</p>
+      <p>③ バイヤー提案リストで複数ワードを入れたときは、検索モードが <strong>「まとめて抽出（OR）」</strong> になっているかご確認ください（「AND」だと全ワードを含む商品だけに絞られます）。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="確信度C ロック 即納OK にならない ロジザード 古い 更新 鮮度">
+    <summary>Q4. 在庫数が十分あるのに「🟢 即納OK」ではなく「🟡 要確認（鮮度C）」になります</summary>
+    <div class="faq-body">
+      <p><strong>原因：</strong>ロジザード在庫CSV（青山または名古屋）の更新日時が古いため、誤案内を防ぐ安全ロック（鮮度ガード：確信度C）が働いています。</p>
+      <p><strong>解決法：</strong>カード上部の更新時刻を確認し、最新のロジザード在庫が同期されているかご確認ください（大口注文の場合は出荷前確認を推奨します）。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="原価 粗利 社外秘 バレない 提出 取引先 安心 Excel パワポ">
+    <summary>Q5. 取引先へ渡す資料に、自社の原価や粗利、他社名が混ざりませんか？</summary>
+    <div class="faq-body">
+      <p><strong>結論：以下の「社外用」出力はすべて自動で原価・粗利・他社名を完全カットしています。</strong></p>
+      <p>・AI営業アシスタント：<strong>「🤝 社外提出用 商談提案書 PowerPoint」</strong> ／ 在庫カードの <strong>「お客様回答テキスト」</strong><br>
+         ・簡易見積シミュレーター：<strong>「角印付き御見積書Excel」</strong> ／ <strong>「社外配布用 特価セールご案内Excel」</strong> ／ <strong>「バイヤー提出用 商品提案リストExcel」</strong></p>
+      <p>※ <strong>「📊 会議用 PowerPoint」</strong> と <strong>「社内確認表」</strong> には社内用の原価・粗利が含まれるため、社内共有専用としてお使いください。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="他の人 混ざる バッティング 担当者 見積 消えた">
+    <summary>Q6. 他の営業担当と見積入力中のデータが混ざってしまいませんか？</summary>
+    <div class="faq-body">
+      <p><strong>解決法：</strong>「🧮 簡易見積＆利益シミュレーター」の右上にある <strong>「👤 担当者（バッティング防止）」</strong> で必ずご自身の名前を選択してください。担当者ごとに作業領域が完全に分離されます。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="反映されない 古い画面 エラー ImportError 反応しない F5 Reboot app 再起動">
+    <summary>Q7. 画面が古いまま・ボタンを押しても反応がおかしい・アップデート直後にエラーが出ます</summary>
+    <div class="faq-body">
+      <p><strong>解決法：</strong></p>
+      <p>① まずはブラウザで <strong><code>F5</code> キー（ページ再読み込み）</strong> を1回お試しください。</p>
+      <p>② クラウド本番（Streamlit Cloud）のアップデート直後に <code>ImportError</code> 等が出た場合は、管理者側で画面右下の <strong>「Manage app → ⋮ → Reboot app」</strong> を1回押すと解消します。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="桁ミス 30% 原価割れ 警告 赤 アラート 価格変更 CSV">
+    <summary>Q8. 価格変更CSVのチェックで「🚨 原価割れ」や「⚠️ ±30%桁ミス疑い」が出ました</summary>
+    <div class="faq-body">
+      <p><strong>意味：</strong>入力した新単価が単価原価を下回っている、または現行単価から30%以上大きくズレている（例：<code>1200円</code> を <code>120円</code> や <code>12000円</code> と打ち間違えた等）場合に自動警告します。</p>
+      <p><strong>解決法：</strong>意図した特価や値上げであればそのまま下の表へ反映してCSV作成できます。打ち間違いだった場合は入力欄または下の表で単価を修正してください。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="スマホ 外出先 URL ブックマーク 見づらい 携帯">
+    <summary>Q9. 外出先のスマホから在庫チャットをすぐ開くにはどうすればいいですか？</summary>
+    <div class="faq-body">
+      <p><strong>解決法：</strong>ダッシュボードのURLの後ろに <code>?view=stock&amp;mobile=1</code> を付けて開き、スマホの「ホーム画面に追加」をしておいてください。次回からワンタップでスマホ専用レイアウトの在庫チャットが開きます。</p>
+    </div>
+  </details>
+
+  <details class="faq-item searchable" data-tags="ローカル 起動 コマンド streamlit 認識されません python -m">
+    <summary>Q10. （管理者・PC起動向け）<code>streamlit run app.py</code> でエラーが出ます</summary>
+    <div class="faq-body">
+      <p>Windowsで PATH が通っていない場合のエラーです。頭に <code>python -m</code> を付けて実行してください。</p>
+      <p><code>python -m streamlit run app.py</code></p>
+    </div>
+  </details>
+
+</main>
+
+<footer>
+  スマイルキッズ株式会社 営業支援ダッシュボード 操作マニュアル（社内専用・社外秘）｜最終更新 2026-12-16
+</footer>
+
+<script>
+  // リアルタイム検索フィルター
+  const searchInput = document.getElementById('manualSearch');
+  const clearBtn = document.getElementById('clearSearch');
+  const statusBar = document.getElementById('searchStatus');
+  const noHitBox = document.getElementById('noHitBox');
+  const items = Array.from(document.querySelectorAll('.searchable'));
+
+  function runSearch() {
+    const raw = (searchInput.value || '').trim().toLowerCase();
+    clearBtn.style.display = raw ? 'block' : 'none';
+    if (!raw) {
+      items.forEach(el => el.classList.remove('hidden-by-search'));
+      statusBar.style.display = 'none';
+      noHitBox.style.display = 'none';
+      return;
+    }
+    const terms = raw.split(/[\s\u3000,、/／]+/).filter(Boolean);
+    let hitCount = 0;
+    items.forEach(el => {
+      const text = (el.textContent + ' ' + (el.getAttribute('data-tags') || '')).toLowerCase();
+      const ok = terms.every(t => text.includes(t));
+      if (ok) {
+        el.classList.remove('hidden-by-search');
+        if (el.tagName === 'DETAILS') el.open = true;
+        hitCount++;
+      } else {
+        el.classList.add('hidden-by-search');
+      }
+    });
+    statusBar.style.display = 'block';
+    statusBar.textContent = `🔍 「${searchInput.value.trim()}」の検索結果：${hitCount} 件の関連ガイドが見つかりました`;
+    noHitBox.style.display = hitCount === 0 ? 'block' : 'none';
+  }
+
+  searchInput.addEventListener('input', runSearch);
+  clearBtn.addEventListener('click', () => {
+    searchInput.value = '';
+    runSearch();
+    searchInput.focus();
+  });
+
+  // 例文コピーボタン
+  function copySample(btn) {
+    const codeEl = btn.parentElement.querySelector('.sample-code');
+    if (!codeEl) return;
+    const text = codeEl.textContent.trim();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => showCopied(btn)).catch(() => fallbackCopy(text, btn));
+    } else {
+      fallbackCopy(text, btn);
+    }
+  }
+  function fallbackCopy(text, btn) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+    showCopied(btn);
+  }
+  function showCopied(btn) {
+    const orig = btn.textContent;
+    btn.textContent = '✅ コピー済';
+    btn.classList.add('copied');
+    setTimeout(() => {
+      btn.textContent = orig;
+      btn.classList.remove('copied');
+    }, 1400);
+  }
+
+  // 印刷時はすべてのFAQを展開してから印刷
+  function printAll() {
+    document.querySelectorAll('details.faq-item').forEach(d => { d.open = true; });
+    window.print();
+  }
+</script>
+</body>
+</html>

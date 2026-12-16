@@ -17,11 +17,17 @@ from core.chat_datagen import (
     build_buyer_proposal_list_df,
     build_clearance_special_price_df,
     build_price_change_preview_rows,
+    build_quote_copilot_response,
+    evaluate_quote_stock_shortage,
     generate_buyer_proposal_excel_bytes,
     generate_clearance_excel_bytes,
     lookup_historical_price_guides,
     parse_natural_order_or_price_text,
     search_skus_for_buyer_proposal,
+)
+from core.inventory_calc import (
+    evaluate_four_source_freshness,
+    sanitize_b2b_orders_for_rt_stock,
 )
 from core.normalizers import _now_jst_safe, clean_num
 
@@ -133,7 +139,35 @@ def render_quote_natural_input_bar(
                 st.session_state.pop(f"_qnat_stock_res_{s_key}", None)
                 st.session_state.pop(f"_qnat_last_msg_{s_key}", None)
                 st.session_state.pop(f"_qnat_variants_{s_key}", None)
+                st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
                 st.rerun()
+
+        def _build_quote_rows_for_comp(src_items, tgt_comp_name):
+            rows_built = []
+            for it in (src_items or []):
+                sk = it["sku"]
+                qty_v = max(1, int(it["qty"]))
+                p_name, p_jan, p_price, p_cost, p_min, p_rank = get_sku_details_fn(sk, "AUTO", tgt_comp_name)
+                if it.get("price") is not None and int(it["price"]) > 0:
+                    p_price = int(it["price"])
+                    p_rank = "手動入力"
+                tot_v = qty_v * int(p_price)
+                prof_v = tot_v - (qty_v * int(p_cost))
+                rows_built.append({
+                    "選択": False,
+                    "商品コード": sk,
+                    "商品名": p_name,
+                    "JANコード": str(p_jan or ""),
+                    "最低下代": int(p_min),
+                    "適用ランク": p_rank,
+                    "数量": qty_v,
+                    "見積単価": int(p_price),
+                    "合計金額": tot_v,
+                    "単価原価": int(p_cost),
+                    "粗利額": prof_v,
+                    "粗利率": f"{(prof_v / tot_v * 100):.1f}%" if tot_v > 0 else "-",
+                })
+            return rows_built
 
         if btn_set_replace or btn_set_append or btn_stock_chk:
             parsed = parse_natural_order_or_price_text(
@@ -147,13 +181,28 @@ def render_quote_natural_input_bar(
                 mode="quote",
             )
             p_comp = parsed["company"]
+            p_comp_matches = parsed.get("company_matches") or []
+            p_comp_hint = parsed.get("company_hint") or ""
             p_items = parsed["items"]
             p_variants = parsed.get("variant_choices") or []
             p_unres = parsed["unresolved_lines"]
+            action_mode = "stock" if btn_stock_chk else ("replace" if btn_set_replace else "append")
 
             if not p_items and not p_variants:
                 st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個` やカラー選択用の `ABO-08 50個`）を含めてお試しください。")
+            elif len(p_comp_matches) >= 2 and not btn_stock_chk:
+                # 複数得意先が一致した場合は先に得意先選択ポップアップを開く（カラー選択がある場合は選択後に連続表示）
+                st.session_state.pop(f"_qnat_variants_{s_key}", None)
+                st.session_state[f"_qnat_comp_choices_{s_key}"] = {
+                    "matches": list(p_comp_matches),
+                    "mode": action_mode,
+                    "items": list(p_items),
+                    "variants": list(p_variants),
+                    "unresolved": list(p_unres),
+                    "_open_modal": True,
+                }
             else:
+                st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
                 if p_variants:
                     # 前回のチェック状態が残らないよう対象キーを初期化
                     for _vi_old, _vc_old in enumerate(p_variants):
@@ -162,7 +211,8 @@ def render_quote_natural_input_bar(
                             st.session_state.pop(f"qnat_vqty_{s_key}_{_vi_old}_{_sk_old}", None)
                     st.session_state[f"_qnat_variants_{s_key}"] = {
                         "company": p_comp,
-                        "mode": "stock" if btn_stock_chk else ("replace" if btn_set_replace else "append"),
+                        "company_hint": p_comp_hint if (not p_comp_matches and p_comp_hint) else "",
+                        "mode": action_mode,
                         "base_items": list(p_items),
                         "replaced_done": bool(p_items and btn_set_replace),
                         "variants": p_variants,
@@ -181,39 +231,18 @@ def render_quote_natural_input_bar(
                         jan_title_dict=jan_title_dict,
                     )
                     st.session_state[f"_qnat_stock_res_{s_key}"] = {
-                        "company": p_comp,
+                        "company": p_comp or (p_comp_matches[0] if len(p_comp_matches) == 1 else ""),
                         "df": stk_df,
                         "reply": reply_txt,
                         "unresolved": p_unres,
                     }
                 elif p_items:
                     tgt_comp = p_comp or current_comp
-                    new_rows = []
-                    for it in p_items:
-                        sk = it["sku"]
-                        qty_v = max(1, int(it["qty"]))
-                        p_name, p_jan, p_price, p_cost, p_min, p_rank = get_sku_details_fn(sk, "AUTO", tgt_comp)
-                        if it.get("price") is not None and int(it["price"]) > 0:
-                            p_price = int(it["price"])
-                            p_rank = "手動入力"
-                        tot_v = qty_v * int(p_price)
-                        prof_v = tot_v - (qty_v * int(p_cost))
-                        new_rows.append({
-                            "選択": False,
-                            "商品コード": sk,
-                            "商品名": p_name,
-                            "JANコード": str(p_jan or ""),
-                            "最低下代": int(p_min),
-                            "適用ランク": p_rank,
-                            "数量": qty_v,
-                            "見積単価": int(p_price),
-                            "合計金額": tot_v,
-                            "単価原価": int(p_cost),
-                            "粗利額": prof_v,
-                            "粗利率": f"{(prof_v / tot_v * 100):.1f}%" if tot_v > 0 else "-",
-                        })
+                    new_rows = _build_quote_rows_for_comp(p_items, tgt_comp)
                     if p_comp:
                         st.session_state[f"_pending_quote_comp_{s_key}"] = p_comp
+                    elif not p_comp_matches and p_comp_hint:
+                        st.session_state[f"_pending_quote_comp_manual_{s_key}"] = p_comp_hint
                     if btn_set_replace:
                         st.session_state[k_items] = new_rows
                     else:
@@ -222,17 +251,23 @@ def render_quote_natural_input_bar(
                     st.session_state[f"_qnat_last_msg_{s_key}"] = {
                         "count": len(new_rows),
                         "company": p_comp,
+                        "unmatched_company": p_comp_hint if (not p_comp_matches and p_comp_hint) else "",
                         "unresolved": p_unres,
                     }
                     st.rerun()
                 elif p_comp:
                     st.session_state[f"_pending_quote_comp_{s_key}"] = p_comp
                     st.rerun()
+                elif not p_comp_matches and p_comp_hint:
+                    st.session_state[f"_pending_quote_comp_manual_{s_key}"] = p_comp_hint
+                    st.rerun()
 
         last_msg = st.session_state.get(f"_qnat_last_msg_{s_key}")
         if last_msg:
             comp_note = f" ／ 提出先：**{last_msg['company']}** を自動セット" if last_msg.get("company") else ""
             st.success(f"✅ **{last_msg['count']} 品目** を下の見積リストへ自動セットしました！{comp_note}")
+            if last_msg.get("unmatched_company"):
+                st.info(f"ℹ️ 「**{last_msg['unmatched_company']}**」は得意先マスタに一致しなかったため `（手動入力）` として宛先会社名に仮セットしました。必要に応じて下のプルダウンから得意先を選択してください。")
             if last_msg.get("unresolved"):
                 st.warning("⚠️ 読み取れなかった行（手動でご確認ください）：" + " / ".join(last_msg["unresolved"][:5]))
 
@@ -249,10 +284,104 @@ def render_quote_natural_input_bar(
                 st.warning("⚠️ 在庫チェックで品番特定できなかった行：" + " / ".join(stk_res["unresolved"][:5]))
 
     # ==========================================================
+    # 🏢 得意先 複数候補選択ポップアップ（例：アスクル → NB口座 / PB口座 等）
+    # ==========================================================
+    comp_ch_state = st.session_state.get(f"_qnat_comp_choices_{s_key}")
+    if comp_ch_state and comp_ch_state.get("matches"):
+        @st.dialog("🏢 提出先（得意先）を選択してください", width="medium")
+        def _open_quote_company_modal():
+            matches_c = list(comp_ch_state["matches"])
+            st.markdown(
+                "".join([
+                    '<div style="background:#eff6ff; border:1px solid #93c5fd; border-left:5px solid #2563eb; border-radius:8px; padding:9px 13px; font-size:13px; color:#1e3a8a; margin-bottom:10px;">',
+                    f'該当する得意先候補が <b>{len(matches_c)}件</b> 見つかりました。見積を作成する提出先を1社選択してください（選択した得意先の登録単価・ランクで即計算します）。',
+                    '</div>',
+                ]),
+                unsafe_allow_html=True,
+            )
+
+            def _fmt_comp_opt(c_nm):
+                rc = (cust_lookup or {}).get(c_nm) or {}
+                pref_s = str(rc.get("都道府県", "") or "").strip() if isinstance(rc, (dict, pd.Series)) else ""
+                rk_s = str(rc.get("加盟店ランク", "") or "").strip() if isinstance(rc, (dict, pd.Series)) else ""
+                extras = []
+                if pref_s and pref_s.lower() != "nan":
+                    extras.append(pref_s)
+                if rk_s and rk_s.lower() not in ("nan", "none", "-", ""):
+                    extras.append(f"ランク:{rk_s}")
+                return f"{c_nm}（{' / '.join(extras)}）" if extras else c_nm
+
+            picked_comp = st.radio(
+                "提出先候補",
+                matches_c,
+                format_func=_fmt_comp_opt,
+                key=f"qnat_comp_pick_{s_key}",
+                label_visibility="collapsed",
+            )
+            cb1, cb2 = st.columns([2.2, 1.0])
+            with cb1:
+                if st.button("✅ この得意先で確定する", type="primary", use_container_width=True, key=f"qnat_comp_apply_{s_key}"):
+                    c_items = comp_ch_state.get("items") or []
+                    c_vars = comp_ch_state.get("variants") or []
+                    c_mode = comp_ch_state.get("mode", "replace")
+                    c_unres = comp_ch_state.get("unresolved") or []
+                    st.session_state[f"_pending_quote_comp_{s_key}"] = picked_comp
+                    if c_items:
+                        rows_c = _build_quote_rows_for_comp(c_items, picked_comp)
+                        if c_mode == "replace":
+                            st.session_state[k_items] = rows_c
+                        else:
+                            st.session_state[k_items] = list(st.session_state.get(k_items) or []) + rows_c
+                        st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
+                        st.session_state[f"_qnat_last_msg_{s_key}"] = {
+                            "count": len(rows_c),
+                            "company": picked_comp,
+                            "unmatched_company": "",
+                            "unresolved": c_unres,
+                        }
+                    if c_vars:
+                        for _vi_c, _vc_c in enumerate(c_vars):
+                            for _sk_c in _vc_c.get("candidates", []):
+                                st.session_state.pop(f"qnat_vchk_{s_key}_{_vi_c}_{_sk_c}", None)
+                                st.session_state.pop(f"qnat_vqty_{s_key}_{_vi_c}_{_sk_c}", None)
+                        st.session_state[f"_qnat_variants_{s_key}"] = {
+                            "company": picked_comp,
+                            "company_hint": "",
+                            "mode": c_mode,
+                            "base_items": list(c_items),
+                            "replaced_done": bool(c_items and c_mode == "replace"),
+                            "variants": list(c_vars),
+                            "unresolved": list(c_unres),
+                            "_open_modal": True,
+                        }
+                    st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
+                    st.rerun()
+            with cb2:
+                if st.button("キャンセル", use_container_width=True, key=f"qnat_comp_cancel_{s_key}"):
+                    st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
+                    st.rerun()
+
+        if comp_ch_state.get("_open_modal"):
+            comp_ch_state["_open_modal"] = False
+            _open_quote_company_modal()
+        else:
+            cr1, cr2, cr3 = st.columns([2.8, 1.4, 0.8])
+            with cr1:
+                st.warning(f"🏢 提出先（得意先）の選択が保留中です（候補 {len(comp_ch_state['matches'])}社）— まだ見積リストへ反映されていません。")
+            with cr2:
+                if st.button("🏢 得意先選択ポップアップを開く", type="primary", use_container_width=True, key=f"qnat_reopen_comp_{s_key}"):
+                    comp_ch_state["_open_modal"] = True
+                    st.rerun()
+            with cr3:
+                if st.button("破棄", use_container_width=True, key=f"qnat_discard_comp_{s_key}"):
+                    st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
+                    st.rerun()
+
+    # ==========================================================
     # 🎨 案1：カラー・バリエーション選択ポップアップ（モーダル）＆ 閉じた後の再表示バー
     # ==========================================================
     var_state = st.session_state.get(f"_qnat_variants_{s_key}")
-    if var_state and var_state.get("variants"):
+    if var_state and var_state.get("variants") and not st.session_state.get(f"_qnat_comp_choices_{s_key}"):
         @st.dialog("🎨 カラー・バリエーションを選択してください", width="large")
         def _open_quote_variant_modal():
             tgt_c_v = var_state.get("company") or current_comp
@@ -372,12 +501,19 @@ def render_quote_natural_input_bar(
                         })
                     if var_state.get("company"):
                         st.session_state[f"_pending_quote_comp_{s_key}"] = var_state["company"]
+                    elif var_state.get("company_hint"):
+                        st.session_state[f"_pending_quote_comp_manual_{s_key}"] = var_state["company_hint"]
                     if _do_replace_var:
                         st.session_state[k_items] = add_rows
                     else:
                         st.session_state[k_items] = list(st.session_state.get(k_items) or []) + add_rows
                     st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
-                    st.session_state[f"_qnat_last_msg_{s_key}"] = {"count": len(add_rows), "company": var_state.get("company", ""), "unresolved": var_state.get("unresolved") or []}
+                    st.session_state[f"_qnat_last_msg_{s_key}"] = {
+                        "count": len(add_rows),
+                        "company": var_state.get("company", ""),
+                        "unmatched_company": var_state.get("company_hint", ""),
+                        "unresolved": var_state.get("unresolved") or [],
+                    }
                     st.session_state.pop(f"_qnat_variants_{s_key}", None)
                     st.rerun()
             with vb2:
@@ -679,7 +815,14 @@ def render_lotmember_natural_input_bar(
                 norm_comp_fn=norm_comp_fn,
                 mode="price",
             )
+            p_lot_cands = parsed.get("company_candidates") or []
             tgt_comp = parsed["company"] or sel_lot_comp
+            if len(p_lot_cands) >= 2:
+                st.warning(
+                    "🏢 該当する加盟店候補が複数見つかりました（"
+                    + " / ".join(p_lot_cands[:5])
+                    + "）。上の「登録対象の会社名」プルダウンで対象会社を選択してください。"
+                )
             p_items = parsed["items"]
             p_vars_lot = parsed.get("variant_choices") or []
             if not p_items and not p_vars_lot:
@@ -1276,3 +1419,183 @@ def render_clearance_and_proposal_studio(
                 st.warning(f"⚠️ 「{bp_meta['query']}」に一致する商品が見つかりませんでした。別のカテゴリ名・商品名・品番でお試しください。{mode_hint}")
             else:
                 st.info("提出先の会社名を選び、キーワード・品番を入力して「抽出」するか、「未導入×在庫あり売れ筋TOP20」を押してください。")
+
+
+def render_quote_copilot_assistant_panel(
+    *,
+    s_key,
+    quote_ctx,
+    logi_inv_map=None,
+    yayoi_kakuho_map=None,
+    hacchu_master_map=None,
+    jan_title_dict=None,
+    inv_files_meta=None,
+    b2b_cache_dict=None,
+    render_universal_table_fn=None,
+):
+    """
+    🧮 簡易見積＆利益シミュレーター画面内で完結する
+    『🤖 見積アシスタント（その場で確認・作成）』パネル。
+    - 画面表示時の負荷はゼロ（4ボタンのいずれかが押された瞬間のみ在庫突合・回答生成を実行）。
+    - 結果は同じ画面内のすぐ下に折りたたみ表示＆「✕ 結果を閉じる」ボタンでいつでも格納可能。
+    """
+    res_key = f"_quote_copilot_res_{s_key}"
+    ctx_now = quote_ctx or {}
+    items_now = [
+        it for it in (ctx_now.get("items") or [])
+        if str(it.get("商品コード", "") or "").strip() not in ("", "nan", "None")
+    ]
+    saved_obj = st.session_state.get(res_key)
+    cur_act = saved_obj.get("action") if isinstance(saved_obj, dict) else ""
+
+    with st.container(border=True):
+        st.markdown(
+            "##### 🤖 見積アシスタント（その場で確認・作成）"
+            "&nbsp;<span style='font-size:12px; color:#0f766e;'>（画面移動なし・Python確定在庫突合＆社外秘自動カット）</span>",
+            unsafe_allow_html=True,
+        )
+
+        clicked_action = None
+        clicked_label = ""
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            if st.button(
+                "📦 在庫・欠品チェック",
+                type="primary" if cur_act == "stock_check" else "secondary",
+                use_container_width=True,
+                key=f"qcop_btn_stock_{s_key}",
+            ):
+                clicked_action = "stock_check"
+                clicked_label = "📦 在庫・欠品チェック"
+        with b2:
+            if st.button(
+                "✉️ 見積案内メール作成",
+                type="primary" if cur_act == "quote_mail" else "secondary",
+                use_container_width=True,
+                key=f"qcop_btn_mail_{s_key}",
+            ):
+                clicked_action = "quote_mail"
+                clicked_label = "✉️ 見積案内メール作成"
+        with b3:
+            if st.button(
+                "💰 粗利アップ改善案",
+                type="primary" if cur_act == "margin_improve" else "secondary",
+                use_container_width=True,
+                key=f"qcop_btn_margin_{s_key}",
+            ):
+                clicked_action = "margin_improve"
+                clicked_label = "💰 粗利アップ改善案"
+        with b4:
+            if st.button(
+                "🗣️ 商談トーク・想定Q&A",
+                type="primary" if cur_act == "sales_talk" else "secondary",
+                use_container_width=True,
+                key=f"qcop_btn_talk_{s_key}",
+            ):
+                clicked_action = "sales_talk"
+                clicked_label = "🗣️ 商談トーク・想定Q&A"
+
+        if clicked_action:
+            if not items_now:
+                st.warning("先に見積明細を入力してください。")
+            else:
+                # 押下時のみキャッシュ済みデータから鮮度・B2B集計・在庫突合を実行（表示時コスト0）
+                _im = inv_files_meta or {}
+                _b2b = b2b_cache_dict or {}
+                freshness_info = evaluate_four_source_freshness(
+                    aoyama_ts=_im.get("aoyama_ts"),
+                    nagoya_ts=_im.get("nagoya_ts"),
+                    b2b_updated_at=_b2b.get("updated_at"),
+                    kakuho_ts=_im.get("kakuho_ts"),
+                    hacchu_ts=_im.get("hacchu_ts"),
+                )
+                b2b_rt_summary = sanitize_b2b_orders_for_rt_stock(
+                    _b2b.get("orders_map") or {},
+                    anchor_dt=freshness_info.get("anchor_dt"),
+                )
+                stock_eval = evaluate_quote_stock_shortage(
+                    ctx_now,
+                    logi_inv_map=logi_inv_map,
+                    yayoi_kakuho_map=yayoi_kakuho_map,
+                    hacchu_master_map=hacchu_master_map,
+                    jan_title_dict=jan_title_dict,
+                    b2b_rt_summary=b2b_rt_summary,
+                    freshness_info=freshness_info,
+                )
+                res_obj = build_quote_copilot_response(
+                    clicked_action,
+                    ctx_now,
+                    stock_eval=stock_eval,
+                )
+                st.session_state[res_key] = {
+                    "action": clicked_action,
+                    "label": clicked_label,
+                    "ts": _now_jst_safe().strftime("%H:%M:%S"),
+                    "item_count": len(items_now),
+                    "res": res_obj,
+                }
+                saved_obj = st.session_state[res_key]
+
+        if isinstance(saved_obj, dict) and saved_obj.get("res") and items_now:
+            res_d = saved_obj["res"]
+            exp_title = f"{saved_obj.get('label', '結果')}（{saved_obj.get('ts', '')} 実行 ／ {saved_obj.get('item_count', len(items_now))}行対象）"
+            with st.expander(exp_title, expanded=True):
+                _c_sp, _c_cl = st.columns([4.2, 1.0])
+                with _c_cl:
+                    if st.button("✕ 結果を閉じる", use_container_width=True, key=f"qcop_close_{s_key}"):
+                        st.session_state.pop(res_key, None)
+                        st.rerun()
+                kpis = res_d.get("kpis") or []
+                if kpis:
+                    k_colors = ["#2563eb", "#0f766e", "#d97706", "#dc2626"]
+                    cards = []
+                    for ki, kp in enumerate(kpis[:4]):
+                        ac = k_colors[ki % len(k_colors)]
+                        lbl_k = _html.escape(str(kp.get("label", "")))
+                        val_k = _html.escape(str(kp.get("value", "-")))
+                        sub_k = _html.escape(str(kp.get("sub", "")))
+                        cards.append(
+                            f'<div style="flex:1; min-width:155px; background:#fff; border:1px solid #cbd5e1; border-left:4px solid {ac}; border-radius:8px; padding:9px 12px;">'
+                            f'<div style="font-size:11px; font-weight:700; color:#64748b;">{lbl_k}</div>'
+                            f'<div style="font-size:18px; font-weight:800; color:#0f172a; margin-top:2px;">{val_k}</div>'
+                            f'<div style="font-size:11px; font-weight:600; color:{ac}; margin-top:2px;">{sub_k}</div>'
+                            f'</div>'
+                        )
+                    st.markdown(
+                        '<div style="display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 10px 0;">' + "".join(cards) + '</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                insights = res_d.get("insights") or []
+                if insights:
+                    ins_li = []
+                    for ins_x in insights:
+                        esc_x = _html.escape(str(ins_x))
+                        esc_x = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', esc_x).replace('`', '')
+                        ins_li.append(f"<li style='margin-bottom:3px;'>{esc_x}</li>")
+                    st.markdown(
+                        '<div style="background:#fffbeb; border:1px solid #fcd34d; border-left:4px solid #d97706; border-radius:8px; padding:9px 13px; margin-bottom:10px; font-size:13px; color:#1e293b;">'
+                        '<ul style="margin:0; padding-left:18px; line-height:1.55;">' + "".join(ins_li) + '</ul></div>',
+                        unsafe_allow_html=True,
+                    )
+
+                draft_txt = res_d.get("draft_text") or ""
+                if draft_txt:
+                    st.markdown(f"**{res_d.get('draft_label') or '📋 コピー用テキスト'}**")
+                    st.code(draft_txt, language="text")
+
+                tabs_d = [(tl, td) for tl, td in (res_d.get("tabs") or []) if isinstance(td, pd.DataFrame) and not td.empty]
+                if len(tabs_d) == 1:
+                    st.markdown(f"**{tabs_d[0][0]}**")
+                    if render_universal_table_fn:
+                        render_universal_table_fn(tabs_d[0][1], max_h=300)
+                    else:
+                        st.dataframe(tabs_d[0][1], use_container_width=True, hide_index=True)
+                elif len(tabs_d) >= 2:
+                    t_objs = st.tabs([tl for tl, _ in tabs_d])
+                    for ti, (_, td) in enumerate(tabs_d):
+                        with t_objs[ti]:
+                            if render_universal_table_fn:
+                                render_universal_table_fn(td, max_h=300)
+                            else:
+                                st.dataframe(td, use_container_width=True, hide_index=True)

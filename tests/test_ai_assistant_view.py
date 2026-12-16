@@ -827,6 +827,64 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertIn("ADC-07", res_ss["df"]["商品コード"].tolist())
         self.assertEqual(res_ss["df"].iloc[0]["欠品リスク"], "🚨 在庫不足注意")
 
+    def test_sample_dropdown_prompts_all_parse_correctly(self):
+        # 質問例プルダウンの8フレーズ（【】除去後）すべてが意図通りのintentへ解析されることを検証
+        df = pd.DataFrame([
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "和気産業株式会社", "商品コード": "ABO-2830A", "商品名": "災害時の緊急トイレ30回分", "数量": 80, "金額": 120000, "粗利額": 50000},
+            {"年月": "2026年12月", "担当者": "水原", "得意先名": "株式会社A商事", "商品コード": "ADC-07", "商品名": "デジタル電池チェッカー", "数量": 50, "金額": 50000, "粗利額": 20000},
+        ])
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=["水原"],
+            valid_ym=["2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+
+        # 1) 【在庫】防災トイレの在庫数
+        p1 = parse_sales_query("防災トイレの在庫数", **common)
+        self.assertEqual(p1["intent"], "inventory")
+        self.assertTrue(len(p1["product_keywords"]) >= 1)
+
+        # 2) 【売上】今期100個しか売れてない商品 → metric_filter (qty <= 100)
+        p2 = parse_sales_query("今期100個しか売れてない商品", **common)
+        self.assertEqual(p2["intent"], "metric_filter")
+        self.assertEqual(p2["filter_entity"], "product")
+        self.assertEqual(len(p2["metric_filters"]), 1)
+        self.assertEqual(p2["metric_filters"][0]["metric"], "qty")
+        self.assertEqual(p2["metric_filters"][0]["op"], "<=")
+        self.assertEqual(p2["metric_filters"][0]["value"], 100)
+        self.assertEqual(p2["req_qty"], 1)
+
+        # 3) 【アラート】在庫・確保割れしている商品
+        p3 = parse_sales_query("在庫・確保割れしている商品", **common)
+        self.assertEqual(p3["intent"], "inventory")
+        self.assertEqual(p3["unresolved_terms"], [])
+
+        # 4) 【推移】ここ1年で上がった・下がった商品比較
+        p4 = parse_sales_query("ここ1年で上がった・下がった商品比較", **common)
+        self.assertEqual(p4["intent"], "trend_both")
+
+        # 5) 【単価】単価バラつき・安売りチェック
+        p5 = parse_sales_query("単価バラつき・安売りチェック", **common)
+        self.assertEqual(p5["intent"], "price_dispersion")
+
+        # 6) 【得意先】和気産業の商談準備
+        p6 = parse_sales_query("和気産業の商談準備", **common)
+        self.assertEqual(p6["intent"], "meeting_prep")
+        self.assertEqual(p6["customers"][0], "和気産業株式会社")
+
+        # 7) 【提案】先月の防災トイレの売れ数と提案資料 → proposal_docs ではなく product_sales
+        p7 = parse_sales_query("先月の防災トイレの売れ数と提案資料", **common)
+        self.assertEqual(p7["intent"], "product_sales")
+        self.assertTrue(len(p7["product_keywords"]) >= 1)
+
+        # 8) 【季節】来月・再来月の季節先取り予告
+        p8 = parse_sales_query("来月・再来月の季節先取り予告", **common)
+        self.assertEqual(p8["intent"], "seasonal_preview")
+
 
 if __name__ == "__main__":
     unittest.main()

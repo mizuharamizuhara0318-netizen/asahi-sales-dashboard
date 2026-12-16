@@ -138,58 +138,126 @@ def _strip_corp(text):
     return re.sub(r'[\s\u3000\xa0]+', '', s).lower()
 
 
-def resolve_company_from_text(text, company_candidates, norm_comp_fn=None):
+def _strip_corp_base(text):
+    """法人格・敬称・空白に加えて括弧内の口座/支店表記（例：『（NB口座）』『(東京店)』）や末尾コード（例：『-6636』）も除去したベース社名を返す"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    s = re.sub(r'[（(][^）)]*[）)]', '', s)
+    s = re.sub(r'[-_]\d{2,8}$', '', s).strip()
+    return _strip_corp(s)
+
+
+_COMP_HINT_STOP = frozenset({
+    "見積", "お見積", "お見積り", "見積り", "見積書", "在庫", "在庫確認", "価格", "価格変更",
+    "単価", "単価変更", "注文", "発注", "お願い", "お願いします", "お願い致します", "ください",
+    "いつも", "お世話", "お世話になっております", "お疲れ様", "お疲れ様です", "以下", "下記",
+    "よろしく", "よろしくお願い", "ご確認", "確認", "至急", "急ぎ", "納品", "納期", "出荷",
+})
+
+
+def resolve_company_candidates_from_text(text, company_candidates, norm_comp_fn=None):
     """
-    自由文・メール冒頭から取引先会社名を特定する純粋関数。
-    優先順：
-      1) 正規化完全一致
-      2) 法人格除去した社名がテキスト内に登場（最長一致優先）
-      3) 冒頭行/「〇〇様」「〇〇に」「〇〇へ」からの部分一致
+    自由文・メール冒頭から取引先マスタ候補リストと0件時の仮宛先名を返す純粋関数。
+    - 全角/半角・前後/中間スペース・法人格（株式会社/(株)/（株）/有限会社等）・括弧内口座名を吸収して部分一致。
+    Returns:
+      (matched_companies: list[str], company_hint: str)
+        - 1件一致: ([社名], "")
+        - 複数件一致: ([社名1, 社名2, ...], "")
+        - 0件一致: ([], 仮社名ヒント or "")
     """
     raw = unicodedata.normalize("NFKC", str(text or "")).strip()
-    if not raw or not company_candidates:
-        return ""
+    if not raw:
+        return [], ""
 
-    cands = [
-        str(c).strip() for c in company_candidates
-        if str(c).strip() and str(c).strip() not in ("（手動入力）", "（すべて）", "nan", "None")
-    ]
-    if not cands:
-        return ""
+    cands = []
+    seen_c = set()
+    for c in (company_candidates or []):
+        cs = str(c or "").strip()
+        if cs and cs not in ("（手動入力）", "（すべて）", "nan", "None") and cs not in seen_c:
+            seen_c.add(cs)
+            cands.append(cs)
 
     raw_nosp = re.sub(r'[\s\u3000\xa0]+', '', raw).lower()
     raw_norm = norm_comp_fn(raw) if norm_comp_fn else _strip_corp(raw)
 
-    # 1) フル社名または法人格除去社名の最長包含一致
-    scored = []
-    for c in cands:
-        c_nosp = re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", c)).lower()
-        c_core = _strip_corp(c)
-        if c_nosp and c_nosp in raw_nosp:
-            scored.append((3, len(c_nosp), c))
-        elif c_core and len(c_core) >= 2 and c_core in raw_nosp:
-            scored.append((2, len(c_core), c))
-        elif norm_comp_fn:
-            cn = norm_comp_fn(c)
-            if cn and len(cn) >= 2 and cn in raw_norm:
-                scored.append((1, len(cn), c))
-    if scored:
-        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        return scored[0][2]
+    # 1) フル社名 / 括弧含む法人格除去名（厳密一致） ＞ 括弧除去ベース社名（略称・複数口座対応）
+    if cands:
+        scored = []  # (priority, match_len, orig_name)
+        for c in cands:
+            c_nosp = re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", c)).lower()
+            c_core = _strip_corp(c)
+            c_base = _strip_corp_base(c)
+            if c_nosp and c_nosp in raw_nosp:
+                scored.append((4, len(c_nosp), c))
+            elif c_core and len(c_core) >= 2 and c_core in raw_nosp:
+                scored.append((3, len(c_core), c))
+            elif c_base and len(c_base) >= 2 and c_base in raw_nosp:
+                scored.append((2, len(c_base), c))
+            elif norm_comp_fn:
+                cn = norm_comp_fn(c)
+                if cn and len(cn) >= 2 and cn in raw_norm:
+                    scored.append((1, len(cn), c))
 
-    # 2) 「〇〇様」「〇〇御中」「〇〇に」「〇〇へ」からトークン抽出して候補逆検索
-    m_hint = re.search(
-        r'([一-龠ァ-ヶぁ-んA-Za-z0-9ー・＆&]{2,20}?)(?:様|御中|株式会社|㈱|への|に|へ|の(?:見積|価格|単価|提案))',
-        raw,
-    )
-    if m_hint:
-        tok = _strip_corp(m_hint.group(1))
-        if len(tok) >= 2:
-            hits = [c for c in cands if tok in _strip_corp(c)]
+        if scored:
+            max_prio = max(x[0] for x in scored)
+            top_prio = [x for x in scored if x[0] == max_prio]
+            max_len = max(x[1] for x in top_prio)
+            # 同一最長一致グループをすべて返す（例：「アスクル」→「アスクル株式会社（NB口座）」「アスクル株式会社（PB口座）」）
+            hits = [x[2] for x in top_prio if x[1] == max_len]
+            hits = list(dict.fromkeys(hits))
             if hits:
-                hits.sort(key=lambda x: len(_strip_corp(x)))
-                return hits[0]
-    return ""
+                return hits, ""
+
+    # 2) 明示的な宛先表現（「〇〇様」「〇〇御中」「〇〇株式会社」等）＆ 冒頭の独立社名行から部分一致逆検索
+    explicit_hints = []
+    for m_h in re.finditer(
+        r'([一-龠ァ-ヶぁ-んA-Za-z0-9ー・＆&]{2,24}?)(?:株式会社|有限会社|合同会社|\(株\)|\(有\)|㈱|㈲|様|御中|殿|宛|への|に|へ|の(?:見積|お見積|価格|単価|提案))',
+        raw,
+    ):
+        raw_h = m_h.group(0).strip()
+        core_h = _strip_corp_base(m_h.group(1))
+        if len(core_h) >= 2 and core_h not in _COMP_HINT_STOP:
+            # 表示用の仮社名（「様/御中/に/へ/の〜」を除き法人格は極力維持）
+            disp_h = re.sub(r'(?:様|御中|殿|宛|への|に|へ|の(?:見積|お見積|価格|単価|提案))$', '', raw_h).strip()
+            explicit_hints.append((core_h, disp_h or m_h.group(1).strip()))
+
+    # 1行目が品番・数量・単価・日付・挨拶を含まない短いトークンの場合も部分一致候補として参照
+    line_hints = []
+    first_lines = [ln.strip() for ln in re.split(r'[\r\n]+', raw) if ln.strip()][:2]
+    for fl in first_lines:
+        fl_c = re.sub(r'^[・･\-*●◆■□▶▷]+\s*', '', fl).strip()
+        if not fl_c or _SKU_FULL_RE.search(fl_c.upper()) or _JAN_13_RE.search(fl_c) or _PRICE_RE.search(fl_c) or _QTY_EXPLICIT_RE.search(fl_c):
+            continue
+        # 行内の空白手前トークンも確認
+        for seg in [fl_c] + [p for p in re.split(r'[\s\u3000]+', fl_c) if p]:
+            seg_clean = re.sub(r'(?:様|御中|殿|宛)$', '', seg).strip()
+            core_s = _strip_corp_base(seg_clean)
+            if 2 <= len(core_s) <= 18 and core_s not in _COMP_HINT_STOP and not re.fullmatch(r'[\d\W_]+', core_s):
+                line_hints.append((core_s, seg_clean))
+                break
+
+    for tok, _ in (explicit_hints + line_hints):
+        if not cands:
+            break
+        hits = [
+            c for c in cands
+            if tok in _strip_corp(c) or tok in _strip_corp_base(c)
+        ]
+        if hits:
+            hits.sort(key=lambda x: (len(_strip_corp_base(x)), len(x), x))
+            return list(dict.fromkeys(hits)), ""
+
+    # 3) 0件一致：明示的な宛先表現（「〇〇様」「〇〇株式会社」等）があれば仮社名ヒントとして返却
+    if explicit_hints:
+        return [], explicit_hints[0][1]
+    return [], ""
+
+
+def resolve_company_from_text(text, company_candidates, norm_comp_fn=None):
+    """
+    自由文・メール冒頭から取引先会社名を1社特定する純粋関数（既存互換ラッパー）。
+    """
+    matches, _ = resolve_company_candidates_from_text(text, company_candidates, norm_comp_fn=norm_comp_fn)
+    return matches[0] if matches else ""
 
 
 def _build_sku_lookup_index(all_skus, jan_master_dict=None, jan_title_dict=None, excluded_skus=None):
@@ -381,9 +449,10 @@ def parse_natural_order_or_price_text(
     """
     text = unicodedata.normalize("NFKC", str(raw_text or "")).strip()
     if not text:
-        return {"company": "", "items": [], "variant_choices": [], "unresolved_lines": []}
+        return {"company": "", "company_matches": [], "company_hint": "", "items": [], "variant_choices": [], "unresolved_lines": []}
 
-    company = resolve_company_from_text(text, company_candidates or [], norm_comp_fn=norm_comp_fn)
+    company_matches, company_hint = resolve_company_candidates_from_text(text, company_candidates or [], norm_comp_fn=norm_comp_fn)
+    company = company_matches[0] if len(company_matches) == 1 else ""
     exact_up, nodash_up, sku_list, jan_to_sku, name_pairs = _build_sku_lookup_index(
         all_skus, jan_master_dict=jan_master_dict, jan_title_dict=jan_title_dict, excluded_skus=excluded_skus
     )
@@ -474,9 +543,11 @@ def parse_natural_order_or_price_text(
         if qty_v is not None or price_v is not None:
             rem = _PRICE_RE.sub(" ", ln_clean)
             rem = _QTY_EXPLICIT_RE.sub(" ", rem)
-            if company:
-                rem = rem.replace(company, " ")
-                c_core = _strip_corp(company)
+            for _c_rm in ([company] if company else (company_matches[:3] + ([company_hint] if company_hint else []))):
+                if not _c_rm:
+                    continue
+                rem = rem.replace(_c_rm, " ")
+                c_core = _strip_corp_base(_c_rm)
                 if len(c_core) >= 2:
                     rem = re.sub(re.escape(c_core), " ", rem, flags=re.IGNORECASE)
             rem_clean = re.sub(r'(?:見積|価格|単価|変更|お願い|します|ください|に|を|へ|の|で|と|株式会社|様|御中|\d+)', '', rem).strip()
@@ -531,7 +602,14 @@ def parse_natural_order_or_price_text(
             idx_by_sku[sk] = len(merged)
             merged.append(dict(it))
 
-    return {"company": company, "items": merged, "variant_choices": variant_choices, "unresolved_lines": unresolved_lines}
+    return {
+        "company": company,
+        "company_matches": company_matches,
+        "company_hint": company_hint,
+        "items": merged,
+        "variant_choices": variant_choices,
+        "unresolved_lines": unresolved_lines,
+    }
 
 
 def build_bulk_stock_check_df(
@@ -1594,3 +1672,721 @@ def generate_buyer_proposal_excel_bytes(df_external, *, customer_name="", title_
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+def evaluate_quote_stock_shortage(
+    quote_ctx,
+    *,
+    logi_inv_map=None,
+    yayoi_kakuho_map=None,
+    hacchu_master_map=None,
+    jan_title_dict=None,
+    b2b_rt_summary=None,
+    freshness_info=None,
+):
+    """
+    🧮 見積シミュレーターの現在明細と既存在庫データ（ロジザード・弥生確保・B2B・発注表）を
+    Python側で厳密に突合する純粋関数（AIの推測を一切使わない確定計算）。
+    - 同一商品コードが明細に複数行ある場合は、品番単位で合計数量を合算して過不足判定する。
+    - 在庫データ（ロジザード・発注マスタ・弥生確保）に存在しない品番は
+      「🔴 不足」ではなく「🟡 要確認（在庫データなし）」として区別する。
+    """
+    logi = logi_inv_map or {}
+    yayoi = yayoi_kakuho_map or {}
+    hacchu = hacchu_master_map or {}
+    titles = jan_title_dict or {}
+    fresh = freshness_info or {}
+
+    raw_items = (quote_ctx or {}).get("items") or []
+    agg_order = []
+    agg_map = {}
+    total_lines = 0
+
+    for it in raw_items:
+        sk = clean_code_str(it.get("商品コード", it.get("sku", "")))
+        if not sk or sk in ("nan", "None"):
+            continue
+        qty_v = max(1, int(clean_num(it.get("数量", it.get("qty", 1)))))
+        nm_v = str(it.get("商品名", "") or "").strip()
+        total_lines += 1
+        if sk not in agg_map:
+            agg_order.append(sk)
+            agg_map[sk] = {"sku": sk, "qty": qty_v, "line_count": 1, "name": nm_v}
+        else:
+            agg_map[sk]["qty"] += qty_v
+            agg_map[sk]["line_count"] += 1
+            if not agg_map[sk]["name"] and nm_v:
+                agg_map[sk]["name"] = nm_v
+
+    cols_out = [
+        "No.", "過不足判定", "商品コード", "商品名", "明細行数", "見積数量",
+        "現在庫(即納)", "過不足数", "青山出荷可能", "名古屋出荷可能",
+        "未検品", "弥生確保", "B2B差引", "入荷予定", "次回入荷日", "備考",
+    ]
+
+    rows_df = []
+    rows_meta = []
+    notice_lines = []
+    ok_cnt = 0
+    check_cnt = 0
+    no_data_cnt = 0
+    shortage_cnt = 0
+    merged_skus = []
+
+    for idx_i, sk in enumerate(agg_order, 1):
+        rec = agg_map[sk]
+        req_qty = int(rec["qty"])
+        line_cnt = int(rec["line_count"])
+        if line_cnt >= 2:
+            merged_skus.append(f"{sk}（{line_cnt}行合算→計{req_qty:,}個）")
+
+        in_stock_master = (sk in logi) or (sk in hacchu) or (sk in yayoi)
+        if not in_stock_master:
+            no_data_cnt += 1
+            check_cnt += 1
+            pname = str(titles.get(sk) or rec["name"] or sk)
+            judge_lbl = "🟡 要確認（在庫データなし）"
+            memo_s = "在庫マスタ未登録のため出荷可否要確認"
+            rows_df.append({
+                "No.": idx_i,
+                "過不足判定": judge_lbl,
+                "商品コード": sk,
+                "商品名": pname,
+                "明細行数": line_cnt,
+                "見積数量": req_qty,
+                "現在庫(即納)": "データなし",
+                "過不足数": "要確認",
+                "青山出荷可能": "-",
+                "名古屋出荷可能": "-",
+                "未検品": "-",
+                "弥生確保": "-",
+                "B2B差引": "-",
+                "入荷予定": "-",
+                "次回入荷日": "-",
+                "備考": memo_s,
+            })
+            rows_meta.append({
+                "sku": sk,
+                "name": pname,
+                "line_count": line_cnt,
+                "req_qty": req_qty,
+                "imm_free": None,
+                "diff_qty": None,
+                "judge_group": "check",
+                "status_code": "NO_DATA",
+                "judge_label": judge_lbl,
+                "incoming_qty": 0,
+                "incoming_date": "",
+                "uninspected_qty": 0,
+            })
+            notice_lines.append(f"・{sk} {pname}（{req_qty:,}個）：在庫・納期確認のうえ改めてご案内いたします")
+            continue
+
+        info = compute_pseudo_rt_sku_stock(
+            sk,
+            req_qty=req_qty,
+            logi_inv_map=logi,
+            yayoi_kakuho_map=yayoi,
+            hacchu_master_map=hacchu,
+            jan_title_dict={**titles, **({sk: rec["name"]} if rec["name"] and sk not in titles else {})},
+            b2b_rt_summary=b2b_rt_summary,
+            freshness_info=fresh,
+        )
+        imm_free = int(info["rt_imm_free"])
+        diff_qty = imm_free - req_qty
+        ao_q = int(info["aoyama_avail"])
+        ng_q = int(info["nagoya_avail"])
+        uninsp_q = int(info["uninspected_qty"])
+        y_res = int(info["yayoi_res"])
+        b2b_d = int(info["b2b_net_deduct"])
+        inc_q = int(info["incoming_qty"])
+        inc_date = str(info["incoming_date"] or "").strip()
+        pname = str(info["name"] or rec["name"] or sk)
+        st_cd = info["status_code"]
+
+        if st_cd == "OK":
+            ok_cnt += 1
+            judge_group = "ok"
+            judge_lbl = "🟢 充足"
+            notice_s = f"即納可能（ご希望 {req_qty:,}個）"
+        elif st_cd == "WARN_STALE":
+            check_cnt += 1
+            judge_group = "check"
+            judge_lbl = "🟡 要確認（鮮度C）"
+            notice_s = f"在庫確認のうえご案内いたします（現在目安 {max(0, imm_free):,}個）"
+        elif st_cd == "UNINSPECTED":
+            check_cnt += 1
+            judge_group = "check"
+            judge_lbl = "🟡 要確認（未検品込で充足）"
+            notice_s = f"在庫ございますが検品確認後の出荷となります（即納可能 {max(0, imm_free):,}個）"
+        elif st_cd == "INCOMING":
+            shortage_cnt += 1
+            judge_group = "shortage"
+            judge_lbl = "🔴 不足（入荷待ち・分納可）"
+            eta_s = f"（次回入荷予定：{inc_date}）" if inc_date else "（次回入荷予定あり）"
+            notice_s = f"即納分 {max(0, imm_free):,}個、残数は次回入荷後のお届けとなります{eta_s}"
+        else:
+            shortage_cnt += 1
+            judge_group = "shortage"
+            judge_lbl = "🔴 不足"
+            eta_s = f"・次回入荷予定：{inc_date}" if inc_date else ""
+            notice_s = f"現在在庫不足のため納期調整が必要です（ご案内可能数：{max(0, imm_free):,}個{eta_s}）"
+
+        memo_parts = []
+        if line_cnt >= 2:
+            memo_parts.append(f"{line_cnt}行合算")
+        if info.get("is_discontinued"):
+            memo_parts.append("処分品")
+        elif info.get("decision_memo"):
+            memo_parts.append(str(info["decision_memo"])[:20])
+
+        rows_df.append({
+            "No.": idx_i,
+            "過不足判定": judge_lbl,
+            "商品コード": sk,
+            "商品名": pname,
+            "明細行数": line_cnt,
+            "見積数量": req_qty,
+            "現在庫(即納)": imm_free,
+            "過不足数": diff_qty,
+            "青山出荷可能": ao_q,
+            "名古屋出荷可能": ng_q,
+            "未検品": uninsp_q,
+            "弥生確保": y_res,
+            "B2B差引": b2b_d,
+            "入荷予定": inc_q,
+            "次回入荷日": inc_date or "-",
+            "備考": " / ".join(memo_parts) if memo_parts else "-",
+        })
+        rows_meta.append({
+            "sku": sk,
+            "name": pname,
+            "line_count": line_cnt,
+            "req_qty": req_qty,
+            "imm_free": imm_free,
+            "diff_qty": diff_qty,
+            "judge_group": judge_group,
+            "status_code": st_cd,
+            "judge_label": judge_lbl,
+            "incoming_qty": inc_q,
+            "incoming_date": inc_date,
+            "uninspected_qty": uninsp_q,
+        })
+        notice_lines.append(f"・{sk} {pname}（{req_qty:,}個）：{notice_s}")
+
+    df_out = pd.DataFrame(rows_df) if rows_df else pd.DataFrame(columns=cols_out)
+    customer_notice_text = "\n".join(notice_lines) if notice_lines else ""
+    return {
+        "df": df_out,
+        "rows": rows_meta,
+        "merged_skus": merged_skus,
+        "summary": {
+            "total_skus": len(agg_order),
+            "total_lines": total_lines,
+            "ok_count": ok_cnt,
+            "check_count": check_cnt,
+            "no_data_count": no_data_cnt,
+            "shortage_count": shortage_cnt,
+            "freshness_grade": str(fresh.get("grade", "") or ""),
+            "freshness_line": str(fresh.get("summary_line", "") or ""),
+        },
+        "customer_notice_text": customer_notice_text,
+    }
+
+
+def build_quote_copilot_response(
+    action_type,
+    quote_ctx,
+    *,
+    stock_eval=None,
+    unregistered_price=99999,
+    target_margin_pct=35.0,
+):
+    """
+    🧮 見積シミュレーター連動・4つの定型チャットアクション結果を構築する純粋関数。
+    action_type:
+      - "stock_check"    : 📦 在庫・欠品チェック（Python確定突合結果）
+      - "quote_mail"     : ✉️ 見積案内メール作成（原価・粗利完全非表示＋在庫突合反映）
+      - "margin_improve" : 💰 粗利アップ改善案（¥99,999・原価未登録は警告抽出し試算集計から除外）
+      - "sales_talk"     : 🗣️ 商談トーク・想定Q&A
+    """
+    ctx = quote_ctx or {}
+    items = [it for it in (ctx.get("items") or []) if clean_code_str(it.get("商品コード", ""))]
+    if not items:
+        return {
+            "is_empty": True,
+            "title": "見積明細未入力",
+            "summary_md": "先に見積明細を入力してください（「🧮 簡易見積＆利益シミュレーター」で明細を入力すると自動連携されます）。",
+            "kpis": [],
+            "insights": ["先に見積明細を入力してください。"],
+            "tabs": [],
+            "df": pd.DataFrame(),
+            "draft_text": "",
+            "notebook_md": "",
+            "top_customers": [],
+            "top_skus": [],
+        }
+
+    cust_comp = str(ctx.get("cust_comp", "") or "").strip()
+    cust_disp = cust_comp or "貴社（宛先未指定）"
+    cust_person = str(ctx.get("cust_person", "") or "").strip()
+    q_no = str(ctx.get("q_no", "") or "").strip()
+    q_date = str(ctx.get("q_date", "") or "").strip()
+    q_exp_date = str(ctx.get("q_exp_date", "") or "").strip()
+    q_payment = str(ctx.get("q_payment", "") or "").strip()
+    shipping_fee = int(clean_num(ctx.get("shipping_fee", 0)))
+    staff_name = str(ctx.get("staff", "") or "").strip()
+
+    totals = ctx.get("totals") or {}
+    tot_qty = int(clean_num(totals.get("tot_qty", sum(max(1, int(clean_num(x.get("数量", 1)))) for x in items))))
+    tot_sales = int(clean_num(totals.get("tot_sales", sum(int(clean_num(x.get("合計金額", 0))) for x in items))))
+    tot_profit = int(clean_num(totals.get("tot_profit", sum(int(clean_num(x.get("粗利額", 0))) for x in items))))
+    tot_margin = float(totals.get("tot_margin", (tot_profit / tot_sales * 100.0) if tot_sales > 0 else 0.0))
+    tax_amt = int(clean_num(totals.get("tax", int(round((tot_sales + shipping_fee) * 0.10)))))
+    grand_total = int(clean_num(totals.get("grand_total", tot_sales + shipping_fee + tax_amt)))
+
+    se = stock_eval or {"df": pd.DataFrame(), "rows": [], "merged_skus": [], "summary": {}, "customer_notice_text": ""}
+    se_sum = se.get("summary") or {}
+    se_rows = se.get("rows") or []
+    se_df = se.get("df") if isinstance(se.get("df"), pd.DataFrame) else pd.DataFrame()
+    top_skus = list(dict.fromkeys(clean_code_str(x.get("商品コード", "")) for x in items))[:10]
+    top_custs = [cust_comp] if cust_comp else []
+
+    if action_type == "stock_check":
+        n_sku = int(se_sum.get("total_skus", len(se_rows)))
+        n_ok = int(se_sum.get("ok_count", 0))
+        n_chk = int(se_sum.get("check_count", 0))
+        n_nod = int(se_sum.get("no_data_count", 0))
+        n_sht = int(se_sum.get("shortage_count", 0))
+
+        insights = [
+            f"**見積明細の在庫突合結果（{cust_disp} ／ 全 {n_sku}品番・合計 {tot_qty:,}個）**：🟢 充足 **{n_ok}品番** ／ 🟡 要確認 **{n_chk}品番**（うち在庫データなし {n_nod}品番） ／ 🔴 不足 **{n_sht}品番**。",
+        ]
+        if se.get("merged_skus"):
+            insights.append("**同一品番の数量合算を適用**：" + " ／ ".join(se["merged_skus"][:6]))
+        if n_sht > 0:
+            sh_list = [f"`{r['sku']}`（見積{r['req_qty']:,}個 / 即納{r['imm_free']:,}個 / 差{r['diff_qty']:+,}個）" for r in se_rows if r["judge_group"] == "shortage"][:5]
+            insights.append("**🔴 不足品番の要対応**：" + "、".join(sh_list))
+        if n_nod > 0:
+            nd_list = [f"`{r['sku']}`" for r in se_rows if r["status_code"] == "NO_DATA"][:5]
+            insights.append(f"**🟡 在庫データなし（マスタ未登録）**：{', '.join(nd_list)} は欠品断定せず要確認扱いとしています。")
+        if se_sum.get("freshness_line"):
+            insights.append(f"**データ鮮度**：{se_sum['freshness_line']}")
+
+        draft_lines = [
+            f"{cust_comp + ' ' if cust_comp else ''}{cust_person or 'ご担当者様'}",
+            "",
+            "お世話になっております。スマイルキッズ株式会社でございます。",
+            "ご依頼いただきましたお見積り商品の現在の在庫状況を確認いたしました。",
+            "",
+            se.get("customer_notice_text") or "（該当品番なし）",
+            "",
+            "※在庫数は日々変動いたしますため、ご注文確定時点での確保となります。",
+            "ご確認のほどよろしくお願い申し上げます。",
+        ]
+        draft_txt = "\n".join(draft_lines)
+        kpis = [
+            {"label": "突合対象品番数", "value": f"{n_sku:,} 品番", "sub": f"見積明細 {se_sum.get('total_lines', len(items))}行 / 計{tot_qty:,}個"},
+            {"label": "🟢 即納充足", "value": f"{n_ok:,} 品番", "sub": "希望数量を出荷可能"},
+            {"label": "🟡 要確認", "value": f"{n_chk:,} 品番", "sub": f"未登録{n_nod} / 検品・鮮度確認"},
+            {"label": "🔴 在庫不足", "value": f"{n_sht:,} 品番", "sub": "分納・納期調整が必要"},
+        ]
+        return {
+            "is_empty": False,
+            "title": f"見積在庫チェック_{cust_comp or '作成中'}",
+            "pptx_title": f"{cust_disp} お見積り 在庫・欠品チェック結果",
+            "period_label": "見積シミュレーター連動",
+            "sort_by": "qty",
+            "kpis": kpis,
+            "insights": insights,
+            "tabs": [(f"📦 見積明細×現在庫 過不足判定表（{n_sku}品番）", se_df)],
+            "df": se_df,
+            "draft_text": draft_txt,
+            "draft_label": "✉️ お客様への在庫・納期回答文（社外秘マスク済み・コピー用）",
+            "summary_md": f"### 📦 【{cust_disp}】見積明細 在庫・欠品チェック（Python確定突合）",
+            "summary_rows": [("得意先", cust_disp), ("対象品番数", n_sku), ("充足", n_ok), ("要確認", n_chk), ("不足", n_sht)],
+            "notebook_md": f"# 見積在庫チェック：{cust_disp}\n\n{draft_txt}",
+            "top_customers": top_custs,
+            "top_skus": top_skus,
+        }
+
+    if action_type == "quote_mail":
+        unreg_in_mail = [
+            clean_code_str(it.get("商品コード", ""))
+            for it in items
+            if str(it.get("適用ランク", "")).strip() == "登録無し"
+            or int(clean_num(it.get("見積単価", 0))) == int(unregistered_price)
+            or int(clean_num(it.get("見積単価", 0))) <= 0
+        ]
+        ext_rows = []
+        mail_item_lines = []
+        for idx_m, it in enumerate(items, 1):
+            sk = clean_code_str(it.get("商品コード", ""))
+            nm = str(it.get("商品名", "") or sk)
+            qv = max(1, int(clean_num(it.get("数量", 1))))
+            pv = int(clean_num(it.get("見積単価", 0)))
+            is_unreg = (str(it.get("適用ランク", "")).strip() == "登録無し" or pv == int(unregistered_price) or pv <= 0)
+            p_disp = "別途お見積り（確認中）" if is_unreg else f"¥{pv:,}"
+            sub_disp = "要確認" if is_unreg else f"¥{qv * pv:,}"
+            ext_rows.append({
+                "No.": idx_m,
+                "商品コード": sk,
+                "商品名": nm,
+                "数量": qv,
+                "ご提示単価(税抜)": p_disp,
+                "小計(税抜)": sub_disp,
+            })
+            mail_item_lines.append(f"  {idx_m}. {sk} {nm}　数量：{qv:,}個 ／ 単価：{p_disp} ／ 小計：{sub_disp}")
+
+        n_ok = int(se_sum.get("ok_count", 0))
+        n_sht = int(se_sum.get("shortage_count", 0))
+        n_chk = int(se_sum.get("check_count", 0))
+        if se_rows:
+            if n_sht == 0 and n_chk == 0:
+                stock_summary_mail = "■ 在庫・納期状況\n  記載の全品目につきまして、現在即納可能な在庫がございます。"
+            else:
+                stock_summary_mail = "■ 在庫・納期状況（作成時点の確認結果）\n" + (se.get("customer_notice_text") or "")
+        else:
+            stock_summary_mail = "■ 在庫・納期状況\n  在庫状況はご注文確定時点での確保となります。"
+
+        subj = f"【お見積書のご送付】{cust_comp + '様 ' if cust_comp else ''}{'見積番号:' + q_no if q_no else 'お見積りのご案内'}（スマイルキッズ株式会社）"
+        head_to = f"{cust_comp}\n{cust_person or 'ご担当者様'}" if cust_comp else (cust_person or "ご担当者様")
+        meta_lines = []
+        if q_no:
+            meta_lines.append(f"・見積番号　：{q_no}")
+        if q_date:
+            meta_lines.append(f"・お見積日　：{q_date}")
+        if q_exp_date:
+            meta_lines.append(f"・有効期限　：{q_exp_date}")
+        if q_payment:
+            meta_lines.append(f"・お支払条件：{q_payment}")
+        if not unreg_in_mail:
+            ship_txt = f"（うち送料税抜 ¥{shipping_fee:,}）" if shipping_fee > 0 else "（送料別途なし）"
+            meta_lines.append(f"・お見積金額：¥{grand_total:,}（税込）{ship_txt} ／ 税抜商品計 ¥{tot_sales:,}")
+        else:
+            meta_lines.append("・お見積金額：単価確認中品目の確定後に最終金額をご案内いたします")
+
+        mail_body = "\n".join([
+            f"件名：{subj}",
+            "-" * 56,
+            head_to,
+            "",
+            "いつも大変お世話になっております。",
+            f"スマイルキッズ株式会社{('の' + staff_name) if staff_name else ''}でございます。",
+            "",
+            "ご依頼いただきましたお見積書を作成いたしましたので、ご案内申し上げます。",
+            "詳細は添付のお見積書PDF/Excelもあわせてご確認ください。",
+            "",
+            "■ お見積り概要",
+            *meta_lines,
+            "",
+            "■ ご提案明細（すべて税抜）",
+            *mail_item_lines,
+            "",
+            stock_summary_mail,
+            "",
+            "※在庫は日々変動いたしますため、ご注文確定時点での確保となります。",
+            "ご不明点や数量・納期のご相談がございましたら、お気軽にお申し付けください。",
+            "ご検討のほど、何卒よろしくお願い申し上げます。",
+        ])
+
+        insights = [
+            f"**送信準備完了（{cust_disp}）**：見積明細 {len(items)}品目（数量計 {tot_qty:,}個）とPython突合済みの在庫・納期案内をメール文面へ自動反映しました。",
+            "**社外秘保護**：自社原価・粗利・最低下代・弥生確保の社内情報はメール文面およびプレビュー表から完全除外しています。",
+        ]
+        if unreg_in_mail:
+            insights.append(f"**⚠️ 単価未登録（¥99,999）が {len(unreg_in_mail)} 品目あります**：`{', '.join(unreg_in_mail[:5])}` — 送信前に見積画面で単価確定してください（メール内では安全のため「別途お見積り」に置換済み）。")
+
+        ext_df = pd.DataFrame(ext_rows)
+        kpis = [
+            {"label": "提出先", "value": (cust_comp[:10] if cust_comp else "未指定"), "sub": cust_person or "ご担当者様"},
+            {"label": "見積品目・数量", "value": f"{len(items)} 品目", "sub": f"合計 {tot_qty:,}個"},
+            {"label": "税込見積合計", "value": f"¥{grand_total:,}" if not unreg_in_mail else "単価確認中", "sub": f"税抜商品計 ¥{tot_sales:,}"},
+            {"label": "在庫突合ステータス", "value": f"充足{n_ok} / 不足{n_sht}", "sub": f"要確認 {n_chk}品番"},
+        ]
+        tabs_out = [(f"✉️ 見積明細プレビュー・社外用（{len(ext_df)}品目）", ext_df)]
+        if not se_df.empty:
+            tabs_out.append((f"📦 根拠：在庫突合結果（{len(se_df)}品番）", se_df))
+        return {
+            "is_empty": False,
+            "title": f"見積案内メール_{cust_comp or '作成中'}",
+            "pptx_title": f"{cust_disp} お見積りご案内",
+            "period_label": "見積シミュレーター連動",
+            "sort_by": "sales",
+            "kpis": kpis,
+            "insights": insights,
+            "tabs": tabs_out,
+            "df": ext_df,
+            "draft_text": mail_body,
+            "draft_label": "✉️ そのまま送れる見積案内メール（社外秘カット済・在庫状況反映）",
+            "summary_md": f"### ✉️ 【{cust_disp}】見積案内メール作成",
+            "summary_rows": [("提出先", cust_disp), ("品目数", len(items)), ("数量計", tot_qty), ("税込合計", grand_total)],
+            "notebook_md": f"# 見積案内メール：{cust_disp}\n\n{mail_body}",
+            "top_customers": top_custs,
+            "top_skus": top_skus,
+        }
+
+    if action_type == "margin_improve":
+        valid_rows = []
+        excluded_rows = []
+        v_sales = 0
+        v_cost_tot = 0
+        v_profit = 0
+        v_add_5 = 0
+        v_add_10 = 0
+        v_add_tgt = 0
+        tgt_r = max(5.0, min(80.0, float(target_margin_pct))) / 100.0
+
+        for idx_g, it in enumerate(items, 1):
+            sk = clean_code_str(it.get("商品コード", ""))
+            nm = str(it.get("商品名", "") or sk)
+            qv = max(1, int(clean_num(it.get("数量", 1))))
+            pv = int(clean_num(it.get("見積単価", 0)))
+            cv = int(clean_num(it.get("単価原価", 0)))
+            min_v = int(clean_num(it.get("最低下代", 0)))
+            rk = str(it.get("適用ランク", "") or "")
+
+            excl_reasons = []
+            if rk == "登録無し" or pv == int(unregistered_price) or pv <= 0:
+                excl_reasons.append("価格未登録(¥99,999等)")
+            if cv <= 0:
+                excl_reasons.append("原価未登録(¥0)")
+
+            if excl_reasons:
+                excluded_rows.append({
+                    "No.": idx_g,
+                    "商品コード": sk,
+                    "商品名": nm,
+                    "数量": qv,
+                    "見積単価": pv,
+                    "単価原価": cv,
+                    "適用ランク": rk or "-",
+                    "除外・警告理由": " ／ ".join(excl_reasons),
+                })
+                continue
+
+            line_sales = qv * pv
+            line_cost = qv * cv
+            line_prof = line_sales - line_cost
+            mgn_pct = (line_prof / line_sales * 100.0) if line_sales > 0 else 0.0
+
+            p_plus5 = int(math.ceil(pv * 1.05))
+            p_plus10 = int(math.ceil(pv * 1.10))
+            p_tgt_raw = int(math.ceil(cv / max(0.05, 1.0 - tgt_r)))
+            p_tgt = max(pv, p_tgt_raw)
+
+            add5 = (p_plus5 - pv) * qv
+            add10 = (p_plus10 - pv) * qv
+            add_tgt = (p_tgt - pv) * qv
+
+            v_sales += line_sales
+            v_cost_tot += line_cost
+            v_profit += line_prof
+            v_add_5 += add5
+            v_add_10 += add10
+            v_add_tgt += add_tgt
+
+            if pv < cv:
+                prio = "🚨 原価割れ（最優先修正）"
+                prio_ord = 0
+            elif min_v > 0 and pv < min_v:
+                prio = "⚠️ 最低下代割れ"
+                prio_ord = 1
+            elif mgn_pct < 30.0:
+                prio = "⚠️ 低粗利（30%未満）"
+                prio_ord = 2
+            elif mgn_pct < float(target_margin_pct):
+                prio = f"🟡 改善余地（{target_margin_pct:g}%未満）"
+                prio_ord = 3
+            else:
+                prio = "✅ 良好"
+                prio_ord = 4
+
+            valid_rows.append({
+                "_ord": prio_ord,
+                "優先度": prio,
+                "商品コード": sk,
+                "商品名": nm,
+                "数量": qv,
+                "単価原価": cv,
+                "最低下代": min_v,
+                "現行単価": pv,
+                "現行粗利額": line_prof,
+                "現行粗利率": f"{mgn_pct:.1f}%",
+                "+5%改定単価": p_plus5,
+                "+5%増益額": add5,
+                "+10%改定単価": p_plus10,
+                "+10%増益額": add10,
+                f"目標{target_margin_pct:g}%単価": p_tgt,
+                f"目標{target_margin_pct:g}%増益額": add_tgt,
+            })
+
+        valid_rows.sort(key=lambda r: (r["_ord"], -r[f"目標{target_margin_pct:g}%増益額"], -r["+10%増益額"]))
+        valid_df = pd.DataFrame([{k: v for k, v in r.items() if k != "_ord"} for r in valid_rows]) if valid_rows else pd.DataFrame()
+        excl_df = pd.DataFrame(excluded_rows) if excluded_rows else pd.DataFrame()
+
+        v_mgn_pct = (v_profit / v_sales * 100.0) if v_sales > 0 else 0.0
+        new_mgn_5 = ((v_profit + v_add_5) / (v_sales + v_add_5) * 100.0) if (v_sales + v_add_5) > 0 else 0.0
+        new_mgn_tgt = ((v_profit + v_add_tgt) / (v_sales + v_add_tgt) * 100.0) if (v_sales + v_add_tgt) > 0 else 0.0
+
+        insights = []
+        if valid_rows:
+            insights.append(
+                f"**有効 {len(valid_rows)} 品目の現行粗利**：売上 **¥{v_sales:,}** ／ 粗利額 **¥{v_profit:,}**（粗利率 **{v_mgn_pct:.1f}%**）。"
+            )
+            insights.append(
+                f"**改善インパクト試算**：全体+5%改定で **+¥{v_add_5:,}**（粗利率 {new_mgn_5:.1f}%）、低粗利品のみ目標{target_margin_pct:g}%へ引き上げると **+¥{v_add_tgt:,}**（粗利率 {new_mgn_tgt:.1f}%）改善します。"
+            )
+            low_hits = [r for r in valid_rows if r["_ord"] <= 3]
+            if low_hits:
+                top_fix = low_hits[0]
+                insights.append(
+                    f"**最優先の見直し品番**：`{top_fix['商品コード']}` {top_fix['商品名']}（{top_fix['優先度']} ／ 現行 ¥{top_fix['現行単価']:,} [{top_fix['現行粗利率']}] → 目標単価 ¥{top_fix[f'目標{target_margin_pct:g}%単価']:,} で **+¥{top_fix[f'目標{target_margin_pct:g}%増益額']:,}**）。"
+                )
+        else:
+            insights.append("**有効な試算対象行がありません**：すべての明細が価格未登録（¥99,999）または原価未登録のため、単価・原価を確定してから再実行してください。")
+
+        if excluded_rows:
+            ex_skus = ", ".join(f"`{r['商品コード']}`({r['除外・警告理由']})" for r in excluded_rows[:6])
+            insights.append(
+                f"**⚠️ 試算除外・要確認（{len(excluded_rows)}行）**：{ex_skus} — 異常値防止のため粗利集計・改善試算から自動除外しています。"
+            )
+
+        memo_lines = [
+            f"【粗利改善アクションメモ：{cust_disp}】",
+            f"・試算対象：{len(valid_rows)}行（除外：{len(excluded_rows)}行）",
+            f"・現行粗利：¥{v_profit:,}（粗利率 {v_mgn_pct:.1f}%）",
+            f"・案A（全体+5%）：粗利 +¥{v_add_5:,}（改定後粗利率 {new_mgn_5:.1f}%）",
+            f"・案B（全体+10%）：粗利 +¥{v_add_10:,}",
+            f"・案C（目標{target_margin_pct:g}%未満のみ調整）：粗利 +¥{v_add_tgt:,}（改定後粗利率 {new_mgn_tgt:.1f}%）",
+        ]
+        if excluded_rows:
+            memo_lines.append("")
+            memo_lines.append("⚠️ 要確認（集計除外）：")
+            for er in excluded_rows:
+                memo_lines.append(f"  - {er['商品コード']} {er['商品名']}：{er['除外・警告理由']}")
+
+        kpis = [
+            {"label": "試算対象の現行粗利", "value": f"¥{v_profit:,}", "sub": f"粗利率 {v_mgn_pct:.1f}%（有効{len(valid_rows)}行）"},
+            {"label": "全体 +5% 改善増益", "value": f"+¥{v_add_5:,}", "sub": f"改定後粗利率 {new_mgn_5:.1f}%"},
+            {"label": f"目標{target_margin_pct:g}%調整 増益", "value": f"+¥{v_add_tgt:,}", "sub": f"改定後粗利率 {new_mgn_tgt:.1f}%"},
+            {"label": "⚠️ 警告・集計除外", "value": f"{len(excluded_rows):,} 行", "sub": "¥99,999 / 原価未登録を除外"},
+        ]
+        tabs_m = []
+        if not valid_df.empty:
+            tabs_m.append((f"💰 粗利改善シミュレーション（有効{len(valid_df)}行）", valid_df))
+        if not excl_df.empty:
+            tabs_m.append((f"⚠️ 試算除外・要確認（価格/原価未登録 {len(excl_df)}行）", excl_df))
+
+        return {
+            "is_empty": False,
+            "title": f"粗利アップ改善案_{cust_comp or '作成中'}",
+            "pptx_title": f"{cust_disp} 見積粗利アップ改善シミュレーション",
+            "period_label": "見積シミュレーター連動",
+            "sort_by": "profit",
+            "kpis": kpis,
+            "insights": insights,
+            "tabs": tabs_m,
+            "df": valid_df if not valid_df.empty else excl_df,
+            "draft_text": "\n".join(memo_lines),
+            "draft_label": "📝 社内確認用・粗利改善サマリーメモ",
+            "summary_md": f"### 💰 【{cust_disp}】見積粗利アップ改善案（異常値除外済）",
+            "summary_rows": [("提出先", cust_disp), ("有効試算行数", len(valid_rows)), ("集計除外行数", len(excluded_rows)), ("現行粗利", v_profit), ("+5%増益", v_add_5)],
+            "notebook_md": f"# 粗利アップ改善案：{cust_disp}\n\n" + "\n".join(memo_lines),
+            "top_customers": top_custs,
+            "top_skus": top_skus,
+            "excluded_warning_rows": excluded_rows,
+            "valid_summary": {
+                "valid_count": len(valid_rows),
+                "excluded_count": len(excluded_rows),
+                "sales": v_sales,
+                "cost": v_cost_tot,
+                "profit": v_profit,
+                "margin_pct": round(v_mgn_pct, 2),
+                "add_5": v_add_5,
+                "add_10": v_add_10,
+                "add_target": v_add_tgt,
+            },
+        }
+
+    # 4) 🗣️ 商談トーク・想定Q&A
+    n_ok = int(se_sum.get("ok_count", 0))
+    n_sht = int(se_sum.get("shortage_count", 0))
+    n_chk = int(se_sum.get("check_count", 0))
+    main_items = sorted(items, key=lambda x: int(clean_num(x.get("合計金額", 0))), reverse=True)[:3]
+    main_str = "・".join(f"{clean_code_str(x.get('商品コード', ''))}（{str(x.get('商品名', ''))[:16]} / {int(clean_num(x.get('数量', 1))):,}個）" for x in main_items)
+
+    ok_skus = [r["sku"] for r in se_rows if r["judge_group"] == "ok"]
+    sht_rows = [r for r in se_rows if r["judge_group"] == "shortage"]
+    chk_rows = [r for r in se_rows if r["judge_group"] == "check"]
+
+    if n_sht == 0 and n_chk == 0 and se_rows:
+        stock_pitch = f"今回ご提示の全 {len(se_rows)} 品番は現在すべて即納在庫を確保できておりますので、ご発注確定後スピーディな出荷が可能です。"
+    elif ok_skus:
+        stock_pitch = (
+            f"主力品を含む {len(ok_skus)} 品番（{', '.join(ok_skus[:4])}等）は即納可能です。"
+            + (f"一部不足・確認品（{len(sht_rows) + len(chk_rows)}品番）は分納や次回入荷枠の優先確保で調整いたします。" if (sht_rows or chk_rows) else "")
+        )
+    else:
+        stock_pitch = "各品目の最新在庫・次回入荷予定を確認のうえ、最短納期をご案内いたします。"
+
+    qa_lines = [
+        f"【🗣️ 商談トーク台本 ＆ 想定Q&A：{cust_disp} 様】",
+        f"対象見積：{len(items)}品目 ／ 数量計 {tot_qty:,}個 ／ 税抜商品計 ¥{tot_sales:,}（税込 ¥{grand_total:,}）",
+        "",
+        "■ 1. 商談冒頭の提案トーク（30秒）",
+        f"「{cust_comp or '貴社'}様のご要望に合わせ、{main_str} を中心に全{len(items)}品目（計{tot_qty:,}個）でお見積りを作成いたしました。",
+        f" {stock_pitch}」",
+        "",
+        "■ 2. バイヤーからの想定Q&A（切り返し例）",
+        "Q1. もう少し単価を下げてもらえないか？",
+        "A1. 今回は貴社向けの登録基準単価（ロット／ランク条件）ベースでギリギリの価格をご提示しております。",
+        "    もし数量のまとめ発注やケース単位へのご調整が可能でしたら、対象品番を絞って再検討いたします。",
+        "",
+        "Q2. 納期はいつになる？在庫は本当に足りる？",
+        "A2. " + (
+            "本日時点の在庫突合で全品目とも即納可能を確認しております（ご注文確定時点での確保となります）。"
+            if (n_sht == 0 and n_chk == 0 and se_rows)
+            else "即納可能分を先行出荷し、不足・確認分は次回入荷予定に合わせて分納でお届けする段取りが可能です。\n    "
+                 + (se.get("customer_notice_text") or "").replace("\n", "\n    ")
+        ),
+        "",
+        "Q3. まずは少量からテスト導入してもよいか？",
+        "A3. もちろんです。まずは回転の速い主力品から先行導入いただき、動きを見ながら追加・横展開いただく進め方も多くご好評いただいております。",
+        "",
+        "Q4. もし一部が欠品・入荷待ちになった場合の代替案は？",
+        "A4. 同シリーズの色違いや即納可能な近接スペック品への切替案もすぐにご提示できますので、売場欠品を防ぎながら導入いただけます。",
+    ]
+
+    insights_t = [
+        f"**商談の核となる主力品**：{main_str}",
+        f"**在庫面の訴求ポイント**：{stock_pitch}",
+        "**交渉の防波堤**：一律値引きではなく「まとめ数量・対象品番限定・即納先行出荷」の条件交換で粗利を守る想定回答を用意しました。",
+    ]
+    kpis_t = [
+        {"label": "商談対象", "value": (cust_comp[:10] if cust_comp else "作成中"), "sub": f"{len(items)}品目 / {tot_qty:,}個"},
+        {"label": "提案規模（税込）", "value": f"¥{grand_total:,}", "sub": f"税抜商品計 ¥{tot_sales:,}"},
+        {"label": "即納アピール可能", "value": f"{n_ok} 品番", "sub": f"不足{n_sht} / 要確認{n_chk}"},
+        {"label": "社内粗利率目安", "value": f"{tot_margin:.1f}%", "sub": f"粗利額 ¥{tot_profit:,}（社外秘）"},
+    ]
+    talk_tabs = []
+    if not se_df.empty:
+        talk_tabs.append((f"📦 商談根拠：在庫・納期一覧（{len(se_df)}品番）", se_df))
+    return {
+        "is_empty": False,
+        "title": f"商談トークQA_{cust_comp or '作成中'}",
+        "pptx_title": f"{cust_disp} 商談トーク・想定Q&A",
+        "period_label": "見積シミュレーター連動",
+        "sort_by": "sales",
+        "kpis": kpis_t,
+        "insights": insights_t,
+        "tabs": talk_tabs,
+        "df": se_df,
+        "draft_text": "\n".join(qa_lines),
+        "draft_label": "🗣️ 商談トーク台本 ＆ バイヤー想定Q&A（コピー用）",
+        "summary_md": f"### 🗣️ 【{cust_disp}】商談トーク ＆ 想定Q&A",
+        "summary_rows": [("提出先", cust_disp), ("品目数", len(items)), ("税込合計", grand_total), ("即納可能品番", n_ok)],
+        "notebook_md": "\n".join(qa_lines),
+        "top_customers": top_custs,
+        "top_skus": top_skus,
+    }

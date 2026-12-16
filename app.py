@@ -604,21 +604,43 @@ from views.meeting_dashboard_view import (
     build_mtg_top_cust_pure,
     render_meeting_dashboard_view,
 )
-from views.quotation_view import (
-    EST_UNREGISTERED_LABEL,
-    EST_UNREGISTERED_PRICE,
-    EST_MANUAL_LABEL,
-    EST_AUTO_BULK_LABEL,
-    STANDARD_RANKS,
-    BULK_RANK_OPTIONS,
-    build_simulator_master_maps,
-    resolve_customer_rank_for_comp,
-    resolve_lot_price_for_comp_sku,
-    resolve_rank_price_for_sku,
-    resolve_sku_details,
-    generate_quote_excel_bytes,
-    render_quotation_view,
-)
+try:
+    from views.quotation_view import (
+        EST_UNREGISTERED_LABEL,
+        EST_UNREGISTERED_PRICE,
+        EST_MANUAL_LABEL,
+        EST_AUTO_BULK_LABEL,
+        STANDARD_RANKS,
+        BULK_RANK_OPTIONS,
+        build_simulator_master_maps,
+        resolve_customer_rank_for_comp,
+        resolve_lot_price_for_comp_sku,
+        resolve_rank_price_for_sku,
+        resolve_sku_details,
+        generate_quote_excel_bytes,
+        format_inventory_freshness_badge,
+        render_quotation_view,
+    )
+except ImportError:
+    import importlib as _qv_importlib
+    import views.quotation_view as _qv_mod
+    _qv_importlib.reload(_qv_mod)
+    from views.quotation_view import (
+        EST_UNREGISTERED_LABEL,
+        EST_UNREGISTERED_PRICE,
+        EST_MANUAL_LABEL,
+        EST_AUTO_BULK_LABEL,
+        STANDARD_RANKS,
+        BULK_RANK_OPTIONS,
+        build_simulator_master_maps,
+        resolve_customer_rank_for_comp,
+        resolve_lot_price_for_comp_sku,
+        resolve_rank_price_for_sku,
+        resolve_sku_details,
+        generate_quote_excel_bytes,
+        format_inventory_freshness_badge,
+        render_quotation_view,
+    )
 from views.b2b_realtime_view import (
     _extract_token_dict,
     _slim_b2b_order,
@@ -671,6 +693,13 @@ from views.ai_assistant_view import (
     execute_staff_summary_query,
     execute_inventory_query,
     render_ai_assistant_view,
+)
+from views.manual_view import (
+    MANUAL_VIEW_NAME,
+    MANUAL_VERSION,
+    MANUAL_UPDATED_AT,
+    build_manual_version_badge_text,
+    render_manual_view,
 )
 
 
@@ -1099,6 +1128,15 @@ def get_gdrive_service_and_folder(timeout_sec=25):
             service = build("drive", "v3", credentials=creds, cache_discovery=False)
         return service, folder_id
     except Exception:
+        # Excelロック中などで一時的に読めなかった場合でも、既存の正常pklキャッシュがあれば復旧利用する
+        if os.path.exists(pkl_path):
+            try:
+                with open(pkl_path, "rb") as fp_fb:
+                    cached_fb = pickle.load(fp_fb)
+                if isinstance(cached_fb, dict) and isinstance(cached_fb.get("data"), dict):
+                    return cached_fb["data"]
+            except Exception:
+                pass
         return None, None
 
 def _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False, drive_mtime=""):
@@ -2408,6 +2446,18 @@ def _build_order_r_parsed_dict(master_path):
                         if not sku_mgmt and not sku_num:
                             continue
                         skus = (sku_mgmt,) if (sku_mgmt and sku_mgmt == sku_num) else tuple(s for s in (sku_mgmt, sku_num) if s)
+                        v_spec_p = _cell(r, 1)
+                        v_pid_p = _cell(r, 2)
+                        if sku_num and sku_num not in res["sku_meta"] and (
+                            (v_spec_p is not None and str(v_spec_p).strip() != "")
+                            or (v_pid_p is not None and str(v_pid_p).strip() != "")
+                        ):
+                            res["sku_meta"][sku_num] = {
+                                "商品規格ID": int(clean_num(v_spec_p)) if (v_spec_p is not None and str(v_spec_p).strip() != "") else "",
+                                "商品ID": int(clean_num(v_pid_p)) if (v_pid_p is not None and str(v_pid_p).strip() != "") else "",
+                                "商品管理番号": sku_mgmt or sku_num,
+                                "商品番号": sku_num,
+                            }
                         j_price = int(clean_num(_cell(r, 9)))
                         n_min_price = int(clean_num(_cell(r, 13)))
                         m_comp = _clean_s(_cell(r, 12))
@@ -2435,21 +2485,26 @@ def _build_order_r_parsed_dict(master_path):
                 i_mgmt = _col_idx(cols, ["商品管理番号"], 3)
                 for r in rows:
                     sk = clean_code_str(_cell(r, i_sk))
-                    if not sk or sk in res["sku_meta"]:
+                    if not sk:
                         continue
                     v_spec = _cell(r, i_spec)
                     v_pid = _cell(r, i_pid)
+                    spec_val = int(clean_num(v_spec)) if (v_spec is not None and str(v_spec).strip() != "") else ""
+                    pid_val = int(clean_num(v_pid)) if (v_pid is not None and str(v_pid).strip() != "") else ""
+                    # 加盟店価格データ側を優先しつつ、空IDで既存有効IDを上書きしない
+                    if sk in res["sku_meta"] and (spec_val == "" and pid_val == ""):
+                        continue
                     res["sku_meta"][sk] = {
-                        "商品規格ID": int(clean_num(v_spec)) if (v_spec is not None and str(v_spec).strip() != "") else "",
-                        "商品ID": int(clean_num(v_pid)) if (v_pid is not None and str(v_pid).strip() != "") else "",
+                        "商品規格ID": spec_val,
+                        "商品ID": pid_val,
                         "商品管理番号": clean_code_str(_cell(r, i_mgmt)) or sk,
                         "商品番号": sk,
                     }
 
             if "加盟店グループ管理" in s_names:
                 cols, rows = _fast_read_xlsx_sheet_rows(wb, "加盟店グループ管理")
-                i_cn = _col_idx(cols, ["加盟店名"], 0)
-                i_gn = _col_idx(cols, ["グループ番号"], 1)
+                i_cn = _col_idx(cols, ["加盟店名", "会社名"], 0)
+                i_gn = _col_idx(cols, ["グループ番号", "グループ連番"], 1)
                 i_mc = _col_idx(cols, ["加盟店コード"], 2)
                 for r in rows:
                     c_name = _clean_s(_cell(r, i_cn))
@@ -2684,7 +2739,7 @@ def _load_order_r_all_sheets(master_path, master_mtime):
         return None
     import pickle
     try:
-        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v2")
+        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v3")
     except Exception:
         sig = None
     pkl_path = os.path.join(GDRIVE_SYNC_DIR, "_order_r_master_cache_v2.pkl")
@@ -2709,6 +2764,15 @@ def _load_order_r_all_sheets(master_path, master_mtime):
         gc.collect()
         return res
     except Exception:
+        # Excelロック中などで一時的に読めなかった場合でも、既存の正常pklキャッシュがあれば復旧利用する
+        if os.path.exists(pkl_path):
+            try:
+                with open(pkl_path, "rb") as fp_fb:
+                    cached_fb = pickle.load(fp_fb)
+                if isinstance(cached_fb, dict) and isinstance(cached_fb.get("data"), dict):
+                    return cached_fb["data"]
+            except Exception:
+                pass
         return None
 
 def get_cost_master_file_info():
@@ -2778,59 +2842,92 @@ def load_member_price_master_v2(file_path, file_mtime):
     return cust_sku_map, default_min_map
 
 def get_lotmember_template_file_info():
-    p, m = get_order_r_master_info()
+    p, m = find_file_multidir("*加盟店価格データ*.xls*")
     if p: return p, m
-    return find_file_multidir("*加盟店価格データ*.xls*")
+    return get_order_r_master_info()
 
 @st.cache_data(show_spinner=False, max_entries=1)
 def load_lotmember_sku_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
         m_data = _load_order_r_all_sheets(m_p, m_t)
-        if m_data and m_data["sku_meta"]:
+        if m_data and m_data.get("sku_meta"):
             return m_data["sku_meta"]
     sku_meta = {}
+    cand_paths = []
     if file_path and os.path.exists(file_path):
+        cand_paths.append(file_path)
+    fb_p, _ = find_file_multidir("*加盟店価格データ*.xls*")
+    if fb_p and os.path.exists(fb_p) and fb_p not in cand_paths:
+        cand_paths.append(fb_p)
+    for cp in cand_paths:
         try:
-            ldf = pd.read_excel(file_path)
-            for _, r in ldf.drop_duplicates(subset=['商品番号']).iterrows():
-                sk = clean_code_str(r.get('商品番号', ''))
-                if not sk: continue
-                sku_meta[sk] = {
-                    '商品規格ID': int(clean_num(r.get('商品規格ID', 0))) if pd.notna(r.get('商品規格ID')) else "",
-                    '商品ID': int(clean_num(r.get('商品ID', 0))) if pd.notna(r.get('商品ID')) else "",
-                    '商品管理番号': clean_code_str(r.get('商品管理番号', sk)) or sk,
-                    '商品番号': sk
-                }
-        except Exception: pass
+            with pd.ExcelFile(cp) as xls:
+                target_sheets = [s for s in ("加盟店価格データ", "加盟店価格") if s in xls.sheet_names]
+                if not target_sheets:
+                    target_sheets = [xls.sheet_names[0]]
+                for sn in target_sheets:
+                    ldf = pd.read_excel(xls, sheet_name=sn)
+                    if "商品番号" not in ldf.columns:
+                        continue
+                    for _, r in ldf.drop_duplicates(subset=["商品番号"]).iterrows():
+                        sk = clean_code_str(r.get("商品番号", ""))
+                        if not sk or sk in sku_meta:
+                            continue
+                        sku_meta[sk] = {
+                            "商品規格ID": int(clean_num(r.get("商品規格ID", 0))) if pd.notna(r.get("商品規格ID")) else "",
+                            "商品ID": int(clean_num(r.get("商品ID", 0))) if pd.notna(r.get("商品ID")) else "",
+                            "商品管理番号": clean_code_str(r.get("商品管理番号", sk)) or sk,
+                            "商品番号": sk,
+                        }
+            if sku_meta:
+                break
+        except Exception:
+            continue
     return sku_meta
 
 def get_member_group_file_info():
-    p, m = get_order_r_master_info()
+    p, m = find_file_multidir("*加盟店グループ管理*.xls*")
     if p: return p, m
-    return find_file_multidir("*加盟店グループ管理*.xls*")
+    return get_order_r_master_info()
 
 @st.cache_data(show_spinner=False, max_entries=1)
 def load_member_group_master(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
         m_data = _load_order_r_all_sheets(m_p, m_t)
-        if m_data and m_data["grp_map"]:
+        if m_data and m_data.get("grp_map"):
             return m_data["grp_map"]
     grp_map = {}
+    cand_paths = []
     if file_path and os.path.exists(file_path):
+        cand_paths.append(file_path)
+    fb_g, _ = find_file_multidir("*加盟店グループ管理*.xls*")
+    if fb_g and os.path.exists(fb_g) and fb_g not in cand_paths:
+        cand_paths.append(fb_g)
+    for cp in cand_paths:
         try:
-            gdf = pd.read_excel(file_path)
+            with pd.ExcelFile(cp) as xls:
+                sn = "加盟店グループ管理" if "加盟店グループ管理" in xls.sheet_names else xls.sheet_names[0]
+                gdf = pd.read_excel(xls, sheet_name=sn)
+            c_col = "加盟店名" if "加盟店名" in gdf.columns else ("会社名" if "会社名" in gdf.columns else None)
+            g_col = "グループ番号" if "グループ番号" in gdf.columns else ("グループ連番" if "グループ連番" in gdf.columns else None)
+            if not c_col or not g_col:
+                continue
             for _, r in gdf.iterrows():
-                c_name = str(r.get('加盟店名', '')).strip()
-                if not c_name or c_name == 'nan': continue
-                g_no = clean_code_str(r.get('グループ番号', ''))
-                m_cd = clean_code_str(r.get('加盟店コード', ''))
-                grp_map[c_name] = {'group_no': g_no, 'member_code': m_cd}
+                c_name = str(r.get(c_col, "")).strip()
+                if not c_name or c_name == "nan":
+                    continue
+                g_no = clean_code_str(r.get(g_col, ""))
+                m_cd = clean_code_str(r.get("加盟店コード", ""))
+                grp_map[c_name] = {"group_no": g_no, "member_code": m_cd}
                 norm_c = re.sub(r'[\s\u3000\xa0]+', '', c_name)
                 if norm_c not in grp_map:
-                    grp_map[norm_c] = {'group_no': g_no, 'member_code': m_cd}
-        except Exception: pass
+                    grp_map[norm_c] = {"group_no": g_no, "member_code": m_cd}
+            if grp_map:
+                break
+        except Exception:
+            continue
     return grp_map
 
 def lookup_group_info_by_comp(comp_name, grp_master_dict):
@@ -2852,8 +2949,10 @@ def create_lotmember_csv_bytes(items_list, group_no, member_code, sku_meta_dict,
     out_rows = []
     g_str = clean_code_str(group_no)
     m_str = clean_code_str(member_code)
+    meta_src = sku_meta_dict or {}
+    meta_upper = {clean_code_str(k).upper(): v for k, v in meta_src.items() if clean_code_str(k)}
     for item in items_list:
-        sk = str(item.get("商品コード", "")).strip()
+        sk = clean_code_str(item.get("商品コード", ""))
         if not sk: continue
         if default_ctrl in ["n", "u"]:
             ctrl = default_ctrl
@@ -2862,7 +2961,7 @@ def create_lotmember_csv_bytes(items_list, group_no, member_code, sku_meta_dict,
             ctrl = "n" if ("n" in reg_str.lower() or "新規" in reg_str) else "u"
         raw_p = item.get("登録単価", item.get("見積単価", 0))
         u_price = int(clean_num(raw_p))
-        meta = (sku_meta_dict or {}).get(sk, {'商品規格ID': '', '商品ID': '', '商品管理番号': sk, '商品番号': sk})
+        meta = meta_src.get(sk) or meta_upper.get(sk.upper()) or {'商品規格ID': '', '商品ID': '', '商品管理番号': sk, '商品番号': sk}
         out_rows.append({
             'コントロールカラム': ctrl,
             '商品規格ID': meta['商品規格ID'],
@@ -5315,15 +5414,18 @@ def ensure_lotmember_and_group_masters():
     global lotmember_sku_meta_dict, member_group_master_dict
     if "lot_grp" not in _loaded_master_flags:
         m_data, _, _ = _get_order_r_master_zero_copy()
-        if m_data and (m_data.get("sku_meta") or m_data.get("grp_map")):
-            lotmember_sku_meta_dict = m_data["sku_meta"]
-            member_group_master_dict = m_data["grp_map"]
-        else:
+        sku_m = (m_data.get("sku_meta") or {}) if isinstance(m_data, dict) else {}
+        grp_m = (m_data.get("grp_map") or {}) if isinstance(m_data, dict) else {}
+        if not sku_m:
             _lp, _lm = get_lotmember_template_file_info()
-            lotmember_sku_meta_dict = load_lotmember_sku_master(_lp, _lm)
+            sku_m = load_lotmember_sku_master(_lp, _lm) or {}
+        if not grp_m:
             _gp, _gm = get_member_group_file_info()
-            member_group_master_dict = load_member_group_master(_gp, _gm)
-        _loaded_master_flags.add("lot_grp")
+            grp_m = load_member_group_master(_gp, _gm) or {}
+        lotmember_sku_meta_dict = sku_m
+        member_group_master_dict = grp_m
+        if sku_m and grp_m:
+            _loaded_master_flags.add("lot_grp")
     return lotmember_sku_meta_dict, member_group_master_dict
 
 def ensure_customer_master():
@@ -5839,6 +5941,9 @@ VIEW_CATEGORIES = {
         '📊 営業会議用：上位社 売上比較シート',
         '📑 営業会議用：上位客先別売上実績',
     ],
+    "📖 ヘルプ・マニュアル": [
+        MANUAL_VIEW_NAME,
+    ],
 }
 VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
@@ -5854,6 +5959,8 @@ if _qp_view.strip().lower() in ("stock", "在庫", "在庫チャット"):
             st.query_params["view"] = AI_ASSISTANT_VIEW_NAME
         except Exception:
             pass
+if _qp_view.strip().lower() in ("manual", "help", "マニュアル", "操作マニュアル", "ヘルプ"):
+    _qp_view = MANUAL_VIEW_NAME
 if _qp_view == '🚚 Amazon FBA出荷実績（SP-API）':
     _qp_view = '📦 Amazon注文・FBA出荷実績（SP-API）'
 if st.session_state.get("active_view_mode") == '🚚 Amazon FBA出荷実績（SP-API）':
@@ -5951,6 +6058,7 @@ with st.sidebar:
         key="sb_auto_close_10s_toggle",
         help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「≫」からいつでも再表示できます）。"
     )
+    st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
 
 # サイドバー10秒自動収納コントローラ（操作中・ホバー移動中はカウントリセット、10秒無操作で自然に閉じる）
 components.html(f"""<script>
@@ -6127,11 +6235,22 @@ else:
             jan_status = f"JAN: **{len(jan_master_dict):,} 件**" if jan_master_dict else "⚠️ JAN未検出"
             hanko_status = "角印: **読込完了**" if hanko_bytes else "⚠️ 印鑑未検出"
             grp_status = f"グループ管理: **{len(member_group_master_dict):,} 件**" if member_group_master_dict else "⚠️ グループ未検出"
-            st.info(f"📁 原価: **{len(cost_master_dict):,} 件** | {grp_status} | {jan_status} | {hanko_status}")
+            try:
+                inv_fresh_status = format_inventory_freshness_badge(
+                    _get_inv_files_meta_for_freshness(),
+                    _load_b2b_cache_for_stock_chat(),
+                )
+            except Exception:
+                inv_fresh_status = "在庫更新: 未取得"
+            st.info(f"📁 原価: **{len(cost_master_dict):,} 件** | {grp_status} | {jan_status} | {hanko_status} | 🕒 {inv_fresh_status}")
             quick_choice = '当月'
         elif view_type == '🏭 在庫・確保数＆発注検討アラート':
             st.write("")
             st.info(f"📦 ロジザード登録: **{len(logi_inv_map):,} 品番** | 🔒 弥生確保: **{len(yayoi_kakuho_map):,} 品番** | 📋 発注検討表: **{len(hacchu_master_map):,} 品番**")
+            quick_choice = '当月'
+        elif view_type == MANUAL_VIEW_NAME:
+            st.write("")
+            st.info(f"📘 操作マニュアル **{MANUAL_VERSION}** ｜ 最終更新：**{MANUAL_UPDATED_AT}** ｜ URL直通：`?view=manual`")
             quick_choice = '当月'
         elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME]:
             st.write("")
@@ -6313,6 +6432,17 @@ init();
 </html>"""
 _ensure_component_html_once(_CLICKABLE_PROD_HTML, _PROD_COMP_CONTENT)
 _clickable_prod_table_func = components.declare_component("clickable_prod_table_v2", path=_CLICKABLE_PROD_DIR)
+
+# ========================================================
+# ★ 📖 操作マニュアル・更新履歴（views/manual_view.py へ分離）
+# ========================================================
+if view_type == MANUAL_VIEW_NAME:
+    render_manual_view({
+        "BASE_DIR": BASE_DIR,
+        "is_mobile_view": is_mobile_view,
+        "IS_ADMIN_ROLE": IS_ADMIN_ROLE,
+        "render_universal_table": render_universal_table,
+    })
 
 # ========================================================
 # ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
@@ -6998,7 +7128,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     pname_norm_pairs = [(pn, _norm_search_text(pn)) for pn in uniq_pnames if pn]
     return first_seen, c2n, p_list, u_custs, cust_norm_pairs, sku_norm_pairs, pname_norm_pairs
 
-_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']
+_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]
 exclude_smilekids_ana = False
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs, _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = _build_sales_lookup_cache(
@@ -7099,7 +7229,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
+if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]:
     filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
@@ -7123,7 +7253,7 @@ else:
         ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
+if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]:
     if exclude_smilekids_ana:
         filtered = _exclude_smilekids_cust(filtered)
         if not ly_filtered.empty:

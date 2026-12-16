@@ -409,7 +409,23 @@
      - ② 自動テスト：全 **112件 OK**（ダミーデータのみ）
      - ③ ローカル `python -m streamlit run app.py` ブラウザ実機確認：チャット在庫確認・見積依頼・バイヤー提案リストすべて運用OK確認済み。
 - **次のアクション**
-  - [ ] **本番（Streamlit Cloud）反映後の初回操作**：新規モジュール4本（`core/chat_datagen.py`, `core/inventory_calc.py`, `views/chat_datagen_panels.py`, `views/stock_chat_card.py`）を確実に認識させるため、画面右下 **「Manage app → ⋮ → Reboot app」** を1回実行する。
+  - [x] **本番（Streamlit Cloud）反映後の初回操作**：新規モジュール4本（`core/chat_datagen.py`, `core/inventory_calc.py`, `views/chat_datagen_panels.py`, `views/stock_chat_card.py`）の反映完了。
   - [ ] **今後の次ステップ（本番運用安定後）**：
     - Step C（ダッシュボード完結リアルタイム確保 `saved_reservations.json` ＆ スマレジ注文番号 `ec_order_id` 自動バトンタッチ・出荷時自動消込）の実装判断。
     - その後、発注検討ダッシュボード（`hattyu-dashboard`）との統合検討。
+
+### 2026-12-16（会社PC・夕方）：AI営業アシスタント分割・チャットデータ作成改善・操作マニュアル画面ベース導入の本番統合
+- **実施・本番反映事項**
+  1. **🤖 AI営業アシスタントのモジュール分割＆保守性向上**（`views/ai_assistant_view.py` → `views/ai_query_parser.py` / `views/ai_query_engines.py` / `views/ai_export_ui_helpers.py` へ分離、テスト強化）
+  2. **🧮 チャットデータ作成・簡易見積・バイヤー提案のブラッシュアップ**（`core/chat_datagen.py` / `views/chat_datagen_panels.py` / `views/quotation_view.py` / 関連テスト）
+  3. **📖 操作マニュアル画面ベース（v3.1）の新規導入**
+     - 新設：`views/manual_view.py`・`tests/test_manual_view.py`・`MANUAL.md`・`営業スタッフ用_操作マニュアル.html`
+     - `app.py` へサイドバーカテゴリ「📖 ヘルプ・マニュアル（`?view=manual` 直通）」・サイドバーバージョン表示・不要集計スキップを最小差分で接続。
+     - 4タブ構成（①検索＆例文コピー対応HTML版マニュアル／②スマホ軽快Markdown版／③全21画面メニュー早見表／④バージョン更新履歴＋管理者向け更新手順）＆配布用HTML/MDワンクリック保存対応。
+     - 今後のバージョン更新時は `views/manual_view.py`（バージョン・更新日・履歴）と HTML/MD を更新するだけで全箇所が自動同期される単一ソース設計。
+  4. **本番統合前3段階検証 すべて合格**
+     - ① 構文チェック：全 54 ファイル OK（`SYNTAX_ALL_OK: 54`）
+     - ② 自動テスト：全 **122件 OK**（ダミーデータのみ）
+     - ③ ローカルブラウザ画面確認：OK（ユーザー確認済み）
+- **次のアクション**
+  - [ ] **本番（Streamlit Cloud）反映後の初回操作**：新規モジュール4本（`views/ai_query_parser.py`, `views/ai_query_engines.py`, `views/ai_export_ui_helpers.py`, `views/manual_view.py`）を確実に認識させるため、画面右下 **「Manage app → ⋮ → Reboot app」** を1回実行し、サイドバー下部の「📖 操作マニュアル・更新履歴」と `?view=manual` を確認する。

@@ -17,12 +17,14 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+from core.inventory_calc import evaluate_four_source_freshness
 from core.normalizers import STAFF_MAP, _now_jst_safe, clean_num
 from views.chat_datagen_panels import (
     _apply_customer_info_to_quote_state,
     render_clearance_and_proposal_studio,
     render_lotmember_natural_input_bar,
     render_parent_sku_color_replace_panel,
+    render_quote_copilot_assistant_panel,
     render_quote_natural_input_bar,
     render_unregistered_99999_price_guide,
 )
@@ -39,6 +41,43 @@ STANDARD_RANKS = [
     "1.3倍", "1.35倍", "1.4倍", "1.45倍", "1.5倍", "0.9倍",
 ]
 BULK_RANK_OPTIONS = [EST_AUTO_BULK_LABEL] + [r for r in STANDARD_RANKS if r != EST_MANUAL_LABEL]
+
+
+def format_quote_address_expander_label(cust_comp):
+    """宛先・お届け先 st.expander 用の動的ラベルを返す純粋関数"""
+    comp_clean = str(cust_comp or "").strip()
+    if comp_clean:
+        return f"📮 宛先・お届け先（{comp_clean}）"
+    return "📮 宛先・お届け先を確認・編集（未入力）"
+
+
+def format_inventory_freshness_badge(inv_files_meta, b2b_cache_dict=None, now_dt=None):
+    """ステータス帯用に在庫データ（ロジザード／B2B）の最終更新日時を簡潔に整形する純粋関数"""
+    try:
+        meta = inv_files_meta if isinstance(inv_files_meta, dict) else {}
+        b2b = b2b_cache_dict if isinstance(b2b_cache_dict, dict) else {}
+        fresh = evaluate_four_source_freshness(
+            aoyama_ts=meta.get("aoyama_ts"),
+            nagoya_ts=meta.get("nagoya_ts"),
+            b2b_updated_at=b2b.get("updated_at"),
+            kakuho_ts=meta.get("kakuho_ts"),
+            hacchu_ts=meta.get("hacchu_ts"),
+            now_dt=now_dt,
+        )
+        anchor_dt = fresh.get("anchor_dt")
+        b2b_str = str((fresh.get("sources") or {}).get("B2B受注キャッシュ", "未取得") or "未取得")
+        has_b2b = bool(b2b_str and b2b_str != "未取得")
+        if anchor_dt is not None:
+            logi_str = anchor_dt.strftime("%m/%d %H:%M")
+            if has_b2b:
+                b2b_disp = b2b_str[6:] if len(b2b_str) >= 11 and b2b_str[:5] == logi_str[:5] else b2b_str
+                return f"在庫更新: **{logi_str}** (B2B {b2b_disp})"
+            return f"在庫更新: **{logi_str}**"
+        if has_b2b:
+            return f"在庫更新: **{b2b_str}** (B2B)"
+    except Exception:
+        pass
+    return "在庫更新: 未取得"
 
 
 def build_simulator_master_maps(
@@ -372,6 +411,8 @@ def render_quotation_view(ctx):
     logi_inv_map = ctx.get("logi_inv_map") or {}
     yayoi_kakuho_map = ctx.get("yayoi_kakuho_map") or {}
     hacchu_master_map = ctx.get("hacchu_master_map") or {}
+    inv_files_meta = ctx.get("inv_files_meta") or {}
+    b2b_cache_dict = ctx.get("b2b_cache_dict") or {}
     max_date = ctx.get("max_date")
     render_universal_table = ctx.get("render_universal_table")
 
@@ -546,7 +587,17 @@ def render_quotation_view(ctx):
         if lot_items_key not in st.session_state: st.session_state[lot_items_key] = []
         if lot_ver_key not in st.session_state: st.session_state[lot_ver_key] = 0
 
-        grp_comp_list = [k for k in member_group_master_dict.keys() if not re.search(r'^\s*$', str(k))]
+        _seen_grp_n = set()
+        grp_comp_list = []
+        for _gk in member_group_master_dict.keys():
+            _gs = str(_gk or "").strip()
+            if not _gs:
+                continue
+            _gn = re.sub(r'[\s\u3000\xa0]+', '', _gs)
+            if _gn in _seen_grp_n:
+                continue
+            _seen_grp_n.add(_gn)
+            grp_comp_list.append(_gs)
         default_nascom_idx = grp_comp_list.index("株式会社ナスコム") if "株式会社ナスコム" in grp_comp_list else 0
         _pend_lot_c = st.session_state.pop(f"_pending_lot_comp_{s_key}", None)
         if _pend_lot_c and _pend_lot_c in grp_comp_list:
@@ -573,10 +624,16 @@ def render_quotation_view(ctx):
                 on_change=_on_lot_comp_change,
             )
         grp_info = lookup_group_info_by_comp(sel_lot_comp, member_group_master_dict)
+        _k_grp_no = f"lot_grp_no_{sel_lot_comp}_{s_key}"
+        _k_mem_cd = f"lot_mem_cd_{sel_lot_comp}_{s_key}"
+        if grp_info.get("group_no") and not str(st.session_state.get(_k_grp_no, "") or "").strip():
+            st.session_state[_k_grp_no] = str(grp_info.get("group_no", ""))
+        if grp_info.get("member_code") and not str(st.session_state.get(_k_mem_cd, "") or "").strip():
+            st.session_state[_k_mem_cd] = str(grp_info.get("member_code", ""))
         with c_lot2:
-            in_grp_no = st.text_input("F列：グループ連番（自動反映）", value=grp_info.get("group_no", ""), key=f"lot_grp_no_{sel_lot_comp}_{s_key}")
+            in_grp_no = st.text_input("F列：グループ連番（自動反映）", value=grp_info.get("group_no", ""), key=_k_grp_no)
         with c_lot3:
-            in_mem_cd = st.text_input("G列：加盟店コード（自動反映）", value=grp_info.get("member_code", ""), key=f"lot_mem_cd_{sel_lot_comp}_{s_key}")
+            in_mem_cd = st.text_input("G列：加盟店コード（自動反映）", value=grp_info.get("member_code", ""), key=_k_mem_cd)
 
         render_lotmember_natural_input_bar(
             s_key=s_key,
@@ -750,6 +807,24 @@ def render_quotation_view(ctx):
             </div>
             """, unsafe_allow_html=True)
 
+            _meta_u = {str(k).strip().upper(): v for k, v in (lotmember_sku_meta_dict or {}).items() if str(k).strip()}
+            _miss_id_skus = [
+                str(r["商品コード"]).strip()
+                for r in updated_lot_records
+                if not (_meta_u.get(str(r["商品コード"]).strip().upper(), {}).get("商品規格ID") or _meta_u.get(str(r["商品コード"]).strip().upper(), {}).get("商品ID"))
+            ]
+            if (not str(in_grp_no or "").strip()) or (not str(in_mem_cd or "").strip()):
+                st.warning(
+                    f"⚠️ **F列（グループ連番）またはG列（加盟店コード）が空です！**（選択中：`{sel_lot_comp}`）"
+                    " 上の会社名プルダウンを確認するか、直接コードを入力してからCSVをダウンロードしてください。"
+                )
+            if _miss_id_skus:
+                st.warning(
+                    f"⚠️ **商品規格ID・商品ID がマスタ未検出の品番が {len(_miss_id_skus)} 件あります：** `{', '.join(_miss_id_skus[:8])}`"
+                    + (" …" if len(_miss_id_skus) > 8 else "")
+                    + f"（現在読込済マスタ：{len(lotmember_sku_meta_dict or {}):,}品番）"
+                )
+
             csv_bytes_lot = create_lotmember_csv_bytes(updated_lot_records, in_grp_no, in_mem_cd, lotmember_sku_meta_dict)
             st.download_button(
                 label="📥 item_class_lotmember.csv をダウンロード",
@@ -804,12 +879,16 @@ def render_quotation_view(ctx):
         cust_lookup = est_cust_lookup
 
         _pend_qc = st.session_state.pop(f"_pending_quote_comp_{s_key}", None)
+        _pend_qc_manual = st.session_state.pop(f"_pending_quote_comp_manual_{s_key}", None)
         if _pend_qc:
             _apply_customer_info_to_quote_state(
                 _pend_qc, cust_lookup,
                 k_sel_c=k_sel_c, k_comp=k_comp, k_person=k_person, k_post=k_post, k_addr=k_addr,
                 k_s_comp=k_s_comp, k_s_person=k_s_person, k_s_post=k_s_post, k_s_addr=k_s_addr, k_s_tel=k_s_tel,
             )
+        elif _pend_qc_manual:
+            st.session_state[k_sel_c] = "（手動入力）"
+            st.session_state[k_comp] = st.session_state[k_s_comp] = str(_pend_qc_manual).strip()
 
         render_quote_natural_input_bar(
             s_key=s_key,
@@ -890,20 +969,22 @@ def render_quotation_view(ctx):
             else:
                 st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク：**未設定**（ロット単価が無い商品は **`登録無し (¥99,999)`** を表示）")
 
-        col_addr1, col_addr2 = st.columns(2)
-        with col_addr1:
-            st.markdown("###### 📄 宛先情報（見積書 表面）")
-            q_cust_comp = st.text_input("宛先 会社名", key=k_comp)
-            q_cust_person = st.text_input("宛先 担当者名", key=k_person)
-            q_cust_post = st.text_input("宛先 郵便番号", key=k_post)
-            q_cust_addr = st.text_input("宛先 住所", key=k_addr)
-        with col_addr2:
-            st.markdown("###### 🚚 お届け先情報（送り先）")
-            ship_cust_comp = st.text_input("お届け先 会社名", key=k_s_comp)
-            ship_cust_person = st.text_input("お届け先 担当者名", key=k_s_person)
-            ship_cust_post = st.text_input("お届け先 郵便番号", key=k_s_post)
-            ship_cust_addr = st.text_input("お届け先 住所", key=k_s_addr)
-            ship_cust_tel = st.text_input("お届け先 TEL", key=k_s_tel)
+        _addr_exp_label = format_quote_address_expander_label(st.session_state.get(k_comp, ""))
+        with st.expander(_addr_exp_label, expanded=False):
+            col_addr1, col_addr2 = st.columns(2)
+            with col_addr1:
+                st.markdown("###### 📄 宛先情報（見積書 表面）")
+                q_cust_comp = st.text_input("宛先 会社名", key=k_comp)
+                q_cust_person = st.text_input("宛先 担当者名", key=k_person)
+                q_cust_post = st.text_input("宛先 郵便番号", key=k_post)
+                q_cust_addr = st.text_input("宛先 住所", key=k_addr)
+            with col_addr2:
+                st.markdown("###### 🚚 お届け先情報（送り先）")
+                ship_cust_comp = st.text_input("お届け先 会社名", key=k_s_comp)
+                ship_cust_person = st.text_input("お届け先 担当者名", key=k_s_person)
+                ship_cust_post = st.text_input("お届け先 郵便番号", key=k_s_post)
+                ship_cust_addr = st.text_input("お届け先 住所", key=k_s_addr)
+                ship_cust_tel = st.text_input("お届け先 TEL", key=k_s_tel)
 
         hq1, hq2, hq3, hq4 = st.columns(4)
         with hq1: q_no = st.text_input("見積番号", value=f"{datetime.now().strftime('%Y%m%d')}-01", key=f"q_no_{s_key}")
@@ -937,6 +1018,19 @@ def render_quotation_view(ctx):
             if st.button("全クリア", key=f"btn_clr_{s_key}"):
                 st.session_state[k_items] = []
                 st.session_state[k_ver] += 1
+                st.session_state.pop(f"_quote_copilot_res_{s_key}", None)
+                st.session_state["quote_simulator_live_ctx"] = {
+                    "staff": est_staff,
+                    "cust_comp": q_cust_comp,
+                    "cust_person": q_cust_person,
+                    "q_no": q_no,
+                    "q_date": str(q_date),
+                    "q_exp_date": str(q_exp_date),
+                    "q_payment": q_payment,
+                    "shipping_fee": int(clean_num(q_shipping_fee)),
+                    "items": [],
+                    "totals": {"tot_qty": 0, "tot_sales": 0, "tax": 0, "grand_total": 0, "tot_profit": 0, "tot_margin": 0.0},
+                }
                 st.rerun()
         with c_rank_box:
             rk_key = f"in_cust_rank_{s_key}"
@@ -1054,12 +1148,45 @@ def render_quotation_view(ctx):
         else:
             st.session_state[k_items] = updated_records
 
+        # チャット側（AI営業アシスタント）へ現在値を自動連携するスナップショットを同期
+        st.session_state["quote_simulator_live_ctx"] = {
+            "staff": est_staff,
+            "cust_comp": q_cust_comp,
+            "cust_person": q_cust_person,
+            "q_no": q_no,
+            "q_date": str(q_date),
+            "q_exp_date": str(q_exp_date),
+            "q_payment": q_payment,
+            "shipping_fee": int(clean_num(q_shipping_fee)),
+            "items": [],
+            "totals": {"tot_qty": 0, "tot_sales": 0, "tax": 0, "grand_total": 0, "tot_profit": 0, "tot_margin": 0.0},
+        }
+
         if updated_records:
             calc_df = pd.DataFrame(updated_records)
             q_tot_qty, q_tot_unit_price, q_tot_sales, q_tot_profit = int(calc_df["数量"].sum()), int(calc_df["見積単価"].sum()), int(calc_df["合計金額"].sum()), int(calc_df["粗利額"].sum())
             q_tot_margin = (q_tot_profit / q_tot_sales * 100) if q_tot_sales > 0 else 0.0
             q_tax = int(round((q_tot_sales + q_shipping_fee) * 0.10))
             q_grand_total = q_tot_sales + q_shipping_fee + q_tax
+            st.session_state["quote_simulator_live_ctx"] = {
+                "staff": est_staff,
+                "cust_comp": q_cust_comp,
+                "cust_person": q_cust_person,
+                "q_no": q_no,
+                "q_date": str(q_date),
+                "q_exp_date": str(q_exp_date),
+                "q_payment": q_payment,
+                "shipping_fee": int(clean_num(q_shipping_fee)),
+                "items": [dict(r) for r in updated_records],
+                "totals": {
+                    "tot_qty": q_tot_qty,
+                    "tot_sales": q_tot_sales,
+                    "tax": q_tax,
+                    "grand_total": q_grand_total,
+                    "tot_profit": q_tot_profit,
+                    "tot_margin": round(q_tot_margin, 2),
+                },
+            }
 
             render_parent_sku_color_replace_panel(
                 s_key=s_key,
@@ -1253,6 +1380,41 @@ def render_quotation_view(ctx):
             st.write("")
             with st.expander("👁️ PDFプレビュー表示＆ワンクリックPDF保存（クリックして開く）", expanded=False):
                 components.html(pdf_template_html, height=720, scrolling=True)
+
+            render_quote_copilot_assistant_panel(
+                s_key=s_key,
+                quote_ctx=st.session_state["quote_simulator_live_ctx"],
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                hacchu_master_map=hacchu_master_map,
+                jan_title_dict=jan_title_dict,
+                inv_files_meta=inv_files_meta,
+                b2b_cache_dict=b2b_cache_dict,
+                render_universal_table_fn=render_universal_table,
+            )
+        else:
+            st.caption("💡 上の見積リストに商品コードを1件以上追加すると、**御見積書（Excel・角印付き）**・**👁️ PDFプレビュー＆PDF保存**・**スマレジCSV出力** が有効になります。")
+            eb1, eb2, eb3 = st.columns([1.4, 1.4, 1.8])
+            with eb1:
+                st.button("💾 この見積を保存して一覧へ登録", disabled=True, use_container_width=True, key=f"save_btn_empty_{s_key}")
+            with eb2:
+                st.button("📥 御見積書（Excel・角印付き）", disabled=True, use_container_width=True, key=f"dl_excel_empty_{s_key}")
+            with eb3:
+                st.button("🛒 注文確定：スマレジCSV出力", disabled=True, use_container_width=True, key=f"dl_csv_empty_{s_key}")
+            with st.expander("👁️ PDFプレビュー表示＆ワンクリックPDF保存（商品を追加すると表示されます）", expanded=False):
+                st.info("上の見積リストに商品を追加すると、ここに角印付き御見積書のPDFプレビューとワンクリックPDF保存ボタンが表示されます。")
+
+            render_quote_copilot_assistant_panel(
+                s_key=s_key,
+                quote_ctx=st.session_state["quote_simulator_live_ctx"],
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                hacchu_master_map=hacchu_master_map,
+                jan_title_dict=jan_title_dict,
+                inv_files_meta=inv_files_meta,
+                b2b_cache_dict=b2b_cache_dict,
+                render_universal_table_fn=render_universal_table,
+            )
 
     elif tab_choice.startswith("📋"):
         st.markdown(f"##### 📋 保存済み見積一覧（担当: {est_staff}）")
