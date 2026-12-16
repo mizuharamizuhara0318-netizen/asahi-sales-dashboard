@@ -21,6 +21,19 @@ except Exception:
     go = None
 import streamlit as st
 
+from core.chat_datagen import (
+    build_bulk_stock_check_df,
+    build_price_change_preview_rows,
+    fuzzy_match_skus_by_jp_name,
+    parse_natural_order_or_price_text,
+    to_hiragana_norm,
+)
+from core.inventory_calc import (
+    compute_pseudo_rt_sku_stock,
+    evaluate_four_source_freshness,
+    record_and_verify_rt_stock_log,
+    sanitize_b2b_orders_for_rt_stock,
+)
 from core.normalizers import (
     _exclude_smilekids_cust,
     _now_jst_safe,
@@ -44,6 +57,7 @@ from views.ai_deepdive_panel import (
     render_multi_sku_compare_tab,
     render_sku_oneclick_tab,
 )
+from views.stock_chat_card import render_instant_stock_chat_card
 from views.proposals_view import (
     PROPOSAL_POINT_MAP,
     PROPOSAL_STATUS_LIST,
@@ -235,8 +249,25 @@ def _parse_period_from_query(query, valid_ym, latest_ym, fiscal_year, default_mo
     return _make_ret(f"{fy:04d}年07月", lat, f"当期累計（{fy}年07月〜{lat}）")
 
 
+def _sku_matches_prefix_strict(sku_up, prefix_up):
+    """
+    SKU前方一致の厳密境界判定：
+    例：prefix_up="ADS-001" は ADS-001 / ADS-001BK / ADS-001WH / ADS-001-BK のみ一致。
+    直後に数字が続く別品番（ADS-0010 / ABO-28100 等）は絶対に混ぜない！
+    """
+    if not sku_up or not prefix_up or not sku_up.startswith(prefix_up):
+        return False
+    p_len = len(prefix_up)
+    if len(sku_up) == p_len:
+        return True
+    nxt = sku_up[p_len]
+    if prefix_up[-1].isdigit():
+        return (not nxt.isdigit()) and (nxt.isalpha() or nxt in ("-", "_"))
+    return True
+
+
 def _extract_skus_from_query(query, all_skus):
-    """クエリ文から英数字の商品コード候補（完全一致／シリーズ前方一致）を抽出する純粋関数"""
+    """クエリ文から英数字の商品コード候補（完全一致／厳密境界シリーズ前方一致）を抽出する純粋関数"""
     q_up = unicodedata.normalize("NFKC", str(query or "")).upper()
     sku_set = {str(s).strip().upper(): str(s).strip() for s in (all_skus or []) if str(s).strip()}
     raw_tokens = re.findall(r'(?<![A-Z0-9])[A-Z]{2,5}[-_]?[0-9]{1,5}[A-Z0-9]{0,5}(?![A-Z0-9])', q_up)
@@ -256,15 +287,78 @@ def _extract_skus_from_query(query, all_skus):
                 matched_exact.append(sku_set[alt_tok])
                 seen.add(sku_set[alt_tok])
             else:
-                pref_hits = [orig for up_k, orig in sku_set.items() if up_k.startswith(tok) or up_k.startswith(alt_tok)]
+                pref_hits = [
+                    orig for up_k, orig in sku_set.items()
+                    if _sku_matches_prefix_strict(up_k, tok) or _sku_matches_prefix_strict(up_k, alt_tok)
+                ]
                 if pref_hits:
-                    label = alt_tok if (alt_tok != tok and any(k.startswith(alt_tok) for k in sku_set)) else tok
+                    label = alt_tok if (alt_tok != tok and any(_sku_matches_prefix_strict(k, alt_tok) for k in sku_set)) else tok
                     matched_prefix.append((label, sorted(pref_hits)))
     return matched_exact, matched_prefix
 
 
+def _is_bounded_customer_match(q_nfkc, token):
+    """
+    短い会社名（4文字以下）が商品名カタカナ・英数字の途中（例：「ダンボールストッカー」内の「ダン」「カー」等）
+    に誤一致して商品名を破壊するのを防ぐ境界チェック。
+    """
+    if not token:
+        return False
+    if len(token) >= 5:
+        return True
+    q_low = unicodedata.normalize("NFKC", str(q_nfkc or "")).lower()
+    t_low = unicodedata.normalize("NFKC", str(token)).lower()
+    if not t_low:
+        return False
+
+    def _char_class(ch):
+        if not ch:
+            return ""
+        if ("\u30A0" <= ch <= "\u30FF") or ch == "ー":
+            return "KATA"
+        if ("a" <= ch <= "z") or ("0" <= ch <= "9"):
+            return "ALNUM"
+        return "OTHER"
+
+    first_cls = _char_class(t_low[0])
+    last_cls = _char_class(t_low[-1])
+    start = 0
+    while True:
+        idx = q_low.find(t_low, start)
+        if idx < 0:
+            return False
+        prev_ch = q_low[idx - 1] if idx > 0 else ""
+        next_ch = q_low[idx + len(t_low)] if (idx + len(t_low)) < len(q_low) else ""
+        left_ok = (first_cls == "OTHER") or (_char_class(prev_ch) != first_cls)
+        right_ok = (last_cls == "OTHER") or (_char_class(next_ch) != last_cls)
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
+def _clean_query_for_fuzzy(raw_query):
+    """
+    あいまい検索用にストップワード・記号・トークン前後端の助詞だけを安全に除去する。
+    ※「はさみ」「まごの手」「ドアのぶ」等の語中ひらがなは絶対に削らない！
+    """
+    s = unicodedata.normalize("NFKC", str(raw_query or ""))
+    for sp in _QUERY_STOP_PHRASES:
+        s = s.replace(sp, " ")
+    s = re.sub(r'(?:ありますか|ありませんか|あるかな|あるか|ある|ですか|ますか)(?=$|[\s\u3000?!！？、。])', ' ', s)
+    chunks = re.split(r'[\s\u3000,、。・/／「」『』（）()【】?!！？]+', s)
+    out = []
+    for ch in chunks:
+        tok = re.sub(r'[のをとがにはでもへや]+$', '', ch.strip())
+        # 先頭助詞は直後が漢字・カタカナ・英数字のときのみ剥ぐ（「はさみ」「のれん」等のひらがな語頭は絶対保護！）
+        tok = re.sub(r'^[のをとがにはでもへや]+(?=[一-龠々ァ-ヶーA-Za-z0-9])', '', tok)
+        if len(tok) >= 2:
+            out.append(tok)
+    return " ".join(out).strip()
+
+
 def _extract_customers_from_query(query, all_customers, product_name_norms=None):
     """クエリ文から取引先名候補を長さ優先・完全一致・括弧除去ベース名一致で抽出する純粋関数"""
+    q_nfkc_orig = unicodedata.normalize("NFKC", str(query or ""))
     q_norm = _norm_text_for_match(query)
     if not q_norm:
         return []
@@ -272,6 +366,7 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
         "商品", "全体", "全社", "今年度", "昨年度", "今月", "先月", "当月", "前月", "現状", "価格", "登録",
         "値上げ", "売上", "販売", "金額", "在庫", "確保", "担当", "自分", "会社", "得意先", "取引先",
         "前年", "直近", "売れ数", "数量", "商品別", "会社別", "得意先別", "月別", "防災", "緊急", "新商品", "提案",
+        "ダンボール", "段ボール", "ストッカー", "アラーム", "ライト", "トイレ", "ブザー", "チェッカー",
     }
     scored = []
     seen_orig = set()
@@ -287,11 +382,11 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
         c_base = _strip_corp_suffix(_norm_text_for_match(o_no_paren))
         if not c_core or len(c_core) < 2:
             continue
-        if c_norm and c_norm in q_norm:
+        if c_norm and c_norm in q_norm and (len(c_norm) >= 4 or _is_bounded_customer_match(q_nfkc_orig, c_norm)):
             scored.append((1000 + len(c_norm), o_str))
-        elif c_core in q_norm:
+        elif c_core not in base_stop_words and c_core in q_norm and _is_bounded_customer_match(q_nfkc_orig, c_core):
             scored.append((600 + len(c_core), o_str))
-        elif c_base and len(c_base) >= 3 and c_base not in base_stop_words and c_base in q_norm:
+        elif c_base and len(c_base) >= 3 and c_base not in base_stop_words and c_base in q_norm and _is_bounded_customer_match(q_nfkc_orig, c_base):
             scored.append((550 + len(c_base), o_str))
 
     if not scored:
@@ -368,7 +463,7 @@ _QUERY_STOP_PHRASES = sorted([
     "提案してるけど", "提案しているけど", "提案済みなのに", "提案済なのに", "提案したのに", "提案済み", "提案してる", "提案している",
     "導入していない", "導入してない", "買っていない", "買ってない", "未採用", "何を提案", "提案すべき", "提案ネタ", "提案商品", "提案する", "提案",
     "新商品", "新製品", "新作", "新規商品", "売れていない", "売れてない", "動いていない", "動いてない", "売れない", "苦戦", "おすすめ", "オススメ",
-    "在庫アラート", "確保割れ", "要発注", "フリー在庫", "入荷予定", "確保数", "発注点", "在庫", "確保", "発注", "欠品", "入荷",
+    "在庫アラート", "確保割れ", "要発注", "フリー在庫", "入荷予定", "未検品在庫", "在庫状況", "在庫確認", "在庫数", "確保数", "発注点", "未検品", "在庫", "確保", "発注", "欠品", "入荷", "即納", "納期", "いつ入る", "何個ある", "いくつある", "いける", "行ける", "足りる", "出せる",
     "Excel", "excel", "EXCEL", "エクセル", "データ", "資料", "ファイル", "メール", "下書き", "試算付き", "試算",
     "出して下さい", "出してください", "教えてください", "作って下さい", "作ってください", "まとめてください", "見せてください",
     "出して", "教えて", "作って", "まとめて", "見せて", "知りたい", "見たい", "ほしい", "欲しい", "お願い", "ください", "下さい", "したい", "できる",
@@ -377,15 +472,22 @@ _QUERY_STOP_PHRASES = sorted([
     "以下", "未満", "以上", "超え", "より少ない", "より多い", "より低い", "より高い", "下回る", "上回る", "以内",
 ], key=len, reverse=True)
 
-# 営業現場でよく使われる言い換え・修飾語グループ（例：「防災トイレ」→「防災/緊急/災害/非常/簡易/携帯 × トイレ」）
+# 営業現場でよく使われる言い換え・修飾語グループ（例：「防災トイレ」「ダンボールストッカー」「ドアノブレバー」）
 _SYNONYM_GROUPS = [
     ("防災", "緊急", "災害", "非常", "非常用", "災害用", "簡易", "携帯", "避難"),
+    ("ダンボール", "段ボール", "だんぼーる"),
+    ("ドアノブレバー", "ドアレバー", "ドアノブ"),
     ("ろうそく", "ローソク", "ロウソク", "キャンドル"),
     ("線香", "せんこう", "お線香"),
     ("ライト", "ランタン", "懐中電灯", "ランプ"),
     ("電池", "乾電池", "バッテリー"),
     ("ウォーター", "給水", "水のう"),
     ("はさみ", "ハサミ", "鋏"),
+    ("しっぷ", "シップ", "湿布"),
+    ("まごの手", "孫の手", "まごのて"),
+    ("ほこり", "ホコリ", "埃"),
+    ("すべり止め", "滑り止め", "スベリ止め"),
+    ("マグネット", "磁石", "まぐねっと"),
 ]
 
 
@@ -403,8 +505,13 @@ def _split_compound_jp(word):
     if len(w) < 4:
         return []
     splits = []
-    # 1) 既知の修飾語接頭辞
-    prefixes = ("非常用", "災害用", "防災用", "携帯用", "家庭用", "業務用", "防臭", "抗菌", "消臭", "防災", "緊急", "災害", "非常", "簡易", "携帯", "避難", "電気", "充電", "乾電池", "ソーラー", "ミニ", "LED", "led")
+    # 1) 既知の修飾語接頭辞（カタカナ複合語「ダンボールストッカー」「ドアノブレバー」等も確実に分解）
+    prefixes = (
+        "非常用", "災害用", "防災用", "携帯用", "家庭用", "業務用", "防臭", "抗菌", "消臭",
+        "ダンボール", "段ボール", "だんぼーる", "ドアノブ", "ドア", "コンセント", "マグネット",
+        "スマホ", "タブレット", "キッチン", "トイレ", "テレビ", "エアコン", "冷蔵庫", "洗濯機",
+        "防災", "緊急", "災害", "非常", "簡易", "携帯", "避難", "電気", "充電", "乾電池", "ソーラー", "ミニ", "LED", "led",
+    )
     for pf in prefixes:
         if w.lower().startswith(pf.lower()) and len(w) - len(pf) >= 2:
             splits.append((w[:len(pf)], w[len(pf):]))
@@ -419,7 +526,7 @@ def _split_compound_jp(word):
     return splits
 
 
-def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=None, prefix_skus=None, matched_customers=None, staff=""):
+def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=None, prefix_skus=None, matched_customers=None, staff="", extra_strip_tokens=None):
     """
     自然文クエリから日本語・英字の商品名キーワードを抽出する純粋関数。
     - 完全一致語だけでなく、「防災トイレ」→「(緊急/災害/防災/非常/簡易/携帯) AND トイレ」の複合語・言い換えを自動解決。
@@ -430,14 +537,27 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
     if not query or not product_name_norms:
         return [], [], [], []
     work = unicodedata.normalize("NFKC", str(query))
+
+    # ★ 最重要：SKU（ハイフン有無両対応）を裸数字除去より必ず先に消去（「ADS-001」→「ADS- 」破壊バグを根絶！）
+    for sk in (exact_skus or []):
+        pat_sk = "[-_]?".join(re.escape(p) for p in re.split(r'[-_]', unicodedata.normalize("NFKC", str(sk))))
+        work = re.sub(pat_sk, " ", work, flags=re.IGNORECASE)
+    for pref, _ in (prefix_skus or []):
+        pat_pf = "[-_]?".join(re.escape(p) for p in re.split(r'[-_]', unicodedata.normalize("NFKC", str(pref))))
+        work = re.sub(pat_pf, " ", work, flags=re.IGNORECASE)
+    for ext_t in (extra_strip_tokens or []):
+        if ext_t:
+            work = re.sub(re.escape(unicodedata.normalize("NFKC", str(ext_t))), " ", work, flags=re.IGNORECASE)
+
     work = re.sub(r'20\d{2}\s*[年/\-]\s*\d{1,2}\s*月?', ' ', work)
     work = re.sub(r'20\d{2}\s*年度?', ' ', work)
     work = re.sub(r'(?<!\d)\d{1,2}\s*月(?:度|分)?', ' ', work)
     # TOP10 / 上位10 / 数値条件（100個以下・50万円以上・30%以下等）を先に除去（ただし「10回分」「6L」「7枚入」「1連」「単3」等の仕様表記は残す！）
     work = re.sub(r'(?:上位|TOP|top|Top|トップ|ベスト)\s*\d{1,3}\s*(?:社|品番|品目|件|商品|個)?', ' ', work)
     work = re.sub(r'\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万円|千円|円|個|点|本|枚|社|%|％)\s*(?:以下|未満|以上|超え|超|以内|より少ない|より多い|より低い|より高い|下回る|上回る)', ' ', work)
+    work = re.sub(r'\d+(?:,\d{3})*\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース)', ' ', work)
     work = re.sub(r'\d+(?:\.\d+)?\s*(?:%|倍|件まで|社まで|品番まで|品目まで|位まで|件|社|品目|円|位|ヶ月|か月|カ月|年間)', ' ', work)
-    work = re.sub(r'(?<![0-9A-Za-z一-龠ァ-ヶぁ-ん])\d{1,4}(?![0-9A-Za-z回枚連LｌWｗ])', ' ', work)
+    work = re.sub(r'(?<![0-9A-Za-z\-_一-龠ァ-ヶぁ-ん])\d{1,4}(?![0-9A-Za-z回枚連LｌWｗ])', ' ', work)
 
     for c_nm in (matched_customers or []):
         if c_nm:
@@ -447,13 +567,11 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
                 work = re.sub(re.escape(core_c), " ", work, flags=re.IGNORECASE)
     if staff:
         work = work.replace(staff, " ")
-    for sk in (exact_skus or []):
-        work = re.sub(re.escape(sk), " ", work, flags=re.IGNORECASE)
-    for pref, _ in (prefix_skus or []):
-        work = re.sub(re.escape(pref), " ", work, flags=re.IGNORECASE)
 
     for sp in _QUERY_STOP_PHRASES:
         work = work.replace(sp, " ")
+    # 「ドアノブレバーある？」「電池チェッカーありますか？」等の文末語を安全に除去
+    work = re.sub(r'(?:ありますか|ありませんか|あるかな|あるか|ある|ですか|ますか)(?=$|[\s\u3000?!！？、。])', ' ', work)
 
     raw_chunks = re.split(r'[\s\u3000,、。・/／「」『』（）()【】?!！？]+', work)
     confirmed = []
@@ -494,8 +612,8 @@ def _extract_product_keywords_from_query(query, product_name_norms, exact_skus=N
     def _try_confirm_single(cand_str):
         c_clean = str(cand_str or "").strip()
         c_norm = _norm_search_text(c_clean)
-        # 裸の数字（「10」「20」等）は絶対に商品キーワードとして採用しない
-        if not c_norm or len(c_norm) < 2 or re.fullmatch(r'[\d\.\-_]+', c_norm):
+        # 裸の数字やハイフン終わり品番残骸（「ads-」「abo-」等）は絶対に商品キーワードとして採用しない
+        if not c_norm or len(c_norm) < 2 or re.fullmatch(r'[\d\.\-_]+', c_norm) or re.fullmatch(r'[a-z0-9\-_]+[-_]', c_norm):
             return False
         if _has_hit(c_clean):
             _add_clause(c_clean)
@@ -803,6 +921,47 @@ def parse_sales_query(
     exclude_sk = any(k in q for k in ("スマイルキッズ除外", "自社除外", "スマイルキッズを除"))
     period_explicit = _has_explicit_period(q)
 
+    has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表"))
+    has_inv_kw = any(k in q for k in (
+        "在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "いつ入る",
+        "ある？", "ある?", "いける？", "いける?", "行ける？", "行ける?", "足りる？", "足りる?",
+        "出せる？", "出せる?", "何個ある", "いくつある",
+    ))
+
+    # 外出先5秒即答 在庫チャット向け：希望数量＆うろ覚え部分品番（2830 / 08PK）をキーワード抽出より前に厳密境界で抽出！
+    req_qty = 1
+    _m_rq = re.search(r'(?:[×xX\*]\s*([0-9,]+)|([0-9,]+)\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース)(?!\s*(?:以下|以上|未満|超|より)))', q)
+    if _m_rq:
+        _rq_s = (_m_rq.group(1) or _m_rq.group(2) or "").replace(",", "")
+        if _rq_s.isdigit() and 1 <= int(_rq_s) <= 1_000_000:
+            req_qty = int(_rq_s)
+    _partial_strip_tokens = []
+    if has_inv_kw and (not exact_skus) and (not prefix_skus):
+        _q_no_rq = re.sub(r'20\d{2}\s*[年/\-]\s*\d{1,2}\s*月?', ' ', q.upper())
+        _q_no_rq = re.sub(r'20\d{2}\s*年度?', ' ', _q_no_rq)
+        _q_no_rq = re.sub(r'(?:[×xX\*]\s*[0-9,]+|[0-9,]+\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース))', ' ', _q_no_rq)
+        _partial_toks = re.findall(r'(?<![A-Z0-9])(?:[0-9]{2,4}[A-Z]{1,3}|[0-9]{4,5})(?![A-Z0-9])', _q_no_rq)
+        for _pt in _partial_toks:
+            # 仕様単位（10L / 500ML / 10CM / 100G 等）や西暦は除外
+            if re.fullmatch(r'20\d{2}', _pt) or re.fullmatch(r'\d{1,3}(?:ML|CM|MM|KG|L|W|G)', _pt):
+                continue
+            _nd = re.sub(r'[-_\s]+', '', _pt)
+            if _nd[-1].isdigit():
+                _pat_p = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(_nd)}(?:$|[^0-9])')
+                _hits_p = [str(s).strip() for s in (all_skus or []) if _pat_p.match(unicodedata.normalize("NFKC", str(s)).strip().upper())]
+            else:
+                _pat_exact_suf = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(_nd)}$')
+                _hits_p = [str(s).strip() for s in (all_skus or []) if _pat_exact_suf.match(unicodedata.normalize("NFKC", str(s)).strip().upper())]
+                if not _hits_p:
+                    _pat_flex = re.compile(rf'^[A-Z]{{2,5}}[-_]?{re.escape(_nd)}(?:[-_A-Z]|$)')
+                    _hits_p = [str(s).strip() for s in (all_skus or []) if _pat_flex.match(unicodedata.normalize("NFKC", str(s)).strip().upper())]
+            if _hits_p:
+                _hits_p.sort(key=len)
+                _partial_strip_tokens.append(_pt)
+                for _hp in _hits_p[:6]:
+                    if _hp not in exact_skus:
+                        exact_skus.append(_hp)
+
     product_keywords, resolution_notes, unresolved_terms, alt_keywords = _extract_product_keywords_from_query(
         q,
         product_name_norms or [],
@@ -810,10 +969,8 @@ def parse_sales_query(
         prefix_skus=prefix_skus,
         matched_customers=matched_customers,
         staff=staff,
+        extra_strip_tokens=_partial_strip_tokens,
     )
-
-    has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表"))
-    has_inv_kw = any(k in q for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー"))
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
     has_risk_kw = any(k in q for k in ("ヤバい", "やばい", "離脱", "未発注", "ご無沙汰", "挽回", "攻める", "どこを攻め", "危ない", "フォロー先"))
     has_unproposed_kw = any(k in q for k in ("提案してない", "提案していない", "未提案", "まだ提案", "未導入", "導入してない", "導入していない", "買ってない", "買っていない", "未採用"))
@@ -985,12 +1142,12 @@ def parse_sales_query(
     elif has_low_mgn_kw and not has_prod_target and not metric_filters:
         intent = "low_margin_audit"
         def_p = "fy"
+    elif has_inv_kw and has_prod_target:
+        intent = "inventory"
+        def_p = "month"
     elif has_price_kw and matched_customers and not metric_filters:
         intent = "customer_price"
         def_p = "1y"
-    elif has_inv_kw and has_prod_target and not metric_filters:
-        intent = "inventory"
-        def_p = "month"
     elif metric_filters:
         intent = "metric_filter"
         def_p = "fy"
@@ -1054,6 +1211,7 @@ def parse_sales_query(
         "ly_e_ym": ly_e_ym,
         "period_label": period_label,
         "period_explicit": period_explicit,
+        "req_qty": req_qty,
     }
 
 
@@ -2005,20 +2163,40 @@ def execute_staff_summary_query(
     }
 
 
-def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, logi_inv_map, yayoi_kakuho_map, hacchu_master_map, jan_title_dict):
-    """指定商品（品番・シリーズ・日本語キーワード／未指定時はアラート上位）の在庫・確保数・入荷予定を抽出"""
+def execute_inventory_query(
+    exact_skus,
+    prefix_skus,
+    *,
+    product_keywords=None,
+    logi_inv_map,
+    yayoi_kakuho_map,
+    hacchu_master_map,
+    jan_title_dict,
+    b2b_rt_summary=None,
+    freshness_info=None,
+    req_qty=1,
+    allow_alert_fallback=None,
+    extra_name_map=None,
+):
+    """指定商品（品番・シリーズ・日本語キーワード／未指定かつ明示アラート時はアラート上位）の在庫・確保数・入荷予定を抽出（即答カードと完全同一の疑似RT計算エンジンを使用）"""
     logi = logi_inv_map or {}
     yayoi = yayoi_kakuho_map or {}
     hc = hacchu_master_map or {}
     jt = jan_title_dict or {}
+    ex_names = extra_name_map or {}
 
     all_keys = sorted(set(logi.keys()) | set(yayoi.keys()) | set(hc.keys()))
+    has_explicit_filter = bool(exact_skus or prefix_skus or product_keywords)
+    if allow_alert_fallback is None:
+        allow_alert_fallback = not has_explicit_filter
+
     target_skus = list(exact_skus or [])
     for _, hits in (prefix_skus or []):
         for h in hits:
             if h not in target_skus:
                 target_skus.append(h)
-    if product_keywords:
+    # ★ 重要：明示品番（exact_skus / prefix_skus）が1件でも確定していたら、product_keywordsによる無関係品番のOR混入を絶対に起こさない！
+    if (not target_skus) and product_keywords:
         norm_clauses = []
         for k in product_keywords:
             if isinstance(k, tuple):
@@ -2030,52 +2208,71 @@ def execute_inventory_query(exact_skus, prefix_skus, *, product_keywords=None, l
                 if kn:
                     norm_clauses.append(kn)
         if norm_clauses:
+            hira_clauses = [
+                tuple(to_hiragana_norm(x) for x in cl) if isinstance(cl, tuple) else to_hiragana_norm(cl)
+                for cl in norm_clauses
+            ]
             for sk in all_keys:
-                blob = _norm_search_text(f"{sk} {jt.get(sk, '')} {(logi.get(sk) or {}).get('name', '')}")
-                if _match_clauses_on_blob(blob, norm_clauses) and sk not in target_skus:
+                raw_blob = f"{sk} {jt.get(sk, '')} {(logi.get(sk) or {}).get('name', '')} {ex_names.get(sk, '')}"
+                blob = _norm_search_text(raw_blob)
+                blob_h = to_hiragana_norm(raw_blob)
+                if (_match_clauses_on_blob(blob, norm_clauses) or _match_clauses_on_blob(blob_h, hira_clauses)) and sk not in target_skus:
                     target_skus.append(sk)
 
-    pool = target_skus if target_skus else all_keys
+    # ★ 重要修正：商品名・品番指定があるのに0件だった場合は絶対に50件アラート一覧へフォールバックしない！
+    if target_skus:
+        pool = target_skus
+    elif allow_alert_fallback:
+        pool = all_keys
+    else:
+        pool = []
     rows = []
     for sk in pool:
         if not sk or sk in ("nan", "None"):
             continue
-        li = logi.get(sk, {})
-        hi = hc.get(sk, {})
-        good_q = int(li.get("good_qty", hi.get("sheet_logi_stock", 0)))
-        uninsp_q = int(li.get("uninspected_qty", 0))
-        inc_q = int(max(li.get("incoming_qty", 0), hi.get("sheet_incoming", 0)))
-        y_res = int(yayoi.get(sk, hi.get("sheet_yayoi_res", 0)))
-        ord_pt = int(round(clean_num(hi.get("order_point", 0))))
-        free_q = good_q + uninsp_q + inc_q - y_res
-        diff_pt = free_q - ord_pt
-        if hi.get("discontinued") == "処分品":
+        info = compute_pseudo_rt_sku_stock(
+            sk,
+            req_qty=req_qty,
+            logi_inv_map=logi,
+            yayoi_kakuho_map=yayoi,
+            hacchu_master_map=hc,
+            jan_title_dict=jt,
+            b2b_rt_summary=b2b_rt_summary,
+            freshness_info=freshness_info,
+        )
+        ord_pt = int(info.get("order_point", 0))
+        free_after_inc = int(info["after_inc"])
+        diff_pt = free_after_inc - ord_pt
+        if info["is_discontinued"]:
             st_lbl = "⏹️ 処分品"
-        elif free_q < 0:
+        elif free_after_inc < 0:
             st_lbl = "🚨 確保割れ"
         elif ord_pt > 0 and diff_pt < 0:
             st_lbl = "🚨 要発注"
         else:
-            st_lbl = "✅ 適正"
+            st_lbl = info["status_label"] if target_skus else "✅ 適正"
         if (not target_skus) and ("🚨" not in st_lbl):
             continue
         rows.append({
             "判定": st_lbl,
             "商品コード": sk,
-            "商品名": jt.get(sk) or li.get("name") or sk,
-            "良品在庫": good_q,
-            "青山": int(li.get("aoyama_good", 0)),
-            "名古屋": int(li.get("nagoya_good", 0)),
-            "未検品": uninsp_q,
-            "入荷予定": inc_q,
-            "弥生確保数": y_res,
-            "有効フリー在庫": free_q,
+            "商品名": info["name"],
+            "疑似RT即納可能": int(info["rt_imm_free"]),
+            "出荷可能数": int(info["avail_qty"]),
+            "青山": int(info["aoyama_avail"]),
+            "名古屋": int(info["nagoya_avail"]),
+            "未検品": int(info["uninspected_qty"]),
+            "弥生確保数": int(info["yayoi_res"]),
+            "B2B差引": int(info["b2b_net_deduct"]),
+            "入荷予定": int(info["incoming_qty"]),
+            "有効フリー在庫": free_after_inc,
+            "良品在庫": int(info["good_qty"]),
             "発注点": ord_pt,
-            "入荷予定日": hi.get("incoming_date", ""),
+            "入荷予定日": info["incoming_date"],
         })
     res_df = pd.DataFrame(rows)
     if not res_df.empty:
-        res_df = res_df.sort_values("有効フリー在庫", ascending=True).reset_index(drop=True)
+        res_df = res_df.sort_values(["疑似RT即納可能", "有効フリー在庫"], ascending=[True, True]).reset_index(drop=True)
         res_df.insert(0, "番号", range(1, len(res_df) + 1))
 
     short_cnt = int((res_df["判定"] == "🚨 確保割れ").sum()) if not res_df.empty else 0
@@ -3903,8 +4100,8 @@ def _suggest_similar_product_terms(unresolved_terms, df):
 
 
 @st.cache_data(show_spinner=False, max_entries=1)
-def _build_ai_search_index_cached(df_len, jan_len, _df, _jan_title_dict):
-    """商品名・品番の正規化検索インデックスを1回だけキャッシュ構築（売上分析画面と完全同一基準）"""
+def _build_ai_search_index_cached(df_len, jan_len, logi_len, _df, _jan_title_dict, _logi_inv_map):
+    """商品名・品番の正規化検索インデックスを1回だけキャッシュ構築（売上＋JAN＋ロジザード在庫を横断）"""
     sku_norm_pairs = []
     pname_norm_pairs = []
     if _df is not None and not _df.empty:
@@ -3919,6 +4116,10 @@ def _build_ai_search_index_cached(df_len, jan_len, _df, _jan_title_dict):
     for sk, jt_nm in (_jan_title_dict or {}).items():
         if jt_nm:
             sku_norm_pairs.append((sk, _norm_search_text(f"{sk} {jt_nm}")))
+    for sk, l_inf in (_logi_inv_map or {}).items():
+        l_nm = str((l_inf or {}).get("name", "") or "").strip()
+        if l_nm:
+            sku_norm_pairs.append((sk, _norm_search_text(f"{sk} {l_nm}")))
     all_norms = list({b for _, b in sku_norm_pairs} | {b for _, b in pname_norm_pairs})
     return sku_norm_pairs, pname_norm_pairs, all_norms
 
@@ -4041,9 +4242,26 @@ def render_ai_assistant_view(ctx):
     est_cust_rank_map = ctx["est_cust_rank_map"]
     logi_inv_map = ctx["logi_inv_map"]
     yayoi_kakuho_map = ctx["yayoi_kakuho_map"]
+    yayoi_kakuho_df = ctx.get("yayoi_kakuho_df")
     hacchu_master_map = ctx["hacchu_master_map"]
+    inv_files_meta = ctx.get("inv_files_meta") or {}
+    b2b_cache_dict = ctx.get("b2b_cache_dict") or {}
+    is_mobile_view = bool(ctx.get("is_mobile_view", False))
     _norm_comp_key_strict = ctx["_norm_comp_key_strict"]
     render_universal_table = ctx["render_universal_table"]
+
+    # 4ソース鮮度ガード ＆ 疑似RT用B2Bキャッシュ集計（数ms・API非実行）
+    freshness_info = evaluate_four_source_freshness(
+        aoyama_ts=inv_files_meta.get("aoyama_ts"),
+        nagoya_ts=inv_files_meta.get("nagoya_ts"),
+        b2b_updated_at=b2b_cache_dict.get("updated_at"),
+        kakuho_ts=inv_files_meta.get("kakuho_ts"),
+        hacchu_ts=inv_files_meta.get("hacchu_ts"),
+    )
+    b2b_rt_summary = sanitize_b2b_orders_for_rt_stock(
+        b2b_cache_dict.get("orders_map") or {},
+        anchor_dt=freshness_info.get("anchor_dt"),
+    )
 
     # 商品提案・進捗管理ダッシュボード連携用コンテキスト＆データ読込（未反映の12月追加・削除も初回自動同期）
     prop_ctx = None
@@ -4089,7 +4307,7 @@ def render_ai_assistant_view(ctx):
     )
 
     sku_norm_pairs, pname_norm_pairs, all_prod_norms = _build_ai_search_index_cached(
-        len(df), len(jan_title_dict or {}), df, jan_title_dict
+        len(df), len(jan_title_dict or {}), len(logi_inv_map or {}), df, jan_title_dict, logi_inv_map
     )
     all_customers = sorted(
         set(df["得意先名"].dropna().astype(str).unique().tolist() if not df.empty else [])
@@ -4122,6 +4340,23 @@ def render_ai_assistant_view(ctx):
             "top_skus": (active_item_pre.get("result") or {}).get("top_skus") or [],
         }
 
+    # スマホ直通 `?view=stock&mobile=1` またはクイック在庫チャットモード表示
+    is_stock_quick_mode = bool(st.session_state.get("_ai_stock_quick_mode")) or is_mobile_view
+    if is_stock_quick_mode:
+        sq1, sq2 = st.columns([3.5, 1.1])
+        with sq1:
+            st.markdown(
+                f"<div style='background:#ecfdf5; border:1px solid #6ee7b7; border-radius:10px; padding:8px 12px; font-size:12.5px; color:#065f46; margin-bottom:8px;'>"
+                f"📱 <b>外出先5秒即答 在庫チャットモード</b>（うろ覚え品番・大口数量OK：例 <code>2830 500個いける？</code> / <code>08PKある？</code>）<br>"
+                f"<span style='font-size:11px;'>📡 {freshness_info.get('summary_line', '')}</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        with sq2:
+            if st.button("🖥️ 通常AI表示へ", key="ai_exit_stock_quick_btn", use_container_width=True):
+                st.session_state["_ai_stock_quick_mode"] = False
+                st.rerun()
+
     # ==========================================================
     # 上部コマンドバー（下に溜まらない！常に画面最上段から即指示）
     # ==========================================================
@@ -4148,56 +4383,178 @@ def render_ai_assistant_view(ctx):
             quick_trigger = typed_q.strip()
             force_fresh_query = not keep_ctx_chk
 
-    # 7つの「エース営業マン・一発解決」シナリオボタン
-    qc1, qc2, qc3, qc4, qc5, qc6, qc7 = st.columns(7)
+    # 7つの「エース営業マン・一発解決」シナリオボタン（スマホ／クイック在庫チャットモード時は折りたたんで即答カードをファーストビューに！）
     st_who = active_bookmark_staff or (cached_staff_list[0] if cached_staff_list else "")
-    with qc1:
-        if st.button("🌅 今日の営業作戦", use_container_width=True, key="ai_q_brief"):
-            quick_trigger = f"{st_who}の今日の営業作戦ブリーフィングを出して" if st_who else "今日の営業作戦ブリーフィングを出して"
-            force_fresh_query = True
-    with qc2:
-        if st.button("📉 売れ数ダウン", use_container_width=True, key="ai_q_down"):
-            quick_trigger = "今期で売れ数が下がってる商品と原因を出して"
-            force_fresh_query = True
-    with qc3:
-        if st.button("📈 売れ数アップ", use_container_width=True, key="ai_q_up"):
-            quick_trigger = "今期で売れ数が上がってる商品を出して"
-            force_fresh_query = True
-    with qc4:
-        if st.button("🔄 リピート切れ", use_container_width=True, key="ai_q_rep"):
-            quick_trigger = f"{st_who}のリピート切れの常連得意先を教えて" if st_who else "リピート切れの常連得意先を教えて"
-            force_fresh_query = True
-    with qc5:
-        if st.button("💡 商品提案資料", use_container_width=True, key="ai_q_props"):
-            quick_trigger = "商品提案ダッシュボードの資料と進捗を一覧で出して"
-            force_fresh_query = True
-    with qc6:
-        if st.button("⚠️ 低粗利・値上げ", use_container_width=True, key="ai_q_lowmgn"):
-            quick_trigger = "今年度の低粗利チェックをして値上げ対象を洗い出して"
-            force_fresh_query = True
-    with qc7:
-        if st.button("🏭 在庫・確保割れ", use_container_width=True, key="ai_q_inv"):
-            quick_trigger = "確保割れ・要発注の在庫アラートを一覧で出して"
-            force_fresh_query = True
+    _btn_ctx = st.expander("⚡ 営業クイック分析ボタン（作戦・売れ数増減・提案・単価チェック）", expanded=False) if is_stock_quick_mode else st.container()
+    with _btn_ctx:
+        qc1, qc2, qc3, qc4, qc5, qc6, qc7 = st.columns(7)
+        with qc1:
+            if st.button("🌅 今日の営業作戦", use_container_width=True, key="ai_q_brief"):
+                quick_trigger = f"{st_who}の今日の営業作戦ブリーフィングを出して" if st_who else "今日の営業作戦ブリーフィングを出して"
+                force_fresh_query = True
+        with qc2:
+            if st.button("📉 売れ数ダウン", use_container_width=True, key="ai_q_down"):
+                quick_trigger = "今期で売れ数が下がってる商品と原因を出して"
+                force_fresh_query = True
+        with qc3:
+            if st.button("📈 売れ数アップ", use_container_width=True, key="ai_q_up"):
+                quick_trigger = "今期で売れ数が上がってる商品を出して"
+                force_fresh_query = True
+        with qc4:
+            if st.button("🔄 リピート切れ", use_container_width=True, key="ai_q_rep"):
+                quick_trigger = f"{st_who}のリピート切れの常連得意先を教えて" if st_who else "リピート切れの常連得意先を教えて"
+                force_fresh_query = True
+        with qc5:
+            if st.button("💡 商品提案資料", use_container_width=True, key="ai_q_props"):
+                quick_trigger = "商品提案ダッシュボードの資料と進捗を一覧で出して"
+                force_fresh_query = True
+        with qc6:
+            if st.button("⚠️ 低粗利・値上げ", use_container_width=True, key="ai_q_lowmgn"):
+                quick_trigger = "今年度の低粗利チェックをして値上げ対象を洗い出して"
+                force_fresh_query = True
+        with qc7:
+            if st.button("🏭 在庫・確保割れ", use_container_width=True, key="ai_q_inv"):
+                quick_trigger = "確保割れ・要発注の在庫アラートを一覧で出して"
+                force_fresh_query = True
 
-    # 2段目：AI営業ならではの4大必殺ボタン（季節先取り・単価バラつき・ついで買い・増減同時比較）
-    q2c1, q2c2, q2c3, q2c4 = st.columns(4)
-    with q2c1:
-        if st.button("📅 来月・再来月の季節先取り予告", use_container_width=True, key="ai_q_season"):
-            quick_trigger = f"{st_who}の来月・再来月の季節先取りヒット予告を出して" if st_who else "来月・再来月の季節先取りヒット予告を出して"
-            force_fresh_query = True
-    with q2c2:
-        if st.button("💰 単価バラつき・安売りチェック", use_container_width=True, key="ai_q_pdisp"):
-            quick_trigger = "ここ1年の単価バラつき・安売りしてる得意先をチェックして"
-            force_fresh_query = True
-    with q2c3:
-        if st.button("🔗 一緒に売れる商品（ついで買い）", use_container_width=True, key="ai_q_xsell"):
-            quick_trigger = "ここ1年で一緒に売れる商品（ついで買い・セット提案）を発掘して"
-            force_fresh_query = False
-    with q2c4:
-        if st.button("📈📉 ここ1年で上がった・下がった同時比較", use_container_width=True, key="ai_q_both"):
-            quick_trigger = "ここ1年で売上が上がったところと下がったところを確認したい"
-            force_fresh_query = False
+        # 2段目：AI営業ならではの4大必殺ボタン（季節先取り・単価バラつき・ついで買い・増減同時比較）
+        q2c1, q2c2, q2c3, q2c4 = st.columns(4)
+        with q2c1:
+            if st.button("📅 来月・再来月の季節先取り予告", use_container_width=True, key="ai_q_season"):
+                quick_trigger = f"{st_who}の来月・再来月の季節先取りヒット予告を出して" if st_who else "来月・再来月の季節先取りヒット予告を出して"
+                force_fresh_query = True
+        with q2c2:
+            if st.button("💰 単価バラつき・安売りチェック", use_container_width=True, key="ai_q_pdisp"):
+                quick_trigger = "ここ1年の単価バラつき・安売りしてる得意先をチェックして"
+                force_fresh_query = True
+        with q2c3:
+            if st.button("🔗 一緒に売れる商品（ついで買い）", use_container_width=True, key="ai_q_xsell"):
+                quick_trigger = "ここ1年で一緒に売れる商品（ついで買い・セット提案）を発掘して"
+                force_fresh_query = False
+        with q2c4:
+            if st.button("📈📉 ここ1年で上がった・下がった同時比較", use_container_width=True, key="ai_q_both"):
+                quick_trigger = "ここ1年で売上が上がったところと下がったところを確認したい"
+                force_fresh_query = False
+
+    # 3段目（折りたたみ）：📋 メール／LINE丸ごとコピペ → 一括在庫チェック／見積・価格変更CSV・特価リストへ1タップ作成
+    with st.expander("📋 メール／LINE「丸ごとコピペ」＆データ作成（一括在庫チェック・見積転送・価格変更CSV・処分品特価・バイヤー提案Excel）", expanded=False):
+        ai_cp_txt = st.text_area(
+            "メール・LINEの依頼文を丸ごと貼り付け（会社名・品番・数量・単価を自動分解）",
+            key="ai_copilot_paste_txt",
+            height=84,
+            placeholder=(
+                "例：株式会社ナスコム様\n"
+                "ABO-2830A 100個\n"
+                "ABO-2710A × 50\n"
+                "（価格変更なら「株式会社ナスコム ABO-2830Aを1200円に変更」等もOK）"
+            ),
+            label_visibility="collapsed",
+        )
+        cp_b1, cp_b2, cp_b3, cp_b4 = st.columns(4)
+        with cp_b1:
+            btn_ai_stk = st.button("📦 この場で一括在庫チェック", type="primary", use_container_width=True, key="ai_cp_stk_btn")
+        with cp_b2:
+            btn_ai_q = st.button("📝 見積画面へ1タップ転送", use_container_width=True, key="ai_cp_quote_btn")
+        with cp_b3:
+            btn_ai_lot = st.button("🏷️ 価格変更CSV(n/u判定)へ転送", use_container_width=True, key="ai_cp_lot_btn")
+        with cp_b4:
+            btn_ai_sp = st.button("🔥 処分品特価・バイヤー提案Excelを開く", use_container_width=True, key="ai_cp_special_btn")
+
+        _est_cands = ctx.get("est_cust_options") or all_customers
+        _grp_cands = list((ctx.get("member_group_master_dict") or {}).keys()) or _est_cands
+
+        if btn_ai_sp:
+            st.session_state["_ai_transfer_to_quote"] = {"tab": "special"}
+            st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+            st.rerun()
+        elif btn_ai_stk or btn_ai_q or btn_ai_lot:
+            p_mode_ai = "price" if btn_ai_lot else "quote"
+            p_out = parse_natural_order_or_price_text(
+                ai_cp_txt,
+                all_skus=all_skus,
+                company_candidates=_grp_cands if btn_ai_lot else _est_cands,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                excluded_skus=("ABA-40", "ABA-507"),
+                norm_comp_fn=_norm_comp_key_strict,
+                mode=p_mode_ai,
+            )
+            if not p_out["items"] and not p_out.get("variant_choices"):
+                st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個` や `ABO-08 50個`）を含めて貼り付けてください。")
+            elif btn_ai_stk:
+                stk_items_ai = list(p_out["items"])
+                for _vc_ai in (p_out.get("variant_choices") or []):
+                    for _vc_sk in _vc_ai["candidates"]:
+                        stk_items_ai.append({"sku": _vc_sk, "qty": _vc_ai["qty"]})
+                stk_df_ai, rep_ai = build_bulk_stock_check_df(
+                    stk_items_ai,
+                    logi_inv_map=logi_inv_map,
+                    yayoi_kakuho_map=yayoi_kakuho_map,
+                    hacchu_master_map=hacchu_master_map,
+                    jan_title_dict=jan_title_dict,
+                    b2b_rt_summary=b2b_rt_summary,
+                    freshness_info=freshness_info,
+                )
+                st.session_state["_ai_cp_stock_result"] = {"df": stk_df_ai, "reply": rep_ai, "unresolved": p_out["unresolved_lines"]}
+            elif btn_ai_q:
+                st.session_state["_ai_transfer_to_quote"] = {
+                    "tab": "quote",
+                    "company": p_out["company"],
+                    "items": p_out["items"],
+                    "variant_choices": p_out.get("variant_choices") or [],
+                    "raw_text": ai_cp_txt,
+                }
+                st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                st.rerun()
+            elif btn_ai_lot:
+                from views.quotation_view import EST_RANK_MULTIPLIERS, resolve_lot_price_for_comp_sku, resolve_sku_details
+                tgt_c_ai = p_out["company"] or ""
+                _norm_rk_fn = ctx.get("_normalize_cust_rank_label")
+                def _ai_resolve_sku_det(sk_a, rk_a="AUTO", comp_a=""):
+                    return resolve_sku_details(
+                        sk_a,
+                        rank_selection=rk_a,
+                        cust_comp_name=comp_a,
+                        jan_title_dict=jan_title_dict,
+                        code_to_name_map=jan_title_dict,
+                        jan_master_dict=jan_master_dict,
+                        cost_master_dict=cost_master_dict,
+                        member_default_min_map=member_default_min_map,
+                        member_cust_sku_map=member_cust_sku_map,
+                        est_cust_rank_map=est_cust_rank_map,
+                        rank_price_master_map=rank_price_master_map,
+                        rank_multipliers=dict(ctx.get("EST_RANK_MULTIPLIERS") or EST_RANK_MULTIPLIERS),
+                        norm_comp_fn=_norm_comp_key_strict,
+                        normalize_rank_fn=_norm_rk_fn or (lambda x: str(x or "").strip()),
+                    )
+                _, lot_recs_ai, _ = build_price_change_preview_rows(
+                    tgt_c_ai,
+                    p_out["items"],
+                    member_cust_sku_map=member_cust_sku_map,
+                    cost_master_dict=cost_master_dict,
+                    member_default_min_map=member_default_min_map,
+                    jan_title_dict=jan_title_dict,
+                    resolve_lot_price_fn=lambda c_a, s_a: resolve_lot_price_for_comp_sku(c_a, s_a, member_cust_sku_map, _norm_comp_key_strict),
+                    resolve_sku_details_fn=_ai_resolve_sku_det,
+                    norm_comp_fn=_norm_comp_key_strict,
+                )
+                st.session_state["_ai_transfer_to_quote"] = {
+                    "tab": "lot",
+                    "company": tgt_c_ai,
+                    "lot_records": lot_recs_ai,
+                    "items": p_out["items"],
+                    "variant_choices": p_out.get("variant_choices") or [],
+                    "raw_text": ai_cp_txt,
+                }
+                st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                st.rerun()
+
+        _ai_stk_res = st.session_state.get("_ai_cp_stock_result")
+        if _ai_stk_res and isinstance(_ai_stk_res.get("df"), pd.DataFrame) and not _ai_stk_res["df"].empty:
+            render_universal_table(_ai_stk_res["df"], max_h=280)
+            st.code(_ai_stk_res["reply"], language="text")
+            if _ai_stk_res.get("unresolved"):
+                st.warning("⚠️ 読み取れなかった行：" + " / ".join(_ai_stk_res["unresolved"][:5]))
 
     # ==========================================================
     # クエリ実行＆履歴追加（追加後は最新をアクティブ表示）
@@ -4226,6 +4583,33 @@ def render_ai_assistant_view(ctx):
         )
 
         intent = parsed["intent"]
+        # ★ 日本語商品名のあいまい検索救済（品番未指定かつ通常一致0件の時のみ発動：ダンボールストッカー・ぶざー・といれ等の表記ゆれで0件を防ぐ！）
+        _no_prod_hit = (not parsed.get("exact_skus")) and (not parsed.get("prefix_skus")) and (not parsed.get("product_keywords"))
+        _unres_terms = parsed.get("unresolved_terms") or []
+        if _no_prod_hit and _unres_terms and intent in ("not_found", "inventory"):
+            _sku_title_pool = {}
+            for _sk_f in all_skus:
+                _nm_f = str((jan_title_dict or {}).get(_sk_f) or (logi_inv_map or {}).get(_sk_f, {}).get("name") or "").strip()
+                if _nm_f:
+                    _sku_title_pool[_sk_f] = _nm_f
+            if df is not None and not df.empty and "商品コード" in df.columns and "商品名" in df.columns:
+                for _sk_d, _nm_d in df.dropna(subset=["商品コード", "商品名"]).drop_duplicates("商品コード")[["商品コード", "商品名"]].values:
+                    if str(_sk_d) not in _sku_title_pool:
+                        _sku_title_pool[str(_sk_d)] = str(_nm_d)
+            _fz_hits = fuzzy_match_skus_by_jp_name(_unres_terms, _sku_title_pool, min_score=0.52, max_results=10)
+            if _fz_hits:
+                parsed["exact_skus"] = [_sk_h for _sk_h, _ in _fz_hits]
+                parsed["resolution_notes"] = list(parsed.get("resolution_notes") or []) + [
+                    f"💡 商品名のあいまい検索で「{' / '.join(_unres_terms)}」から {len(_fz_hits)}品番を自動抽出しました"
+                ]
+                _has_inv_hint = any(k in active_prompt for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "ある？", "ある?", "いける", "行ける", "足りる", "出せる"))
+                intent = "inventory" if (intent == "inventory" or _has_inv_hint or is_stock_quick_mode) else "product_sales"
+                parsed["intent"] = intent
+
+        # 外出先在庫チャットモード中は、商品名だけ入力（「ダンボールストッカー」「ドアノブレバー」等）でも在庫照会へ直行！
+        if is_stock_quick_mode and intent == "product_sales" and not any(k in active_prompt for k in ("売上", "販売金額", "売れ数", "ランキング", "推移", "前年")):
+            intent = "inventory"
+            parsed["intent"] = "inventory"
         cand_customers = parsed["customers"]
         result = None
 
@@ -4516,6 +4900,20 @@ def render_ai_assistant_view(ctx):
             )
             result["alt_customers"] = cand_customers[1:6]
         elif intent == "inventory":
+            _q_for_fz = _clean_query_for_fuzzy(active_prompt)
+            _is_alert_query = (
+                any(k in str(active_prompt or "") for k in ("アラート", "確保割れ", "要発注", "一覧", "全部", "全て", "在庫状況"))
+                or (not _q_for_fz and not parsed.get("exact_skus") and not parsed.get("prefix_skus") and not parsed.get("product_keywords"))
+            )
+            _df_name_map = {}
+            if df is not None and not df.empty and "商品コード" in df.columns and "商品名" in df.columns:
+                _df_name_map = (
+                    df.dropna(subset=["商品コード", "商品名"])
+                    .drop_duplicates("商品コード")
+                    .set_index("商品コード")["商品名"]
+                    .astype(str)
+                    .to_dict()
+                )
             result = execute_inventory_query(
                 parsed["exact_skus"], parsed["prefix_skus"],
                 product_keywords=parsed["product_keywords"],
@@ -4523,7 +4921,45 @@ def render_ai_assistant_view(ctx):
                 yayoi_kakuho_map=yayoi_kakuho_map,
                 hacchu_master_map=hacchu_master_map,
                 jan_title_dict=jan_title_dict,
+                b2b_rt_summary=b2b_rt_summary,
+                freshness_info=freshness_info,
+                req_qty=int(parsed.get("req_qty") or 1),
+                allow_alert_fallback=_is_alert_query,
+                extra_name_map=_df_name_map,
             )
+            # ★ 商品名指定の在庫検索で0件だった場合：日本語あいまい検索で自動救済（ダンボールストッカー・ドアノブレバー・はさみ等）
+            if (
+                isinstance(result.get("df"), pd.DataFrame)
+                and result["df"].empty
+                and not parsed.get("exact_skus")
+                and not parsed.get("prefix_skus")
+                and not _is_alert_query
+                and len(_q_for_fz) >= 2
+            ):
+                _inv_title_pool = {}
+                for _sk_i in set(list((logi_inv_map or {}).keys()) + list((jan_title_dict or {}).keys()) + list((hacchu_master_map or {}).keys()) + list(_df_name_map.keys())):
+                    _nm_i = str((jan_title_dict or {}).get(_sk_i) or (logi_inv_map or {}).get(_sk_i, {}).get("name") or _df_name_map.get(_sk_i) or "").strip()
+                    if _nm_i:
+                        _inv_title_pool[_sk_i] = _nm_i
+                _fz_inv_hits = fuzzy_match_skus_by_jp_name(_q_for_fz, _inv_title_pool, min_score=0.50, max_results=10)
+                if _fz_inv_hits:
+                    parsed["exact_skus"] = [_sh for _sh, _ in _fz_inv_hits]
+                    parsed["resolution_notes"] = list(parsed.get("resolution_notes") or []) + [
+                        f"💡 商品名のあいまい検索で「{_q_for_fz}」から {len(_fz_inv_hits)}品番を抽出しました"
+                    ]
+                    result = execute_inventory_query(
+                        parsed["exact_skus"], [],
+                        product_keywords=[],
+                        logi_inv_map=logi_inv_map,
+                        yayoi_kakuho_map=yayoi_kakuho_map,
+                        hacchu_master_map=hacchu_master_map,
+                        jan_title_dict=jan_title_dict,
+                        b2b_rt_summary=b2b_rt_summary,
+                        freshness_info=freshness_info,
+                        req_qty=int(parsed.get("req_qty") or 1),
+                        allow_alert_fallback=False,
+                        extra_name_map=_df_name_map,
+                    )
         else:
             result = execute_staff_summary_query(
                 parsed["staff"], df,
@@ -4684,6 +5120,103 @@ def render_ai_assistant_view(ctx):
     st.markdown(f"#### 🎯 分析テーマ：`{cur_item['query']}`　`({cur_item['ts']})`")
     if cur_parsed.get("inherited_note"):
         st.caption(f"🔗 {cur_parsed['inherited_note']}（期間：{cur_parsed.get('period_label', '')}）")
+
+    # ★ 外出先5秒即答 専用在庫チャットカード（intent == "inventory" かつ該当品番あり時はスクロールゼロで最上部即答！）
+    if cur_parsed.get("intent") == "inventory":
+        _stk_targets = list(cur_parsed.get("exact_skus") or [])
+        for _, _phits in (cur_parsed.get("prefix_skus") or []):
+            for _ph in _phits:
+                if _ph not in _stk_targets:
+                    _stk_targets.append(_ph)
+        if not _stk_targets and isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty and "商品コード" in res["df"].columns:
+            _stk_targets = res["df"]["商品コード"].dropna().astype(str).head(10).tolist()
+        if _stk_targets:
+            for _rn_inv in (cur_parsed.get("resolution_notes") or []):
+                st.caption(f"💡 {_rn_inv}")
+            _stk_cust = (cur_parsed.get("customers") or [""])[0]
+            render_instant_stock_chat_card(
+                _stk_targets,
+                req_qty=int(cur_parsed.get("req_qty") or 1),
+                customer_name=_stk_cust,
+                staff_name=active_bookmark_staff or "",
+                act_idx=act_idx,
+                all_skus=all_skus,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                yayoi_kakuho_df=yayoi_kakuho_df,
+                hacchu_master_map=hacchu_master_map,
+                jan_title_dict=jan_title_dict,
+                jan_master_dict=jan_master_dict,
+                member_cust_sku_map=member_cust_sku_map,
+                member_default_min_map=member_default_min_map,
+                est_cust_rank_map=est_cust_rank_map,
+                rank_price_master_map=rank_price_master_map,
+                rank_multipliers=ctx.get("EST_RANK_MULTIPLIERS"),
+                norm_comp_fn=_norm_comp_key_strict,
+                normalize_rank_fn=ctx.get("_normalize_cust_rank_label"),
+                b2b_rt_summary=b2b_rt_summary,
+                freshness_info=freshness_info,
+                render_universal_table_fn=render_universal_table,
+                is_mobile_view=is_mobile_view,
+            )
+            # 翌朝8:30自動答え合わせログ（翌朝のロジザード実 avail_qty と同一基準：avail_qty - b2b_net_deduct を予測保存）
+            _rt_log_dir = ctx.get("GDRIVE_SYNC_DIR") or ctx.get("BASE_DIR") or ""
+            if _rt_log_dir and logi_inv_map:
+                try:
+                    _pred_map = {}
+                    for _psk in _stk_targets[:20]:
+                        _inf_p = compute_pseudo_rt_sku_stock(
+                            _psk,
+                            logi_inv_map=logi_inv_map,
+                            yayoi_kakuho_map=yayoi_kakuho_map,
+                            hacchu_master_map=hacchu_master_map,
+                            b2b_rt_summary=b2b_rt_summary,
+                            freshness_info=freshness_info,
+                        )
+                        _pred_map[_psk] = max(0, int(_inf_p["avail_qty"]) - int(_inf_p["b2b_net_deduct"]))
+                    record_and_verify_rt_stock_log(
+                        os.path.join(_rt_log_dir, "_rt_stock_verify_log.json"),
+                        anchor_date_str=b2b_rt_summary.get("anchor_date_str", ""),
+                        sku_predictions=_pred_map,
+                        actual_logi_map=logi_inv_map,
+                    )
+                except Exception:
+                    pass
+            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！
+            if isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty:
+                with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=True):
+                    render_universal_table(res["df"].head(200), max_h=340)
+            st.stop()
+
+    # ★ 在庫照会で1件もヒットしなかった場合：原因診断を必ず表示（無言で何も出ない状態をなくす）
+    if cur_parsed.get("intent") == "inventory":
+        _inv_df_chk = res.get("df")
+        if not (isinstance(_inv_df_chk, pd.DataFrame) and not _inv_df_chk.empty):
+            _kw_lbl = " / ".join(_format_clause_label(k) for k in (cur_parsed.get("product_keywords") or [])) or "（なし）"
+            st.error("🔎 該当する在庫品番が見つかりませんでした。")
+            st.markdown(
+                f"- 解釈した検索条件：`{_kw_lbl}` ／ 品番：`{', '.join(cur_parsed.get('exact_skus') or []) or '（なし）'}`\n"
+                f"- 照合対象：ロジザード登録 **{len(logi_inv_map or {}):,}品番** ／ 商品名マスタ **{len(jan_title_dict or {}):,}品番**\n"
+                f"- 商品名の一部（例：`ストッカー`）や、品番（例：`ADS-001`）でもお試しください。"
+            )
+            _pool_dbg = {}
+            for _sk_d in set(list((logi_inv_map or {}).keys()) + list((jan_title_dict or {}).keys())):
+                _nm_d = str((jan_title_dict or {}).get(_sk_d) or (logi_inv_map or {}).get(_sk_d, {}).get("name") or "").strip()
+                if _nm_d:
+                    _pool_dbg[_sk_d] = _nm_d
+            _q_dbg = _clean_query_for_fuzzy(cur_item["query"])
+            _near = fuzzy_match_skus_by_jp_name(_q_dbg, _pool_dbg, min_score=0.35, max_results=8)
+            if _near:
+                st.caption("💡 近い商品候補（クリックで在庫確認）：")
+                _nc = st.columns(min(len(_near), 4))
+                for _ni, (_nsk, _nsc) in enumerate(_near[:8]):
+                    with _nc[_ni % len(_nc)]:
+                        if st.button(f"{_nsk} {_pool_dbg.get(_nsk, '')[:14]}", key=f"ai_inv_near_{act_idx}_{_ni}", use_container_width=True):
+                            st.session_state["_ai_override_sku"] = _nsk
+                            st.session_state["_ai_pending_prompt"] = f"{_nsk} の在庫数"
+                            st.session_state["_ai_pending_fresh"] = True
+                            st.rerun()
+            st.stop()
 
     # 1) 4つのKPIカード
     _render_kpi_cards_html(res.get("kpis") or [])
@@ -5030,16 +5563,23 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_prompt"] = " ".join(parts) + "にして"
                     st.rerun()
 
-    # 4) 📑 資料作成フォローセンター（会議用PPTX・商談提案書PPTX・グラフ付Excel・コピー用ドキュメント）
+    # 4) 📑 資料作成フォローセンター（PPTX・Excelはセッションキャッシュで2回目以降0ms高速化！）
     if tabs_data:
-        pptx_meeting = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
-        pptx_proposal = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="proposal")
-        excel_bytes = generate_multisheet_excel_bytes(
-            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
-            summary_rows=res.get("summary_rows"),
-            insights=insights,
-            sort_by=res.get("sort_by", "sales"),
-        )
+        _dl_sig = f"{cur_item['query']}|{cur_item['ts']}|{len(tabs_data)}"
+        _dl_cache = st.session_state.setdefault("_ai_dl_bytes_cache", {})
+        if _dl_cache.get("sig") != _dl_sig:
+            _dl_cache["sig"] = _dl_sig
+            _dl_cache["pptx_m"] = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
+            _dl_cache["pptx_p"] = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="proposal")
+            _dl_cache["xlsx"] = generate_multisheet_excel_bytes(
+                [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
+                summary_rows=res.get("summary_rows"),
+                insights=insights,
+                sort_by=res.get("sort_by", "sales"),
+            )
+        pptx_meeting = _dl_cache["pptx_m"]
+        pptx_proposal = _dl_cache["pptx_p"]
+        excel_bytes = _dl_cache["xlsx"]
         safe_fn = re.sub(r'[\\/*?:"<>|]', '_', str(res.get("title", "営業資料")))[:55]
 
         dl1, dl2, dl3 = st.columns(3)

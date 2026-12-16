@@ -470,6 +470,10 @@ LOCAL_QUOTES_FILE = os.path.join(BASE_DIR, "saved_estimates.json")
 SAVED_MEETING_FILE = os.path.join(BASE_SHARE, "saved_meeting_sheet.json")
 LOCAL_MEETING_FILE = os.path.join(BASE_DIR, "saved_meeting_sheet.json")
 
+from core.inventory_calc import (
+    parse_logizard_dataframe_into_map,
+    resolve_valid_incoming_qty,
+)
 from core.normalizers import (
     STAFF_MAP,
     DEFAULT_STAFF_TARGETS,
@@ -1097,7 +1101,7 @@ def get_gdrive_service_and_folder(timeout_sec=25):
     except Exception:
         return None, None
 
-def _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False):
+def _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False, drive_mtime=""):
     """メモリ消費を抑えるため一時ファイルへ直接ストリームDLし、完了後に原子置換する"""
     from googleapiclient.http import MediaIoBaseDownload
     parent_d = os.path.dirname(target_path)
@@ -1127,6 +1131,23 @@ def _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, 
                 pass
         raise
 
+    # Drive の実更新時刻（modifiedTime）をファイル mtime ＆ .drive_mtime へ反映（クラウドDL時刻による偽最新を防止！）
+    if drive_mtime:
+        try:
+            _s_iso = str(drive_mtime).strip()
+            if _s_iso.endswith("Z"):
+                _s_iso = _s_iso[:-1] + "+00:00"
+            _dt_dm = datetime.fromisoformat(_s_iso)
+            _ts_dm = _dt_dm.timestamp()
+            os.utime(target_path, (_ts_dm, _ts_dm))
+        except Exception:
+            pass
+        try:
+            with open(f"{target_path}.drive_mtime", "w", encoding="utf-8") as _dmf:
+                _dmf.write(str(drive_mtime).strip())
+        except Exception:
+            pass
+
     # 10MB未満の小ファイルのみ BASE_DIR へ複製（大型Excelは GDRIVE_SYNC_DIR から直接読むため二重保持しない）
     if copy_to_base:
         try:
@@ -1135,6 +1156,12 @@ def _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, 
                 tmp_b = f"{dst_b}.{os.getpid()}.tmp"
                 shutil.copy2(target_path, tmp_b)
                 os.replace(tmp_b, dst_b)
+                if drive_mtime:
+                    try:
+                        with open(f"{dst_b}.drive_mtime", "w", encoding="utf-8") as _dmf2:
+                            _dmf2.write(str(drive_mtime).strip())
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -1473,12 +1500,14 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
             if fname.lower().endswith(".csv") and not is_inventory_or_master:
                 drive_csv_names.append(fname)
                 if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False)
+                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False, drive_mtime=mtime)
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
             else:
+                if mtime:
+                    local_meta[f"__name__:{fname}"] = mtime
                 if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet)
+                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet, drive_mtime=mtime)
                     local_meta[fid] = mtime
                     downloaded_files.append(fname)
 
@@ -2114,36 +2143,9 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
             for enc in ["cp932", "shift_jis", "utf-8-sig", "utf-8"]:
                 try:
                     ldf = pd.read_csv(p, encoding=enc, low_memory=False)
-                    for _, r in ldf.iterrows():
-                        sku = str(r.get("商品ID", "")).strip()
-                        if not sku or sku in ["nan", "None"]: continue
-                        wh = str(r.get("倉庫名", "")).strip()
-                        wh_short = "青山" if ("三重" in wh or "青山" in wh) else ("名古屋" if "名古屋" in wh else wh)
-                        q_id = int(clean_num(r.get("品質区分ID", 0)))
-                        qty = int(clean_num(r.get("在庫数(引当数を含む)", 0)))
-                        avail = int(clean_num(r.get("出荷可能数", 0)))
-                        inc = int(clean_num(r.get("入荷予定数", 0)))
-                        if sku not in logi_map:
-                            logi_map[sku] = {
-                                "name": str(r.get("商品名", "")).strip(),
-                                "wh_set": set(),
-                                "good_qty": 0, "avail_qty": 0, "uninspected_qty": 0,
-                                "reserved_logi": 0, "defective_qty": 0, "incoming_qty": 0,
-                                "aoyama_good": 0, "nagoya_good": 0
-                            }
-                        if wh_short: logi_map[sku]["wh_set"].add(wh_short)
-                        logi_map[sku]["incoming_qty"] += inc
-                        if q_id == 1:
-                            logi_map[sku]["good_qty"] += qty
-                            logi_map[sku]["avail_qty"] += avail
-                            if wh_short == "青山": logi_map[sku]["aoyama_good"] += qty
-                            elif wh_short == "名古屋": logi_map[sku]["nagoya_good"] += qty
-                        elif q_id == 2:
-                            logi_map[sku]["uninspected_qty"] += qty
-                        elif q_id == 13:
-                            logi_map[sku]["reserved_logi"] += qty
-                        elif q_id in [3, 4, 7]:
-                            logi_map[sku]["defective_qty"] += qty
+                    if "商品ID" not in ldf.columns:
+                        continue
+                    parse_logizard_dataframe_into_map(ldf, logi_map)
                     break
                 except Exception: continue
 
@@ -2161,15 +2163,17 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
                     break
             kdf = pd.read_excel(p_kk, header=h_idx)
             for _, r in kdf.iterrows():
-                sku = str(r.get("商品コード", "")).strip()
+                sku = clean_code_str(r.get("商品コード", ""))
                 if not sku or sku in ["nan", "None", ""]: continue
                 rem_qty = int(clean_num(r.get("受注残数", r.get("数量", 0))))
                 if rem_qty == 0 and int(clean_num(r.get("数量", 0))) == 0: continue
                 kakuho_sum_map[sku] = kakuho_sum_map.get(sku, 0) + rem_qty
                 dt_v = r.get("受注日")
-                dt_str = pd.to_datetime(dt_v).strftime("%Y/%m/%d") if pd.notna(dt_v) else ""
+                dt_ts = pd.to_datetime(dt_v, errors="coerce") if pd.notna(dt_v) else pd.NaT
+                dt_str = dt_ts.strftime("%Y/%m/%d") if pd.notna(dt_ts) else (str(dt_v).strip() if pd.notna(dt_v) else "")
                 due_v = r.get("納入期日")
-                due_str = pd.to_datetime(due_v).strftime("%Y/%m/%d") if pd.notna(due_v) else ""
+                due_ts = pd.to_datetime(due_v, errors="coerce") if pd.notna(due_v) else pd.NaT
+                due_str = due_ts.strftime("%Y/%m/%d") if pd.notna(due_ts) else (str(due_v).strip() if pd.notna(due_v) else "")
                 kakuho_details_list.append({
                     "商品コード": sku,
                     "商品名": str(r.get("商品名/摘要", "")).strip() if pd.notna(r.get("商品名/摘要")) else "",
@@ -2202,7 +2206,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
             c_l = next((c for c in hdf.columns if "77期" in str(c)), None)
 
             for _, r in hdf.iterrows():
-                sku = str(r.get("品番", "")).strip()
+                sku = clean_code_str(r.get("品番", ""))
                 if not sku or sku in ["nan", "None"]: continue
                 hacchu_map[sku] = {
                     "center": str(r.get("商品センター", "")).strip() if pd.notna(r.get("商品センター")) else "",
@@ -4014,6 +4018,7 @@ def render_universal_table(df_data, max_h=600):
         "アクション提案", "前年主力商品", "定番リピート商品", "欠品リスク", "提案状況",
         "おすすめ理由", "提案理由", "提案ID", "元資料", "シート名", "最新コメント",
         "概要・メモ", "導入ギャップ", "未導入品番", "未導入の会社", "関連資料", "診断・アクション", "比較項目",
+        "安全チェック", "自動判定", "現行根拠", "採用根拠", "原価判定", "過去購入先（提案候補）", "即納可否", "対象区分", "同社過去見積", "同社過去売上",
     }
     narrow_cols = {"番号", "順位", "優先"}
 
@@ -5372,6 +5377,85 @@ def ensure_hanko():
         _loaded_master_flags.add("hanko")
     return hanko_bytes, hanko_file_path
 
+@st.cache_data(show_spinner=False, ttl=60, max_entries=1)
+def _read_b2b_json_slim_cached(file_path, file_mtime):
+    try:
+        with open(file_path, "r", encoding="utf-8") as fp:
+            d = json.load(fp)
+        return {"orders_map": d.get("orders_map") or {}, "updated_at": d.get("updated_at") or file_mtime}
+    except Exception:
+        return {"orders_map": {}, "updated_at": ""}
+
+
+def _load_b2b_cache_for_stock_chat():
+    """在庫チャット疑似RT用の軽量B2Bキャッシュ読込（API非実行・60秒キャッシュ）"""
+    cands = [
+        os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
+        os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
+        os.path.join(BASE_DIR, "b2b_orders_cache.json"),
+    ]
+    best_p, best_mt = None, -1.0
+    for cp in cands:
+        if cp and os.path.exists(cp):
+            try:
+                mt = os.path.getmtime(cp)
+                if mt > best_mt:
+                    best_mt, best_p = mt, cp
+            except Exception:
+                pass
+    if not best_p:
+        return {"orders_map": {}, "updated_at": ""}
+    return _read_b2b_json_slim_cached(best_p, best_mt)
+
+
+def _get_inv_files_meta_for_freshness():
+    """4ソース鮮度ガード用：青山・名古屋ロジザード／弥生確保／発注表の実更新時刻（Drive同期メタ優先）を返す"""
+    sync_meta_by_name = {}
+    meta_p = os.path.join(GDRIVE_SYNC_DIR, "_sync_meta.json")
+    if os.path.exists(meta_p):
+        try:
+            with open(meta_p, "r", encoding="utf-8") as fp:
+                sm = json.load(fp)
+            if isinstance(sm, dict):
+                for _k, _v in sm.items():
+                    if isinstance(_k, str) and _k.startswith("__name__:") and _v:
+                        sync_meta_by_name[_k[len("__name__:"):]] = str(_v)
+                    elif isinstance(_v, dict) and _v.get("name") and _v.get("modifiedTime"):
+                        sync_meta_by_name[str(_v["name"])] = str(_v["modifiedTime"])
+        except Exception:
+            pass
+
+    def _ts_of(info_tup):
+        p, mt = info_tup if isinstance(info_tup, (list, tuple)) and len(info_tup) >= 2 else (None, 0)
+        if not p or not os.path.exists(p):
+            return None
+        marker = str(p) + ".drive_mtime"
+        if os.path.exists(marker):
+            try:
+                txt = open(marker, "r", encoding="utf-8").read().strip()
+                if txt:
+                    return txt
+            except Exception:
+                pass
+        # クラウド同期フォルダまたはBASE_DIR複製ファイルでも _sync_meta.json の実Drive modifiedTime を優先（DL時刻による偽最新を防止！）
+        try:
+            bn = os.path.basename(p)
+            if bn in sync_meta_by_name and (
+                os.path.abspath(p).startswith(os.path.abspath(GDRIVE_SYNC_DIR))
+                or os.path.abspath(p).startswith(os.path.abspath(BASE_DIR))
+            ):
+                return sync_meta_by_name[bn]
+        except Exception:
+            pass
+        return mt if mt and mt > 0 else os.path.getmtime(p)
+    return {
+        "aoyama_ts": _ts_of(ao_info),
+        "nagoya_ts": _ts_of(ng_info),
+        "kakuho_ts": _ts_of(kk_info),
+        "hacchu_ts": _ts_of(hc_info),
+    }
+
+
 def ensure_inventory_masters():
     global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
     if "inventory" not in _loaded_master_flags:
@@ -5454,6 +5538,11 @@ _qp_staff_str = _qp_staff_raw[0] if isinstance(_qp_staff_raw, list) else str(_qp
 _qp_staff_norm = convert_staff_name(_qp_staff_str.strip()) if _qp_staff_str.strip() else ""
 if "_bookmark_staff_sel" not in st.session_state:
     st.session_state["_bookmark_staff_sel"] = _qp_staff_norm if _qp_staff_norm in _valid_staff_names else "（指定なし）"
+
+_qp_mobile_raw = st.query_params.get("mobile", "")
+_qp_mobile_str = _qp_mobile_raw[0] if isinstance(_qp_mobile_raw, list) else str(_qp_mobile_raw)
+if "mobile_opt_toggle" not in st.session_state and _qp_mobile_str.strip().lower() in ("1", "true", "yes", "on"):
+    st.session_state["mobile_opt_toggle"] = True
 
 _cur_bm_staff_preview = "" if st.session_state.get("_bookmark_staff_sel", "（指定なし）") == "（指定なし）" else st.session_state.get("_bookmark_staff_sel", "")
 is_mobile_view = bool(st.session_state.get("mobile_opt_toggle", False))
@@ -5755,6 +5844,16 @@ VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
 _qp_view_raw = st.query_params.get("view", "")
 _qp_view = _qp_view_raw[0] if isinstance(_qp_view_raw, list) else str(_qp_view_raw)
+if _qp_view.strip().lower() in ("stock", "在庫", "在庫チャット"):
+    _qp_view = AI_ASSISTANT_VIEW_NAME
+    if not st.session_state.get("_qp_stock_applied"):
+        st.session_state["_qp_stock_applied"] = True
+        st.session_state["_ai_stock_quick_mode"] = True
+        st.session_state["active_view_mode"] = AI_ASSISTANT_VIEW_NAME
+        try:
+            st.query_params["view"] = AI_ASSISTANT_VIEW_NAME
+        except Exception:
+            pass
 if _qp_view == '🚚 Amazon FBA出荷実績（SP-API）':
     _qp_view = '📦 Amazon注文・FBA出荷実績（SP-API）'
 if st.session_state.get("active_view_mode") == '🚚 Amazon FBA出荷実績（SP-API）':
@@ -5954,6 +6053,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
     ensure_customer_master()
     ensure_hanko()
     ensure_raw_prod_title_map()
+    ensure_inventory_masters()
 elif view_type == '🚀 次回値上げ・価格改定シミュレーター':
     ensure_cost_master()
     ensure_member_price_master()
@@ -5988,6 +6088,7 @@ elif view_type == '🏛️ 営業会議ダッシュボード（統合版）':
 elif view_type == AI_ASSISTANT_VIEW_NAME:
     ensure_cost_master()
     ensure_member_price_master()
+    ensure_lotmember_and_group_masters()
     ensure_jan_master()
     ensure_customer_master()
     ensure_target_master()
@@ -6032,7 +6133,7 @@ else:
             st.write("")
             st.info(f"📦 ロジザード登録: **{len(logi_inv_map):,} 品番** | 🔒 弥生確保: **{len(yayoi_kakuho_map):,} 品番** | 📋 発注検討表: **{len(hacchu_master_map):,} 品番**")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)']:
+        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME]:
             st.write("")
             quick_choice = '当月'
         else:
@@ -6228,13 +6329,26 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "cost_master_dict": cost_master_dict,
         "jan_master_dict": jan_master_dict,
         "jan_title_dict": jan_title_dict,
+        "jan_std_price_dict": jan_std_price_dict,
         "member_cust_sku_map": member_cust_sku_map,
         "member_default_min_map": member_default_min_map,
         "rank_price_master_map": rank_price_master_map,
         "est_cust_rank_map": est_cust_rank_map,
+        "est_cust_options": est_cust_options,
+        "member_group_master_dict": member_group_master_dict,
+        "lotmember_sku_meta_dict": lotmember_sku_meta_dict,
+        "lookup_group_info_by_comp": lookup_group_info_by_comp,
+        "create_lotmember_csv_bytes": create_lotmember_csv_bytes,
+        "max_date": max_date,
+        "EST_RANK_MULTIPLIERS": EST_RANK_MULTIPLIERS,
+        "_normalize_cust_rank_label": _normalize_cust_rank_label,
         "logi_inv_map": logi_inv_map,
         "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
+        "inv_files_meta": _get_inv_files_meta_for_freshness(),
+        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "is_mobile_view": is_mobile_view,
         "_norm_comp_key_strict": _norm_comp_key_strict,
         "render_universal_table": render_universal_table,
         "BASE_DIR": BASE_DIR,
@@ -6300,44 +6414,57 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
 
 @st.dialog("📦 商品別 在庫・確保数・発注検討ステータス詳細", width="large")
 def show_product_inventory_dialog(sku_code, prod_name):
+    import html as _html_dlg
+    from core.inventory_calc import compute_pseudo_rt_sku_stock, evaluate_four_source_freshness, sanitize_b2b_orders_for_rt_stock
     ensure_inventory_masters()
-    l_info = logi_inv_map.get(sku_code, {})
-    h_info = hacchu_master_map.get(sku_code, {})
-    y_res = yayoi_kakuho_map.get(sku_code, h_info.get("sheet_yayoi_res", 0))
-
-    if sku_code in logi_inv_map:
-        good_q = l_info.get("good_qty", 0)
-        ao_good = l_info.get("aoyama_good", 0)
-        ng_good = l_info.get("nagoya_good", 0)
-        uninsp_q = l_info.get("uninspected_qty", 0)
-        total_logi_q = good_q + uninsp_q
-        logi_res_q = l_info.get("reserved_logi", 0)
-        inc_q = max(l_info.get("incoming_qty", 0), h_info.get("sheet_incoming", 0))
-        wh_str = "/".join(sorted(list(l_info.get("wh_set", set())))) or h_info.get("center", "-")
-    else:
-        good_q = h_info.get("sheet_logi_stock", 0)
-        ao_good, ng_good, uninsp_q = 0, 0, 0
-        total_logi_q = good_q
-        logi_res_q = h_info.get("sheet_logi_res", 0)
-        inc_q = h_info.get("sheet_incoming", 0)
-        wh_str = h_info.get("center", "-")
-
-    ord_pt = int(round(h_info.get("order_point", 0)))
-    free_after_inc = (total_logi_q + inc_q) - y_res
+    sk_clean = clean_code_str(sku_code)
+    h_info = hacchu_master_map.get(sk_clean, {})
+    _f_meta = _get_inv_files_meta_for_freshness()
+    _b2b_d = _load_b2b_cache_for_rt_stock()
+    _fresh_d = evaluate_four_source_freshness(
+        aoyama_ts=_f_meta.get("aoyama_ts"),
+        nagoya_ts=_f_meta.get("nagoya_ts"),
+        b2b_updated_at=_b2b_d.get("updated_at"),
+        kakuho_ts=_f_meta.get("kakuho_ts"),
+        hacchu_ts=_f_meta.get("hacchu_ts"),
+    )
+    _b2b_rt = sanitize_b2b_orders_for_rt_stock(_b2b_d.get("orders_map") or {}, anchor_dt=_fresh_d.get("anchor_dt"))
+    _stk = compute_pseudo_rt_sku_stock(
+        sk_clean,
+        req_qty=1,
+        logi_inv_map=logi_inv_map,
+        yayoi_kakuho_map=yayoi_kakuho_map,
+        hacchu_master_map=hacchu_master_map,
+        jan_title_dict=jan_title_dict,
+        b2b_rt_summary=_b2b_rt,
+        freshness_info=_fresh_d,
+    )
+    good_q = int(_stk["good_qty"])
+    avail_q = int(_stk["avail_qty"])
+    ao_good = int(_stk["aoyama_avail"])
+    ng_good = int(_stk["nagoya_avail"])
+    uninsp_q = int(_stk["uninspected_qty"])
+    logi_res_q = int(_stk["reserved_logi"])
+    inc_q = int(_stk["incoming_qty"])
+    y_res = int(_stk["yayoi_res"])
+    b2b_ded = int(_stk["b2b_net_deduct"])
+    wh_str = str(_stk["wh_str"])
+    ord_pt = int(_stk["order_point"])
+    free_after_inc = int(_stk["after_inc"])
     order_diff = free_after_inc - ord_pt
     res_gap = logi_res_q - y_res
-    inc_date_str = h_info.get("incoming_date", "-") or "-"
-    note_str = h_info.get("decision") or h_info.get("prev_note") or "-"
+    inc_date_str = str(_stk["incoming_date"] or "-")
+    note_str = str(_stk["decision_memo"] or "-")
 
     dt_30_ago = pd.Timestamp(max_date) - pd.Timedelta(days=30)
     dt_90_ago = pd.Timestamp(max_date) - pd.Timedelta(days=90)
-    sub_s = df[df["商品コード"] == sku_code] if not df.empty else pd.DataFrame()
+    sub_s = df[df["商品コード"] == sk_clean] if not df.empty else pd.DataFrame()
     q_30 = int(sub_s[sub_s["日付_dt"] >= dt_30_ago]["数量"].sum()) if not sub_s.empty else 0
     q_90 = int(sub_s[sub_s["日付_dt"] >= dt_90_ago]["数量"].sum()) if not sub_s.empty else 0
-    daily_avg = q_90 / 90.0 if q_90 > 0 else (h_info.get("term77_qty", 0) / 365.0)
+    daily_avg = q_90 / 90.0 if q_90 > 0 else (clean_num(h_info.get("term77_qty", 0)) / 365.0)
     days_left_str = f"約 {int(round(max(0, free_after_inc) / daily_avg))} 日分" if daily_avg > 0 else "-"
 
-    if h_info.get("discontinued") == "処分品":
+    if _stk["is_discontinued"]:
         badge_html = "<span style='background:#64748b; color:white; padding:4px 10px; border-radius:4px; font-weight:bold;'>⏹️ 処分品</span>"
     elif free_after_inc < 0:
         badge_html = "<span style='background:#dc2626; color:white; padding:4px 10px; border-radius:4px; font-weight:bold;'>🚨 確保割れ（在庫不足）</span>"
@@ -6346,49 +6473,60 @@ def show_product_inventory_dialog(sku_code, prod_name):
     else:
         badge_html = "<span style='background:#16a34a; color:white; padding:4px 10px; border-radius:4px; font-weight:bold;'>✅ 在庫適正</span>"
 
-    st.markdown(f"#### 🎯 【{sku_code}】 {prod_name} &nbsp; {badge_html}", unsafe_allow_html=True)
+    st.markdown(f"#### 🎯 【{_html_dlg.escape(sk_clean)}】 {_html_dlg.escape(str(prod_name or _stk['name']))} &nbsp; {badge_html}", unsafe_allow_html=True)
 
-    st.markdown(f"""
-    <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; margin-top:10px; margin-bottom:12px;">
-        <div style="border:1px solid #cbd5e1; border-top:4px solid #2563eb; border-radius:6px; padding:10px; background:#f8fafc;">
-            <div style="font-size:12px; color:#475569;">📦 ロジザード良品在庫</div>
-            <div style="font-size:20px; font-weight:bold; color:#0f172a; margin-top:2px;">{good_q:,} 個</div>
-            <div style="font-size:11px; color:#64748b; margin-top:2px;">青山: <b>{ao_good:,}</b> / 名古屋: <b>{ng_good:,}</b> (倉庫:{wh_str})</div>
-        </div>
-        <div style="border:1px solid #cbd5e1; border-top:4px solid #0284c7; border-radius:6px; padding:10px; background:#f8fafc;">
-            <div style="font-size:12px; color:#475569;">🚢 未検品 ・ 入荷予定</div>
-            <div style="font-size:20px; font-weight:bold; color:#0f172a; margin-top:2px;">未検: {uninsp_q:,} / 入荷: {inc_q:,}</div>
-            <div style="font-size:11px; color:#64748b; margin-top:2px;">入荷予定日: <b>{inc_date_str}</b></div>
-        </div>
-        <div style="border:1px solid #cbd5e1; border-top:4px solid #dc2626; border-radius:6px; padding:10px; background:#fef2f2;">
-            <div style="font-size:12px; color:#991b1b;">🔒 弥生 確保数（引当残）</div>
-            <div style="font-size:20px; font-weight:bold; color:#dc2626; margin-top:2px;">{y_res:,} 個</div>
-            <div style="font-size:11px; color:#7f1d1d; margin-top:2px;">ロジ確保分: <b>{logi_res_q:,}</b> (ズレ: {res_gap:+,})</div>
-        </div>
-        <div style="border:1px solid #cbd5e1; border-top:4px solid #16a34a; border-radius:6px; padding:10px; background:#f0fdf4;">
-            <div style="font-size:12px; color:#166534;">✅ 有効フリー在庫（販売可能）</div>
-            <div style="font-size:20px; font-weight:bold; color:{'#dc2626' if free_after_inc < 0 else '#15803d'}; margin-top:2px;">{free_after_inc:,} 個</div>
-            <div style="font-size:11px; color:#14532d; margin-top:2px;">直近30日出荷: <b>{q_30:,}個</b> (在庫目安: {days_left_str})</div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        "".join([
+            '<div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; margin-top:10px; margin-bottom:12px;">',
+            '<div style="border:1px solid #cbd5e1; border-top:4px solid #2563eb; border-radius:6px; padding:10px; background:#f8fafc;">',
+            '<div style="font-size:12px; color:#475569;">📦 ロジザード出荷可能（良品）</div>',
+            f'<div style="font-size:20px; font-weight:bold; color:#0f172a; margin-top:2px;">{avail_q:,} 個 <span style="font-size:12px; color:#64748b;">(良品{good_q:,})</span></div>',
+            f'<div style="font-size:11px; color:#64748b; margin-top:2px;">青山: <b>{ao_good:,}</b> / 名古屋: <b>{ng_good:,}</b> (倉庫:{_html_dlg.escape(wh_str)})</div>',
+            '</div>',
+            '<div style="border:1px solid #cbd5e1; border-top:4px solid #0284c7; border-radius:6px; padding:10px; background:#f8fafc;">',
+            '<div style="font-size:12px; color:#475569;">🚢 未検品 ・ 入荷予定</div>',
+            f'<div style="font-size:20px; font-weight:bold; color:#0f172a; margin-top:2px;">未検: {uninsp_q:,} / 入荷: {inc_q:,}</div>',
+            f'<div style="font-size:11px; color:#64748b; margin-top:2px;">入荷予定日: <b>{_html_dlg.escape(inc_date_str)}</b></div>',
+            '</div>',
+            '<div style="border:1px solid #cbd5e1; border-top:4px solid #dc2626; border-radius:6px; padding:10px; background:#fef2f2;">',
+            '<div style="font-size:12px; color:#991b1b;">🔒 弥生確保 / B2B差引</div>',
+            f'<div style="font-size:20px; font-weight:bold; color:#dc2626; margin-top:2px;">{y_res:,} / {b2b_ded:,}</div>',
+            f'<div style="font-size:11px; color:#7f1d1d; margin-top:2px;">ロジ確保分: <b>{logi_res_q:,}</b> (ズレ: {res_gap:+,})</div>',
+            '</div>',
+            '<div style="border:1px solid #cbd5e1; border-top:4px solid #16a34a; border-radius:6px; padding:10px; background:#f0fdf4;">',
+            '<div style="font-size:12px; color:#166534;">✅ 有効フリー在庫（疑似RT即納 {_stk["rt_imm_free"]:,}）</div>',
+            f'<div style="font-size:20px; font-weight:bold; color:{"#dc2626" if free_after_inc < 0 else "#15803d"}; margin-top:2px;">{free_after_inc:,} 個</div>',
+            f'<div style="font-size:11px; color:#14532d; margin-top:2px;">直近30日出荷: <b>{q_30:,}個</b> (在庫目安: {_html_dlg.escape(days_left_str)})</div>',
+            '</div>',
+            '</div>',
+        ]),
+        unsafe_allow_html=True,
+    )
 
-    st.markdown(f"""
-    <div class="total-card" style="margin-bottom:12px; font-size:13px;">
-        <b>📊 発注検討表データ</b> &nbsp;|&nbsp;
-        <b>発注点(5ヶ月):</b> {ord_pt:,} 個 &nbsp;|&nbsp;
-        <b>発注検討差(フリー在庫 − 発注点):</b> <span style="color:{'#dc2626' if order_diff < 0 else '#15803d'}; font-weight:bold; font-size:15px;">{order_diff:+,} 個</span> &nbsp;|&nbsp;
-        <b>丸藤確保:</b> {h_info.get('marufuji_res', 0):,} 個 &nbsp;|&nbsp;
-        <b>リンベル確保:</b> {h_info.get('ringbell_res', 0):,} 個 &nbsp;|&nbsp;
-        <b>決定事項・備考:</b> <span style="color:#1e40af; font-weight:bold;">{note_str}</span>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        "".join([
+            '<div class="total-card" style="margin-bottom:12px; font-size:13px;">',
+            '<b>📊 発注検討表データ</b> &nbsp;|&nbsp; ',
+            f'<b>発注点(5ヶ月):</b> {ord_pt:,} 個 &nbsp;|&nbsp; ',
+            f'<b>発注検討差(フリー在庫 − 発注点):</b> <span style="color:{"#dc2626" if order_diff < 0 else "#15803d"}; font-weight:bold; font-size:15px;">{order_diff:+,} 個</span> &nbsp;|&nbsp; ',
+            f'<b>丸藤確保:</b> {int(clean_num(h_info.get("marufuji_res", 0))):,} 個 &nbsp;|&nbsp; ',
+            f'<b>リンベル確保:</b> {int(clean_num(h_info.get("ringbell_res", 0))):,} 個 &nbsp;|&nbsp; ',
+            f'<b>決定事項・備考:</b> <span style="color:#1e40af; font-weight:bold;">{_html_dlg.escape(note_str)}</span>',
+            '</div>',
+        ]),
+        unsafe_allow_html=True,
+    )
 
     st.markdown("##### 🔒 弥生・在庫確保の得意先別内訳（受注日が新しい順）")
-    if not yayoi_kakuho_df.empty:
-        sub_k = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"] == sku_code].sort_values(by=["受注日", "受注番号"], ascending=[False, False]).reset_index(drop=True)
-        if not sub_k.empty:
-            render_universal_table(sub_k[["受注日", "受注番号", "得意先名", "担当者", "倉庫", "確保残数", "納入期日", "備考"]], max_h=260)
+    if yayoi_kakuho_df is not None and not yayoi_kakuho_df.empty and "商品コード" in yayoi_kakuho_df.columns:
+        sub_k = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].map(clean_code_str) == sk_clean]
+        sort_kc = [c for c in ("受注日", "受注番号") if c in sub_k.columns]
+        if sort_kc:
+            sub_k = sub_k.sort_values(by=sort_kc, ascending=[False] * len(sort_kc))
+        sub_k = sub_k.reset_index(drop=True)
+        disp_kc = [c for c in ("受注日", "受注番号", "得意先名", "担当者", "倉庫", "確保残数", "納入期日", "備考") if c in sub_k.columns]
+        if not sub_k.empty and disp_kc:
+            render_universal_table(sub_k[disp_kc], max_h=260)
         else:
             st.info("現在、弥生で確保（受注残）されている明細はありません。")
     else:
@@ -6658,6 +6796,15 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         "get_next_smaregi_order_id": get_next_smaregi_order_id,
         "_consume_smaregi_order_id": _consume_smaregi_order_id,
         "create_smaregi_order_csv_bytes": create_smaregi_order_csv_bytes,
+        "logi_inv_map": logi_inv_map,
+        "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
+        "hacchu_master_map": hacchu_master_map,
+        "inv_files_meta": _get_inv_files_meta_for_freshness(),
+        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "is_mobile_view": is_mobile_view,
+        "max_date": max_date,
+        "render_universal_table": render_universal_table,
     })
 
 # ========================================================
@@ -7117,7 +7264,11 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
         "yayoi_kakuho_df": yayoi_kakuho_df,
         "logi_inv_map": logi_inv_map,
         "yayoi_kakuho_map": yayoi_kakuho_map,
+        "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
+        "inv_files_meta": _get_inv_files_meta_for_freshness(),
+        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "is_mobile_view": is_mobile_view,
         "clear_all_app_caches": clear_all_app_caches,
         "_norm_ymd10_global": _norm_ymd10_global,
         "_get_b2b_unship_for_period": _get_b2b_unship_for_period,

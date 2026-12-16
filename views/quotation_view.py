@@ -18,6 +18,14 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from core.normalizers import STAFF_MAP, _now_jst_safe, clean_num
+from views.chat_datagen_panels import (
+    _apply_customer_info_to_quote_state,
+    render_clearance_and_proposal_studio,
+    render_lotmember_natural_input_bar,
+    render_parent_sku_color_replace_panel,
+    render_quote_natural_input_bar,
+    render_unregistered_99999_price_guide,
+)
 
 
 EST_UNREGISTERED_LABEL = "登録無し"
@@ -361,6 +369,11 @@ def render_quotation_view(ctx):
     get_next_smaregi_order_id = ctx["get_next_smaregi_order_id"]
     _consume_smaregi_order_id = ctx["_consume_smaregi_order_id"]
     create_smaregi_order_csv_bytes = ctx["create_smaregi_order_csv_bytes"]
+    logi_inv_map = ctx.get("logi_inv_map") or {}
+    yayoi_kakuho_map = ctx.get("yayoi_kakuho_map") or {}
+    hacchu_master_map = ctx.get("hacchu_master_map") or {}
+    max_date = ctx.get("max_date")
+    render_universal_table = ctx.get("render_universal_table")
 
     code_to_name_map, all_calc_codes = _build_simulator_master_cache(
         len(df), member_p_mtime, df, jan_title_dict, cost_master_dict, jan_master_dict, member_default_min_map, lotmember_sku_meta_dict
@@ -441,17 +454,90 @@ def render_quotation_view(ctx):
     staff_Filter_list = [e for e in st.session_state.saved_estimates if est_staff == "（すべて表示）" or e.get("staff", "") == est_staff or (est_staff in str(e.get("hitokoto", "")))]
     tab_opt_new = "📝 新規見積作成・シミュレーター"
     tab_opt_lot = "🏷️ 加盟店価格登録CSV作成（item_class_lotmember）"
+    tab_opt_special = "🔥 特価リスト＆バイヤー提案Excel（処分品・不動在庫）"
     tab_opt_list = f"📋 保存済み見積一覧・スマレジ注文CSV出力（{len(staff_Filter_list)}件）"
-    if "est_active_tab_v3" in st.session_state and st.session_state["est_active_tab_v3"] not in [tab_opt_new, tab_opt_lot, tab_opt_list]:
+
+    # AI営業アシスタント等からの1タップ転送（ウィジェット描画前に安全反映）
+    _ai_xfer = st.session_state.pop("_ai_transfer_to_quote", None)
+    if isinstance(_ai_xfer, dict):
+        _x_tab = _ai_xfer.get("tab", "quote")
+        if _x_tab == "lot":
+            st.session_state["est_active_tab_v3"] = tab_opt_lot
+            if _ai_xfer.get("raw_text"):
+                st.session_state[f"_pending_lot_nat_txt_{s_key}"] = str(_ai_xfer["raw_text"])
+            if _ai_xfer.get("company"):
+                st.session_state[f"_pending_lot_comp_{s_key}"] = _ai_xfer["company"]
+            if _ai_xfer.get("variant_choices"):
+                st.session_state[f"_lot_nat_variants_{s_key}"] = {
+                    "company": str(_ai_xfer.get("company") or ""),
+                    "base_items": list(_ai_xfer.get("items") or []),
+                    "variants": list(_ai_xfer["variant_choices"]),
+                    "unresolved": [],
+                    "_open_modal": True,
+                }
+            if _ai_xfer.get("lot_records"):
+                st.session_state[f"lotmember_items_{s_key}"] = list(_ai_xfer["lot_records"])
+                st.session_state[f"lotmember_ver_{s_key}"] = int(st.session_state.get(f"lotmember_ver_{s_key}", 0)) + 1
+        elif _x_tab == "special":
+            st.session_state["est_active_tab_v3"] = tab_opt_special
+            if _ai_xfer.get("bp_skus"):
+                st.session_state[f"_bp_target_skus_{s_key}"] = list(_ai_xfer["bp_skus"])
+        else:
+            st.session_state["est_active_tab_v3"] = tab_opt_new
+            if _ai_xfer.get("raw_text"):
+                st.session_state[f"_pending_quote_nat_txt_{s_key}"] = str(_ai_xfer["raw_text"])
+            if _ai_xfer.get("company"):
+                st.session_state[f"_pending_quote_comp_{s_key}"] = str(_ai_xfer["company"])
+            if _ai_xfer.get("variant_choices"):
+                st.session_state[f"_qnat_variants_{s_key}"] = {
+                    "company": str(_ai_xfer.get("company") or ""),
+                    "mode": "replace" if not _ai_xfer.get("items") else "append",
+                    "base_items": list(_ai_xfer.get("items") or []),
+                    "replaced_done": bool(_ai_xfer.get("items")),
+                    "variants": list(_ai_xfer["variant_choices"]),
+                    "unresolved": [],
+                    "_open_modal": True,
+                }
+            if _ai_xfer.get("items"):
+                _xfer_rows = []
+                _xc = str(_ai_xfer.get("company") or "")
+                for _xi in _ai_xfer["items"]:
+                    _xsk = str(_xi.get("sku", "")).strip()
+                    if not _xsk:
+                        continue
+                    _xq = max(1, int(clean_num(_xi.get("qty", 1))))
+                    _xn, _xj, _xp, _xco, _xm, _xr = get_sku_details(_xsk, "AUTO", _xc)
+                    if _xi.get("price") is not None and int(clean_num(_xi.get("price"))) > 0:
+                        _xp = int(clean_num(_xi["price"]))
+                        _xr = EST_MANUAL_LABEL
+                    _xtot = _xq * int(_xp)
+                    _xprof = _xtot - (_xq * int(_xco))
+                    _xfer_rows.append({
+                        "選択": False, "商品コード": _xsk, "商品名": _xn, "JANコード": str(_xj or ""),
+                        "最低下代": int(_xm), "適用ランク": _xr, "数量": _xq, "見積単価": int(_xp),
+                        "合計金額": _xtot, "単価原価": int(_xco), "粗利額": _xprof,
+                        "粗利率": f"{(_xprof / _xtot * 100):.1f}%" if _xtot > 0 else "-",
+                    })
+                if _xfer_rows:
+                    st.session_state[k_items] = _xfer_rows
+                    st.session_state[k_ver] += 1
+
+    _pend_tab = st.session_state.pop("_pending_est_active_tab_v3", None)
+    if _pend_tab:
+        st.session_state["est_active_tab_v3"] = _pend_tab
+
+    if "est_active_tab_v3" in st.session_state and st.session_state["est_active_tab_v3"] not in [tab_opt_new, tab_opt_lot, tab_opt_special, tab_opt_list]:
         if str(st.session_state["est_active_tab_v3"]).startswith("📋"):
             st.session_state["est_active_tab_v3"] = tab_opt_list
+        elif str(st.session_state["est_active_tab_v3"]).startswith("🔥"):
+            st.session_state["est_active_tab_v3"] = tab_opt_special
         elif str(st.session_state["est_active_tab_v3"]).startswith("🏷️"):
             st.session_state["est_active_tab_v3"] = tab_opt_lot
         else:
             st.session_state["est_active_tab_v3"] = tab_opt_new
 
     with col_menu_left:
-        tab_choice = st.radio("機能メニュー", [tab_opt_new, tab_opt_lot, tab_opt_list], horizontal=True, key="est_active_tab_v3")
+        tab_choice = st.radio("機能メニュー", [tab_opt_new, tab_opt_lot, tab_opt_special, tab_opt_list], horizontal=True, key="est_active_tab_v3")
 
     if tab_choice == tab_opt_lot:
         st.markdown(f"##### 🏷️ 加盟店価格登録用CSV作成（`item_class_lotmember.csv`） &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
@@ -462,14 +548,54 @@ def render_quotation_view(ctx):
 
         grp_comp_list = [k for k in member_group_master_dict.keys() if not re.search(r'^\s*$', str(k))]
         default_nascom_idx = grp_comp_list.index("株式会社ナスコム") if "株式会社ナスコム" in grp_comp_list else 0
+        _pend_lot_c = st.session_state.pop(f"_pending_lot_comp_{s_key}", None)
+        if _pend_lot_c and _pend_lot_c in grp_comp_list:
+            st.session_state[f"lot_comp_sel_{s_key}"] = _pend_lot_c
+
+        def _on_lot_comp_change():
+            new_lc = st.session_state.get(f"lot_comp_sel_{s_key}", "")
+            if st.session_state.get(lot_items_key):
+                for _it_lc in st.session_state[lot_items_key]:
+                    _sk_lc = str(_it_lc.get("商品コード", "")).strip()
+                    if not _sk_lc:
+                        continue
+                    _cur_lp = int(clean_num(get_lot_price_for_comp_sku(new_lc, _sk_lc)))
+                    _it_lc["登録区分"] = "更新 (u)" if _cur_lp > 0 else "新規 (n)"
+                st.session_state[lot_ver_key] = int(st.session_state.get(lot_ver_key, 0)) + 1
+
         c_lot1, c_lot2, c_lot3 = st.columns([2.2, 1.0, 1.0])
         with c_lot1:
-            sel_lot_comp = st.selectbox("🏢 登録対象の会社名（加盟店グループ管理マスタ）", grp_comp_list if grp_comp_list else ["株式会社ナスコム"], index=default_nascom_idx, key=f"lot_comp_sel_{s_key}")
+            sel_lot_comp = st.selectbox(
+                "🏢 登録対象の会社名（加盟店グループ管理マスタ）",
+                grp_comp_list if grp_comp_list else ["株式会社ナスコム"],
+                index=default_nascom_idx,
+                key=f"lot_comp_sel_{s_key}",
+                on_change=_on_lot_comp_change,
+            )
         grp_info = lookup_group_info_by_comp(sel_lot_comp, member_group_master_dict)
         with c_lot2:
             in_grp_no = st.text_input("F列：グループ連番（自動反映）", value=grp_info.get("group_no", ""), key=f"lot_grp_no_{sel_lot_comp}_{s_key}")
         with c_lot3:
             in_mem_cd = st.text_input("G列：加盟店コード（自動反映）", value=grp_info.get("member_code", ""), key=f"lot_mem_cd_{sel_lot_comp}_{s_key}")
+
+        render_lotmember_natural_input_bar(
+            s_key=s_key,
+            sel_lot_comp=sel_lot_comp,
+            grp_comp_list=grp_comp_list,
+            all_calc_codes=all_calc_codes,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            member_cust_sku_map=member_cust_sku_map,
+            cost_master_dict=cost_master_dict,
+            member_default_min_map=member_default_min_map,
+            excluded_skus=EST_EXCLUDED_SKUS,
+            norm_comp_fn=_norm_comp_key_strict,
+            resolve_lot_price_fn=get_lot_price_for_comp_sku,
+            resolve_sku_details_fn=get_sku_details,
+            render_universal_table_fn=render_universal_table,
+            lot_items_key=lot_items_key,
+            lot_ver_key=lot_ver_key,
+        )
 
         REG_TYPE_OPTIONS = ["新規 (n)", "更新 (u)"]
 
@@ -599,6 +725,21 @@ def render_quotation_view(ctx):
             st.session_state[lot_items_key] = updated_lot_records
 
         if updated_lot_records:
+            render_parent_sku_color_replace_panel(
+                s_key=s_key,
+                target_comp=sel_lot_comp,
+                updated_records=updated_lot_records,
+                all_calc_codes=all_calc_codes,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                get_sku_details_fn=get_sku_details,
+                k_items=lot_items_key,
+                k_ver=lot_ver_key,
+                is_lot_mode=True,
+                resolve_lot_price_fn=get_lot_price_for_comp_sku,
+            )
             l_df = pd.DataFrame(updated_lot_records)
             avg_margin = (l_df["粗利額"].sum() / l_df["登録単価"].sum() * 100) if l_df["登録単価"].sum() > 0 else 0.0
             st.markdown(f"""
@@ -620,10 +761,76 @@ def render_quotation_view(ctx):
                 key=f"dl_lotmember_csv_{s_key}"
             )
 
+    elif tab_choice == tab_opt_special:
+        lot_items_key = f"lotmember_items_{s_key}"
+        lot_ver_key = f"lotmember_ver_{s_key}"
+        if lot_items_key not in st.session_state: st.session_state[lot_items_key] = []
+        if lot_ver_key not in st.session_state: st.session_state[lot_ver_key] = 0
+        grp_comp_list = [k for k in member_group_master_dict.keys() if not re.search(r'^\s*$', str(k))]
+        render_clearance_and_proposal_studio(
+            s_key=s_key,
+            est_staff=est_staff,
+            df=df,
+            max_date=max_date,
+            all_calc_codes=all_calc_codes,
+            est_cust_options=est_cust_options,
+            grp_comp_list=grp_comp_list,
+            member_group_master_dict=member_group_master_dict,
+            cost_master_dict=cost_master_dict,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            jan_std_price_dict=jan_std_price_dict,
+            member_cust_sku_map=member_cust_sku_map,
+            member_default_min_map=member_default_min_map,
+            lotmember_sku_meta_dict=lotmember_sku_meta_dict,
+            logi_inv_map=logi_inv_map,
+            yayoi_kakuho_map=yayoi_kakuho_map,
+            hacchu_master_map=hacchu_master_map,
+            excluded_skus=EST_EXCLUDED_SKUS,
+            norm_comp_fn=_norm_comp_key_strict,
+            lookup_group_info_by_comp=lookup_group_info_by_comp,
+            resolve_lot_price_fn=get_lot_price_for_comp_sku,
+            get_sku_details_fn=get_sku_details,
+            create_lotmember_csv_bytes_fn=create_lotmember_csv_bytes,
+            render_universal_table_fn=render_universal_table,
+            lot_items_key=lot_items_key,
+            lot_ver_key=lot_ver_key,
+            code_to_name_map=code_to_name_map,
+            raw_prod_title_map=raw_prod_title_map,
+        )
+
     elif tab_choice.startswith("📝"):
-        st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
         cust_options = est_cust_options
         cust_lookup = est_cust_lookup
+
+        _pend_qc = st.session_state.pop(f"_pending_quote_comp_{s_key}", None)
+        if _pend_qc:
+            _apply_customer_info_to_quote_state(
+                _pend_qc, cust_lookup,
+                k_sel_c=k_sel_c, k_comp=k_comp, k_person=k_person, k_post=k_post, k_addr=k_addr,
+                k_s_comp=k_s_comp, k_s_person=k_s_person, k_s_post=k_s_post, k_s_addr=k_s_addr, k_s_tel=k_s_tel,
+            )
+
+        render_quote_natural_input_bar(
+            s_key=s_key,
+            all_calc_codes=all_calc_codes,
+            est_cust_options=cust_options,
+            cust_lookup=cust_lookup,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            logi_inv_map=logi_inv_map,
+            yayoi_kakuho_map=yayoi_kakuho_map,
+            hacchu_master_map=hacchu_master_map,
+            excluded_skus=EST_EXCLUDED_SKUS,
+            norm_comp_fn=_norm_comp_key_strict,
+            get_sku_details_fn=get_sku_details,
+            render_universal_table_fn=render_universal_table,
+            k_items=k_items,
+            k_ver=k_ver,
+            current_comp=st.session_state.get(k_comp, ""),
+        )
+
+        st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
 
         def _recalc_items_for_customer(target_comp_name):
             if st.session_state[k_items]:
@@ -854,14 +1061,42 @@ def render_quotation_view(ctx):
             q_tax = int(round((q_tot_sales + q_shipping_fee) * 0.10))
             q_grand_total = q_tot_sales + q_shipping_fee + q_tax
 
-            _unreg_skus = [
+            render_parent_sku_color_replace_panel(
+                s_key=s_key,
+                target_comp=q_cust_comp,
+                updated_records=updated_records,
+                all_calc_codes=all_calc_codes,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                logi_inv_map=logi_inv_map,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                get_sku_details_fn=get_sku_details,
+                k_items=k_items,
+                k_ver=k_ver,
+            )
+
+            _unreg_skus = list(dict.fromkeys(
                 str(r["商品コード"]) for r in updated_records
                 if r.get("適用ランク") == EST_UNREGISTERED_LABEL or int(clean_num(r.get("見積単価", 0))) == EST_UNREGISTERED_PRICE
-            ]
+            ))
             if _unreg_skus:
                 st.warning(
                     f"⚠️ **価格未登録（`登録無し` / `¥99,999`）の商品が {len(_unreg_skus)} 品目あります：** `{', '.join(_unreg_skus)}`  \n"
-                    f"表の **「適用ランク」** を選ぶか、**「見積単価」** を直接入力してください（入力すると自動で手動入力へ切り替わります）。"
+                    f"下の **過去見積・過去売上ガイド** から1クリック採用するか、表の **「適用ランク」／「見積単価」** を直接修正してください。"
+                )
+                render_unregistered_99999_price_guide(
+                    s_key=s_key,
+                    target_comp=q_cust_comp,
+                    unreg_skus=_unreg_skus,
+                    saved_estimates=st.session_state.saved_estimates,
+                    df=df,
+                    cost_master_dict=cost_master_dict,
+                    member_default_min_map=member_default_min_map,
+                    norm_comp_fn=_norm_comp_key_strict,
+                    k_items=k_items,
+                    k_ver=k_ver,
+                    render_universal_table_fn=render_universal_table,
+                    unregistered_price=EST_UNREGISTERED_PRICE,
                 )
 
             st.markdown(f"""

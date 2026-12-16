@@ -3,12 +3,13 @@
 在庫・確保数＆発注検討アラートビュー
 (app.py から Step 3-11 として分離)
 """
-from datetime import datetime
+import html as _html
 
 import pandas as pd
 import streamlit as st
 
-from core.normalizers import clean_product_name
+from core.inventory_calc import resolve_valid_incoming_qty
+from core.normalizers import _now_jst_safe, clean_code_str, clean_num, clean_product_name
 from exports.excel_export import generate_excel_bytes
 
 
@@ -19,7 +20,7 @@ INV_ALERT_COLS = [
 ]
 
 MOBILE_INV_COLS = [
-    "番号", "判定", "商品コード", "商品名", "良品在庫", "弥生確保数", "有効フリー在庫", "発注検討差",
+    "番号", "判定", "商品コード", "商品名", "良品在庫", "未検品", "入荷予定", "入荷予定日", "弥生確保数", "有効フリー在庫", "発注検討差",
 ]
 
 KAKUHO_DETAIL_COLS = [
@@ -75,33 +76,33 @@ def build_inventory_alert_df(
             continue
         l_info = logi_map.get(sku, {})
         h_info = hc_map.get(sku, {})
-        y_res = kk_map.get(sku, h_info.get("sheet_yayoi_res", 0))
+        y_res = int(clean_num(kk_map.get(sku, h_info.get("sheet_yayoi_res", 0))))
 
         if sku in logi_map:
-            good_q = l_info.get("good_qty", 0)
-            uninsp_q = l_info.get("uninspected_qty", 0)
+            good_q = int(clean_num(l_info.get("good_qty", 0)))
+            uninsp_q = int(clean_num(l_info.get("uninspected_qty", 0)))
             total_logi_q = good_q + uninsp_q
-            logi_res_q = l_info.get("reserved_logi", 0)
-            inc_q = max(l_info.get("incoming_qty", 0), h_info.get("sheet_incoming", 0))
+            logi_res_q = int(clean_num(l_info.get("reserved_logi", 0)))
+            inc_q = resolve_valid_incoming_qty(l_info.get("incoming_qty", 0), h_info.get("sheet_incoming", 0), h_info.get("incoming_date", ""))
             wh_str = "/".join(sorted(list(l_info.get("wh_set", set())))) or h_info.get("center", "-")
         else:
-            good_q = h_info.get("sheet_logi_stock", 0)
+            good_q = int(clean_num(h_info.get("sheet_logi_stock", 0)))
             uninsp_q = 0
             total_logi_q = good_q
-            logi_res_q = h_info.get("sheet_logi_res", 0)
-            inc_q = h_info.get("sheet_incoming", 0)
+            logi_res_q = int(clean_num(h_info.get("sheet_logi_res", 0)))
+            inc_q = resolve_valid_incoming_qty(0, h_info.get("sheet_incoming", 0), h_info.get("incoming_date", ""))
             wh_str = h_info.get("center", "-")
 
         p_name = code_to_name_map.get(sku, h_info.get("category", clean_product_name(l_info.get("name", sku))))
-        ord_pt = int(round(h_info.get("order_point", 0)))
+        ord_pt = int(round(clean_num(h_info.get("order_point", 0))))
         free_after_inc = (total_logi_q + inc_q) - y_res
         immediate_free = good_q - y_res
         order_diff = free_after_inc - ord_pt
         res_gap = logi_res_q - y_res
 
-        q_30 = int(sales_30_map.get(sku, 0))
-        q_90 = int(sales_90_map.get(sku, 0))
-        daily_avg = q_90 / 90.0 if q_90 > 0 else (h_info.get("term77_qty", 0) / 365.0)
+        q_30 = int(clean_num(sales_30_map.get(sku, 0)))
+        q_90 = int(clean_num(sales_90_map.get(sku, 0)))
+        daily_avg = q_90 / 90.0 if q_90 > 0 else (clean_num(h_info.get("term77_qty", 0)) / 365.0)
         days_left_str = f"{int(round(max(0, free_after_inc) / daily_avg))}日分" if daily_avg > 0 else "-"
 
         if h_info.get("discontinued") == "処分品":
@@ -110,7 +111,7 @@ def build_inventory_alert_df(
             status_lbl = "🚨 確保割れ(不足)"
         elif ord_pt > 0 and order_diff < 0:
             status_lbl = "🚨 要発注検討"
-        elif immediate_free < 0 and inc_q > 0:
+        elif immediate_free < 0 and (inc_q > 0 or uninsp_q > 0):
             status_lbl = "⏳ 入荷・検品待ち"
         else:
             status_lbl = "✅ 適正"
@@ -180,12 +181,16 @@ def select_inventory_display_df(work_inv, inv_limit, is_mobile_view=False):
 
 def build_sku_kakuho_detail_df(yayoi_kakuho_df, sku):
     """指定SKUの弥生在庫確保明細を受注日・受注番号降順で抽出する純粋関数"""
-    if yayoi_kakuho_df is None or yayoi_kakuho_df.empty or not sku:
+    sk_clean = clean_code_str(sku)
+    if yayoi_kakuho_df is None or yayoi_kakuho_df.empty or not sk_clean or "商品コード" not in yayoi_kakuho_df.columns:
         return pd.DataFrame(columns=KAKUHO_DETAIL_COLS)
-    sub = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"] == sku]
+    sub = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].map(clean_code_str) == sk_clean]
     if sub.empty:
         return pd.DataFrame(columns=KAKUHO_DETAIL_COLS)
-    sub = sub.sort_values(by=["受注日", "受注番号"], ascending=[False, False]).reset_index(drop=True)
+    sort_cs = [c for c in ("受注日", "受注番号") if c in sub.columns]
+    if sort_cs:
+        sub = sub.sort_values(by=sort_cs, ascending=[False] * len(sort_cs))
+    sub = sub.reset_index(drop=True)
     return sub[[c for c in KAKUHO_DETAIL_COLS if c in sub.columns]]
 
 
@@ -222,18 +227,21 @@ def render_inventory_alert_view(ctx):
     short_cnt = len(inv_df[inv_df["有効フリー在庫"] < 0]) if not inv_df.empty else 0
     sum_c1, sum_c2 = st.columns([4.0, 1.2])
     with sum_c1:
-        st.markdown(f"""
-        <div class="total-card" style="margin-bottom:0;">
-            <b>表示対象:</b> <span style="color:#1a73e8; font-weight:bold;">{len(work_inv):,} 品番</span> &nbsp;|&nbsp;
-            <b>🚨 要発注検討(発注点割れ):</b> <span style="color:#d93025; font-size:16px; font-weight:bold;">{alert_cnt:,} 品番</span> &nbsp;|&nbsp;
-            <b>⚠️ 確保割れ(フリー在庫マイナス):</b> <span style="color:#d93025; font-weight:bold;">{short_cnt:,} 品番</span>
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(
+            "".join([
+                '<div class="total-card" style="margin-bottom:0;">',
+                f'<b>表示対象:</b> <span style="color:#1a73e8; font-weight:bold;">{len(work_inv):,} 品番</span> &nbsp;|&nbsp; ',
+                f'<b>🚨 要発注検討(発注点割れ):</b> <span style="color:#d93025; font-size:16px; font-weight:bold;">{alert_cnt:,} 品番</span> &nbsp;|&nbsp; ',
+                f'<b>⚠️ 確保割れ(フリー在庫マイナス):</b> <span style="color:#d93025; font-weight:bold;">{short_cnt:,} 品番</span>',
+                '</div>',
+            ]),
+            unsafe_allow_html=True,
+        )
     with sum_c2:
         st.download_button(
             "📥 在庫・発注検討表をExcel保存",
             data=generate_excel_bytes(work_inv, "在庫_発注検討一覧"),
-            file_name=f"在庫_発注検討一覧_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            file_name=f"在庫_発注検討一覧_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
         )
@@ -247,15 +255,18 @@ def render_inventory_alert_view(ctx):
         row_s = inv_df[inv_df["商品コード"] == sel_insp_sku].iloc[0] if not inv_df[inv_df["商品コード"] == sel_insp_sku].empty else {}
         l_det = (logi_inv_map or {}).get(sel_insp_sku, {})
         with insp_col2:
-            st.markdown(f"""
-            <div class="total-card" style="margin-top:2px; padding:8px 14px; background:#eff6ff; border-left:5px solid #1d4ed8;">
-                <b>【{sel_insp_sku}】 {row_s.get('商品名', '')}</b> &nbsp;➔&nbsp;
-                良品: <b>{int(row_s.get('良品在庫', 0)):,}</b> (青山:{l_det.get('aoyama_good', 0):,} / 名古屋:{l_det.get('nagoya_good', 0):,}) ｜
-                未検品: <b>{int(row_s.get('未検品', 0)):,}</b> ｜
-                弥生確保: <b style="color:#d93025;">{int(row_s.get('弥生確保数', 0)):,}</b> ｜
-                有効フリー在庫: <b style="color:#16a34a; font-size:15px;">{int(row_s.get('有効フリー在庫', 0)):,} 個</b>
-            </div>
-            """, unsafe_allow_html=True)
+            st.markdown(
+                "".join([
+                    '<div class="total-card" style="margin-top:2px; padding:8px 14px; background:#eff6ff; border-left:5px solid #1d4ed8;">',
+                    f'<b>【{_html.escape(str(sel_insp_sku))}】 {_html.escape(str(row_s.get("商品名", "")))}</b> &nbsp;➔&nbsp; ',
+                    f'良品: <b>{int(clean_num(row_s.get("良品在庫", 0))):,}</b> (青山:{int(clean_num(l_det.get("aoyama_good", 0))):,} / 名古屋:{int(clean_num(l_det.get("nagoya_good", 0))):,}) ｜ ',
+                    f'未検品: <b>{int(clean_num(row_s.get("未検品", 0))):,}</b> ｜ ',
+                    f'弥生確保: <b style="color:#d93025;">{int(clean_num(row_s.get("弥生確保数", 0))):,}</b> ｜ ',
+                    f'有効フリー在庫: <b style="color:#16a34a; font-size:15px;">{int(clean_num(row_s.get("有効フリー在庫", 0))):,} 個</b>',
+                    '</div>',
+                ]),
+                unsafe_allow_html=True,
+            )
 
         sub_k_df = build_sku_kakuho_detail_df(yayoi_kakuho_df, sel_insp_sku)
         if not sub_k_df.empty:
