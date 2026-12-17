@@ -697,6 +697,7 @@ from views.ai_assistant_view import (
     execute_inventory_query,
     render_ai_assistant_view,
 )
+from views.procurement_view import PROCUREMENT_VIEW_NAME, render_procurement_view
 from views.manual_view import (
     MANUAL_VIEW_NAME,
     MANUAL_VERSION,
@@ -6041,6 +6042,7 @@ VIEW_CATEGORIES = {
     "⚡ B2B・在庫・Amazon・楽天": [
         '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
         '🏭 在庫・確保数＆発注検討アラート',
+        PROCUREMENT_VIEW_NAME,
         '🛒 アマゾン日別注文数＆利益計算出力',
         '📦 Amazon注文・FBA出荷実績（SP-API）',
         '📢 Amazon広告ROAS・損益分岐分析',
@@ -6309,6 +6311,8 @@ elif view_type == '📢 Amazon広告ROAS・損益分岐分析':
     ensure_jan_master()
 elif view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     ensure_target_master()
+elif view_type == PROCUREMENT_VIEW_NAME:
+    ensure_cost_master()  # 発注検討表: 原価マスタのみ遅延読込（在庫・確保は発注検討表側で必要分のみ読む）
 elif view_type == AI_ASSISTANT_VIEW_NAME:
     ensure_cost_master()
     ensure_member_price_master()
@@ -6379,7 +6383,7 @@ else:
             st.write("")
             st.info(f"📘 操作マニュアル **{MANUAL_VERSION}** ｜ 最終更新：**{MANUAL_UPDATED_AT}** ｜ URL直通：`?view=manual`")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME]:
+        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
             st.write("")
             quick_choice = '当月'
         else:
@@ -6494,6 +6498,18 @@ if view_type == '🏭 在庫・確保数＆発注検討アラート':
         "hacchu_master_map": hacchu_master_map,
         "is_mobile_view": is_mobile_view,
         "render_universal_table": render_universal_table,
+    })
+
+# ========================================================
+# ★ 📦 発注検討表（views/procurement_view.py へ分離・選択時のみ実行／全ユーザー共通）
+# ========================================================
+if view_type == PROCUREMENT_VIEW_NAME:
+    render_procurement_view({
+        "df": df,
+        "cost_master_dict": cost_master_dict,
+        "inv_files": get_inventory_files_info(),
+        "sync_fn": sync_all_from_gdrive,
+        "is_mobile_view": is_mobile_view,
     })
 
 # ========================================================
@@ -7356,7 +7372,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]:
+if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
     filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
 elif view_type == '✨ 新商品売上分析（直近1年）':
     true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
@@ -7380,7 +7396,7 @@ else:
         ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
         active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]:
+if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
     if exclude_smilekids_ana:
         filtered = _exclude_smilekids_cust(filtered)
         if not ly_filtered.empty:
