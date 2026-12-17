@@ -470,6 +470,9 @@ LOCAL_QUOTES_FILE = os.path.join(BASE_DIR, "saved_estimates.json")
 SAVED_MEETING_FILE = os.path.join(BASE_SHARE, "saved_meeting_sheet.json")
 LOCAL_MEETING_FILE = os.path.join(BASE_DIR, "saved_meeting_sheet.json")
 
+from core.chat_datagen import (
+    build_customer_master_entries,
+)
 from core.inventory_calc import (
     parse_logizard_dataframe_into_map,
     resolve_valid_incoming_qty,
@@ -995,13 +998,22 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
 def find_file_multidir(filename_pattern, exclude_substr=None):
     search_dirs = [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]
     best_file, best_mtime = None, 0
+    excl_list = (
+        [exclude_substr] if isinstance(exclude_substr, str)
+        else (list(exclude_substr) if exclude_substr else [])
+    )
     for d in search_dirs:
         if os.path.exists(d):
             fl = glob.glob(os.path.join(d, filename_pattern))
-            if exclude_substr and fl:
-                fl = [f for f in fl if exclude_substr not in os.path.basename(f)]
+            if fl:
+                fl = [f for f in fl if not os.path.basename(f).startswith(("~$", ".~"))]
+            if excl_list and fl:
+                fl = [f for f in fl if not any(ex in os.path.basename(f) for ex in excl_list)]
             for f in fl:
-                mt = os.path.getmtime(f)
+                try:
+                    mt = os.path.getmtime(f)
+                except Exception:
+                    continue
                 if mt > best_mtime:
                     best_file, best_mtime = f, mt
     return best_file, best_mtime
@@ -2591,7 +2603,14 @@ def _build_order_r_parsed_dict(master_path):
             if "注文者会社名" in s_names:
                 cols, rows = _fast_read_xlsx_sheet_rows(wb, "注文者会社名")
                 if cols:
-                    res["customer_df"] = pd.DataFrame(rows, columns=cols)
+                    _seen_cc = {}
+                    _dedup_cc = []
+                    for _c_nm in cols:
+                        _cs_nm = str(_c_nm or "").strip()
+                        _cnt_c = _seen_cc.get(_cs_nm, 0)
+                        _seen_cc[_cs_nm] = _cnt_c + 1
+                        _dedup_cc.append(_cs_nm if _cnt_c == 0 else f"{_cs_nm}__dup{_cnt_c}")
+                    res["customer_df"] = pd.DataFrame(rows, columns=_dedup_cc)
         finally:
             try:
                 wb.close()
@@ -2707,41 +2726,32 @@ def _build_order_r_parsed_dict(master_path):
             if "注文者会社名" in s_names:
                 res["customer_df"] = pd.read_excel(xls, sheet_name="注文者会社名")
 
-    # 注文者会社名シートから高速O(1)検索用の会社辞書・加盟店ランク辞書を事前構築
+    # 注文者会社名シートから高速O(1)検索用の会社辞書・加盟店ランク辞書を事前構築（同一会社名の複数拠点・別コードも全件保持）
     cdf_cust = res.get("customer_df")
     if isinstance(cdf_cust, pd.DataFrame) and not cdf_cust.empty:
-        c_name_col = "加盟店名" if "加盟店名" in cdf_cust.columns else cdf_cust.columns[0]
-        rank_col_c = next((c for c in cdf_cust.columns if "加盟店ランク" in str(c)), None)
-        if rank_col_c is None:
-            rank_col_c = next((c for c in cdf_cust.columns if "ランク" in str(c)), None)
         extra_rks = {rk for (_, rk) in res["rank_price_map"].keys()}
-        seen_opts = set()
-        for r_dict in cdf_cust.to_dict("records"):
-            cn = _clean_s(r_dict.get(c_name_col, ""))
-            if not cn:
-                continue
-            if cn not in seen_opts:
-                seen_opts.add(cn)
-                res["cust_options"].append(cn)
-            res["cust_lookup"][cn] = r_dict
-            norm_cn = _norm_comp_key_strict(cn)
-            if norm_cn and norm_cn not in res["cust_lookup_norm"]:
-                res["cust_lookup_norm"][norm_cn] = r_dict
-            if rank_col_c is not None:
-                rk_norm = _normalize_cust_rank_label(r_dict.get(rank_col_c), extra_valid_ranks=extra_rks)
-                if rk_norm:
-                    res["cust_rank_map"][cn] = rk_norm
-                    if norm_cn:
-                        res["cust_rank_map"][norm_cn] = rk_norm
+        cust_built = build_customer_master_entries(
+            cdf_cust,
+            norm_comp_fn=_norm_comp_key_strict,
+            normalize_rank_fn=_normalize_cust_rank_label,
+            extra_valid_ranks=extra_rks,
+        )
+        res["cust_options"] = cust_built["cust_options"]
+        res["cust_lookup"] = cust_built["cust_lookup"]
+        res["cust_lookup_norm"] = cust_built["cust_lookup_norm"]
+        res["cust_rank_map"] = cust_built["cust_rank_map"]
     return res
 
+_MASTER_EMPTY_RETRY_COOLDOWN_SEC = 15.0
+_master_empty_retry_ts = {}
+
 @st.cache_resource(show_spinner=False, max_entries=1)
-def _load_order_r_all_sheets(master_path, master_mtime):
+def _load_order_r_all_sheets_cached(master_path, master_mtime):
     if not master_path or not os.path.exists(master_path):
         return None
     import pickle
     try:
-        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v3")
+        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v4")
     except Exception:
         sig = None
     pkl_path = os.path.join(GDRIVE_SYNC_DIR, "_order_r_master_cache_v2.pkl")
@@ -2754,8 +2764,21 @@ def _load_order_r_all_sheets(master_path, master_mtime):
         except Exception:
             pass
     try:
-        res = _build_order_r_parsed_dict(master_path)
-        if sig is not None:
+        try:
+            res = _build_order_r_parsed_dict(master_path)
+        except PermissionError:
+            # Excel等で開かれて排他ロック中の場合は一時コピー経由で安全に読み取る
+            tmp_copy_p = os.path.join(GDRIVE_SYNC_DIR, f"_tmp_order_r_ro_{os.getpid()}.xlsx")
+            try:
+                shutil.copy2(master_path, tmp_copy_p)
+                res = _build_order_r_parsed_dict(tmp_copy_p)
+            finally:
+                if os.path.exists(tmp_copy_p):
+                    try:
+                        os.remove(tmp_copy_p)
+                    except Exception:
+                        pass
+        if sig is not None and res and (res.get("cost_dict") or res.get("jan_dict")):
             try:
                 tmp_pkl = f"{pkl_path}.{os.getpid()}.tmp"
                 with open(tmp_pkl, "wb") as fp_w:
@@ -2766,51 +2789,113 @@ def _load_order_r_all_sheets(master_path, master_mtime):
         gc.collect()
         return res
     except Exception:
-        # Excelロック中などで一時的に読めなかった場合でも、既存の正常pklキャッシュがあれば復旧利用する
+        # Excelロック中や一時破損で読めなかった場合でも、既存の正常pklキャッシュがあれば複数拠点構造を補完して復旧利用する
         if os.path.exists(pkl_path):
             try:
                 with open(pkl_path, "rb") as fp_fb:
                     cached_fb = pickle.load(fp_fb)
                 if isinstance(cached_fb, dict) and isinstance(cached_fb.get("data"), dict):
-                    return cached_fb["data"]
+                    fb_data = cached_fb["data"]
+                    fb_cdf = fb_data.get("customer_df")
+                    if isinstance(fb_cdf, pd.DataFrame) and not fb_cdf.empty:
+                        extra_rks_fb = {rk for (_, rk) in (fb_data.get("rank_price_map") or {}).keys()}
+                        cb_fb = build_customer_master_entries(
+                            fb_cdf,
+                            norm_comp_fn=_norm_comp_key_strict,
+                            normalize_rank_fn=_normalize_cust_rank_label,
+                            extra_valid_ranks=extra_rks_fb,
+                        )
+                        fb_data["cust_options"] = cb_fb["cust_options"]
+                        fb_data["cust_lookup"] = cb_fb["cust_lookup"]
+                        fb_data["cust_lookup_norm"] = cb_fb["cust_lookup_norm"]
+                        fb_data["cust_rank_map"] = cb_fb["cust_rank_map"]
+                    return fb_data
             except Exception:
                 pass
         return None
 
+
+def _load_order_r_all_sheets(master_path, master_mtime):
+    now_t = time.time()
+    last_fail = _master_empty_retry_ts.get("order_r", 0.0)
+    if last_fail and (now_t - last_fail) < _MASTER_EMPTY_RETRY_COOLDOWN_SEC:
+        return None
+    res = _load_order_r_all_sheets_cached(master_path, master_mtime)
+    if not res or (not res.get("cost_dict") and not res.get("jan_dict")):
+        try:
+            _load_order_r_all_sheets_cached.clear()
+        except Exception:
+            pass
+        _master_empty_retry_ts["order_r"] = now_t
+        return None
+    _master_empty_retry_ts.pop("order_r", None)
+    return res
+
+_load_order_r_all_sheets.clear = lambda: (_load_order_r_all_sheets_cached.clear(), _master_empty_retry_ts.clear())
+
 def get_cost_master_file_info():
     p, m = get_order_r_master_info()
     if p: return p, m
-    return find_file_multidir("*原価*.xls*")
+    return find_file_multidir("*原価*.xls*", exclude_substr=("order_r", "マスター"))
 
 @st.cache_data(show_spinner=False, max_entries=1)
-def load_cost_master(file_path, file_mtime):
+def _load_cost_master_cached(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
         m_data = _load_order_r_all_sheets(m_p, m_t)
         if m_data and m_data["cost_dict"]:
             return m_data["cost_dict"]
     cost_dict = {}
-    if file_path and os.path.exists(file_path):
+    fb_cost_p, _ = find_file_multidir("*原価*.xls*", exclude_substr=("order_r", "マスター"))
+    cand_paths = [cp for cp in (fb_cost_p, file_path) if cp and os.path.exists(cp)]
+    seen_cp = set()
+    for cp in cand_paths:
+        if cp in seen_cp:
+            continue
+        seen_cp.add(cp)
         try:
-            cdf = pd.read_excel(file_path)
+            with pd.ExcelFile(cp) as xls_c:
+                sn_c = "新原価" if "新原価" in xls_c.sheet_names else xls_c.sheet_names[0]
+                cdf = pd.read_excel(xls_c, sheet_name=sn_c)
             c_sku = [c for c in cdf.columns if any(k in str(c) for k in ['商品管理', 'SKU', 'コード', '品番', '商品番号'])]
             c_cost = [c for c in cdf.columns if '原価' in str(c)]
+            if not c_cost:
+                continue
             sku_col = c_sku[0] if c_sku else cdf.columns[0]
-            cost_col = c_cost[0] if c_cost else (cdf.columns[1] if len(cdf.columns) > 1 else None)
-            if cost_col:
-                for _, r in cdf.iterrows():
-                    sk = clean_code_str(r[sku_col])
-                    co = clean_num(r[cost_col])
-                    if sk: cost_dict[sk] = co
-        except Exception: pass
+            cost_col = c_cost[0]
+            for _, r in cdf.iterrows():
+                sk = clean_code_str(r[sku_col])
+                co = clean_num(r[cost_col])
+                if sk and co > 0:
+                    cost_dict[sk] = co
+            if cost_dict:
+                break
+        except Exception:
+            continue
     return cost_dict
+
+def load_cost_master(file_path, file_mtime):
+    now_t = time.time()
+    last_fail = _master_empty_retry_ts.get("cost", 0.0)
+    if last_fail and (now_t - last_fail) < _MASTER_EMPTY_RETRY_COOLDOWN_SEC:
+        return {}
+    res = _load_cost_master_cached(file_path, file_mtime)
+    if not res:
+        try:
+            _load_cost_master_cached.clear()
+        except Exception:
+            pass
+        _master_empty_retry_ts["cost"] = now_t
+        return {}
+    _master_empty_retry_ts.pop("cost", None)
+    return res
 
 def get_member_price_file_info():
     p, m = get_order_r_master_info()
     if p: return p, m
-    p, m = find_file_multidir("*加盟店価格*.xls*", exclude_substr="加盟店価格データ")
+    p, m = find_file_multidir("*加盟店価格*.xls*", exclude_substr=("加盟店価格データ", "order_r", "マスター"))
     if p: return p, m
-    return find_file_multidir("*加盟店価格*.xls*")
+    return find_file_multidir("*加盟店価格*.xls*", exclude_substr=("order_r", "マスター"))
 
 @st.cache_data(show_spinner=False, max_entries=1)
 def load_member_price_master_v2(file_path, file_mtime):
@@ -2820,9 +2905,14 @@ def load_member_price_master_v2(file_path, file_mtime):
         if m_data and (m_data["cust_sku_map"] or m_data["default_min_map"]):
             return m_data["cust_sku_map"], m_data["default_min_map"]
     cust_sku_map, default_min_map = {}, {}
-    if file_path and os.path.exists(file_path):
+    fb_mp, _ = find_file_multidir("*加盟店価格*.xls*", exclude_substr=("加盟店価格データ", "order_r", "マスター"))
+    for cp in [p for p in (fb_mp, file_path) if p and os.path.exists(p)]:
         try:
-            mdf = pd.read_excel(file_path)
+            with pd.ExcelFile(cp) as xls_m:
+                sn_m = "加盟店価格" if "加盟店価格" in xls_m.sheet_names else xls_m.sheet_names[0]
+                if sn_m in ("orderデータ作成用", "order_r1（受注アップ用データ）"):
+                    continue
+                mdf = pd.read_excel(xls_m, sheet_name=sn_m)
             if len(mdf.columns) >= 14:
                 for _, r in mdf.iterrows():
                     sku_mgmt = clean_code_str(r.iloc[3]) if len(r) > 3 else ""
@@ -2840,7 +2930,10 @@ def load_member_price_master_v2(file_path, file_mtime):
                             if 50 <= j_price < 90000:
                                 cust_sku_map[(m_comp, s)] = j_price
                                 cust_sku_map[(norm_comp, s)] = j_price
-        except Exception: pass
+            if cust_sku_map or default_min_map:
+                break
+        except Exception:
+            continue
     return cust_sku_map, default_min_map
 
 def get_lotmember_template_file_info():
@@ -3060,19 +3153,47 @@ def load_jan_master_v2(file_path, file_mtime):
 def get_customer_file_info():
     p, m = get_order_r_master_info()
     if p: return p, m
-    return find_file_multidir("*注文者会社名*.xls*")
+    return find_file_multidir("*注文者会社名*.xls*", exclude_substr=("order_r", "マスター"))
 
 @st.cache_data(show_spinner=False, max_entries=1)
-def load_customer_master(file_path, file_mtime):
+def _load_customer_master_cached(file_path, file_mtime):
     m_p, m_t = get_order_r_master_info()
     if m_p:
         m_data = _load_order_r_all_sheets(m_p, m_t)
         if m_data and not m_data["customer_df"].empty:
             return m_data["customer_df"]
-    if file_path and os.path.exists(file_path):
-        try: return pd.read_excel(file_path)
-        except Exception: pass
+    fb_cust_p, _ = find_file_multidir("*注文者会社名*.xls*", exclude_substr=("order_r", "マスター"))
+    for cp in [p for p in (fb_cust_p, file_path) if p and os.path.exists(p)]:
+        try:
+            with pd.ExcelFile(cp) as xls_cu:
+                if "注文者会社名" in xls_cu.sheet_names:
+                    sn_cu = "注文者会社名"
+                elif xls_cu.sheet_names[0] not in ("orderデータ作成用", "order_r1（受注アップ用データ）"):
+                    sn_cu = xls_cu.sheet_names[0]
+                else:
+                    continue
+                cdf_cu = pd.read_excel(xls_cu, sheet_name=sn_cu)
+            if not cdf_cu.empty:
+                return cdf_cu
+        except Exception:
+            continue
     return pd.DataFrame()
+
+def load_customer_master(file_path, file_mtime):
+    now_t = time.time()
+    last_fail = _master_empty_retry_ts.get("customer", 0.0)
+    if last_fail and (now_t - last_fail) < _MASTER_EMPTY_RETRY_COOLDOWN_SEC:
+        return pd.DataFrame()
+    res = _load_customer_master_cached(file_path, file_mtime)
+    if res is None or res.empty:
+        try:
+            _load_customer_master_cached.clear()
+        except Exception:
+            pass
+        _master_empty_retry_ts["customer"] = now_t
+        return pd.DataFrame()
+    _master_empty_retry_ts.pop("customer", None)
+    return res
 
 @st.cache_data(show_spinner=False, max_entries=1)
 def get_hanko_bytes():
@@ -5379,7 +5500,8 @@ def ensure_cost_master():
         else:
             _cp, _cm = get_cost_master_file_info()
             cost_master_dict = load_cost_master(_cp, _cm)
-    _loaded_master_flags.add("cost")
+    if cost_master_dict:
+        _loaded_master_flags.add("cost")
     return cost_master_dict
 
 def ensure_jan_master():
@@ -5393,7 +5515,8 @@ def ensure_jan_master():
         else:
             _jp, _jm = get_jan_file_info()
             jan_master_dict, jan_title_dict, jan_std_price_dict = load_jan_master_v2(_jp, _jm)
-        _loaded_master_flags.add("jan")
+        if jan_master_dict or jan_title_dict:
+            _loaded_master_flags.add("jan")
     return jan_master_dict, jan_title_dict, jan_std_price_dict
 
 def ensure_member_price_master():
@@ -5444,26 +5567,17 @@ def ensure_customer_master():
             _cup, _cum = get_customer_file_info()
             customer_master_df = load_customer_master(_cup, _cum)
             if not customer_master_df.empty:
-                c_name_col = "加盟店名" if "加盟店名" in customer_master_df.columns else customer_master_df.columns[0]
-                rank_col_c = next((c for c in customer_master_df.columns if "加盟店ランク" in str(c) or "ランク" in str(c)), None)
-                opts, lk, lkn, rkm = ["（手動入力）"], {}, {}, {}
-                seen_o = set()
-                for r_d in customer_master_df.to_dict("records"):
-                    cn = str(r_d.get(c_name_col, "") or "").strip()
-                    if not cn or cn.lower() == "nan": continue
-                    if cn not in seen_o:
-                        seen_o.add(cn)
-                        opts.append(cn)
-                    lk[cn] = r_d
-                    ncn = _norm_comp_key_strict(cn)
-                    if ncn and ncn not in lkn: lkn[ncn] = r_d
-                    if rank_col_c is not None:
-                        rn = _normalize_cust_rank_label(r_d.get(rank_col_c))
-                        if rn:
-                            rkm[cn] = rn
-                            if ncn: rkm[ncn] = rn
-                est_cust_options, est_cust_lookup, est_cust_lookup_norm, est_cust_rank_map = opts, lk, lkn, rkm
-        _loaded_master_flags.add("customer")
+                cust_built = build_customer_master_entries(
+                    customer_master_df,
+                    norm_comp_fn=_norm_comp_key_strict,
+                    normalize_rank_fn=_normalize_cust_rank_label,
+                )
+                est_cust_options = cust_built["cust_options"]
+                est_cust_lookup = cust_built["cust_lookup"]
+                est_cust_lookup_norm = cust_built["cust_lookup_norm"]
+                est_cust_rank_map = cust_built["cust_rank_map"]
+        if not customer_master_df.empty and len(est_cust_options) > 1:
+            _loaded_master_flags.add("customer")
     return customer_master_df
 
 def ensure_target_master():
@@ -6234,6 +6348,7 @@ else:
     with col_top2:
         if view_type == '🧮 簡易見積＆利益シミュレーター':
             st.write("")
+            cost_status = f"原価: **{len(cost_master_dict):,} 件**" if cost_master_dict else "⚠️ 原価未検出(0件)"
             jan_status = f"JAN: **{len(jan_master_dict):,} 件**" if jan_master_dict else "⚠️ JAN未検出"
             hanko_status = "角印: **読込完了**" if hanko_bytes else "⚠️ 印鑑未検出"
             grp_status = f"グループ管理: **{len(member_group_master_dict):,} 件**" if member_group_master_dict else "⚠️ グループ未検出"
@@ -6244,7 +6359,17 @@ else:
                 )
             except Exception:
                 inv_fresh_status = "在庫更新: 未取得"
-            st.info(f"📁 原価: **{len(cost_master_dict):,} 件** | {grp_status} | {jan_status} | {hanko_status} | 🕒 {inv_fresh_status}")
+            st.info(f"📁 {cost_status} | {grp_status} | {jan_status} | {hanko_status} | 🕒 {inv_fresh_status}")
+            _missing_masters_warn = []
+            if not cost_master_dict:
+                _missing_masters_warn.append("原価マスタ")
+            if len(est_cust_options or []) <= 1:
+                _missing_masters_warn.append("得意先マスタ")
+            if _missing_masters_warn:
+                st.warning(
+                    f"⚠️ **{'・'.join(_missing_masters_warn)} が 0 件です。** "
+                    "`order_r（マスター）.xlsx` が Excel で開かれてロック中か未同期の可能性があります（右上の再読込／更新をお試しください）。"
+                )
             quick_choice = '当月'
         elif view_type == '🏭 在庫・確保数＆発注検討アラート':
             st.write("")

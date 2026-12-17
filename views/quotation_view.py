@@ -43,9 +43,24 @@ STANDARD_RANKS = [
 BULK_RANK_OPTIONS = [EST_AUTO_BULK_LABEL] + [r for r in STANDARD_RANKS if r != EST_MANUAL_LABEL]
 
 
-def format_quote_address_expander_label(cust_comp):
-    """宛先・お届け先 st.expander 用の動的ラベルを返す純粋関数"""
+def format_quote_address_expander_label(cust_comp, selected_opt_key="", cust_lookup=None):
+    """宛先・お届け先 st.expander 用の動的ラベルを返す純粋関数（拠点名がある場合は会社名＋拠点名を表示）"""
     comp_clean = str(cust_comp or "").strip()
+    opt_s = str(selected_opt_key or "").strip()
+    if opt_s and opt_s != "（手動入力）" and isinstance(cust_lookup, dict) and opt_s in cust_lookup:
+        rc = cust_lookup[opt_s] or {}
+        raw_cn = str(rc.get("_raw_comp_name") or comp_clean or opt_s).strip()
+        base_cn = str(rc.get("_base_comp_name") or "").strip()
+        br_nm = str(rc.get("_branch_name") or "").strip()
+        # ユーザーが宛先会社名を別名へ手書き変更していない場合、拠点名がひと目で分かる表示にする
+        if not comp_clean or comp_clean in (raw_cn, opt_s, f"{raw_cn} {br_nm}".strip()):
+            if "｜" in opt_s:
+                return f"📮 宛先・お届け先（{opt_s}）"
+            if br_nm and base_cn and br_nm not in raw_cn:
+                return f"📮 宛先・お届け先（{base_cn}｜{br_nm}）"
+            if br_nm and base_cn and raw_cn != f"{base_cn}（{br_nm}）" and raw_cn != f"{base_cn}({br_nm})":
+                return f"📮 宛先・お届け先（{base_cn}｜{br_nm}）"
+            return f"📮 宛先・お届け先（{raw_cn}）"
     if comp_clean:
         return f"📮 宛先・お届け先（{comp_clean}）"
     return "📮 宛先・お届け先を確認・編集（未入力）"
@@ -142,35 +157,56 @@ def _encode_hanko_b64_cached(h_bytes):
     return base64.b64encode(h_bytes).decode("utf-8") if h_bytes else ""
 
 
-def resolve_customer_rank_for_comp(cust_comp_name, est_cust_rank_map, norm_comp_fn):
+def _iter_comp_lookup_keys(cust_comp_name):
+    """『会社名｜拠点名（住所／コード:XXXX）』等の選択キーから、拠点キー優先→元会社名の順で照合候補キー列を返す"""
     c_raw = str(cust_comp_name or "").strip()
     if not c_raw:
+        return []
+    out = [c_raw]
+    # 末尾の一意化括弧（例：『（兵庫県神戸市／コード:127400）』）を除去した候補
+    c_no_disamb = re.sub(r'（[^）]*コード:[^）]*）\s*$', '', c_raw).strip()
+    if c_no_disamb and c_no_disamb not in out:
+        out.append(c_no_disamb)
+    if "｜" in c_no_disamb:
+        p0, p1 = [x.strip() for x in c_no_disamb.split("｜", 1)]
+        if p0 and p1:
+            for joined in (f"{p0} {p1}", f"{p0}　{p1}", f"{p0}（{p1}）", f"{p0}({p1})", f"{p0}{p1}"):
+                if joined not in out:
+                    out.append(joined)
+        if p0 and p0 not in out:
+            out.append(p0)
+    return out
+
+
+def resolve_customer_rank_for_comp(cust_comp_name, est_cust_rank_map, norm_comp_fn):
+    if not est_cust_rank_map:
         return ""
-    if c_raw in est_cust_rank_map:
-        return est_cust_rank_map[c_raw]
-    c_norm = norm_comp_fn(c_raw)
-    if c_norm and c_norm in est_cust_rank_map:
-        return est_cust_rank_map[c_norm]
+    for cand in _iter_comp_lookup_keys(cust_comp_name):
+        if cand in est_cust_rank_map:
+            return est_cust_rank_map[cand]
+        c_norm = norm_comp_fn(cand) if norm_comp_fn else cand
+        if c_norm and c_norm in est_cust_rank_map:
+            return est_cust_rank_map[c_norm]
     return ""
 
 
 def resolve_lot_price_for_comp_sku(cust_comp_name, sku, member_cust_sku_map, norm_comp_fn):
-    c_raw = str(cust_comp_name or "").strip()
-    if not c_raw or not sku:
+    if not sku or not member_cust_sku_map:
         return 0
-    p = member_cust_sku_map.get((c_raw, sku), 0)
-    if p > 0:
-        return int(p)
-    c_nosp = re.sub(r'[\s\u3000\xa0]+', '', c_raw)
-    if c_nosp:
-        p = member_cust_sku_map.get((c_nosp, sku), 0)
+    for cand in _iter_comp_lookup_keys(cust_comp_name):
+        p = member_cust_sku_map.get((cand, sku), 0)
         if p > 0:
             return int(p)
-    c_nfkc = norm_comp_fn(c_raw)
-    if c_nfkc:
-        p = member_cust_sku_map.get((c_nfkc, sku), 0)
-        if p > 0:
-            return int(p)
+        c_nosp = re.sub(r'[\s\u3000\xa0]+', '', cand)
+        if c_nosp:
+            p = member_cust_sku_map.get((c_nosp, sku), 0)
+            if p > 0:
+                return int(p)
+        c_nfkc = norm_comp_fn(cand) if norm_comp_fn else ""
+        if c_nfkc:
+            p = member_cust_sku_map.get((c_nfkc, sku), 0)
+            if p > 0:
+                return int(p)
     return 0
 
 
@@ -878,39 +914,6 @@ def render_quotation_view(ctx):
         cust_options = est_cust_options
         cust_lookup = est_cust_lookup
 
-        _pend_qc = st.session_state.pop(f"_pending_quote_comp_{s_key}", None)
-        _pend_qc_manual = st.session_state.pop(f"_pending_quote_comp_manual_{s_key}", None)
-        if _pend_qc:
-            _apply_customer_info_to_quote_state(
-                _pend_qc, cust_lookup,
-                k_sel_c=k_sel_c, k_comp=k_comp, k_person=k_person, k_post=k_post, k_addr=k_addr,
-                k_s_comp=k_s_comp, k_s_person=k_s_person, k_s_post=k_s_post, k_s_addr=k_s_addr, k_s_tel=k_s_tel,
-            )
-        elif _pend_qc_manual:
-            st.session_state[k_sel_c] = "（手動入力）"
-            st.session_state[k_comp] = st.session_state[k_s_comp] = str(_pend_qc_manual).strip()
-
-        render_quote_natural_input_bar(
-            s_key=s_key,
-            all_calc_codes=all_calc_codes,
-            est_cust_options=cust_options,
-            cust_lookup=cust_lookup,
-            jan_master_dict=jan_master_dict,
-            jan_title_dict=jan_title_dict,
-            logi_inv_map=logi_inv_map,
-            yayoi_kakuho_map=yayoi_kakuho_map,
-            hacchu_master_map=hacchu_master_map,
-            excluded_skus=EST_EXCLUDED_SKUS,
-            norm_comp_fn=_norm_comp_key_strict,
-            get_sku_details_fn=get_sku_details,
-            render_universal_table_fn=render_universal_table,
-            k_items=k_items,
-            k_ver=k_ver,
-            current_comp=st.session_state.get(k_comp, ""),
-        )
-
-        st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
-
         def _recalc_items_for_customer(target_comp_name):
             if st.session_state[k_items]:
                 for itm in st.session_state[k_items]:
@@ -931,45 +934,83 @@ def render_quotation_view(ctx):
                     itm["粗利率"] = f"{(prof_i / tot_i * 100):.1f}%" if tot_i > 0 else "-"
                 st.session_state[k_ver] += 1
 
+        _pend_qc = st.session_state.pop(f"_pending_quote_comp_{s_key}", None)
+        _pend_qc_manual = st.session_state.pop(f"_pending_quote_comp_manual_{s_key}", None)
+        if _pend_qc:
+            _apply_customer_info_to_quote_state(
+                _pend_qc, cust_lookup,
+                k_sel_c=k_sel_c, k_comp=k_comp, k_person=k_person, k_post=k_post, k_addr=k_addr,
+                k_s_comp=k_s_comp, k_s_person=k_s_person, k_s_post=k_s_post, k_s_addr=k_s_addr, k_s_tel=k_s_tel,
+            )
+            if st.session_state.pop(f"_pending_quote_recalc_{s_key}", False):
+                _recalc_items_for_customer(_pend_qc)
+        elif _pend_qc_manual:
+            st.session_state[k_sel_c] = "（手動入力）"
+            st.session_state[k_comp] = st.session_state[k_s_comp] = str(_pend_qc_manual).strip()
+
+        _cur_sel_opt = st.session_state.get(k_sel_c, "（手動入力）")
+        _cur_effective_comp = (
+            _cur_sel_opt if (_cur_sel_opt and _cur_sel_opt != "（手動入力）" and _cur_sel_opt in (cust_lookup or {}))
+            else st.session_state.get(k_comp, "")
+        )
+
+        render_quote_natural_input_bar(
+            s_key=s_key,
+            all_calc_codes=all_calc_codes,
+            est_cust_options=cust_options,
+            cust_lookup=cust_lookup,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            logi_inv_map=logi_inv_map,
+            yayoi_kakuho_map=yayoi_kakuho_map,
+            hacchu_master_map=hacchu_master_map,
+            excluded_skus=EST_EXCLUDED_SKUS,
+            norm_comp_fn=_norm_comp_key_strict,
+            get_sku_details_fn=get_sku_details,
+            render_universal_table_fn=render_universal_table,
+            k_items=k_items,
+            k_ver=k_ver,
+            current_comp=_cur_effective_comp,
+        )
+
+        st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
+
         def on_customer_change():
             selected = st.session_state.get(k_sel_c, "（手動入力）")
             if selected == "（手動入力）" or selected not in cust_lookup:
                 for k_f in [k_comp, k_person, k_post, k_addr, k_s_comp, k_s_person, k_s_post, k_s_addr, k_s_tel]: st.session_state[k_f] = ""
                 _recalc_items_for_customer("")
             else:
-                row_c = cust_lookup[selected]
-                def _gv(col_nm):
-                    v = row_c.get(col_nm, "")
-                    if v is None or (isinstance(v, float) and math.isnan(v)): return ""
-                    s = str(v).strip()
-                    return "" if s.lower() == "nan" else s
-                sei, mei = _gv("責任者姓"), _gv("責任者名")
-                p_name = f"{sei} {mei}".strip()
-                if p_name and "様" not in p_name: p_name += " 様"
-                p_code = _gv("郵便番号").replace(".0", "")
-                pref, a1, a2 = _gv("都道府県"), _gv("住所１"), _gv("住所２")
-                full_addr = f"{pref}{a1} {a2}".strip()
-                tel = _gv("電話番号")
-                st.session_state[k_comp] = st.session_state[k_s_comp] = selected
-                st.session_state[k_person] = st.session_state[k_s_person] = p_name
-                st.session_state[k_post] = st.session_state[k_s_post] = p_code
-                st.session_state[k_addr] = st.session_state[k_s_addr] = full_addr
-                st.session_state[k_s_tel] = tel
+                _apply_customer_info_to_quote_state(
+                    selected, cust_lookup,
+                    k_sel_c=k_sel_c, k_comp=k_comp, k_person=k_person, k_post=k_post, k_addr=k_addr,
+                    k_s_comp=k_s_comp, k_s_person=k_s_person, k_s_post=k_s_post, k_s_addr=k_s_addr, k_s_tel=k_s_tel,
+                )
                 _recalc_items_for_customer(selected)
 
         if st.session_state.get(k_sel_c) not in cust_options:
             st.session_state[k_sel_c] = "（手動入力）"
         st.selectbox("🔍 加盟店・取引先を選択（検索可能）", cust_options, key=k_sel_c, on_change=on_customer_change)
-        _sel_comp_preview = st.session_state.get(k_comp, "") or ("" if st.session_state.get(k_sel_c) == "（手動入力）" else st.session_state.get(k_sel_c, ""))
+        _sel_opt_now = st.session_state.get(k_sel_c, "（手動入力）")
+        _sel_comp_preview = (
+            _sel_opt_now if (_sel_opt_now != "（手動入力）" and _sel_opt_now in (cust_lookup or {}))
+            else (st.session_state.get(k_comp, "") or "")
+        )
         if _sel_comp_preview:
             _c_rk_disp = get_customer_rank_for_comp(_sel_comp_preview)
-            _c_lot_cnt = int(member_cust_sku_counts.get(_norm_comp_key_strict(_sel_comp_preview), 0))
+            _c_lot_cnt = max(
+                [int(member_cust_sku_counts.get(_norm_comp_key_strict(ck), 0)) for ck in _iter_comp_lookup_keys(_sel_comp_preview)] + [0]
+            )
             if _c_rk_disp:
                 st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク **`{_c_rk_disp}`** ＞ 未登録は **`登録無し (¥99,999)`**")
             else:
                 st.caption(f"🏷️ **適用ルール（優先順）**：① 加盟店価格ロット単価（登録済 **{_c_lot_cnt:,}品番**） ＞ ② 得意先ランク：**未設定**（ロット単価が無い商品は **`登録無し (¥99,999)`** を表示）")
 
-        _addr_exp_label = format_quote_address_expander_label(st.session_state.get(k_comp, ""))
+        _addr_exp_label = format_quote_address_expander_label(
+            st.session_state.get(k_comp, ""),
+            selected_opt_key=st.session_state.get(k_sel_c, ""),
+            cust_lookup=cust_lookup,
+        )
         with st.expander(_addr_exp_label, expanded=False):
             col_addr1, col_addr2 = st.columns(2)
             with col_addr1:
@@ -999,6 +1040,16 @@ def render_quotation_view(ctx):
 
         st.markdown("---")
         st.markdown("##### 📑 複数品目のまとめ見積リスト（見積書作成）")
+
+        # マスタ選択中の拠点キーがあり、宛先会社名が他社名へ手書き変更されていなければ拠点キー優先で単価・マスタ解決
+        _pricing_comp_target = q_cust_comp
+        if _sel_opt_now != "（手動入力）" and _sel_opt_now in (cust_lookup or {}):
+            _rc_sel = cust_lookup[_sel_opt_now] or {}
+            _raw_sel_cn = str(_rc_sel.get("_raw_comp_name") or "").strip()
+            _ext_sel_br = str(_rc_sel.get("_ext_branch_name") or "").strip()
+            _exp_comp_cands = {_sel_opt_now, _raw_sel_cn, f"{_raw_sel_cn} {_ext_sel_br}".strip()}
+            if q_cust_comp.strip() in _exp_comp_cands:
+                _pricing_comp_target = _sel_opt_now
 
         def apply_rank_to_all_items(target_rank, current_cust=""):
             if st.session_state[k_items]:
@@ -1036,10 +1087,10 @@ def render_quotation_view(ctx):
             rk_key = f"in_cust_rank_{s_key}"
             if st.session_state.get(rk_key) not in BULK_RANK_OPTIONS:
                 st.session_state[rk_key] = EST_AUTO_BULK_LABEL
-            st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_key, on_change=lambda: apply_rank_to_all_items(st.session_state[rk_key], q_cust_comp), label_visibility="collapsed")
+            st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_key, on_change=lambda: apply_rank_to_all_items(st.session_state[rk_key], _pricing_comp_target), label_visibility="collapsed")
         with c_btn_recalc:
             if st.button("🔄 優先順で再判定", key=f"btn_recalc_auto_{s_key}", use_container_width=True, help="全行を『加盟店価格ロット単価 ＞ 得意先ランク ＞ 登録無し(¥99,999)』で再計算します"):
-                _recalc_items_for_customer(q_cust_comp)
+                _recalc_items_for_customer(_pricing_comp_target)
                 st.rerun()
 
         cols_order = ["選択", "商品コード", "商品名", "JANコード", "最低下代", "適用ランク", "数量", "見積単価", "合計金額", "単価原価", "粗利額", "粗利率"]
@@ -1102,13 +1153,13 @@ def render_quotation_view(ctx):
             cur_min = int(clean_num(row_e.get("最低下代", 0)))
 
             if c_code != prev_code or cur_price == 0:
-                auto_name, auto_jan, auto_price, auto_cost, auto_min, applied_lbl = get_sku_details(c_code, "AUTO", q_cust_comp)
+                auto_name, auto_jan, auto_price, auto_cost, auto_min, applied_lbl = get_sku_details(c_code, "AUTO", _pricing_comp_target)
                 cur_name, cur_jan, cur_price, cur_cost, cur_min, cur_rank = auto_name, str(auto_jan), int(auto_price), int(auto_cost), int(auto_min), applied_lbl
                 needs_rerun = True
             else:
                 if cur_rank != prev_rank:
                     if cur_rank != EST_MANUAL_LABEL:
-                        _, _, auto_price, _, _, applied_lbl = get_sku_details(c_code, cur_rank, q_cust_comp)
+                        _, _, auto_price, _, _, applied_lbl = get_sku_details(c_code, cur_rank, _pricing_comp_target)
                         cur_price, cur_rank = int(auto_price), applied_lbl
                     needs_rerun = True
                 elif cur_price != prev_price:
@@ -1118,7 +1169,7 @@ def render_quotation_view(ctx):
                 elif cur_qty != prev_qty:
                     needs_rerun = True
                 if (not cur_name or cur_name in ("None", "nan", c_code)) or (not cur_jan or cur_jan in ("None", "nan")) or (cur_min == 0):
-                    auto_name, auto_jan, _, auto_cost, auto_min, _ = get_sku_details(c_code, "AUTO", q_cust_comp)
+                    auto_name, auto_jan, _, auto_cost, auto_min, _ = get_sku_details(c_code, "AUTO", _pricing_comp_target)
                     if (not cur_name or cur_name in ("None", "nan", c_code)) and auto_name and auto_name != cur_name:
                         cur_name = auto_name
                         needs_rerun = True
@@ -1190,7 +1241,7 @@ def render_quotation_view(ctx):
 
             render_parent_sku_color_replace_panel(
                 s_key=s_key,
-                target_comp=q_cust_comp,
+                target_comp=_pricing_comp_target,
                 updated_records=updated_records,
                 all_calc_codes=all_calc_codes,
                 jan_master_dict=jan_master_dict,
@@ -1237,7 +1288,12 @@ def render_quotation_view(ctx):
             </div>
             """, unsafe_allow_html=True)
 
-            row_cust_master = cust_lookup.get(q_cust_comp) or est_cust_lookup_norm.get(_norm_comp_key_strict(q_cust_comp)) or {}
+            row_cust_master = (
+                cust_lookup.get(_pricing_comp_target)
+                or cust_lookup.get(q_cust_comp)
+                or est_cust_lookup_norm.get(_norm_comp_key_strict(q_cust_comp))
+                or {}
+            )
             def _cm_str(k_col, default_v=""):
                 v = row_cust_master.get(k_col, None) if isinstance(row_cust_master, (dict, pd.Series)) else None
                 if v is None or (isinstance(v, float) and math.isnan(v)):

@@ -6,6 +6,7 @@
 from datetime import datetime
 import hashlib
 import html as _html
+import inspect
 import math
 import re
 
@@ -19,6 +20,7 @@ from core.chat_datagen import (
     build_price_change_preview_rows,
     build_quote_copilot_response,
     evaluate_quote_stock_shortage,
+    format_customer_candidate_label,
     generate_buyer_proposal_excel_bytes,
     generate_clearance_excel_bytes,
     lookup_historical_price_guides,
@@ -30,6 +32,270 @@ from core.inventory_calc import (
     sanitize_b2b_orders_for_rt_stock,
 )
 from core.normalizers import _now_jst_safe, clean_num
+
+
+try:
+    _DIALOG_SUPPORTS_ON_DISMISS = "on_dismiss" in inspect.signature(st.dialog).parameters
+except Exception:
+    _DIALOG_SUPPORTS_ON_DISMISS = False
+
+
+def _make_dismissible_dialog(title, *, width="medium", on_dismiss_fn=None):
+    """利用中のStreamlitバージョンに応じて on_dismiss 付き @st.dialog を安全に生成する互換デコレータ"""
+    if _DIALOG_SUPPORTS_ON_DISMISS and on_dismiss_fn is not None:
+        return st.dialog(title, width=width, on_dismiss=on_dismiss_fn)
+    return st.dialog(title, width=width)
+
+
+def dismiss_quote_company_modal_state(state_dict, s_key):
+    """得意先候補POPを『×』や枠外クリックで閉じた際に _open_modal を False へ落とす状態ヘルパー"""
+    st_obj = state_dict.get(f"_qnat_comp_choices_{s_key}")
+    if isinstance(st_obj, dict):
+        st_obj["_open_modal"] = False
+
+
+def dismiss_quote_variant_modal_state(state_dict, s_key):
+    """カラー選択POPを『×』や枠外クリックで閉じた際に _open_modal を False へ落とす状態ヘルパー"""
+    st_obj = state_dict.get(f"_qnat_variants_{s_key}")
+    if isinstance(st_obj, dict):
+        st_obj["_open_modal"] = False
+
+
+def dismiss_lot_variant_modal_state(state_dict, s_key):
+    """価格変更CSVのカラー選択POPを『×』や枠外クリックで閉じた際に _open_modal を False へ落とす状態ヘルパー"""
+    st_obj = state_dict.get(f"_lot_nat_variants_{s_key}")
+    if isinstance(st_obj, dict):
+        st_obj["_open_modal"] = False
+
+
+def apply_quote_natural_parse_to_state(
+    state_dict,
+    *,
+    s_key,
+    parsed,
+    action_mode,
+    current_comp,
+    k_items,
+    k_ver,
+    build_rows_fn,
+    build_stock_fn=None,
+):
+    """
+    丸ごとコピペ解析結果を session_state へ反映し、次に取るべき画面遷移アクションを返す純粋状態遷移関数。
+    - 複数得意先候補がある場合は _qnat_comp_choices_{s_key}['_open_modal'] = True を保持して即リラン要求を返す。
+    - 得意先POPとカラー選択POPが両方ある場合は先に得意先POPを開き、確定後にカラーPOPへ連続遷移させる。
+    - 0件一致時も無反応にせず unmatched_company 案内を保持する。
+    """
+    p_comp = parsed.get("company") or ""
+    p_comp_matches = list(parsed.get("company_matches") or [])
+    p_comp_hint = str(parsed.get("company_hint") or "").strip()
+    p_items = list(parsed.get("items") or [])
+    p_variants = list(parsed.get("variant_choices") or [])
+    p_unres = list(parsed.get("unresolved_lines") or [])
+    unmatched_hint = p_comp_hint if (not p_comp_matches and p_comp_hint) else ""
+
+    if not p_items and not p_variants:
+        if len(p_comp_matches) >= 2 and action_mode != "stock":
+            state_dict.pop(f"_qnat_variants_{s_key}", None)
+            state_dict[f"_qnat_comp_choices_{s_key}"] = {
+                "matches": p_comp_matches,
+                "mode": action_mode,
+                "items": [],
+                "variants": [],
+                "unresolved": p_unres,
+                "_open_modal": True,
+            }
+            return {"action": "open_company_modal", "needs_rerun": True}
+        if p_comp and action_mode != "stock":
+            state_dict.pop(f"_qnat_comp_choices_{s_key}", None)
+            state_dict[f"_pending_quote_comp_{s_key}"] = p_comp
+            state_dict[f"_pending_quote_recalc_{s_key}"] = True
+            state_dict[f"_qnat_last_msg_{s_key}"] = {
+                "count": 0,
+                "company": p_comp,
+                "unmatched_company": "",
+                "unresolved": p_unres,
+            }
+            return {"action": "applied_company_only", "needs_rerun": True}
+        if unmatched_hint and action_mode != "stock":
+            state_dict.pop(f"_qnat_comp_choices_{s_key}", None)
+            state_dict[f"_pending_quote_comp_manual_{s_key}"] = unmatched_hint
+            state_dict[f"_qnat_last_msg_{s_key}"] = {
+                "count": 0,
+                "company": "",
+                "unmatched_company": unmatched_hint,
+                "unresolved": p_unres,
+            }
+            return {"action": "unmatched_company_only", "needs_rerun": True}
+        return {"action": "no_items", "needs_rerun": False}
+
+    # 1) 複数得意先候補がヒットした場合は、まず得意先選択POPを開く（カラー選択がある場合は確定後に連続表示）
+    if len(p_comp_matches) >= 2 and action_mode != "stock":
+        state_dict.pop(f"_qnat_variants_{s_key}", None)
+        state_dict[f"_qnat_comp_choices_{s_key}"] = {
+            "matches": p_comp_matches,
+            "mode": action_mode,
+            "items": p_items,
+            "variants": p_variants,
+            "unresolved": p_unres,
+            "_open_modal": True,
+        }
+        return {"action": "open_company_modal", "needs_rerun": True}
+
+    state_dict.pop(f"_qnat_comp_choices_{s_key}", None)
+
+    # 2) 一括在庫チェックモード
+    if action_mode == "stock":
+        if p_variants:
+            for _vi_old, _vc_old in enumerate(p_variants):
+                for _sk_old in _vc_old.get("candidates", []):
+                    state_dict.pop(f"qnat_vchk_{s_key}_{_vi_old}_{_sk_old}", None)
+                    state_dict.pop(f"qnat_vqty_{s_key}_{_vi_old}_{_sk_old}", None)
+            state_dict[f"_qnat_variants_{s_key}"] = {
+                "company": p_comp,
+                "company_hint": unmatched_hint,
+                "mode": "stock",
+                "base_items": p_items,
+                "replaced_done": False,
+                "variants": p_variants,
+                "unresolved": p_unres,
+                "_open_modal": True,
+            }
+            if p_items and build_stock_fn is not None:
+                stk_df, reply_txt = build_stock_fn(p_items)
+                state_dict[f"_qnat_stock_res_{s_key}"] = {
+                    "company": p_comp or (p_comp_matches[0] if len(p_comp_matches) == 1 else ""),
+                    "df": stk_df,
+                    "reply": reply_txt,
+                    "unresolved": p_unres,
+                }
+            return {"action": "open_variant_modal", "needs_rerun": True}
+
+        state_dict.pop(f"_qnat_variants_{s_key}", None)
+        if p_items and build_stock_fn is not None:
+            stk_df, reply_txt = build_stock_fn(p_items)
+            state_dict[f"_qnat_stock_res_{s_key}"] = {
+                "company": p_comp or (p_comp_matches[0] if len(p_comp_matches) == 1 else ""),
+                "df": stk_df,
+                "reply": reply_txt,
+                "unresolved": p_unres,
+            }
+        return {"action": "stock_checked", "needs_rerun": False}
+
+    # 3) 見積セットモード（replace / append）：単一得意先 または 0件未一致 または 社名指定なし
+    tgt_comp = p_comp or ("" if unmatched_hint else current_comp)
+    if p_comp:
+        state_dict[f"_pending_quote_comp_{s_key}"] = p_comp
+        if not p_items:
+            state_dict[f"_pending_quote_recalc_{s_key}"] = True
+    elif unmatched_hint:
+        state_dict[f"_pending_quote_comp_manual_{s_key}"] = unmatched_hint
+
+    replaced_done = False
+    if p_items:
+        new_rows = build_rows_fn(p_items, tgt_comp)
+        if action_mode == "replace":
+            state_dict[k_items] = new_rows
+            replaced_done = True
+        else:
+            state_dict[k_items] = list(state_dict.get(k_items) or []) + new_rows
+        state_dict[k_ver] = int(state_dict.get(k_ver, 0)) + 1
+        state_dict[f"_qnat_last_msg_{s_key}"] = {
+            "count": len(new_rows),
+            "company": p_comp,
+            "unmatched_company": unmatched_hint,
+            "unresolved": p_unres,
+        }
+    elif unmatched_hint:
+        state_dict[f"_qnat_last_msg_{s_key}"] = {
+            "count": 0,
+            "company": "",
+            "unmatched_company": unmatched_hint,
+            "unresolved": p_unres,
+        }
+
+    if p_variants:
+        for _vi_old, _vc_old in enumerate(p_variants):
+            for _sk_old in _vc_old.get("candidates", []):
+                state_dict.pop(f"qnat_vchk_{s_key}_{_vi_old}_{_sk_old}", None)
+                state_dict.pop(f"qnat_vqty_{s_key}_{_vi_old}_{_sk_old}", None)
+        state_dict[f"_qnat_variants_{s_key}"] = {
+            "company": p_comp,
+            "company_hint": unmatched_hint,
+            "mode": action_mode,
+            "base_items": p_items,
+            "replaced_done": replaced_done,
+            "variants": p_variants,
+            "unresolved": p_unres,
+            "_open_modal": True,
+        }
+        return {"action": "open_variant_modal", "needs_rerun": True}
+
+    state_dict.pop(f"_qnat_variants_{s_key}", None)
+    return {"action": "applied_items", "needs_rerun": True}
+
+
+def confirm_quote_company_modal_state(
+    state_dict,
+    *,
+    s_key,
+    picked_comp,
+    k_items,
+    k_ver,
+    build_rows_fn,
+):
+    """
+    得意先候補POPで1社確定した際の状態反映ヘルパー。
+    - 提出先を予約し、確定品番があれば選んだ得意先の単価で即セット。
+    - カラー選択候補（ABO-08等）がある場合は続けてカラー選択POP（_open_modal=True）へバトンタッチする。
+    """
+    comp_ch_state = state_dict.get(f"_qnat_comp_choices_{s_key}") or {}
+    c_items = list(comp_ch_state.get("items") or [])
+    c_vars = list(comp_ch_state.get("variants") or [])
+    c_mode = comp_ch_state.get("mode", "replace")
+    c_unres = list(comp_ch_state.get("unresolved") or [])
+
+    state_dict[f"_pending_quote_comp_{s_key}"] = picked_comp
+    if c_items:
+        rows_c = build_rows_fn(c_items, picked_comp)
+        if c_mode == "replace":
+            state_dict[k_items] = rows_c
+        else:
+            state_dict[k_items] = list(state_dict.get(k_items) or []) + rows_c
+        state_dict[k_ver] = int(state_dict.get(k_ver, 0)) + 1
+        state_dict[f"_qnat_last_msg_{s_key}"] = {
+            "count": len(rows_c),
+            "company": picked_comp,
+            "unmatched_company": "",
+            "unresolved": c_unres,
+        }
+    else:
+        state_dict[f"_pending_quote_recalc_{s_key}"] = True
+        if not c_vars:
+            state_dict[f"_qnat_last_msg_{s_key}"] = {
+                "count": 0,
+                "company": picked_comp,
+                "unmatched_company": "",
+                "unresolved": c_unres,
+            }
+
+    if c_vars:
+        for _vi_c, _vc_c in enumerate(c_vars):
+            for _sk_c in _vc_c.get("candidates", []):
+                state_dict.pop(f"qnat_vchk_{s_key}_{_vi_c}_{_sk_c}", None)
+                state_dict.pop(f"qnat_vqty_{s_key}_{_vi_c}_{_sk_c}", None)
+        state_dict[f"_qnat_variants_{s_key}"] = {
+            "company": picked_comp,
+            "company_hint": "",
+            "mode": c_mode,
+            "base_items": c_items,
+            "replaced_done": bool(c_items and c_mode == "replace"),
+            "variants": c_vars,
+            "unresolved": c_unres,
+            "_open_modal": True,
+        }
+
+    state_dict.pop(f"_qnat_comp_choices_{s_key}", None)
 
 
 def _apply_customer_info_to_quote_state(
@@ -47,7 +313,7 @@ def _apply_customer_info_to_quote_state(
     k_s_addr,
     k_s_tel,
 ):
-    """特定した取引先の宛先・お届け先情報をセッションへ安全反映する（ウィジェット描画前またはrerun前提）"""
+    """特定した取引先（拠点キー対応）の宛先・お届け先情報をセッションへ安全反映する（ウィジェット描画前またはrerun前提）"""
     if not selected_comp:
         return
     if selected_comp in (cust_lookup or {}):
@@ -60,16 +326,20 @@ def _apply_customer_info_to_quote_state(
             s = str(v).strip()
             return "" if s.lower() == "nan" else s
 
+        raw_cn = _gv("_raw_comp_name") or selected_comp
+        ext_br = _gv("_ext_branch_name")
+        disp_comp = f"{raw_cn} {ext_br}".strip() if (ext_br and ext_br not in raw_cn) else raw_cn
+
         sei, mei = _gv("責任者姓"), _gv("責任者名")
         p_name = f"{sei} {mei}".strip()
         if p_name and "様" not in p_name:
             p_name += " 様"
         p_code = _gv("郵便番号").replace(".0", "")
-        pref, a1, a2 = _gv("都道府県"), _gv("住所１"), _gv("住所２")
+        pref, a1, a2 = _gv("都道府県"), _gv("住所１") or _gv("住所1"), _gv("住所２") or _gv("住所2")
         full_addr = f"{pref}{a1} {a2}".strip()
         tel = _gv("電話番号")
         st.session_state[k_sel_c] = selected_comp
-        st.session_state[k_comp] = st.session_state[k_s_comp] = selected_comp
+        st.session_state[k_comp] = st.session_state[k_s_comp] = disp_comp
         st.session_state[k_person] = st.session_state[k_s_person] = p_name
         st.session_state[k_post] = st.session_state[k_s_post] = p_code
         st.session_state[k_addr] = st.session_state[k_s_addr] = full_addr
@@ -174,100 +444,51 @@ def render_quote_natural_input_bar(
                 raw_txt,
                 all_skus=all_calc_codes,
                 company_candidates=est_cust_options,
+                cust_lookup=cust_lookup,
                 jan_master_dict=jan_master_dict,
                 jan_title_dict=jan_title_dict,
                 excluded_skus=excluded_skus,
                 norm_comp_fn=norm_comp_fn,
                 mode="quote",
             )
-            p_comp = parsed["company"]
-            p_comp_matches = parsed.get("company_matches") or []
-            p_comp_hint = parsed.get("company_hint") or ""
-            p_items = parsed["items"]
-            p_variants = parsed.get("variant_choices") or []
-            p_unres = parsed["unresolved_lines"]
             action_mode = "stock" if btn_stock_chk else ("replace" if btn_set_replace else "append")
-
-            if not p_items and not p_variants:
+            trans = apply_quote_natural_parse_to_state(
+                st.session_state,
+                s_key=s_key,
+                parsed=parsed,
+                action_mode=action_mode,
+                current_comp=current_comp,
+                k_items=k_items,
+                k_ver=k_ver,
+                build_rows_fn=_build_quote_rows_for_comp,
+                build_stock_fn=lambda items_in: build_bulk_stock_check_df(
+                    items_in,
+                    logi_inv_map=logi_inv_map,
+                    yayoi_kakuho_map=yayoi_kakuho_map,
+                    hacchu_master_map=hacchu_master_map,
+                    jan_title_dict=jan_title_dict,
+                ),
+            )
+            if trans["action"] == "no_items":
                 st.warning("品番または商品名を読み取れませんでした。品番（例：`ABO-2830A 50個` やカラー選択用の `ABO-08 50個`）を含めてお試しください。")
-            elif len(p_comp_matches) >= 2 and not btn_stock_chk:
-                # 複数得意先が一致した場合は先に得意先選択ポップアップを開く（カラー選択がある場合は選択後に連続表示）
-                st.session_state.pop(f"_qnat_variants_{s_key}", None)
-                st.session_state[f"_qnat_comp_choices_{s_key}"] = {
-                    "matches": list(p_comp_matches),
-                    "mode": action_mode,
-                    "items": list(p_items),
-                    "variants": list(p_variants),
-                    "unresolved": list(p_unres),
-                    "_open_modal": True,
-                }
-            else:
-                st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
-                if p_variants:
-                    # 前回のチェック状態が残らないよう対象キーを初期化
-                    for _vi_old, _vc_old in enumerate(p_variants):
-                        for _sk_old in _vc_old.get("candidates", []):
-                            st.session_state.pop(f"qnat_vchk_{s_key}_{_vi_old}_{_sk_old}", None)
-                            st.session_state.pop(f"qnat_vqty_{s_key}_{_vi_old}_{_sk_old}", None)
-                    st.session_state[f"_qnat_variants_{s_key}"] = {
-                        "company": p_comp,
-                        "company_hint": p_comp_hint if (not p_comp_matches and p_comp_hint) else "",
-                        "mode": action_mode,
-                        "base_items": list(p_items),
-                        "replaced_done": bool(p_items and btn_set_replace),
-                        "variants": p_variants,
-                        "unresolved": p_unres,
-                        "_open_modal": True,
-                    }
-                else:
-                    st.session_state.pop(f"_qnat_variants_{s_key}", None)
-
-                if p_items and btn_stock_chk:
-                    stk_df, reply_txt = build_bulk_stock_check_df(
-                        p_items,
-                        logi_inv_map=logi_inv_map,
-                        yayoi_kakuho_map=yayoi_kakuho_map,
-                        hacchu_master_map=hacchu_master_map,
-                        jan_title_dict=jan_title_dict,
-                    )
-                    st.session_state[f"_qnat_stock_res_{s_key}"] = {
-                        "company": p_comp or (p_comp_matches[0] if len(p_comp_matches) == 1 else ""),
-                        "df": stk_df,
-                        "reply": reply_txt,
-                        "unresolved": p_unres,
-                    }
-                elif p_items:
-                    tgt_comp = p_comp or current_comp
-                    new_rows = _build_quote_rows_for_comp(p_items, tgt_comp)
-                    if p_comp:
-                        st.session_state[f"_pending_quote_comp_{s_key}"] = p_comp
-                    elif not p_comp_matches and p_comp_hint:
-                        st.session_state[f"_pending_quote_comp_manual_{s_key}"] = p_comp_hint
-                    if btn_set_replace:
-                        st.session_state[k_items] = new_rows
-                    else:
-                        st.session_state[k_items] = list(st.session_state.get(k_items) or []) + new_rows
-                    st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
-                    st.session_state[f"_qnat_last_msg_{s_key}"] = {
-                        "count": len(new_rows),
-                        "company": p_comp,
-                        "unmatched_company": p_comp_hint if (not p_comp_matches and p_comp_hint) else "",
-                        "unresolved": p_unres,
-                    }
-                    st.rerun()
-                elif p_comp:
-                    st.session_state[f"_pending_quote_comp_{s_key}"] = p_comp
-                    st.rerun()
-                elif not p_comp_matches and p_comp_hint:
-                    st.session_state[f"_pending_quote_comp_manual_{s_key}"] = p_comp_hint
-                    st.rerun()
+            elif trans["needs_rerun"]:
+                st.rerun()
 
         last_msg = st.session_state.get(f"_qnat_last_msg_{s_key}")
         if last_msg:
-            comp_note = f" ／ 提出先：**{last_msg['company']}** を自動セット" if last_msg.get("company") else ""
-            st.success(f"✅ **{last_msg['count']} 品目** を下の見積リストへ自動セットしました！{comp_note}")
+            _m_cnt = int(last_msg.get("count") or 0)
+            _m_comp = str(last_msg.get("company") or "").strip()
+            _m_comp_disp = format_customer_candidate_label(_m_comp, cust_lookup) if _m_comp else ""
+            if _m_cnt > 0:
+                comp_note = f" ／ 提出先：**{_m_comp_disp}** を自動セット" if _m_comp_disp else ""
+                st.success(f"✅ **{_m_cnt} 品目** を下の見積リストへ自動セットしました！{comp_note}")
+            elif _m_comp_disp:
+                st.success(f"✅ 提出先：**{_m_comp_disp}** を選択・反映しました！")
             if last_msg.get("unmatched_company"):
-                st.info(f"ℹ️ 「**{last_msg['unmatched_company']}**」は得意先マスタに一致しなかったため `（手動入力）` として宛先会社名に仮セットしました。必要に応じて下のプルダウンから得意先を選択してください。")
+                st.info(
+                    f"ℹ️ 「**{last_msg['unmatched_company']}**」は得意先マスタに一致しなかったため "
+                    "`（手動入力）` のまま宛先会社名に仮セットしました。必要に応じて下の「提出先（得意先）の選択」から得意先を選択してください。"
+                )
             if last_msg.get("unresolved"):
                 st.warning("⚠️ 読み取れなかった行（手動でご確認ください）：" + " / ".join(last_msg["unresolved"][:5]))
 
@@ -284,32 +505,30 @@ def render_quote_natural_input_bar(
                 st.warning("⚠️ 在庫チェックで品番特定できなかった行：" + " / ".join(stk_res["unresolved"][:5]))
 
     # ==========================================================
-    # 🏢 得意先 複数候補選択ポップアップ（例：アスクル → NB口座 / PB口座 等）
+    # 🏢 得意先 複数候補選択ポップアップ（例：アスクル → NB/PB、和気産業・丸藤 → 拠点選択）
     # ==========================================================
     comp_ch_state = st.session_state.get(f"_qnat_comp_choices_{s_key}")
     if comp_ch_state and comp_ch_state.get("matches"):
-        @st.dialog("🏢 提出先（得意先）を選択してください", width="medium")
+        @_make_dismissible_dialog(
+            "🏢 提出先（得意先・拠点）を選択してください",
+            width="large",
+            on_dismiss_fn=lambda: dismiss_quote_company_modal_state(st.session_state, s_key),
+        )
         def _open_quote_company_modal():
             matches_c = list(comp_ch_state["matches"])
+            has_next_vars = bool(comp_ch_state.get("variants"))
+            next_var_note = "（確定後、続けて商品のカラー・仕様選択ポップアップが開きます）" if has_next_vars else ""
             st.markdown(
                 "".join([
                     '<div style="background:#eff6ff; border:1px solid #93c5fd; border-left:5px solid #2563eb; border-radius:8px; padding:9px 13px; font-size:13px; color:#1e3a8a; margin-bottom:10px;">',
-                    f'該当する得意先候補が <b>{len(matches_c)}件</b> 見つかりました。見積を作成する提出先を1社選択してください（選択した得意先の登録単価・ランクで即計算します）。',
+                    f'該当する得意先・拠点候補が <b>{len(matches_c)}件</b> 見つかりました。見積を作成する提出先を1件選択してください（選択した拠点の宛先・登録単価・ランクを一括反映します）{next_var_note}。',
                     '</div>',
                 ]),
                 unsafe_allow_html=True,
             )
 
             def _fmt_comp_opt(c_nm):
-                rc = (cust_lookup or {}).get(c_nm) or {}
-                pref_s = str(rc.get("都道府県", "") or "").strip() if isinstance(rc, (dict, pd.Series)) else ""
-                rk_s = str(rc.get("加盟店ランク", "") or "").strip() if isinstance(rc, (dict, pd.Series)) else ""
-                extras = []
-                if pref_s and pref_s.lower() != "nan":
-                    extras.append(pref_s)
-                if rk_s and rk_s.lower() not in ("nan", "none", "-", ""):
-                    extras.append(f"ランク:{rk_s}")
-                return f"{c_nm}（{' / '.join(extras)}）" if extras else c_nm
+                return format_customer_candidate_label(c_nm, cust_lookup)
 
             picked_comp = st.radio(
                 "提出先候補",
@@ -320,41 +539,15 @@ def render_quote_natural_input_bar(
             )
             cb1, cb2 = st.columns([2.2, 1.0])
             with cb1:
-                if st.button("✅ この得意先で確定する", type="primary", use_container_width=True, key=f"qnat_comp_apply_{s_key}"):
-                    c_items = comp_ch_state.get("items") or []
-                    c_vars = comp_ch_state.get("variants") or []
-                    c_mode = comp_ch_state.get("mode", "replace")
-                    c_unres = comp_ch_state.get("unresolved") or []
-                    st.session_state[f"_pending_quote_comp_{s_key}"] = picked_comp
-                    if c_items:
-                        rows_c = _build_quote_rows_for_comp(c_items, picked_comp)
-                        if c_mode == "replace":
-                            st.session_state[k_items] = rows_c
-                        else:
-                            st.session_state[k_items] = list(st.session_state.get(k_items) or []) + rows_c
-                        st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
-                        st.session_state[f"_qnat_last_msg_{s_key}"] = {
-                            "count": len(rows_c),
-                            "company": picked_comp,
-                            "unmatched_company": "",
-                            "unresolved": c_unres,
-                        }
-                    if c_vars:
-                        for _vi_c, _vc_c in enumerate(c_vars):
-                            for _sk_c in _vc_c.get("candidates", []):
-                                st.session_state.pop(f"qnat_vchk_{s_key}_{_vi_c}_{_sk_c}", None)
-                                st.session_state.pop(f"qnat_vqty_{s_key}_{_vi_c}_{_sk_c}", None)
-                        st.session_state[f"_qnat_variants_{s_key}"] = {
-                            "company": picked_comp,
-                            "company_hint": "",
-                            "mode": c_mode,
-                            "base_items": list(c_items),
-                            "replaced_done": bool(c_items and c_mode == "replace"),
-                            "variants": list(c_vars),
-                            "unresolved": list(c_unres),
-                            "_open_modal": True,
-                        }
-                    st.session_state.pop(f"_qnat_comp_choices_{s_key}", None)
+                if st.button("✅ この得意先・拠点で確定する", type="primary", use_container_width=True, key=f"qnat_comp_apply_{s_key}"):
+                    confirm_quote_company_modal_state(
+                        st.session_state,
+                        s_key=s_key,
+                        picked_comp=picked_comp,
+                        k_items=k_items,
+                        k_ver=k_ver,
+                        build_rows_fn=_build_quote_rows_for_comp,
+                    )
                     st.rerun()
             with cb2:
                 if st.button("キャンセル", use_container_width=True, key=f"qnat_comp_cancel_{s_key}"):
@@ -362,12 +555,13 @@ def render_quote_natural_input_bar(
                     st.rerun()
 
         if comp_ch_state.get("_open_modal"):
-            comp_ch_state["_open_modal"] = False
+            if not _DIALOG_SUPPORTS_ON_DISMISS:
+                comp_ch_state["_open_modal"] = False
             _open_quote_company_modal()
         else:
             cr1, cr2, cr3 = st.columns([2.8, 1.4, 0.8])
             with cr1:
-                st.warning(f"🏢 提出先（得意先）の選択が保留中です（候補 {len(comp_ch_state['matches'])}社）— まだ見積リストへ反映されていません。")
+                st.warning(f"🏢 提出先（得意先・拠点）の選択が保留中です（候補 {len(comp_ch_state['matches'])}件）— まだ見積リストへ反映されていません。")
             with cr2:
                 if st.button("🏢 得意先選択ポップアップを開く", type="primary", use_container_width=True, key=f"qnat_reopen_comp_{s_key}"):
                     comp_ch_state["_open_modal"] = True
@@ -382,10 +576,19 @@ def render_quote_natural_input_bar(
     # ==========================================================
     var_state = st.session_state.get(f"_qnat_variants_{s_key}")
     if var_state and var_state.get("variants") and not st.session_state.get(f"_qnat_comp_choices_{s_key}"):
-        @st.dialog("🎨 カラー・バリエーションを選択してください", width="large")
+        @_make_dismissible_dialog(
+            "🎨 カラー・バリエーションを選択してください",
+            width="large",
+            on_dismiss_fn=lambda: dismiss_quote_variant_modal_state(st.session_state, s_key),
+        )
         def _open_quote_variant_modal():
-            tgt_c_v = var_state.get("company") or current_comp
-            comp_badge = f"🏢 提出先：<b>{_html.escape(str(tgt_c_v))}</b> ／ " if tgt_c_v else ""
+            tgt_c_v = var_state.get("company") or ("" if var_state.get("company_hint") else current_comp)
+            tgt_c_lbl = format_customer_candidate_label(tgt_c_v, cust_lookup) if tgt_c_v else ""
+            comp_badge = f"🏢 提出先：<b>{_html.escape(str(tgt_c_lbl))}</b> ／ " if tgt_c_lbl else ""
+            if var_state.get("company_hint"):
+                st.info(
+                    f"ℹ️ 「**{var_state['company_hint']}**」は得意先マスタに未一致のため `（手動入力）` として仮セットしています（後から下のプルダウンで変更可能）。"
+                )
             st.markdown(
                 "".join([
                     '<div style="background:#fffbeb; border:1px solid #f59e0b; border-left:5px solid #d97706; border-radius:8px; padding:9px 13px; font-size:13px; color:#78350f; margin-bottom:10px;">',
@@ -508,8 +711,9 @@ def render_quote_natural_input_bar(
                     else:
                         st.session_state[k_items] = list(st.session_state.get(k_items) or []) + add_rows
                     st.session_state[k_ver] = int(st.session_state.get(k_ver, 0)) + 1
+                    _base_cnt_done = len(var_state.get("base_items") or []) if var_state.get("replaced_done") else 0
                     st.session_state[f"_qnat_last_msg_{s_key}"] = {
-                        "count": len(add_rows),
+                        "count": len(add_rows) + _base_cnt_done,
                         "company": var_state.get("company", ""),
                         "unmatched_company": var_state.get("company_hint", ""),
                         "unresolved": var_state.get("unresolved") or [],
@@ -535,7 +739,8 @@ def render_quote_natural_input_bar(
                     st.rerun()
 
         if var_state.get("_open_modal"):
-            var_state["_open_modal"] = False
+            if not _DIALOG_SUPPORTS_ON_DISMISS:
+                var_state["_open_modal"] = False
             _open_quote_variant_modal()
         else:
             # 右上の「×」でポップアップを閉じた場合でも迷子にならない目立つ再表示バー
@@ -815,7 +1020,7 @@ def render_lotmember_natural_input_bar(
                 norm_comp_fn=norm_comp_fn,
                 mode="price",
             )
-            p_lot_cands = parsed.get("company_candidates") or []
+            p_lot_cands = parsed.get("company_matches") or []
             tgt_comp = parsed["company"] or sel_lot_comp
             if len(p_lot_cands) >= 2:
                 st.warning(
@@ -840,6 +1045,8 @@ def render_lotmember_natural_input_bar(
                         "direct": bool(btn_direct),
                         "_open_modal": True,
                     }
+                    if not p_items:
+                        st.rerun()
                 else:
                     st.session_state.pop(f"_lot_nat_variants_{s_key}", None)
                 if p_items:
@@ -905,7 +1112,11 @@ def render_lotmember_natural_input_bar(
     # 🎨 価格変更CSVのカラー選択ポップアップ（モーダル）＆ 閉じた後の再表示バー
     lot_var_st = st.session_state.get(f"_lot_nat_variants_{s_key}")
     if lot_var_st and lot_var_st.get("variants"):
-        @st.dialog("🎨 価格変更の対象カラーを選択してください", width="large")
+        @_make_dismissible_dialog(
+            "🎨 価格変更の対象カラーを選択してください",
+            width="large",
+            on_dismiss_fn=lambda: dismiss_lot_variant_modal_state(st.session_state, s_key),
+        )
         def _open_lot_variant_modal():
             tc_l = lot_var_st.get("company") or sel_lot_comp
             st.markdown(
@@ -993,7 +1204,8 @@ def render_lotmember_natural_input_bar(
                     st.rerun()
 
         if lot_var_st.get("_open_modal"):
-            lot_var_st["_open_modal"] = False
+            if not _DIALOG_SUPPORTS_ON_DISMISS:
+                lot_var_st["_open_modal"] = False
             _open_lot_variant_modal()
         else:
             _l_pend = ", ".join(str(v.get("base_code", "")) for v in lot_var_st["variants"])

@@ -13,9 +13,11 @@ from core.chat_datagen import (
     build_bulk_stock_check_df,
     build_buyer_proposal_list_df,
     build_clearance_special_price_df,
+    build_customer_master_entries,
     build_price_change_preview_rows,
     build_quote_copilot_response,
     evaluate_quote_stock_shortage,
+    format_customer_candidate_label,
     fuzzy_match_skus_by_jp_name,
     generate_buyer_proposal_excel_bytes,
     generate_clearance_excel_bytes,
@@ -578,6 +580,96 @@ class TestChatDatagen(unittest.TestCase):
         m4, h4 = resolve_company_candidates_from_text("アズワン ASH-10BL 860円", cands_code)
         self.assertEqual(m4, ["アズワン株式会社-6636"])
         self.assertEqual(h4, "")
+
+    def test_askul_waki_marufuji_multi_branch_preserved_and_labeled(self):
+        # 1) 「アスクル」検索で NB口座 / PB口座 の両方が候補に出ること（括弧なし本社行が混在しても落ちないこと）
+        df_dummy_cust = pd.DataFrame(
+            [
+                # アスクル（NB / PB）
+                ["アスクル株式会社（NB口座）", "", "東京都", "江東区豊洲3-2-3", "1210", "1.2倍", "アスクル株式会社（NB口座）"],
+                ["アスクル株式会社（PB口座）", "", "東京都", "江東区豊洲3-2-3", "1211", "オープン価格", "アスクル株式会社（PB口座）"],
+                # 和気産業：同一会社名＋別列支店名、およびインライン拠点表記の混在ダミーデータ
+                ["和気産業株式会社", "大阪本館配送", "大阪府", "東大阪市南上小阪1-1", "128370", "1.1倍", "和気産業株式会社"],
+                ["和気産業株式会社", "福岡店", "福岡県", "糟屋郡粕屋町江辻2-2", "128340", "1.1倍", "和気産業株式会社"],
+                ["和気産業株式会社", "東京店", "埼玉県", "さいたま市桜区田島3-3", "128320", "1.15倍", "和気産業株式会社(旧メモ)"],
+                # 丸藤：同一会社名（別列拠点なし・住所とコード違い）＋スペース付き拠点名
+                ["株式会社 丸藤", "", "兵庫県", "神戸市灘区灘浜町1-1", "127400", "オープン価格", "株式会社 丸藤"],
+                ["株式会社 丸藤　東日本", "", "千葉県", "野田市泉3-4", "127410", "オープン価格", "株式会社 丸藤　東日本"],
+                ["株式会社 丸藤 九州営業グループ", "", "福岡県", "福岡市東区箱崎ふ頭5-6", "127430", "オープン価格", "株式会社 丸藤 九州営業グループ"],
+                # さらに同一会社名で拠点列も空・住所とコードのみ異なるケース
+                ["テスト多拠点商事株式会社", "", "大阪府", "大阪市北区梅田1-2-3", "9001", "1.1倍", ""],
+                ["テスト多拠点商事株式会社", "", "愛知県", "名古屋市中区栄4-5-6", "9002", "1.2倍", ""],
+            ],
+            # 実マスタ同様に重複列名「加盟店名」が末尾にある構造も再現
+            columns=["加盟店名", "支店名", "都道府県", "住所１", "加盟店コード", "加盟店ランク", "加盟店名"],
+        )
+
+        built = build_customer_master_entries(
+            df_dummy_cust,
+            normalize_rank_fn=lambda v, **kw: str(v).strip() if str(v).strip() in ("1.1倍", "1.15倍", "1.2倍") else "",
+        )
+        opts = built["cust_options"]
+        lk = built["cust_lookup"]
+        rkm = built["cust_rank_map"]
+
+        # 全10行が1行も重複排除で潰れず（先頭の手動入力＋10件＝11件）保持されること
+        self.assertEqual(len(opts), 11)
+
+        # アスクル検索 → NB口座 / PB口座 の両方が返り、ラベルに口座名・住所・コードが入ること
+        m_askul, h_askul = resolve_company_candidates_from_text("アスクル\nABO-2830A 50個", opts, cust_lookup=lk)
+        self.assertEqual(m_askul, ["アスクル株式会社（NB口座）", "アスクル株式会社（PB口座）"])
+        self.assertEqual(h_askul, "")
+        lbl_nb = format_customer_candidate_label(m_askul[0], lk)
+        lbl_pb = format_customer_candidate_label(m_askul[1], lk)
+        self.assertIn("NB口座", lbl_nb)
+        self.assertIn("1210", lbl_nb)
+        self.assertIn("PB口座", lbl_pb)
+        self.assertIn("1211", lbl_pb)
+
+        # 和気産業検索 → 同一会社名3拠点すべてが潰れず返り、拠点名付きラベル＆拠点別ランクが保持されること
+        m_waki, h_waki = resolve_company_candidates_from_text("和気産業\nABO-08 5個", opts, cust_lookup=lk)
+        self.assertEqual(len(m_waki), 3)
+        self.assertEqual(h_waki, "")
+        waki_labels = [format_customer_candidate_label(k, lk) for k in m_waki]
+        self.assertTrue(any("大阪本館配送" in l and "東大阪市" in l and "128370" in l for l in waki_labels))
+        self.assertTrue(any("福岡店" in l and "粕屋町" in l and "128340" in l for l in waki_labels))
+        self.assertTrue(any("東京店" in l and "さいたま市" in l and "128320" in l for l in waki_labels))
+        # 東京店だけランク 1.15倍 が個別に引けること（重複列20列目の旧メモにも汚染されていないこと）
+        tokyo_key = [k for k in m_waki if "東京店" in k][0]
+        self.assertEqual(rkm[tokyo_key], "1.15倍")
+        self.assertEqual(lk[tokyo_key]["_raw_comp_name"], "和気産業株式会社")
+
+        # 丸藤検索 → 本社行「株式会社 丸藤」だけで優先度打ち切りにならず、全3拠点が返ること！
+        m_maru, _ = resolve_company_candidates_from_text("丸藤\nABO-2830A 30個", opts, cust_lookup=lk)
+        self.assertEqual(len(m_maru), 3)
+        maru_labels = [format_customer_candidate_label(k, lk) for k in m_maru]
+        self.assertTrue(any("神戸市" in l and "127400" in l for l in maru_labels))
+        self.assertTrue(any("東日本" in l and "野田市" in l and "127410" in l for l in maru_labels))
+        self.assertTrue(any("九州営業グループ" in l and "福岡市" in l and "127430" in l for l in maru_labels))
+
+        # 丸藤の拠点を明示指定した場合（「丸藤 東日本」）は東日本1件に絞り込まれること
+        m_maru_east, _ = resolve_company_candidates_from_text("丸藤 東日本\nABO-2830A 30個", opts, cust_lookup=lk)
+        self.assertEqual(m_maru_east, ["株式会社 丸藤　東日本"])
+
+        # 拠点列が空で同一社名・住所コード違いの2件も潰れず両方返ること
+        m_multi, _ = resolve_company_candidates_from_text("テスト多拠点商事\nABO-2830A 10個", opts, cust_lookup=lk)
+        self.assertEqual(len(m_multi), 2)
+
+        # 誤爆防止ガード：法人格・地名・一般拠点語・短語のみで大量ヒットしないこと
+        for noisy_txt in (
+            "株式会社\nABO-2830A 10個",
+            "東京 納品 お願いします\nABO-2830A 10個",
+            "支店 倉庫 至急 見積\nABO-2830A 10個",
+            "これ\nABO-2830A 10個",
+        ):
+            m_noise, h_noise = resolve_company_candidates_from_text(noisy_txt, opts, cust_lookup=lk)
+            self.assertEqual(m_noise, [], f"Should not false-match for: {noisy_txt}")
+            self.assertEqual(h_noise, "", f"Should not emit bogus hint for: {noisy_txt}")
+
+        # 0件一致（敬称なし独立行）でも未一致案内用の company_hint が返ること
+        m_unreg, h_unreg = resolve_company_candidates_from_text("未登録架空ワークス\nABO-08 5個", opts, cust_lookup=lk)
+        self.assertEqual(m_unreg, [])
+        self.assertEqual(h_unreg, "未登録架空ワークス")
 
 
 if __name__ == "__main__":

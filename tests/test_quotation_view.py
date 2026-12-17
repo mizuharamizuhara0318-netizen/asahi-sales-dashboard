@@ -12,6 +12,12 @@ import unittest
 import openpyxl
 import pandas as pd
 
+from views.chat_datagen_panels import (
+    apply_quote_natural_parse_to_state,
+    confirm_quote_company_modal_state,
+    dismiss_quote_company_modal_state,
+    dismiss_quote_variant_modal_state,
+)
 from views.quotation_view import (
     EST_MANUAL_LABEL,
     EST_UNREGISTERED_LABEL,
@@ -237,6 +243,135 @@ class TestQuotationView(unittest.TestCase):
         self.assertEqual(format_inventory_freshness_badge({}, {}, now_dt=now), "在庫更新: 未取得")
         self.assertEqual(format_inventory_freshness_badge(None, None, now_dt=now), "在庫更新: 未取得")
         self.assertEqual(format_inventory_freshness_badge("invalid", "invalid", now_dt=now), "在庫更新: 未取得")
+
+    def test_popup_modal_flag_retained_dismiss_and_sequential_variant_handoff(self):
+        """
+        1) 一括セット後に候補POP表示フラグ (_open_modal=True) が消えず保持されること
+        2) 得意先POPとカラー選択POP (和気産業 + ABO-08) が競合せず順番に遷移すること
+        3) ×閉じ (dismiss) 後は _open_modal=False になり再表示され続けないこと
+        4) 0件一致時は未一致案内メッセージ用状態がセットされること
+        """
+        state = {}
+        s_key = "テスト担当"
+        k_items = f"quotation_items_{s_key}"
+        k_ver = f"editor_version_{s_key}"
+
+        def _fake_build_rows(items_in, comp_nm):
+            return [{"商品コード": it["sku"], "数量": it["qty"], "見積単価": 500, "適用先": comp_nm} for it in items_in]
+
+        # ケースA：複数拠点ヒット（「和気産業」）＋カラー選択品番（「ABO-08 5個」）
+        parsed_multi_and_var = {
+            "company": "",
+            "company_matches": ["和気産業株式会社｜大阪本館配送", "和気産業株式会社｜福岡店"],
+            "company_hint": "",
+            "items": [],
+            "variant_choices": [{"base_code": "ABO-08", "candidates": ["ABO-08BL", "ABO-08PK"], "qty": 5, "price": None}],
+            "unresolved_lines": [],
+        }
+        trans = apply_quote_natural_parse_to_state(
+            state,
+            s_key=s_key,
+            parsed=parsed_multi_and_var,
+            action_mode="replace",
+            current_comp="",
+            k_items=k_items,
+            k_ver=k_ver,
+            build_rows_fn=_fake_build_rows,
+        )
+        self.assertEqual(trans["action"], "open_company_modal")
+        self.assertTrue(trans["needs_rerun"])
+        # 候補POP表示フラグが True のまま保持され、カラーPOPはまだ同時起動していないこと（競合ゼロ）
+        self.assertIn(f"_qnat_comp_choices_{s_key}", state)
+        self.assertTrue(state[f"_qnat_comp_choices_{s_key}"]["_open_modal"])
+        self.assertNotIn(f"_qnat_variants_{s_key}", state)
+
+        # ×ボタン閉じ（dismiss）時は _open_modal が False へ落ちること
+        dismiss_quote_company_modal_state(state, s_key)
+        self.assertFalse(state[f"_qnat_comp_choices_{s_key}"]["_open_modal"])
+
+        # 再オープンして「和気産業株式会社｜福岡店」で確定 → 得意先POPが消え、順番にカラー選択POP (_open_modal=True) が開くこと
+        state[f"_qnat_comp_choices_{s_key}"]["_open_modal"] = True
+        confirm_quote_company_modal_state(
+            state,
+            s_key=s_key,
+            picked_comp="和気産業株式会社｜福岡店",
+            k_items=k_items,
+            k_ver=k_ver,
+            build_rows_fn=_fake_build_rows,
+        )
+        self.assertNotIn(f"_qnat_comp_choices_{s_key}", state)
+        self.assertEqual(state[f"_pending_quote_comp_{s_key}"], "和気産業株式会社｜福岡店")
+        self.assertIn(f"_qnat_variants_{s_key}", state)
+        self.assertTrue(state[f"_qnat_variants_{s_key}"]["_open_modal"])
+        self.assertEqual(state[f"_qnat_variants_{s_key}"]["company"], "和気産業株式会社｜福岡店")
+
+        # カラーPOPの×閉じ（dismiss）も _open_modal が False になること
+        dismiss_quote_variant_modal_state(state, s_key)
+        self.assertFalse(state[f"_qnat_variants_{s_key}"]["_open_modal"])
+
+        # ケースB：0件一致社名＋確定品番 → (手動入力) 仮セット＆未一致案内メッセージ状態が残ること
+        state2 = {}
+        parsed_unmatched = {
+            "company": "",
+            "company_matches": [],
+            "company_hint": "未登録テスト販売",
+            "items": [{"sku": "ABO-2830A", "qty": 10, "price": None}],
+            "variant_choices": [],
+            "unresolved_lines": [],
+        }
+        trans2 = apply_quote_natural_parse_to_state(
+            state2,
+            s_key=s_key,
+            parsed=parsed_unmatched,
+            action_mode="replace",
+            current_comp="既存別会社",
+            k_items=k_items,
+            k_ver=k_ver,
+            build_rows_fn=_fake_build_rows,
+        )
+        self.assertEqual(trans2["action"], "applied_items")
+        self.assertTrue(trans2["needs_rerun"])
+        self.assertEqual(state2[f"_pending_quote_comp_manual_{s_key}"], "未登録テスト販売")
+        self.assertEqual(state2[f"_qnat_last_msg_{s_key}"]["unmatched_company"], "未登録テスト販売")
+        # 前の別会社の単価を引きずらず空社名として計算されること
+        self.assertEqual(state2[k_items][0]["適用先"], "")
+
+    def test_multi_branch_key_backward_compatibility_for_pricing_and_expander(self):
+        rank_map = {
+            "和気産業株式会社": "1.1倍",
+            "和気産業株式会社｜東京店": "1.2倍",
+        }
+        lot_map = {
+            ("和気産業株式会社", "SKU-100"): 450,
+            ("和気産業株式会社｜福岡店", "SKU-100"): 430,
+        }
+        # 拠点別登録があれば拠点優先、無ければ元会社名へ自動フォールバックすること
+        self.assertEqual(resolve_customer_rank_for_comp("和気産業株式会社｜東京店", rank_map, _dummy_norm_comp), "1.2倍")
+        self.assertEqual(resolve_customer_rank_for_comp("和気産業株式会社｜福岡店（福岡県／コード:128340）", rank_map, _dummy_norm_comp), "1.1倍")
+        self.assertEqual(resolve_lot_price_for_comp_sku("和気産業株式会社｜福岡店", "SKU-100", lot_map, _dummy_norm_comp), 430)
+        self.assertEqual(resolve_lot_price_for_comp_sku("和気産業株式会社｜大阪本館配送（大阪府／コード:128370）", "SKU-100", lot_map, _dummy_norm_comp), 450)
+
+        # 折りたたみラベルに会社名＋拠点名が表示されること
+        cust_lk = {
+            "和気産業株式会社｜福岡店": {
+                "_raw_comp_name": "和気産業株式会社",
+                "_base_comp_name": "和気産業株式会社",
+                "_branch_name": "福岡店",
+            },
+            "和気産業株式会社　大阪本館配送": {
+                "_raw_comp_name": "和気産業株式会社　大阪本館配送",
+                "_base_comp_name": "和気産業株式会社",
+                "_branch_name": "大阪本館配送",
+            },
+        }
+        self.assertEqual(
+            format_quote_address_expander_label("和気産業株式会社 福岡店", "和気産業株式会社｜福岡店", cust_lk),
+            "📮 宛先・お届け先（和気産業株式会社｜福岡店）",
+        )
+        self.assertEqual(
+            format_quote_address_expander_label("和気産業株式会社　大阪本館配送", "和気産業株式会社　大阪本館配送", cust_lk),
+            "📮 宛先・お届け先（和気産業株式会社｜大阪本館配送）",
+        )
 
 
 if __name__ == "__main__":

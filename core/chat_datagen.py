@@ -139,11 +139,342 @@ def _strip_corp(text):
 
 
 def _strip_corp_base(text):
-    """法人格・敬称・空白に加えて括弧内の口座/支店表記（例：『（NB口座）』『(東京店)』）や末尾コード（例：『-6636』）も除去したベース社名を返す"""
+    """法人格・敬称・空白に加えて『｜拠点名』や括弧内の口座/支店表記（例：『（NB口座）』『(東京店)』）・末尾コード（例：『-6636』）も除去したベース社名を返す"""
     s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if "｜" in s:
+        s = s.split("｜", 1)[0].strip()
+    elif "|" in s:
+        s = s.split("|", 1)[0].strip()
     s = re.sub(r'[（(][^）)]*[）)]', '', s)
     s = re.sub(r'[-_]\d{2,8}$', '', s).strip()
     return _strip_corp(s)
+
+
+def _norm_comp_search_token(text):
+    """社名部分一致用の正規化（NFKC・小文字化・法人格/敬称除去・空白/区切り記号除去）"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    for w in _CORP_SUFFIXES:
+        s = s.replace(w, " ")
+    s = s.lower()
+    s = re.sub(r'[\s\u3000\xa0・･\-‐ー_＿（）()\[\]「」『』【】｜|/／、,。.:：]+', '', s)
+    return s
+
+
+def _split_company_and_inline_branch(raw_comp_name):
+    """
+    会社名文字列の中に含まれる拠点・口座表記を (会社名本体, 拠点名) に分離する純粋関数。
+    例:
+      'アスクル株式会社（NB口座）' -> ('アスクル株式会社', 'NB口座')
+      '和気産業株式会社(中部店）' -> ('和気産業株式会社', '中部店')
+      '和気産業株式会社　大阪本館配送' -> ('和気産業株式会社', '大阪本館配送')
+      '株式会社 丸藤 九州営業グループ' -> ('株式会社 丸藤', '九州営業グループ')
+      '和気産業株式会社結城カインズ倉庫' -> ('和気産業株式会社', '結城カインズ倉庫')
+      '株式会社ナスコム' -> ('株式会社ナスコム', '')
+    """
+    s = str(raw_comp_name or "").strip()
+    if not s:
+        return "", ""
+    if "｜" in s:
+        p0, p1 = s.split("｜", 1)
+        return p0.strip(), p1.strip()
+
+    # 1) 末尾の括弧表記（半角/全角混在括弧にも対応）
+    m_par = re.match(r'^(.+?)\s*[（(]([^）)]+)[）)]\s*$', s)
+    if m_par:
+        cand_base = m_par.group(1).strip()
+        cand_br = m_par.group(2).strip()
+        if cand_br not in ("株", "有", "同", "資", "名") and len(_strip_corp(cand_base)) >= 2:
+            return cand_base, cand_br
+
+    # 2) 後株（〇〇株式会社 〇〇支店 / 〇〇株式会社〇〇倉庫）
+    m_post = re.match(r'^(.+?(?:株式会社|有限会社|合同会社|合資会社|合名会社|（株）|\(株\)|㈱|（有）|\(有\)|㈲))[\s\u3000]*(.+)$', s)
+    if m_post:
+        b_comp = m_post.group(1).strip()
+        b_rest = re.sub(r'^[-_－ー\s\u3000]+', '', m_post.group(2).strip())
+        if b_rest and not b_rest.isdigit() and len(_strip_corp(b_comp)) >= 2:
+            return b_comp, b_rest
+
+    # 3) 前株（株式会社 丸藤 九州営業グループ / 株式会社　丸藤　東日本）
+    m_pre = re.match(r'^((?:株式会社|有限会社|合同会社|（株）|\(株\)|㈱|（有）|\(有\)|㈲)[\s\u3000]*[^\s\u3000]+)[\s\u3000]+(.+)$', s)
+    if m_pre:
+        b_comp = m_pre.group(1).strip()
+        b_rest = m_pre.group(2).strip()
+        if b_rest and len(_strip_corp(b_comp)) >= 2:
+            return b_comp, b_rest
+
+    return s, ""
+
+
+def extract_short_address(pref="", addr1="", addr2=""):
+    """都道府県＋住所１から番地手前の市区町村・町名レベルの識別しやすい短縮住所を返す純粋関数"""
+    p = str(pref or "").strip()
+    a1 = str(addr1 or "").strip()
+    if p.lower() == "nan":
+        p = ""
+    if a1.lower() == "nan":
+        a1 = ""
+    if not p and not a1:
+        return ""
+    full = a1 if (p and a1.startswith(p)) else f"{p}{a1}"
+    full_nfkc = unicodedata.normalize("NFKC", full).strip()
+    # 番地（数字＋丁目/番/号/ハイフン）の手前までを切り出す
+    m_cut = re.match(r'^([^\d]{2,18}?)(?:\d|$)', full_nfkc)
+    if m_cut:
+        short = m_cut.group(1).strip()
+        if len(short) >= 3:
+            return short
+    return full_nfkc[:14].strip()
+
+
+def build_customer_master_entries(
+    raw_df_or_rows,
+    *,
+    norm_comp_fn=None,
+    normalize_rank_fn=None,
+    extra_valid_ranks=None,
+):
+    """
+    得意先マスタ（注文者会社名シート等）から複数拠点・別コードを潰さずに選択肢と検索辞書を構築する純粋関数。
+    - 重複列名（例：0列目『加盟店名』と20列目『加盟店名』）は左側の先頭列を優先し上書き汚染を防止。
+    - 同一会社名でも拠点名（支店・営業所・部署・口座区分）・住所・得意先コードが異なる行は重複排除せず全件保持。
+    - 単一行のみの既存社名は従来と完全同一のキー文字列を維持（100%後方互換）。
+    """
+    res = {
+        "cust_options": ["（手動入力）"],
+        "cust_lookup": {},
+        "cust_lookup_norm": {},
+        "cust_rank_map": {},
+    }
+    if raw_df_or_rows is None:
+        return res
+
+    def _cs(val):
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return ""
+        s = str(val).replace("_x000D_", "").strip()
+        return "" if s.lower() in ("nan", "none") else s
+
+    records = []
+    cols = []
+    if isinstance(raw_df_or_rows, pd.DataFrame):
+        if raw_df_or_rows.empty:
+            return res
+        seen_c_cnt = {}
+        for c in raw_df_or_rows.columns:
+            c_clean = str(c or "").strip()
+            cnt = seen_c_cnt.get(c_clean, 0)
+            seen_c_cnt[c_clean] = cnt + 1
+            cols.append(c_clean if cnt == 0 else f"{c_clean}__dup{cnt}")
+        for row_tup in raw_df_or_rows.itertuples(index=False, name=None):
+            records.append(dict(zip(cols, row_tup)))
+    elif isinstance(raw_df_or_rows, (list, tuple)):
+        records = [dict(r) for r in raw_df_or_rows if isinstance(r, dict)]
+        if records:
+            seen_k = set()
+            for r in records:
+                for k in r.keys():
+                    ks = str(k)
+                    if ks not in seen_k:
+                        seen_k.add(ks)
+                        cols.append(ks)
+    if not records:
+        return res
+
+    c_name_col = next((c for c in ("加盟店名", "注文者会社名", "会社名", "得意先名") if c in cols), cols[0])
+    branch_col_cands = [
+        c for c in ("拠点名", "支店名", "営業所名", "部署名", "店舗名", "口座名", "口座区分", "部門名", "送付先名", "事業所名")
+        if c in cols
+    ]
+    code_col_cands = [
+        c for c in ("加盟店コード", "得意先コード", "取引先コード", "加盟店ID", "顧客ID", "コード")
+        if c in cols
+    ]
+    rank_col = next((c for c in cols if "加盟店ランク" in str(c) and "__dup" not in str(c)), None)
+    if rank_col is None:
+        rank_col = next((c for c in cols if "ランク" in str(c) and "__dup" not in str(c)), None)
+
+    norm_fn = norm_comp_fn or (lambda x: re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", str(x or "")).strip()))
+
+    parsed_rows = []
+    exact_row_sigs = set()
+    for r_orig in records:
+        cn = _cs(r_orig.get(c_name_col, ""))
+        if not cn:
+            continue
+        ext_br = ""
+        for bc in branch_col_cands:
+            bv = _cs(r_orig.get(bc, ""))
+            if bv:
+                ext_br = bv
+                break
+        code_val = ""
+        for cc in code_col_cands:
+            cv = clean_code_str(r_orig.get(cc, ""))
+            if cv and cv not in ("-1", "0"):
+                code_val = cv
+                break
+        pref_v = _cs(r_orig.get("都道府県", r_orig.get("注文者都道府県", "")))
+        addr1_v = _cs(r_orig.get("住所１", r_orig.get("住所1", r_orig.get("注文者住所1", r_orig.get("住所", "")))))
+        addr2_v = _cs(r_orig.get("住所２", r_orig.get("住所2", r_orig.get("注文者住所2", ""))))
+        short_addr = extract_short_address(pref_v, addr1_v, addr2_v)
+
+        # 完全同一行（全識別項目が同じ重複行）のみスキップし、拠点・コード・住所が1つでも違えば残す
+        row_sig = (cn, ext_br, code_val, pref_v, addr1_v, addr2_v)
+        if row_sig in exact_row_sigs:
+            continue
+        exact_row_sigs.add(row_sig)
+
+        base_cn, inline_br = _split_company_and_inline_branch(cn)
+        effective_br = ext_br or inline_br
+
+        # 第1候補キー：別列に拠点名があり会社名に未包含なら「会社名｜拠点名」、それ以外は元の会社名
+        if ext_br and ext_br not in cn:
+            cand1 = f"{cn}｜{ext_br}"
+        else:
+            cand1 = cn
+
+        parsed_rows.append({
+            "row": dict(r_orig),
+            "cn": cn,
+            "base_cn": base_cn,
+            "ext_br": ext_br,
+            "effective_br": effective_br,
+            "code_val": code_val,
+            "short_addr": short_addr,
+            "cand1": cand1,
+        })
+
+    from collections import Counter
+    cand1_counts = Counter(p["cand1"] for p in parsed_rows)
+    used_opt_keys = set()
+
+    for p in parsed_rows:
+        r_dict = p["row"]
+        cn = p["cn"]
+        cand1 = p["cand1"]
+        if cand1_counts[cand1] == 1 and cand1 not in used_opt_keys:
+            opt_key = cand1
+        else:
+            # 同一会社名（または同一会社名｜拠点名）が複数行ある場合は住所・コードで一意化
+            disamb_parts = []
+            if p["effective_br"] and p["effective_br"] not in cand1:
+                disamb_parts.append(p["effective_br"])
+            if p["short_addr"]:
+                disamb_parts.append(p["short_addr"])
+            if p["code_val"]:
+                disamb_parts.append(f"コード:{p['code_val']}")
+            if disamb_parts:
+                if "｜" not in cand1 and p["effective_br"] and p["effective_br"] == disamb_parts[0]:
+                    rest_p = disamb_parts[1:]
+                    opt_key = f"{cand1}｜{disamb_parts[0]}" + (f"（{'／'.join(rest_p)}）" if rest_p else "")
+                else:
+                    opt_key = f"{cand1}（{'／'.join(disamb_parts)}）"
+            else:
+                opt_key = cand1
+            if opt_key in used_opt_keys:
+                seq_i = 2
+                while f"{opt_key} #{seq_i}" in used_opt_keys:
+                    seq_i += 1
+                opt_key = f"{opt_key} #{seq_i}"
+
+        used_opt_keys.add(opt_key)
+        r_dict["_raw_comp_name"] = cn
+        r_dict["_base_comp_name"] = p["base_cn"]
+        r_dict["_branch_name"] = p["effective_br"]
+        r_dict["_ext_branch_name"] = p["ext_br"]
+        r_dict["_cust_code"] = p["code_val"]
+        r_dict["_short_addr"] = p["short_addr"]
+        r_dict["_opt_key"] = opt_key
+
+        res["cust_options"].append(opt_key)
+        res["cust_lookup"][opt_key] = r_dict
+        # 元会社名での既存参照（保存済見積・単価解決等）も後方互換維持
+        if cn not in res["cust_lookup"]:
+            res["cust_lookup"][cn] = r_dict
+
+        norm_opt = norm_fn(opt_key)
+        norm_cn = norm_fn(cn)
+        if norm_opt and norm_opt not in res["cust_lookup_norm"]:
+            res["cust_lookup_norm"][norm_opt] = r_dict
+        if norm_cn and norm_cn not in res["cust_lookup_norm"]:
+            res["cust_lookup_norm"][norm_cn] = r_dict
+
+        if rank_col is not None and normalize_rank_fn is not None:
+            try:
+                rk_norm = normalize_rank_fn(r_dict.get(rank_col), extra_valid_ranks=extra_valid_ranks)
+            except TypeError:
+                rk_norm = normalize_rank_fn(r_dict.get(rank_col))
+            if rk_norm:
+                res["cust_rank_map"][opt_key] = rk_norm
+                if norm_opt:
+                    res["cust_rank_map"][norm_opt] = rk_norm
+                res["cust_rank_map"].setdefault(cn, rk_norm)
+                if norm_cn:
+                    res["cust_rank_map"].setdefault(norm_cn, rk_norm)
+
+    return res
+
+
+def format_customer_candidate_label(opt_key, cust_lookup=None):
+    """
+    複数得意先候補POP（st.dialog）用の識別ラベルを生成する純粋関数。
+    例: 『和気産業株式会社｜福岡店（福岡県糟屋郡粕屋町 ／ コード:128340 ／ ランク:1.1倍）』
+        『アスクル株式会社｜NB口座（東京都江東区豊洲 ／ コード:1210 ／ ランク:1.2倍）』
+    """
+    key_s = str(opt_key or "").strip()
+    if not key_s:
+        return ""
+    rc = (cust_lookup or {}).get(key_s)
+    if not isinstance(rc, (dict, pd.Series)):
+        base_c, in_br = _split_company_and_inline_branch(key_s)
+        return f"{base_c}｜{in_br}" if in_br else key_s
+
+    def _g(col_nm):
+        v = rc.get(col_nm, "")
+        if v is None or (isinstance(v, float) and math.isnan(v)):
+            return ""
+        s = str(v).strip()
+        return "" if s.lower() in ("nan", "none") else s
+
+    raw_cn = _g("_raw_comp_name") or key_s
+    base_cn = _g("_base_comp_name")
+    br_nm = _g("_branch_name")
+    if not base_cn and not br_nm:
+        base_cn, br_nm = _split_company_and_inline_branch(raw_cn)
+    if not base_cn:
+        base_cn = raw_cn
+
+    if br_nm and br_nm != base_cn:
+        head_lbl = f"{base_cn}｜{br_nm}"
+    else:
+        head_lbl = raw_cn
+
+    short_addr = _g("_short_addr")
+    if not short_addr:
+        short_addr = extract_short_address(
+            _g("都道府県") or _g("注文者都道府県"),
+            _g("住所１") or _g("住所1") or _g("注文者住所1") or _g("住所"),
+            _g("住所２") or _g("住所2") or _g("注文者住所2"),
+        )
+
+    code_s = _g("_cust_code")
+    if not code_s:
+        for cc in ("加盟店コード", "得意先コード", "取引先コード", "加盟店ID", "顧客ID", "コード"):
+            cv = clean_code_str(_g(cc))
+            if cv and cv not in ("-1", "0"):
+                code_s = cv
+                break
+
+    rk_s = _g("加盟店ランク") or _g("ランク")
+    extras = []
+    if short_addr:
+        extras.append(short_addr)
+    if code_s:
+        extras.append(f"コード:{code_s}")
+    if rk_s and rk_s not in ("-", "—", "なし", "無し", "未設定", "登録なし", "登録無し"):
+        extras.append(f"ランク:{rk_s}")
+
+    return f"{head_lbl}（{' ／ '.join(extras)}）" if extras else head_lbl
 
 
 _COMP_HINT_STOP = frozenset({
@@ -151,17 +482,50 @@ _COMP_HINT_STOP = frozenset({
     "単価", "単価変更", "注文", "発注", "お願い", "お願いします", "お願い致します", "ください",
     "いつも", "お世話", "お世話になっております", "お疲れ様", "お疲れ様です", "以下", "下記",
     "よろしく", "よろしくお願い", "ご確認", "確認", "至急", "急ぎ", "納品", "納期", "出荷",
+    "送料", "税抜", "税込", "合計", "明細", "担当", "営業", "変更", "追加", "新規", "更新",
+    "登録", "提案", "商品", "品番", "数量", "個数", "挨拶", "連絡", "相談", "依頼",
+})
+
+# 一般組織語・拠点語・地名単体のみでの大量誤爆を防ぐガード語彙
+_COMP_GENERIC_ONLY_STOP = _COMP_HINT_STOP | frozenset({
+    "本社", "本店", "支店", "営業所", "出張所", "倉庫", "配送", "物流", "センター", "物流センター",
+    "配送センター", "グループ", "事業部", "営業部", "購買部", "店舗", "口座", "nb口座", "pb口座",
+    "商事", "産業", "工業", "販売", "物産", "商会", "商店", "電機", "化成", "製作所", "金属",
+    "コーポレーション", "ジャパン", "システム", "サービス", "ホールディングス",
+    "東日本", "西日本", "北海道", "東北", "関東", "中部", "関西", "近畿", "中国", "四国", "九州",
+    "東京", "大阪", "名古屋", "福岡", "神戸", "千葉", "埼玉", "茨城", "滋賀", "群馬", "京都", "横浜",
 })
 
 
-def resolve_company_candidates_from_text(text, company_candidates, norm_comp_fn=None):
+def _is_valid_company_query_token(tok_norm):
+    """短すぎる語・一般語・英数字2文字等による社名部分一致の誤爆を防ぐ判定関数"""
+    if not tok_norm or len(tok_norm) < 2:
+        return False
+    if tok_norm in _COMP_GENERIC_ONLY_STOP:
+        return False
+    if re.fullmatch(r'[\d\W_]+', tok_norm):
+        return False
+    if len(tok_norm) == 2:
+        # 2文字の場合は漢字を含む社名（例：丸藤・山善）またはカタカナ社名のみ許可し、英数字2文字・ひらがな2文字は誤爆防止で除外
+        has_kanji_or_kata = any(
+            (0x4E00 <= ord(ch) <= 0x9FFF) or (0x30A1 <= ord(ch) <= 0x30FA) or (0x30A1 <= ord(ch) + 0x60 <= 0x30FA and False)
+            for ch in tok_norm
+        )
+        # _norm_comp_search_token は小文字化のみでカタカナは維持される
+        if not has_kanji_or_kata:
+            return False
+    return True
+
+
+def resolve_company_candidates_from_text(text, company_candidates, norm_comp_fn=None, cust_lookup=None):
     """
     自由文・メール冒頭から取引先マスタ候補リストと0件時の仮宛先名を返す純粋関数。
-    - 全角/半角・前後/中間スペース・法人格（株式会社/(株)/（株）/有限会社等）・括弧内口座名を吸収して部分一致。
+    - 法人格（株式会社/(株)/（株）/有限会社等）・全角/半角・空白・括弧内表記を吸収した正規化＋部分一致。
+    - 同一会社名の複数拠点（支店・営業所・倉庫・口座区分・コード違い）を優先度打ち切りで潰さず全件返す。
     Returns:
       (matched_companies: list[str], company_hint: str)
-        - 1件一致: ([社名], "")
-        - 複数件一致: ([社名1, 社名2, ...], "")
+        - 1件一致: ([社名キー], "")
+        - 複数件一致: ([社名キー1, 社名キー2, ...], "")
         - 0件一致: ([], 仮社名ヒント or "")
     """
     raw = unicodedata.normalize("NFKC", str(text or "")).strip()
@@ -176,79 +540,173 @@ def resolve_company_candidates_from_text(text, company_candidates, norm_comp_fn=
             seen_c.add(cs)
             cands.append(cs)
 
+    # 品番・JAN・価格・数量・日付/電話をマスクした社名探索用テキストを作成（品番トークンの誤マッチ防止）
+    def _mask_non_comp(s_in):
+        t = _DATE_OR_TEL_RE.sub(" ", s_in)
+        t = _JAN_13_RE.sub(" ", t)
+        t = _PRICE_RE.sub(" ", t)
+        t = _QTY_EXPLICIT_RE.sub(" ", t)
+        # 英数字品番をマスク
+        t = re.sub(r'(?<![A-Za-z0-9])[A-Za-z]{2,5}[-_]?[0-9]{1,5}[A-Za-z0-9]{0,6}(?![A-Za-z0-9])', ' ', t)
+        t = re.sub(r'(?<![A-Za-z0-9])(?:[0-9]{2,4}[A-Za-z]{1,3}|[0-9]{1,6})(?![A-Za-z0-9])', ' ', t)
+        return t
+
+    raw_masked = _mask_non_comp(raw)
     raw_nosp = re.sub(r'[\s\u3000\xa0]+', '', raw).lower()
-    raw_norm = norm_comp_fn(raw) if norm_comp_fn else _strip_corp(raw)
+    raw_search_norm = _norm_comp_search_token(raw_masked)
 
-    # 1) フル社名 / 括弧含む法人格除去名（厳密一致） ＞ 括弧除去ベース社名（略称・複数口座対応）
-    if cands:
-        scored = []  # (priority, match_len, orig_name)
-        for c in cands:
-            c_nosp = re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", c)).lower()
-            c_core = _strip_corp(c)
-            c_base = _strip_corp_base(c)
-            if c_nosp and c_nosp in raw_nosp:
-                scored.append((4, len(c_nosp), c))
-            elif c_core and len(c_core) >= 2 and c_core in raw_nosp:
-                scored.append((3, len(c_core), c))
-            elif c_base and len(c_base) >= 2 and c_base in raw_nosp:
-                scored.append((2, len(c_base), c))
-            elif norm_comp_fn:
-                cn = norm_comp_fn(c)
-                if cn and len(cn) >= 2 and cn in raw_norm:
-                    scored.append((1, len(cn), c))
+    # マスタ各候補の検索用インデックス構築
+    cand_meta = []
+    for c in cands:
+        rc = (cust_lookup or {}).get(c) if isinstance(cust_lookup, dict) else None
+        raw_cn = str(rc.get("_raw_comp_name") or c).strip() if isinstance(rc, dict) else c
+        ext_br = str(rc.get("_ext_branch_name") or "").strip() if isinstance(rc, dict) else ""
+        c_nosp = re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", c)).lower()
+        full_src = f"{raw_cn} {ext_br}" if (ext_br and ext_br not in c) else c
+        c_full_norm = _norm_comp_search_token(full_src)
+        c_comp_norm = _norm_comp_search_token(raw_cn)
+        c_base_norm = _norm_comp_search_token(_strip_corp_base(raw_cn))
+        cand_meta.append({
+            "opt": c,
+            "c_nosp": c_nosp,
+            "full_norm": c_full_norm,
+            "comp_norm": c_comp_norm,
+            "base_norm": c_base_norm,
+        })
 
-        if scored:
-            max_prio = max(x[0] for x in scored)
-            top_prio = [x for x in scored if x[0] == max_prio]
-            max_len = max(x[1] for x in top_prio)
-            # 同一最長一致グループをすべて返す（例：「アスクル」→「アスクル株式会社（NB口座）」「アスクル株式会社（PB口座）」）
-            hits = [x[2] for x in top_prio if x[1] == max_len]
-            hits = list(dict.fromkeys(hits))
-            if hits:
-                return hits, ""
+    # 1) 入力文中にマスタの社名（または拠点付きフル名）が直接含まれているケース
+    if cand_meta:
+        exact_raw_hits = [m for m in cand_meta if m["c_nosp"] and m["c_nosp"] in raw_nosp]
+        if len(exact_raw_hits) == 1:
+            hit0 = exact_raw_hits[0]
+            # 重要：『株式会社 丸藤』のように拠点無し本社名（full_norm == base_norm）だけが一致した場合でも、
+            # 他に『株式会社 丸藤 東日本』等の別拠点が存在し、かつ入力にその別拠点名や「本社/本店」指定が無ければ全拠点を候補に出す！
+            is_hq_base_only = bool(hit0["base_norm"]) and (hit0["full_norm"] == hit0["base_norm"])
+            if is_hq_base_only and not any(w in raw for w in ("本社", "本店")):
+                siblings = [
+                    m for m in cand_meta
+                    if m["base_norm"] == hit0["base_norm"] or (len(hit0["base_norm"]) >= 2 and hit0["base_norm"] in m["full_norm"])
+                ]
+                has_specific_branch_in_input = any(
+                    m["opt"] != hit0["opt"] and m["full_norm"] and m["full_norm"] in raw_search_norm
+                    for m in siblings
+                )
+                if len(siblings) >= 2 and not has_specific_branch_in_input:
+                    return list(dict.fromkeys(m["opt"] for m in siblings)), ""
+                if has_specific_branch_in_input:
+                    spec_hits = [
+                        m["opt"] for m in siblings
+                        if m["opt"] != hit0["opt"] and m["full_norm"] and m["full_norm"] in raw_search_norm
+                    ]
+                    if spec_hits:
+                        return list(dict.fromkeys(spec_hits)), ""
+            return [hit0["opt"]], ""
+        elif len(exact_raw_hits) >= 2:
+            max_l = max(len(m["c_nosp"]) for m in exact_raw_hits)
+            # より長い拠点指定（例：『株式会社 丸藤 東日本』が『株式会社 丸藤』を包含）が入力されていればそちらを採用
+            longest_hits = [m["opt"] for m in exact_raw_hits if len(m["c_nosp"]) == max_l]
+            return list(dict.fromkeys(longest_hits)), ""
 
-    # 2) 明示的な宛先表現（「〇〇様」「〇〇御中」「〇〇株式会社」等）＆ 冒頭の独立社名行から部分一致逆検索
+        # 正規化フル名（例：『丸藤東日本』『アスクルpb口座』『和気産業福岡店』）での拠点特定チェック
+        full_norm_hits = [
+            m for m in cand_meta
+            if m["full_norm"] and _is_valid_company_query_token(m["full_norm"]) and m["full_norm"] in raw_search_norm
+        ]
+        if full_norm_hits:
+            max_fn_len = max(len(m["full_norm"]) for m in full_norm_hits)
+            top_fn = [m for m in full_norm_hits if len(m["full_norm"]) == max_fn_len]
+            # ヒットした正規化名を部分に含む別拠点（例：『丸藤』に対する『丸藤東日本』『丸藤九州営業グループ』、
+            # 『アスクル』に対する『アスクルnb口座』『アスクルpb口座』）も漏れなく拾う！
+            expanded = []
+            has_hq_word = any(w in raw for w in ("本社", "本店"))
+            for hm in top_fn:
+                h_tok = hm["full_norm"]
+                sibs = [
+                    m["opt"] for m in cand_meta
+                    if h_tok in m["full_norm"] or (hm["base_norm"] and len(hm["base_norm"]) >= 2 and hm["base_norm"] == m["base_norm"] and h_tok == hm["base_norm"])
+                ]
+                if len(sibs) >= 2 and not has_hq_word:
+                    expanded.extend(sibs)
+                else:
+                    expanded.append(hm["opt"])
+            expanded = list(dict.fromkeys(expanded))
+            if expanded:
+                return expanded, ""
+
+    # 2) 入力テキストから社名クエリトークン（明示宛先＋各行の社名部分）を抽出して正規化＋部分一致検索
     explicit_hints = []
+    # 後株・敬称パターン（「〇〇株式会社」「〇〇様」「〇〇御中」「〇〇への見積」等）
     for m_h in re.finditer(
-        r'([一-龠ァ-ヶぁ-んA-Za-z0-9ー・＆&]{2,24}?)(?:株式会社|有限会社|合同会社|\(株\)|\(有\)|㈱|㈲|様|御中|殿|宛|への|に|へ|の(?:見積|お見積|価格|単価|提案))',
-        raw,
+        r'([一-龠ァ-ヶぁ-んA-Za-z0-9ー・＆&]{2,24}?)(?:株式会社|有限会社|合同会社|（株）|\(株\)|㈱|（有）|\(有\)|㈲|様|御中|殿|宛|への|に|へ|の(?:見積|お見積|価格|単価|提案))',
+        raw_masked,
     ):
         raw_h = m_h.group(0).strip()
-        core_h = _strip_corp_base(m_h.group(1))
-        if len(core_h) >= 2 and core_h not in _COMP_HINT_STOP:
-            # 表示用の仮社名（「様/御中/に/へ/の〜」を除き法人格は極力維持）
+        core_h = _norm_comp_search_token(m_h.group(1))
+        if _is_valid_company_query_token(core_h):
             disp_h = re.sub(r'(?:様|御中|殿|宛|への|に|へ|の(?:見積|お見積|価格|単価|提案))$', '', raw_h).strip()
             explicit_hints.append((core_h, disp_h or m_h.group(1).strip()))
 
-    # 1行目が品番・数量・単価・日付・挨拶を含まない短いトークンの場合も部分一致候補として参照
+    # 前株パターン（「株式会社〇〇」「(株)〇〇」）
+    for m_pre_h in re.finditer(
+        r'(?:株式会社|有限会社|合同会社|（株）|\(株\)|㈱|（有）|\(有\)|㈲)[\s\u3000]*([一-龠ァ-ヶぁ-んA-Za-z0-9ー・＆&]{2,24})',
+        raw_masked,
+    ):
+        raw_h = re.sub(r'(?:様|御中|殿|宛)$', '', m_pre_h.group(0).strip()).strip()
+        core_h = _norm_comp_search_token(m_pre_h.group(1))
+        if _is_valid_company_query_token(core_h):
+            explicit_hints.append((core_h, raw_h))
+
+    # 冒頭行（独立社名行、または「和気産業 ABO-08 5個」のような同一行の先頭社名トークン）を抽出
     line_hints = []
-    first_lines = [ln.strip() for ln in re.split(r'[\r\n]+', raw) if ln.strip()][:2]
-    for fl in first_lines:
-        fl_c = re.sub(r'^[・･\-*●◆■□▶▷]+\s*', '', fl).strip()
-        if not fl_c or _SKU_FULL_RE.search(fl_c.upper()) or _JAN_13_RE.search(fl_c) or _PRICE_RE.search(fl_c) or _QTY_EXPLICIT_RE.search(fl_c):
+    raw_lines = [ln.strip() for ln in re.split(r'[\r\n]+', raw) if ln.strip()][:3]
+    for idx_ln, fl in enumerate(raw_lines):
+        fl_c = re.sub(r'^(?:[・･\-*●◆■□▶▷①-⑳]+|\d+[.)．、])\s*', '', fl).strip()
+        if not fl_c:
             continue
-        # 行内の空白手前トークンも確認
-        for seg in [fl_c] + [p for p in re.split(r'[\s\u3000]+', fl_c) if p]:
-            seg_clean = re.sub(r'(?:様|御中|殿|宛)$', '', seg).strip()
-            core_s = _strip_corp_base(seg_clean)
-            if 2 <= len(core_s) <= 18 and core_s not in _COMP_HINT_STOP and not re.fullmatch(r'[\d\W_]+', core_s):
-                line_hints.append((core_s, seg_clean))
-                break
+        # 品番・数量・価格より前にある社名パートを切り出す（独立行なら行全体、混在行なら最初の品番手前）
+        m_first_item = _SKU_FULL_RE.search(fl_c.upper()) or _JAN_13_RE.search(fl_c)
+        if m_first_item:
+            if idx_ln > 0 or m_first_item.start() == 0:
+                continue
+            cand_part = fl_c[:m_first_item.start()].strip()
+        else:
+            if _PRICE_RE.search(fl_c) or _QTY_EXPLICIT_RE.search(fl_c):
+                continue
+            cand_part = fl_c
 
-    for tok, _ in (explicit_hints + line_hints):
-        if not cands:
-            break
-        hits = [
-            c for c in cands
-            if tok in _strip_corp(c) or tok in _strip_corp_base(c)
-        ]
-        if hits:
-            hits.sort(key=lambda x: (len(_strip_corp_base(x)), len(x), x))
-            return list(dict.fromkeys(hits)), ""
+        if not cand_part:
+            continue
+        segs = [p for p in re.split(r'[\s\u3000、,／/]+', cand_part) if p]
+        # 行全体（拠点込み指定、例：「丸藤 東日本」）→ 個別先頭トークンの順で評価
+        eval_targets = ([cand_part] + segs) if len(segs) >= 2 else segs
+        for seg in eval_targets:
+            seg_clean = re.sub(r'(?:様|御中|殿|宛|見積.*|お見積.*|お願い.*)$', '', seg).strip()
+            core_s = _norm_comp_search_token(seg_clean)
+            if not (2 <= len(core_s) <= 22 and _is_valid_company_query_token(core_s)):
+                continue
+            sub_parts = [p for p in re.split(r'[\s\u3000、,／/]+', seg_clean) if p]
+            if len(sub_parts) >= 2 and not any(
+                _is_valid_company_query_token(_norm_comp_search_token(p)) for p in sub_parts
+            ):
+                continue
+            line_hints.append((core_s, seg_clean))
 
-    # 3) 0件一致：明示的な宛先表現（「〇〇様」「〇〇株式会社」等）があれば仮社名ヒントとして返却
+    # 抽出したクエリトークンで全マスタ候補に対して正規化＋部分一致検索（複数拠点・口座を一切潰さない！）
+    if cand_meta:
+        for tok_norm, _ in (explicit_hints + line_hints):
+            hits = [
+                m["opt"] for m in cand_meta
+                if tok_norm in m["full_norm"] or tok_norm in m["comp_norm"] or tok_norm in m["base_norm"]
+            ]
+            if hits:
+                return list(dict.fromkeys(hits)), ""
+
+    # 3) 0件一致：明示宛先または独立社名行ヒントがあれば未一致案内用として返却
     if explicit_hints:
         return [], explicit_hints[0][1]
+    if line_hints:
+        # 商品名のみ（例：『ダンボールストッカー』等）を社名と誤認しないよう1行目のみ・または品番が別行にある場合を採用
+        return [], line_hints[0][1]
     return [], ""
 
 
@@ -432,6 +890,7 @@ def parse_natural_order_or_price_text(
     *,
     all_skus,
     company_candidates=None,
+    cust_lookup=None,
     jan_master_dict=None,
     jan_title_dict=None,
     excluded_skus=None,
@@ -451,7 +910,9 @@ def parse_natural_order_or_price_text(
     if not text:
         return {"company": "", "company_matches": [], "company_hint": "", "items": [], "variant_choices": [], "unresolved_lines": []}
 
-    company_matches, company_hint = resolve_company_candidates_from_text(text, company_candidates or [], norm_comp_fn=norm_comp_fn)
+    company_matches, company_hint = resolve_company_candidates_from_text(
+        text, company_candidates or [], norm_comp_fn=norm_comp_fn, cust_lookup=cust_lookup
+    )
     company = company_matches[0] if len(company_matches) == 1 else ""
     exact_up, nodash_up, sku_list, jan_to_sku, name_pairs = _build_sku_lookup_index(
         all_skus, jan_master_dict=jan_master_dict, jan_title_dict=jan_title_dict, excluded_skus=excluded_skus
