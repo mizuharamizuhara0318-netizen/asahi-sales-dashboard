@@ -276,7 +276,13 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
             else:
                 all_sheets[sname] = pd.DataFrame(list(ws.iter_rows(values_only=True)))
         wb.close()
-    except Exception:
+    except Exception as _ex:
+        import traceback as _tb
+        globals()["_LAST_PARSE_ERR"] = (
+            f"{type(_ex).__name__}: {_ex} | size={len(raw) if isinstance(raw, (bytes, bytearray)) else -1} "
+            f"| head={repr(raw[:16]) if isinstance(raw, (bytes, bytearray)) else type(raw).__name__}\n"
+            + _tb.format_exc()[-500:]
+        )
         return empty
 
     target_name = main_name if main_name in all_sheets else list(all_sheets.keys())[0]
@@ -1083,6 +1089,18 @@ def render_procurement_view(ctx: dict) -> None:
     data = builder(sig, args)
     if data is None:
         st.error("⚠️ 『発注検討表.xlsx』を読み込めませんでした。ファイル形式・共有権限を確認してください。")
+        _det = globals().get("_LAST_PARSE_ERR", "")
+        _sz, _hd = -1, b""
+        try:
+            import os as _os
+            if isinstance(main_src, (str, bytes)) and _os.path.exists(main_src):
+                _sz = _os.path.getsize(main_src)
+                with open(main_src, "rb") as _f:
+                    _hd = _f.read(16)
+        except Exception:
+            pass
+        st.code(f"src={main_src!r}\nsize={_sz}\nhead={_hd!r}\nerr={_det or '(empty df or raw=None)'}")
+        builder.clear()
         return
 
     s = data["summary"]
