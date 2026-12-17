@@ -2232,6 +2232,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
         try:
             hdf = pd.read_excel(p_hc)
             c_o = next((c for c in hdf.columns if "発注点" in str(c) and "5ヶ月" in str(c)), None)
+            c_safe = next((c for c in hdf.columns if "安全在庫" in str(c)), None)
             c_r = next((c for c in hdf.columns if "在庫数" in str(c) and "ロジザード" in str(c)), None)
             c_s = next((c for c in hdf.columns if "入荷予定" in str(c) and "日" not in str(c)), None)
             c_u = next((c for c in hdf.columns if "入荷予定日" in str(c)), None)
@@ -2252,6 +2253,7 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
                     "color": str(r.get("カラー", "")).strip() if pd.notna(r.get("カラー")) else "",
                     "discontinued": str(r.get("処分品", "")).strip() if pd.notna(r.get("処分品")) else "",
                     "order_point": round(clean_num(r.get(c_o, 0)), 1) if c_o else 0.0,
+                    "safety_stock": int(clean_num(r.get(c_safe, 0))) if c_safe else 0,
                     "sheet_logi_stock": int(clean_num(r.get(c_r, 0))) if c_r else 0,
                     "sheet_incoming": int(clean_num(r.get(c_s, 0))) if c_s else 0,
                     "incoming_date": str(r.get(c_u, "")).strip() if (c_u and pd.notna(r.get(c_u))) else "",
@@ -6550,7 +6552,7 @@ def show_product_inventory_dialog(sku_code, prod_name):
     sk_clean = clean_code_str(sku_code)
     h_info = hacchu_master_map.get(sk_clean, {})
     _f_meta = _get_inv_files_meta_for_freshness()
-    _b2b_d = _load_b2b_cache_for_rt_stock()
+    _b2b_d = _load_b2b_cache_for_stock_chat()
     _fresh_d = evaluate_four_source_freshness(
         aoyama_ts=_f_meta.get("aoyama_ts"),
         nagoya_ts=_f_meta.get("nagoya_ts"),
