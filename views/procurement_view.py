@@ -1015,6 +1015,85 @@ def render_html(data: dict) -> str:
 # =============================================================================
 # UI（Streamlit）— 発注検討表が選択されたときだけ呼ばれる
 # =============================================================================
+_GDRIVE_FETCHER = None
+
+
+def _get_gdrive_fetcher(st):
+    global _GDRIVE_FETCHER
+    if _GDRIVE_FETCHER is None:
+        @st.cache_data(ttl=900, show_spinner=False)
+        def _fetch_gdrive_file(keyword: str, exact_name: str):
+            import io, json, os, tempfile
+            if os.name == "nt":
+                return None, "", ""
+            try:
+                folder_id = str(st.secrets.get("folder_id", "")).strip()
+                raw_json = st.secrets.get("gcp_service_account_json", "")
+                if not folder_id:
+                    return None, "", "no folder_id"
+                if raw_json:
+                    info = json.loads(raw_json, strict=False)
+                elif "gcp_service_account" in st.secrets:
+                    info = dict(st.secrets["gcp_service_account"])
+                else:
+                    return None, "", "no service_account"
+                from google.oauth2 import service_account
+                from googleapiclient.discovery import build
+                from googleapiclient.http import MediaIoBaseDownload
+
+                creds = service_account.Credentials.from_service_account_info(
+                    info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+                )
+                service = build("drive", "v3", credentials=creds, cache_discovery=False)
+                esc_kw = keyword.replace("'", chr(92) + "'")
+                q = f"'{folder_id}' in parents and name contains '{esc_kw}' and trashed = false"
+                res = service.files().list(
+                    q=q,
+                    fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
+                    orderBy="modifiedTime desc",
+                    pageSize=20,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                ).execute()
+                files = [f for f in res.get("files", []) if f.get("mimeType") != "application/vnd.google-apps.folder"]
+                if not files:
+                    return None, "", f"not found in folder: {keyword}"
+                picked = next((f for f in files if f.get("name") == exact_name), files[0])
+                fid = picked["id"]
+                mtype = picked.get("mimeType", "")
+                mtime = picked.get("modifiedTime", "")
+                if mtype == "application/vnd.google-apps.shortcut":
+                    sc = picked.get("shortcutDetails") or {}
+                    if sc.get("targetId"):
+                        fid = sc["targetId"]
+                        mtype = sc.get("targetMimeType", mtype)
+                buf = io.BytesIO()
+                if mtype == "application/vnd.google-apps.spreadsheet":
+                    req = service.files().export_media(
+                        fileId=fid,
+                        mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
+                else:
+                    req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+                dl = MediaIoBaseDownload(buf, req)
+                done = False
+                while not done:
+                    _, done = dl.next_chunk()
+                data_bytes = buf.getvalue()
+                if not data_bytes:
+                    return None, "", "empty download"
+                out_path = os.path.join(tempfile.gettempdir(), f"proc_gdrive_{exact_name}")
+                tmp_path = out_path + ".part"
+                with open(tmp_path, "wb") as wf:
+                    wf.write(data_bytes)
+                os.replace(tmp_path, out_path)
+                return out_path, mtime, ""
+            except Exception as ex:
+                return None, "", f"{type(ex).__name__}: {ex}"
+        _GDRIVE_FETCHER = _fetch_gdrive_file
+    return _GDRIVE_FETCHER
+
+
 _BUILDER = None
 
 
@@ -1057,6 +1136,7 @@ def render_procurement_view(ctx: dict) -> None:
                     ctx["sync_fn"](force=True, ignore_interval=True)  # 既存の認証・同期処理を再利用
             except Exception as e:
                 st.warning(f"同期に失敗しました: {e}")
+            _get_gdrive_fetcher(st).clear()
             builder.clear()
             st.rerun()
     with head2:
@@ -1068,8 +1148,13 @@ def render_procurement_view(ctx: dict) -> None:
             up_ao = u3.file_uploader("🏭 ロジザード在庫CSV（青山）", type=["csv"], key="proc_up_ao")
             up_ng = u4.file_uploader("🏭 ロジザード在庫CSV（名古屋）", type=["csv"], key="proc_up_ng")
 
-    main_src = up_main if up_main is not None else p_hc
-    kk_src = up_kk if up_kk is not None else p_kk
+    _gd_fetch = _get_gdrive_fetcher(st)
+    _gd_main, _gd_mt, _gd_err = (None, "", "") if up_main is not None else _gd_fetch("発注検討表", "発注検討表.xlsx")
+    _gd_kk, _, _ = (None, "", "") if up_kk is not None else _gd_fetch("在庫確保", "在庫確保.xlsx")
+    if _gd_err:
+        st.caption(f"Drive direct fetch fallback: {_gd_err}")
+    main_src = up_main if up_main is not None else (_gd_main or p_hc)
+    kk_src = up_kk if up_kk is not None else (_gd_kk or p_kk)
     inv_srcs = [s for s in ((up_ao if up_ao is not None else p_ao), (up_ng if up_ng is not None else p_ng)) if s]
     if main_src is None:
         st.error("⚠️ 発注検討表.xlsx が見つかりません。Googleドライブ同期ボタンか、上の手動アップロードをご利用ください。")
