@@ -1,0 +1,228 @@
+"""views/procurement_view.py の集計補助関数の軽量テスト（unittest／外部ファイル非依存・ダミーデータのみ）。
+
+実行: python -m unittest tests.test_procurement_view -v
+"""
+import os
+import sys
+import unittest
+
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from views import procurement_view as pv  # noqa: E402
+
+
+def _inv_csv(rows) -> bytes:
+    cols = ["商品ID", "商品名", "倉庫ID", "倉庫名", "品質区分ID", "品質区分",
+            "在庫数(引当数を含む)", "出荷予定数", "出荷可能数", "入荷予定数", "出庫禁止数"]
+    return pd.DataFrame(rows, columns=cols).to_csv(index=False).encode("cp932")
+
+
+def _main_df(**over) -> pd.DataFrame:
+    base = {
+        "品番": ["A-1", "B-2", "C-3"], "品番_正規化": ["A-1", "B-2", "C-3"],
+        "商品センター": ["青山", "名古屋", "青山"], "商品区分": ["商品A", "商品B", "商品C"],
+        "74期": [0, 5, 0], "75期": [0, 5, 0], "76期": [10, 5, 0], "77期": [100, 0, 0],
+        "1課発注点": [50, 10, 0], "2課発注点": [0, 0, 0],
+        "在庫数_ロジザード": [30, 100, 0], "入荷予定数_ロジザード": [0, 0, 20],
+        "確保数_ロジザード": [5, 0, 0], "在庫確保_弥生": [20, 0, 0],
+        "入荷予定日_ロジザード": ["", "", "12/20"], "在庫回転率": [100, 10, 100],
+        "今週売数": [0, 0, 0], "先週売数": [0, 0, 0],
+        "前回決定事項": ["", "", ""], "決定事項": ["", "", ""], "関連会社検索用": ["丸藤", "", ""],
+        "バッジ表示": ["", "", ""], "ABCランク": ["A", "C", "C"],
+        "新商品": [False, False, False], "急増": [False, False, False], "滞留": [False, False, False],
+        "粗利額": [500, 0, 0], "今期出荷": [10, 0, 0],
+    }
+    base.update(over)
+    return pd.DataFrame(base)
+
+
+class TestInventory(unittest.TestCase):
+    def test_excludes_bad_and_uninspected_and_merges_duplicates(self):
+        rows = [
+            ["abc-1", "A", 1, "青山", 1, "良品", 10, 0, 10, 20, 0],
+            ["ABC－1", "A", 1, "三重", 1, "良品", 5, 0, 5, 0, 0],       # 表記ゆれ＋三重=青山 → 合算
+            ["ABC-1", "A", 1, "青山", 2, "未検", 100, 0, 100, 0, 0],
+            ["ABC-1", "A", 1, "青山", 3, "不良", 50, 0, 50, 0, 0],
+            ["ABC-1", "A", 1, "青山", 13, "在庫確保分", 7, 0, 7, 0, 0],
+        ]
+        agg = pv.load_inventory_agg([_inv_csv(rows)])
+        self.assertEqual(len(agg), 1)
+        r = agg.iloc[0]
+        self.assertEqual(r["商品ID"], "ABC-1")
+        self.assertEqual(r["free_stock"], 15)
+        self.assertEqual(r["free_stock_aoyama"], 15)
+        self.assertEqual(r["incoming_qty"], 20)
+        self.assertEqual(r["logizard_reserved_qty"], 7)
+        self.assertEqual(r["uninspected_qty"], 100)
+
+    def test_apply_inventory_overrides_and_missing_sku_is_zero(self):
+        agg = pv.load_inventory_agg([_inv_csv([["A-1", "A", 1, "青山", 1, "良品", 8, 0, 8, 3, 0]])])
+        out, used = pv.apply_inventory(_main_df(), agg)
+        self.assertTrue(used)
+        self.assertEqual(out.loc[0, "在庫数_ロジザード"], 8)
+        self.assertEqual(out.loc[0, "入荷予定数_ロジザード"], 3)
+        self.assertEqual(out.loc[1, "在庫数_ロジザード"], 0)
+        out2, used2 = pv.apply_inventory(_main_df(), pd.DataFrame())
+        self.assertFalse(used2)
+        self.assertEqual(out2.loc[0, "在庫数_ロジザード"], 30)
+
+
+class TestStockFormulas(unittest.TestCase):
+    def test_free_stock_after_arrival(self):
+        # 入荷後のフリー在庫 = 在庫数 + 入荷予定数 + 確保数(ロジ) - 在庫確保(弥生)
+        out = pv.recompute_stock_flags(_main_df())
+        self.assertEqual(list(out["入荷後のフリー在庫"]), [30 + 0 + 5 - 20, 100, 0 + 20 + 0 - 0])
+
+    def test_order_flag_is_free_minus_point1_only(self):
+        # 発注検討フラグ = 入荷後のフリー在庫 - 1種発注点（2課発注点は使わない）
+        df = _main_df(**{"2課発注点": [999, 999, 999]})
+        out = pv.recompute_stock_flags(df)
+        self.assertEqual(list(out["発注検討フラグ"]), [15 - 50, 100 - 10, 20 - 0])
+
+    def test_negative_flag_means_need_order(self):
+        df = _main_df(**{"在庫数_ロジザード": [30, 100, 0], "1課発注点": [50, 100, 21]})
+        out = pv.recompute_stock_flags(df)
+        # A-1: 15-50=-35(要発注) / B-2: 100-100=0(対象外) / C-3: 20-21=-1(要発注)
+        self.assertEqual(list(out["発注検討フラグ"]), [-35, 0, -1])
+        self.assertEqual(list(pv.filter_procurement_rows(out, "need_order")["品番"]), ["A-1", "C-3"])
+        self.assertEqual(list(pv.filter_procurement_rows(out, "need_order_a")["品番"]), ["A-1"])
+        self.assertEqual(pv.summarize_procurement(out.assign(cost_missing=False, 売上高=0))["need_order"], 2)
+
+    def test_parse_initial_flag_matches_formula(self):
+        # 発注検討表Excel読込時の初期値も同じ式（p1 のみ）であること（式の文字列で簡易確認）
+        with open(pv.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("(stock + sec + incoming) - y_sec - p1,", src)
+
+    def test_zure_is_logizard_minus_yayoi(self):
+        out = pv.recompute_stock_flags(_main_df())
+        self.assertEqual(list(out["確保数のズレ"]), [5 - 20, 0, 0])
+
+
+class TestTemplateFormula(unittest.TestCase):
+    def test_js_recalc_uses_point1_only(self):
+        path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertNotIn('+ Number(r["2課発注点"]', html)
+        self.assertIn('const pSum = Number(r["1課発注点"] || 0);', html)
+        self.assertEqual(html.count('r["発注検討フラグ"] = Number(r["入荷後のフリー在庫"] || 0) - pSum;'), 2)
+
+
+class TestCostMissing(unittest.TestCase):
+    def test_cost_missing_rows_are_kept_and_flagged(self):
+        out = pv.attach_cost_flags(_main_df(), {"a-1": 100, "B-2": 0})
+        self.assertEqual(len(out), 3)
+        self.assertEqual(list(out["cost_missing"]), [False, True, True])
+        self.assertEqual(out.loc[0, "新原価"], 100)
+
+    def test_profit_excludes_cost_missing_and_summary_warns(self):
+        df = pv.attach_cost_flags(pv.recompute_stock_flags(_main_df()), {"A-1": 60, "B-2": 0})
+        df = pv.compute_profit_columns(df, {"A-1": 10, "B-2": 5, "C-3": 0}, {"A-1": 1000, "B-2": 500, "C-3": 0})
+        self.assertEqual(df.loc[0, "粗利額"], 400)
+        self.assertEqual(df.loc[0, "粗利率"], 40.0)
+        self.assertEqual(df.loc[1, "粗利額"], 0)
+        self.assertEqual(df.loc[1, "売上高"], 500)
+        s = pv.summarize_procurement(df)
+        self.assertEqual(s["total_gross_profit"], 400)
+        self.assertEqual(s["cost_missing_count"], 2)
+        self.assertEqual(s["cost_missing_sold_count"], 1)
+
+    def test_summary_dedups_duplicate_codes(self):
+        df = pv.attach_cost_flags(pv.recompute_stock_flags(_main_df()), {"A-1": 60, "B-2": 10, "C-3": 10})
+        df = pd.concat([df, df.iloc[[0]]], ignore_index=True)
+        df = pv.compute_profit_columns(df, {"A-1": 10}, {"A-1": 1000})
+        s = pv.summarize_procurement(df)
+        self.assertEqual(s["dup_code_rows"], 1)
+        self.assertEqual(s["total_gross_profit"], 400)
+
+    def test_abc_ranking(self):
+        self.assertEqual(list(pv.assign_abc(_main_df(**{"粗利額": [600, 300, 100]}))), ["A", "B", "C"])
+        self.assertEqual(list(pv.assign_abc(_main_df(**{"粗利額": [0, -5, 0]}))), ["C", "C", "C"])
+
+
+class TestBadgeAndFilter(unittest.TestCase):
+    def test_badge_string_and_extra_hook(self):
+        row = {"ABCランク": "A", "新商品": True, "急増": False, "滞留": False}
+        self.assertEqual(pv.make_badge_str(row), "👑A 🆕新")
+        self.assertTrue(pv.make_badge_str(row, "⚠️スマレジ重複注意").endswith("⚠️スマレジ重複注意"))
+        self.assertEqual(pv.make_badge_str({"ABCランク": "C", "新商品": False, "急増": False, "滞留": False}), "C")
+
+    def test_filter_modes_center_and_keyword(self):
+        df = pv.recompute_stock_flags(_main_df())
+        f = lambda *a, **k: list(pv.filter_procurement_rows(df, *a, **k)["品番"])  # noqa: E731
+        self.assertEqual(f("need_order"), ["A-1"])
+        self.assertEqual(f("zure"), ["A-1"])
+        self.assertEqual(f("incoming"), ["C-3"])
+        self.assertEqual(f("secured"), ["A-1"])
+        self.assertEqual(f("all", center="名古屋"), ["B-2"])
+        self.assertEqual(f("all", keyword="丸藤"), ["A-1"])
+        self.assertEqual(f("all", keyword="商品c"), ["C-3"])
+        self.assertEqual(len(f("all")), 3)
+
+    def test_trend_flags_use_quantities_only(self):
+        df = pv.recompute_stock_flags(_main_df(**{
+            "在庫回転率": [10, 10, 10], "在庫数_ロジザード": [2000, 0, 0], "確保数_ロジザード": [0, 0, 0],
+            "在庫確保_弥生": [0, 0, 0], "今期出荷": [0, 0, 0]}))
+        out = pv.apply_trend_flags(df, 20.0)
+        self.assertTrue(bool(out.loc[0, "滞留"]))
+        self.assertFalse(bool(out.loc[1, "滞留"]))
+        self.assertNotIn("在庫金額", out.columns)
+
+
+class TestSalesStats(unittest.TestCase):
+    @staticmethod
+    def _sales_df():
+        d = pd.to_datetime
+        return pd.DataFrame({
+            "日付_dt": d(["2026-12-17", "2026-12-12", "2026-12-05", "2026-01-10", "2026-12-16"]),
+            "商品コード": ["a-1", "A-1", "A-1", "A-1", "A-1"],
+            "得意先名": ["甲社", "乙社", "甲社", "甲社", "アマゾンセラー"],
+            "数量": [3, 2, 4, 50, 999], "金額": [300, 200, 400, 5000, 99900],
+            "担当者": ["田中", "田中", "鈴木", "鈴木", ""],
+        })
+
+    def test_weeks_periods_and_exclusions(self):
+        st_ = pv.build_sales_stats(self._sales_df(), ["A-1"])
+        self.assertEqual(st_["this_w_qty"]["A-1"], 5)   # 12/11〜12/17
+        self.assertEqual(st_["prev_w_qty"]["A-1"], 4)   # 12/04〜12/10
+        self.assertEqual(st_["konki_qty"]["A-1"], 9)
+        self.assertEqual(st_["konki_amt"]["A-1"], 900)
+        self.assertEqual(st_["ki_qty_maps"]["77期"]["A-1"], 50)
+        comp = st_["comp_map"]["A-1"][pv.KI_NOW_KEY]
+        self.assertEqual((comp[0]["得意先名"], comp[0]["数量"]), ("甲社", 7))
+        self.assertEqual(st_["det_map"]["A-1"][0]["日付"], "2026-12-17")
+
+    def test_empty_is_safe(self):
+        self.assertEqual(pv.build_sales_stats(pd.DataFrame(), ["A-1"])["konki_qty"], {})
+        self.assertEqual(pv.build_sales_stats(None, ["A-1"])["comp_map"], {})
+
+    def test_reconcile_past_ki(self):
+        comp = {}
+        out = pv.reconcile_past_ki(_main_df(), {"77期": {"A-1": 80}, "76期": {"A-1": 4}}, comp)
+        self.assertEqual(out.loc[0, "77期"], 80)
+        self.assertEqual(out.loc[0, "76期"], 10)
+        gap = comp["A-1"]["76期"][-1]
+        self.assertEqual(gap["数量"], 6)
+        self.assertIn("Excel台帳", gap["得意先名"])
+
+
+class TestYayoi(unittest.TestCase):
+    def test_maps_are_display_only_totals(self):
+        ydf = pd.DataFrame({
+            "受注番号": ["S1", "S2"], "得意先名": ["甲社", "乙社"], "商品コード": ["a-1", "A-1"], "数量": [3, 4],
+            "受注日": ["2026/12/01", "2026/12/02"], "納入期日": ["", ""], "倉庫名": ["", ""],
+            "備考": ["", ""], "担当者名": ["", ""],
+        })
+        ydf["品番_正規化"] = ydf["商品コード"].map(pv.normalize_code)
+        totals, detail, rank, search = pv.build_yayoi_maps(ydf)
+        self.assertEqual(totals, {"A-1": 7})
+        self.assertEqual(len(detail["A-1"]), 2)
+        self.assertEqual(rank["A-1"][0]["数量"], 4)
+        self.assertIn("甲社", search["A-1"])
+
+
+if __name__ == "__main__":
+    unittest.main()
