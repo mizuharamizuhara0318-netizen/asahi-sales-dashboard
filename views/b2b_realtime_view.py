@@ -54,6 +54,15 @@ def _get_b2b_ssl_context():
     return ssl.create_default_context()
 
 
+def _is_b2b_cloud_env(base_share_path="", os_name=None):
+    """Streamlit Cloud（Linux・ローカル共有フォルダ無し）環境かを判定する"""
+    cur_os = os.name if os_name is None else str(os_name)
+    if cur_os == "nt":
+        return False
+    share_p = str(base_share_path or "").strip()
+    return not (share_p and os.path.isdir(share_p))
+
+
 def _build_b2b_lookback_windows(date_from_str, deep_180=False):
     """過去受注→当月出荷分の取りこぼしを防ぐための窓分割（通常75日／深掘り時180日、各窓上限40ページ）"""
     base_dt = pd.to_datetime(date_from_str)
@@ -917,18 +926,35 @@ def render_b2b_realtime_view(ctx):
             st.rerun()
     with c_ap6:
         st.write("")
+        _is_cloud_b2b = _is_b2b_cloud_env(ctx.get("BASE_SHARE", ""))
         _use_deep_180 = bool(st.session_state.get("b2b_deep_180_chk", False))
-        if st.button("🔄 API直接取得(ローカル用)", use_container_width=True):
-            cached_orders_list, api_msg, last_up_str = fetch_b2b_orders_into_cache(
-                ctx, d_from_str, d_to_str, current_token, max_pages=50, silent=False,
-                commit_from_str=d_from_str, deep_180=_use_deep_180,
+        if _is_cloud_b2b:
+            st.button(
+                "🔄 API直接取得(会社PC専用)",
+                disabled=True,
+                use_container_width=True,
+                help="クラウド版は海外サーバー経由のためスマレジAPI側で403拒否されます。左の「⚡ ドライブから最新を読込」をご利用ください。",
             )
-        st.checkbox(
-            "180日深掘り",
-            value=False,
-            key="b2b_deep_180_chk",
-            help="通常は直近75日分を高速照合します。3〜6ヶ月前受注の当月出荷漏れまで確認したい時だけONにしてください（約10分）。",
-        )
+            st.checkbox(
+                "180日深掘り",
+                value=False,
+                key="b2b_deep_180_chk",
+                disabled=True,
+                help="会社PCのローカル版でのみ使用できます。",
+            )
+            st.caption("ℹ️ クラウド版は左の「⚡ ドライブから最新を読込」を使用")
+        else:
+            if st.button("🔄 API直接取得(ローカル用)", use_container_width=True):
+                cached_orders_list, api_msg, last_up_str = fetch_b2b_orders_into_cache(
+                    ctx, d_from_str, d_to_str, current_token, max_pages=50, silent=False,
+                    commit_from_str=d_from_str, deep_180=_use_deep_180,
+                )
+            st.checkbox(
+                "180日深掘り",
+                value=False,
+                key="b2b_deep_180_chk",
+                help="通常は直近75日分を高速照合します。3〜6ヶ月前受注の当月出荷漏れまで確認したい時だけONにしてください（約10分）。",
+            )
 
     col_cap_l, col_cap_r = st.columns([3.8, 1.2])
     with col_cap_l:
@@ -959,6 +985,8 @@ def render_b2b_realtime_view(ctx):
         if "AUTH_EXPIRED" in api_msg:
             st.session_state["_b2b_needs_reauth"] = True
             st.warning("⚠️ アクセストークンの有効期限が切れているため最新データを取得できませんでした。上の「🔑 API接続ステータス」から再連携してください（以下は保存済みキャッシュを表示しています）。")
+        elif "HTTP 403" in api_msg:
+            st.warning("⚠️ スマレジAPI側からアクセス拒否（HTTP 403）されました。クラウド版（海外IP）からは直接取得できないため、会社PCで同期後に左の「⚡ ドライブから最新を読込」をご利用ください（以下は保存済みキャッシュを表示しています）。")
         else:
             st.warning(f"⚠️ 最新API同期の注意: {api_msg}")
         if not raw_orders:

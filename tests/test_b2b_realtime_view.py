@@ -11,6 +11,7 @@ from views.b2b_realtime_view import (
     _extract_token_dict,
     _slim_b2b_order,
     _get_b2b_ssl_context,
+    _is_b2b_cloud_env,
     _build_b2b_lookback_windows,
     build_b2b_tables_pure,
     compute_b2b_kpi_and_alerts_pure,
@@ -179,6 +180,11 @@ class TestB2BRealtimeView(unittest.TestCase):
         self.assertEqual(len(hdr), 1)
         self.assertEqual(int(hdr.iloc[0]["商品代金(税別)"]), 12350)
         self.assertEqual(int(det.iloc[0]["金額(税別)"]), 12350)
+
+    def test_is_b2b_cloud_env(self):
+        self.assertFalse(_is_b2b_cloud_env("", os_name="nt"))
+        self.assertTrue(_is_b2b_cloud_env("/nonexistent/share/path", os_name="posix"))
+        self.assertTrue(_is_b2b_cloud_env("", os_name="posix"))
 
 
 if __name__ == "__main__":
