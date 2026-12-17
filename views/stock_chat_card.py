@@ -501,7 +501,7 @@ def render_instant_stock_chat_card(
         '<div style="flex:1; min-width:130px; background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:8px 10px;">',
         '<div style="font-size:11px; color:#9a3412; font-weight:700;">② 🛒 スマレジ注文数</div>',
         f'<div style="font-size:20px; font-weight:900; color:#ea580c;">{info["b2b_net_deduct"]:,} 個</div>',
-        f'<div style="font-size:11px; color:#9a3412;">{b2b_short_lbl} {info["b2b_shipped_today"]:,} ・ 未出荷 {info["b2b_unshipped"]:,}</div>',
+        f'<div style="font-size:11px; color:#9a3412;">当日 {info.get("b2b_today_ordered", info["b2b_shipped_today"]):,} ・ 未出荷 {info.get("b2b_past_unshipped", info["b2b_unshipped"]):,}</div>',
         '</div>',
         f'<div class="kakuho-click-box" data-sku="{safe_attr_sku}" title="クリックして弥生・在庫確保明細（誰の確保か）をポップアップ表示" style="flex:1; min-width:120px; background:#fef2f2; border:1.5px solid #fca5a5; border-radius:8px; padding:8px 10px;">',
         '<div style="font-size:11px; color:#991b1b; font-weight:700;">③ 🔒 弥生確保数</div>',

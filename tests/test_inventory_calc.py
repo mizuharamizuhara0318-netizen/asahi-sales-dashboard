@@ -71,6 +71,9 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
         res = sanitize_b2b_orders_for_rt_stock(orders, anchor_dt=anc, now_dt=now)
         self.assertEqual(res["today_shipped_map"].get("ABO-2830A"), 30)
         self.assertEqual(res["unshipped_map"].get("ABO-2830A"), 25)  # o2(20) + o6(5)
+        # 注文日が今日(2026-12-15)のもの＝当日(o1:30 + o6:5 = 35)、それ以外の残分＝未出荷(o2:20)
+        self.assertEqual(res["today_ordered_map"].get("ABO-2830A"), 35)
+        self.assertEqual(res["past_unshipped_map"].get("ABO-2830A"), 20)
         self.assertEqual(res["zombie_order_count"], 1)
 
     def test_freshness_grade_c_locks_immediate_ok_and_no_stale_fallback(self):
@@ -305,7 +308,7 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
         self.assertEqual(_clean_query_for_fuzzy("まごの手の在庫数"), "まごの手")
         self.assertEqual(_clean_query_for_fuzzy("ダンボールストッカーの在庫数"), "ダンボールストッカー")
 
-        # 4) 朝8:30既引当(good=100, avail=70 → 既引当30)のB2B注文が14:00出荷完了しても二重控除しないこと！
+        # 4) 00:00:00 ゼロ埋め形式の当日出荷捕捉 ＆ ロジザード既引当と相殺せずスマレジ注文合計をそのまま控除（当日=注文日が今日 / 未出荷=それ以外）
         now_14 = datetime(2026, 12, 15, 14, 30)
         anc_0830 = datetime(2026, 12, 15, 8, 30)
         b2b_14 = sanitize_b2b_orders_for_rt_stock(
@@ -313,22 +316,33 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
                 "o_ship00": {
                     "order_status": "5", "order_status_name": "出荷済", "group_order_type": "0",
                     "commit_date": "2026-12-15 00:00:00",  # 00:00:00 ゼロ埋め形式でも当日出荷として捕捉！
-                    "plg_raku2_order_date": "2026-12-14",
-                    "details": [{"product_code": "ADS-001BK", "product_quantity": 30}],
-                }
+                    "plg_raku2_order_date": "2026-12-15 09:10:00",
+                    "details": [{"product_code": "ADS-001BK", "product_quantity": 21}],
+                },
+                "o_past_unship": {
+                    "order_status": "1", "order_status_name": "新規受付", "group_order_type": "0",
+                    "commit_date": "",
+                    "plg_raku2_order_date": "2026-12-14 16:00:00",
+                    "details": [{"product_code": "ADS-001BK", "product_quantity": 4}],
+                },
             },
             anchor_dt=anc_0830, now_dt=now_14,
         )
-        self.assertEqual(b2b_14["today_shipped_map"].get("ADS-001BK"), 30)
-        info_no_dbl = compute_pseudo_rt_sku_stock(
+        self.assertEqual(b2b_14["today_shipped_map"].get("ADS-001BK"), 21)
+        self.assertEqual(b2b_14["today_ordered_map"].get("ADS-001BK"), 21)
+        self.assertEqual(b2b_14["past_unshipped_map"].get("ADS-001BK"), 4)
+        info_direct = compute_pseudo_rt_sku_stock(
             "ADS-001BK", req_qty=50,
             logi_inv_map={"ADS-001BK": {"good_qty": 100, "avail_qty": 70, "has_avail_col": True}},
             b2b_rt_summary=b2b_14,
             freshness_info={"grade": "A", "lock_immediate_ok": False},
             now_dt=now_14,
         )
-        self.assertEqual(info_no_dbl["b2b_net_deduct"], 0)
-        self.assertEqual(info_no_dbl["rt_imm_free"], 70)
+        self.assertEqual(info_direct["b2b_today_ordered"], 21)
+        self.assertEqual(info_direct["b2b_past_unshipped"], 4)
+        self.assertEqual(info_direct["b2b_order_total"], 25)
+        self.assertEqual(info_direct["b2b_net_deduct"], 25)
+        self.assertEqual(info_direct["rt_imm_free"], 45)  # 70 - 25 = 45
 
         # 5) 入荷予定日の年またぎ：明示年あり過去日(2026/01/15)は翌年化せず0、1月基準の年省略(12/20)は前年扱いで0
         self.assertEqual(resolve_valid_incoming_qty(0, 500, "2026/01/15", ref_dt=datetime(2026, 12, 15, 10, 0)), 0)

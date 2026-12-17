@@ -219,6 +219,8 @@ def sanitize_b2b_orders_for_rt_stock(
 
     today_shipped_map = {}
     unshipped_map = {}
+    today_ordered_map = {}
+    past_unshipped_map = {}
     unshipped_by_sku_comp_raw = {}
     matched_linked_ids = set()
     shipped_linked_ids = set()
@@ -268,6 +270,8 @@ def sanitize_b2b_orders_for_rt_stock(
         active_order_count += 1
         raw_comp_nm = str(od.get("order_company_name") or od.get("order_name01") or "").strip()
         is_unshipped_bucket = (bucket is unshipped_map)
+        is_ordered_today = (order_dt is not None and order_dt.date() == now.date())
+        display_bucket = today_ordered_map if is_ordered_today else past_unshipped_map
         for dt_row in (od.get("details") or []):
             sk = clean_code_str(dt_row.get("product_code") or dt_row.get("order_product_code") or "")
             if not sk or sk in ("nan", "None"):
@@ -275,6 +279,7 @@ def sanitize_b2b_orders_for_rt_stock(
             q = int(clean_num(dt_row.get("product_quantity", 0)))
             if q > 0:
                 bucket[sk] = bucket.get(sk, 0) + q
+                display_bucket[sk] = display_bucket.get(sk, 0) + q
                 if is_unshipped_bucket and raw_comp_nm:
                     comp_d = unshipped_by_sku_comp_raw.setdefault(sk, {})
                     comp_d[raw_comp_nm] = comp_d.get(raw_comp_nm, 0) + q
@@ -283,6 +288,8 @@ def sanitize_b2b_orders_for_rt_stock(
     return {
         "today_shipped_map": today_shipped_map,
         "unshipped_map": unshipped_map,
+        "today_ordered_map": today_ordered_map,
+        "past_unshipped_map": past_unshipped_map,
         "unshipped_by_sku_comp_raw": unshipped_by_sku_comp_raw,
         "zombie_order_count": zombie_order_count,
         "active_order_count": active_order_count,
@@ -540,11 +547,18 @@ def compute_pseudo_rt_sku_stock(
     inc_date = str(h_inf.get("incoming_date", "") or "").strip()
     valid_inc = resolve_valid_incoming_qty(logi_inc, h_inf.get("sheet_incoming", 0), inc_date, ref_dt=now_dt)
 
-    # 疑似RTのB2B差引：当日出荷済＋アクティブ未出荷の合計から、朝8:30時点でロジザード既引当済みの分を相殺（14:00出荷時の二重控除を完全防止！）
+    # 疑似RTのスマレジ注文差引：ロジザード既引当との相殺は行わず、アクティブ注文合計をそのまま差し引く（安全側・表示と式を完全一致）
+    # 内訳：注文日が今日の日付＝「当日」、それ以外の残分＝「未出荷」（当日 + 未出荷 = 合計）
     b2b_shipped_today = int(clean_num((b2b.get("today_shipped_map") or {}).get(sk, 0)))
     b2b_unshipped = int(clean_num((b2b.get("unshipped_map") or {}).get(sk, 0)))
-    logi_allocated_at_anchor = max(0, good_q - avail_q)
-    b2b_net_deduct = max(0, (b2b_shipped_today + b2b_unshipped) - logi_allocated_at_anchor)
+    b2b_order_total = b2b_shipped_today + b2b_unshipped
+    if ("today_ordered_map" in b2b) or ("past_unshipped_map" in b2b):
+        b2b_today_ordered = int(clean_num((b2b.get("today_ordered_map") or {}).get(sk, 0)))
+        b2b_past_unshipped = int(clean_num((b2b.get("past_unshipped_map") or {}).get(sk, 0)))
+    else:
+        b2b_today_ordered = b2b_shipped_today
+        b2b_past_unshipped = b2b_unshipped
+    b2b_net_deduct = b2b_order_total
 
     tot_kakuho = y_res + d_res
     rt_imm_free = avail_q - b2b_net_deduct - tot_kakuho
@@ -618,6 +632,9 @@ def compute_pseudo_rt_sku_stock(
         "dashboard_res": d_res,
         "b2b_shipped_today": b2b_shipped_today,
         "b2b_unshipped": b2b_unshipped,
+        "b2b_today_ordered": b2b_today_ordered,
+        "b2b_past_unshipped": b2b_past_unshipped,
+        "b2b_order_total": b2b_order_total,
         "b2b_net_deduct": b2b_net_deduct,
         "b2b_shipped_label": b2b.get("b2b_shipped_label", "B2B当日済"),
         "reserved_logi": logi_res_q,
