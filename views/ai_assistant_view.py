@@ -40,7 +40,10 @@ from views.ai_deepdive_panel import (
     render_multi_sku_compare_tab,
     render_sku_oneclick_tab,
 )
-from views.stock_chat_card import render_instant_stock_chat_card
+from views.stock_chat_card import (
+    render_clickable_inventory_table_with_kakuho_popup,
+    render_instant_stock_chat_card,
+)
 from views.proposals_view import (
     _count_unindexed_local_proposal_files,
     load_saved_proposals,
@@ -895,10 +898,18 @@ def render_ai_assistant_view(ctx):
                     )
                 except Exception:
                     pass
-            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！
+            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！（弥生確保数クリックでPOP表示対応）
             if isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty:
                 with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=True):
-                    render_universal_table(res["df"].head(200), max_h=340)
+                    st.caption("💡 「弥生確保数」の赤字リンクをクリックすると、誰の確保か（弥生・在庫確保明細）をポップアップ表示します。")
+                    render_clickable_inventory_table_with_kakuho_popup(
+                        res["df"].head(200),
+                        yayoi_kakuho_df=yayoi_kakuho_df,
+                        jan_title_dict=jan_title_dict,
+                        render_universal_table_fn=render_universal_table,
+                        max_h=340,
+                        comp_key=f"ai_inv_tbl_kakuho_{act_idx}",
+                    )
             st.stop()
 
     # ★ 在庫照会で1件もヒットしなかった場合：原因診断を必ず表示（無言で何も出ない状態をなくす）

@@ -219,6 +219,7 @@ def sanitize_b2b_orders_for_rt_stock(
 
     today_shipped_map = {}
     unshipped_map = {}
+    unshipped_by_sku_comp_raw = {}
     matched_linked_ids = set()
     shipped_linked_ids = set()
     zombie_order_count = 0
@@ -265,6 +266,8 @@ def sanitize_b2b_orders_for_rt_stock(
         if bucket is None:
             continue
         active_order_count += 1
+        raw_comp_nm = str(od.get("order_company_name") or od.get("order_name01") or "").strip()
+        is_unshipped_bucket = (bucket is unshipped_map)
         for dt_row in (od.get("details") or []):
             sk = clean_code_str(dt_row.get("product_code") or dt_row.get("order_product_code") or "")
             if not sk or sk in ("nan", "None"):
@@ -272,11 +275,15 @@ def sanitize_b2b_orders_for_rt_stock(
             q = int(clean_num(dt_row.get("product_quantity", 0)))
             if q > 0:
                 bucket[sk] = bucket.get(sk, 0) + q
+                if is_unshipped_bucket and raw_comp_nm:
+                    comp_d = unshipped_by_sku_comp_raw.setdefault(sk, {})
+                    comp_d[raw_comp_nm] = comp_d.get(raw_comp_nm, 0) + q
 
     is_same_day_anchor = (anc_date == now.date())
     return {
         "today_shipped_map": today_shipped_map,
         "unshipped_map": unshipped_map,
+        "unshipped_by_sku_comp_raw": unshipped_by_sku_comp_raw,
         "zombie_order_count": zombie_order_count,
         "active_order_count": active_order_count,
         "matched_linked_ids": matched_linked_ids,
@@ -284,6 +291,101 @@ def sanitize_b2b_orders_for_rt_stock(
         "anchor_date_str": anc_date.strftime("%Y/%m/%d"),
         "b2b_shipped_label": "B2B当日済" if is_same_day_anchor else f"B2B({anc_date.strftime('%m/%d')}以降済)",
     }
+
+
+def _default_norm_comp_for_overlap(name):
+    """かぶり検知用の会社名正規化（法人格・空白・記号を除去）"""
+    s = unicodedata.normalize("NFKC", str(name or "")).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    s = re.sub(r"(株式会社|有限会社|合同会社|合資会社|合名会社|\(株\)|（株）|\(有\)|（有）|㈱|㈲)", "", s)
+    s = re.sub(r"[\s\u3000\(\)（）・･\-－ー]+", "", s)
+    return s.lower()
+
+
+def detect_yayoi_b2b_overlaps(
+    yayoi_kakuho_df,
+    target_sku,
+    *,
+    b2b_rt_summary=None,
+    b2b_orders_map=None,
+    norm_comp_fn=None,
+    max_zombie_days=76,
+    now_dt=None,
+):
+    """
+    対策①：(正規化得意先名 × 商品コード) で「弥生確保」と「スマレジ未出荷（発送待ち）」のかぶりを検知する純粋関数。
+    - b2b_rt_summary["unshipped_by_sku_comp_raw"] があればそのまま高速参照（ゾンビ隔離・親伝票除外済み）。
+    - b2b_orders_map が直接渡された場合は sanitize_b2b_orders_for_rt_stock と同一ルールで未出荷分を抽出。
+    返り値: (overlap_total_qty, overlap_details_list)
+    """
+    sk_clean = clean_code_str(target_sku)
+    if not sk_clean or yayoi_kakuho_df is None or yayoi_kakuho_df.empty or "商品コード" not in yayoi_kakuho_df.columns:
+        return 0, []
+
+    sub_y = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].map(clean_code_str) == sk_clean]
+    if sub_y.empty:
+        return 0, []
+
+    def _norm(val):
+        if norm_comp_fn:
+            try:
+                nv = str(norm_comp_fn(val) or "").strip()
+                if nv:
+                    return nv
+            except Exception:
+                pass
+        return _default_norm_comp_for_overlap(val)
+
+    yayoi_by_comp = {}
+    yayoi_disp_name = {}
+    for _, r in sub_y.iterrows():
+        raw_c = str(r.get("得意先名", "") or "").strip()
+        nc = _norm(raw_c)
+        q = int(clean_num(r.get("確保残数", r.get("受注残数", r.get("数量", 0)))))
+        if nc and q > 0:
+            yayoi_by_comp[nc] = yayoi_by_comp.get(nc, 0) + q
+            yayoi_disp_name.setdefault(nc, raw_c)
+    if not yayoi_by_comp:
+        return 0, []
+
+    b2b_unship_by_comp = {}
+    raw_by_sku = (b2b_rt_summary or {}).get("unshipped_by_sku_comp_raw")
+    if isinstance(raw_by_sku, dict):
+        for raw_c, q in (raw_by_sku.get(sk_clean) or {}).items():
+            nc = _norm(raw_c)
+            qi = int(clean_num(q))
+            if nc and qi > 0:
+                b2b_unship_by_comp[nc] = b2b_unship_by_comp.get(nc, 0) + qi
+    elif b2b_orders_map:
+        san = sanitize_b2b_orders_for_rt_stock(
+            b2b_orders_map,
+            now_dt=now_dt,
+            max_zombie_days=max_zombie_days,
+        )
+        for raw_c, q in ((san.get("unshipped_by_sku_comp_raw") or {}).get(sk_clean) or {}).items():
+            nc = _norm(raw_c)
+            qi = int(clean_num(q))
+            if nc and qi > 0:
+                b2b_unship_by_comp[nc] = b2b_unship_by_comp.get(nc, 0) + qi
+
+    if not b2b_unship_by_comp:
+        return 0, []
+
+    overlaps = []
+    tot_ov = 0
+    for nc, yq in yayoi_by_comp.items():
+        bq = b2b_unship_by_comp.get(nc, 0)
+        if bq > 0:
+            ov = min(yq, bq)
+            tot_ov += ov
+            overlaps.append({
+                "得意先名": yayoi_disp_name.get(nc, nc),
+                "弥生確保": yq,
+                "スマレジ発送待ち": bq,
+                "かぶり疑い": ov,
+            })
+    return tot_ov, overlaps
 
 
 def evaluate_four_source_freshness(
@@ -520,6 +622,7 @@ def compute_pseudo_rt_sku_stock(
         "b2b_shipped_label": b2b.get("b2b_shipped_label", "B2B当日済"),
         "reserved_logi": logi_res_q,
         "order_point": int(round(clean_num(h_inf.get("order_point", 0)))),
+        "safety_stock": int(clean_num(h_inf.get("safety_stock", 0))),
         "incoming_qty": valid_inc,
         "incoming_date": inc_date,
         "rt_imm_free": rt_imm_free,

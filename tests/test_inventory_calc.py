@@ -13,6 +13,7 @@ import pandas as pd
 from core.inventory_calc import (
     build_stock_quick_reply_and_internal_memo,
     compute_pseudo_rt_sku_stock,
+    detect_yayoi_b2b_overlaps,
     evaluate_four_source_freshness,
     find_instock_alternative_skus,
     find_same_series_skus,
@@ -362,6 +363,64 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
             with open(lp, "r", encoding="utf-8") as fp:
                 saved = json.load(fp)
             self.assertEqual(saved["snapshots"]["2026-12-15"], {"ADS-001BK": 100, "ADS-001WH": 200})
+
+    def test_safety_stock_and_yayoi_b2b_overlap_detection(self):
+        # 1) 発注検討表の safety_stock が compute_pseudo_rt_sku_stock に反映されること
+        info_sf = compute_pseudo_rt_sku_stock(
+            "DMY-08PK",
+            req_qty=100,
+            logi_inv_map={"DMY-08PK": {"good_qty": 400, "avail_qty": 400, "has_avail_col": True, "uninspected_qty": 80}},
+            hacchu_master_map={"DMY-08PK": {"safety_stock": 250}},
+            freshness_info={"grade": "A", "lock_immediate_ok": False},
+        )
+        self.assertEqual(info_sf["safety_stock"], 250)
+        self.assertEqual(info_sf["after_uninsp"], 480)
+
+        # 2) 対策①：(正規化得意先名 × 商品コード) で弥生確保とスマレジ発送待ちのかぶりを検知（出荷済・キャンセル・親伝票・別品番は除外）
+        yayoi_df = pd.DataFrame([
+            {"商品コード": "DMY-08PK", "得意先名": "株式会社サンプル商事", "確保残数": 50},
+            {"商品コード": "DMY-08PK", "得意先名": "テスト物産株式会社", "確保残数": 30},
+            {"商品コード": "DMY-105", "得意先名": "株式会社サンプル商事", "確保残数": 40},
+        ])
+        now = datetime(2026, 12, 17, 11, 30)
+        anc = datetime(2026, 12, 17, 9, 0)
+        b2b_orders = {
+            # 未出荷＆法人格表記ゆれ（サンプル商事(株)）→ かぶり検知 min(50, 35) = 35
+            "o_unship": {
+                "order_status_name": "発送準備中", "group_order_type": "0", "commit_date": "",
+                "plg_raku2_order_date": "2026-12-17", "order_company_name": "サンプル商事(株)",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 35}],
+            },
+            # 出荷済 → 発送待ちではないためかぶり対象外
+            "o_shipped": {
+                "order_status_name": "出荷済", "group_order_type": "0", "commit_date": "2026-12-17",
+                "plg_raku2_order_date": "2026-12-17", "order_company_name": "テスト物産株式会社",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 30}],
+            },
+            # キャンセル → 対象外
+            "o_cancel": {
+                "order_status_name": "キャンセル", "group_order_type": "0", "commit_date": "",
+                "plg_raku2_order_date": "2026-12-17", "order_company_name": "テスト物産株式会社",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 30}],
+            },
+            # 親まとめ伝票 → 対象外
+            "o_parent": {
+                "order_status_name": "新規受付", "group_order_type": "1", "commit_date": "",
+                "plg_raku2_order_date": "2026-12-17", "order_company_name": "株式会社サンプル商事",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 200}],
+            },
+        }
+        b2b_rt = sanitize_b2b_orders_for_rt_stock(b2b_orders, anchor_dt=anc, now_dt=now)
+        ov_qty, ov_list = detect_yayoi_b2b_overlaps(yayoi_df, "DMY-08PK", b2b_rt_summary=b2b_rt)
+        self.assertEqual(ov_qty, 35)
+        self.assertEqual(len(ov_list), 1)
+        self.assertEqual(ov_list[0]["弥生確保"], 50)
+        self.assertEqual(ov_list[0]["スマレジ発送待ち"], 35)
+        self.assertEqual(ov_list[0]["かぶり疑い"], 35)
+
+        # 直接 b2b_orders_map を渡した経路でも同じ結果になること
+        ov_qty2, _ = detect_yayoi_b2b_overlaps(yayoi_df, "DMY-08PK", b2b_orders_map=b2b_orders, now_dt=now)
+        self.assertEqual(ov_qty2, 35)
 
 
 if __name__ == "__main__":
