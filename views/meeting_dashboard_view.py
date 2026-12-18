@@ -30,6 +30,31 @@ from exports.excel_export import (
 from exports.pptx_meeting import generate_sales_meeting_pptx
 
 
+_MTG_DEPT_MAP = {
+    "__DEPT_1__": ("小泉", "水原", "西山", "松平", "河端"),
+    "__DEPT_2__": ("壯太", "壮太", "社長", "鈴木", "穴山", "川村", "田中"),
+}
+
+
+def _is_in_mtg_dept(staff_val, dept_key):
+    s = str(staff_val or "").strip()
+    if not s:
+        return False
+    keys = _MTG_DEPT_MAP.get(dept_key)
+    if not keys:
+        return s == dept_key
+    return any(k in s for k in keys)
+
+
+def _filter_df_by_mtg_staff(df_in, cur_m_staff, col="担当者"):
+    if df_in is None or df_in.empty or cur_m_staff == "（すべて）" or col not in df_in.columns:
+        return df_in
+    if cur_m_staff in _MTG_DEPT_MAP:
+        keys = _MTG_DEPT_MAP[cur_m_staff]
+        return df_in[df_in[col].astype(str).map(lambda x: any(k in x for k in keys))]
+    return df_in[df_in[col] == cur_m_staff]
+
+
 def _default_df_to_md_table(df_in, max_rows=30):
     """単体テスト・フォールバック用の軽量Markdownテーブル変換"""
     if df_in is None or df_in.empty:
@@ -182,8 +207,8 @@ def compute_meeting_core_pure(m_df_clean, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, 
         return pd.DataFrame(), 0, 0, 0, 0, 0
     m_cur_all = m_df_clean[(m_df_clean["年月"] >= m_s_ym) & (m_df_clean["年月"] <= m_e_ym)]
     m_ly_all = m_df_clean[(m_df_clean["年月"] >= m_ly_s_ym) & (m_df_clean["年月"] <= m_ly_e_ym)]
-    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else m_cur_all[m_cur_all["担当者"] == cur_m_staff]
-    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else m_ly_all[m_ly_all["担当者"] == cur_m_staff]
+    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else _filter_df_by_mtg_staff(m_cur_all, cur_m_staff)
+    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else _filter_df_by_mtg_staff(m_ly_all, cur_m_staff)
 
     if not m_cur_df.empty:
         m_st_base = m_cur_df.groupby("担当者").agg(
@@ -215,7 +240,7 @@ def compute_meeting_core_pure(m_df_clean, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, 
     _ytd_start_ym = f"{fiscal_year}年07月"
     _ytd_scope = m_df_clean[(m_df_clean["年月"] >= _ytd_start_ym) & (m_df_clean["年月"] <= latest_ym)]
     if cur_m_staff != "（すべて）":
-        _ytd_scope = _ytd_scope[_ytd_scope["担当者"] == cur_m_staff]
+        _ytd_scope = _filter_df_by_mtg_staff(_ytd_scope, cur_m_staff)
     _ytd_sales = int(_ytd_scope["金額"].sum()) if not _ytd_scope.empty else 0
 
     return m_st_base, kpi_sales, kpi_prof, kpi_cust_cnt, kpi_ly, _ytd_sales
@@ -247,8 +272,8 @@ def compute_meeting_topics_pure(
 
     m_cur_all = m_df_clean[(m_df_clean["年月"] >= m_s_ym) & (m_df_clean["年月"] <= m_e_ym)]
     m_ly_all = m_df_clean[(m_df_clean["年月"] >= m_ly_s_ym) & (m_df_clean["年月"] <= m_ly_e_ym)]
-    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else m_cur_all[m_cur_all["担当者"] == cur_m_staff]
-    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else m_ly_all[m_ly_all["担当者"] == cur_m_staff]
+    m_cur_df = m_cur_all if cur_m_staff == "（すべて）" else _filter_df_by_mtg_staff(m_cur_all, cur_m_staff)
+    m_ly_df = m_ly_all if cur_m_staff == "（すべて）" else _filter_df_by_mtg_staff(m_ly_all, cur_m_staff)
 
     _c_cur_t = m_cur_df.groupby("得意先名").agg(担当者=("担当者", "last"), 当年売上=("金額", "sum")).reset_index() if not m_cur_df.empty else pd.DataFrame(columns=["得意先名", "担当者", "当年売上"])
     if cur_m_staff == "（すべて）":
@@ -319,7 +344,7 @@ def build_mtg_top_cust_pure(m_df_clean, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_ter
         return pd.DataFrame()
     m_single_cur = m_df_clean[m_df_clean["年月"] == m_tgt_ym]
     if cur_m_staff != "（すべて）":
-        m_single_cur = m_single_cur[m_single_cur["担当者"] == cur_m_staff]
+        m_single_cur = _filter_df_by_mtg_staff(m_single_cur, cur_m_staff)
     m_single_ly_all = m_df_clean[m_df_clean["年月"] == mt_ly_ym]
     m_ytd_cur_all = m_df_clean[(m_df_clean["年月"] >= mt_term_s) & (m_df_clean["年月"] <= m_tgt_ym)]
     m_ytd_ly_all = m_df_clean[(m_df_clean["年月"] >= mt_ly_term_s) & (m_df_clean["年月"] <= mt_ly_term_e)]
@@ -506,7 +531,11 @@ def render_meeting_dashboard_view(ctx):
     # --- A. 担当者ワンクリック切替バー ---
     _base_staff_order = ["小泉", "水原", "西山", "松平", "鈴木", "穴山", "川村", "田中", "原"]
     _extra_st = [s for s in cached_staff_list if s not in _base_staff_order and s not in ("", "安部", "萩原", "河端")]
-    _staff_bar_items = [("（すべて）", "🏢 全社")] + [(s, s) for s in (_base_staff_order + _extra_st)]
+    _staff_bar_items = [
+        ("（すべて）", "🏢 全社"),
+        ("__DEPT_1__", "👥 1課"),
+        ("__DEPT_2__", "👥 2課"),
+    ] + [(s, s) for s in (_base_staff_order + _extra_st)]
 
     st_cols = st.columns(len(_staff_bar_items))
     cur_m_staff = st.session_state.get("mtg_sel_staff", "（すべて）")
@@ -523,7 +552,11 @@ def render_meeting_dashboard_view(ctx):
                     st.rerun()
 
     cur_m_staff = st.session_state.get("mtg_sel_staff", "（すべて）")
-    cur_staff_disp = "全社" if cur_m_staff == "（すべて）" else f"{cur_m_staff} 担当"
+    cur_staff_disp = (
+        "全社" if cur_m_staff == "（すべて）"
+        else ("1課" if cur_m_staff == "__DEPT_1__"
+              else ("2課" if cur_m_staff == "__DEPT_2__" else f"{cur_m_staff} 担当"))
+    )
 
     # ★高速キャッシュ：KPI＆担当者別ベース集計を即座に取得（27万行フルスキャンなし）
     m_st_base, kpi_sales, kpi_prof, kpi_cust_cnt, kpi_ly, _ytd_sales = _compute_meeting_core_cached(
@@ -590,7 +623,7 @@ def render_meeting_dashboard_view(ctx):
 
     # --- ① 担当者別 集計表（軽量10行のみの演算） ---
     if not m_st_base.empty:
-        m_st_agg = m_st_base.copy()
+        m_st_agg = _filter_df_by_mtg_staff(m_st_base, cur_m_staff).copy() if cur_m_staff in _MTG_DEPT_MAP else m_st_base.copy()
         m_st_agg["未出荷注文残"] = m_st_agg["担当者"].map(_m_staff_bl)
         m_st_agg["着地見込額(残含)"] = m_st_agg["販売金額"] + m_st_agg["未出荷注文残"]
         m_st_agg["期間目標額"] = m_st_agg["担当者"].map(_m_calc_period_tgt)
@@ -615,6 +648,12 @@ def render_meeting_dashboard_view(ctx):
         kpi_tgt = int(sum(_m_calc_period_tgt(s) for s in staff_target_master.keys()))
         kpi_ann_tgt = int(sum(_m_calc_ann_tgt(s) for s in staff_target_master.keys()))
         kpi_bl = int(m_st_agg["未出荷注文残"].sum()) if not m_st_agg.empty else int(sum(m_b2b_by_staff.values()))
+    elif cur_m_staff in _MTG_DEPT_MAP:
+        _dept_tgt_keys = [s for s in staff_target_master.keys() if _is_in_mtg_dept(s, cur_m_staff)]
+        kpi_tgt = int(sum(_m_calc_period_tgt(s) for s in _dept_tgt_keys))
+        kpi_ann_tgt = int(sum(_m_calc_ann_tgt(s) for s in _dept_tgt_keys))
+        _dept_bl_keys = set(m_b2b_by_staff.keys()) | (set(m_yayoi_kk_by_staff.keys()) if mtg_inc_kakuho else set())
+        kpi_bl = int(sum(_m_staff_bl(s) for s in _dept_bl_keys if _is_in_mtg_dept(s, cur_m_staff)))
     else:
         kpi_tgt = _m_calc_period_tgt(cur_m_staff)
         kpi_ann_tgt = _m_calc_ann_tgt(cur_m_staff)
@@ -702,7 +741,7 @@ def render_meeting_dashboard_view(ctx):
         m_df_clean_l = _get_meeting_clean_df_cached(len(df), _data_sig, _df=df)
         m_s_cur = m_df_clean_l[m_df_clean_l["年月"] == m_tgt_ym]
         if cur_m_staff != "（すべて）":
-            m_s_cur = m_s_cur[m_s_cur["担当者"] == cur_m_staff]
+            m_s_cur = _filter_df_by_mtg_staff(m_s_cur, cur_m_staff)
         m_s_ly = m_df_clean_l[m_df_clean_l["年月"] == mt_ly_ym]
         m_s_nx = m_df_clean_l[m_df_clean_l["年月"] == mt_next_ym]
         m_s_pfx = m_df_clean_l[m_df_clean_l["年月"] == mt_prev_fy_next_ym]
@@ -966,7 +1005,7 @@ def render_meeting_dashboard_view(ctx):
         m_df_clean_cr = _get_meeting_clean_df_cached(len(df), _data_sig, _df=df)
         m_cur_df_cr = m_df_clean_cr[(m_df_clean_cr["年月"] >= m_s_ym) & (m_df_clean_cr["年月"] <= m_e_ym)]
         if cur_m_staff != "（すべて）":
-            m_cur_df_cr = m_cur_df_cr[m_cur_df_cr["担当者"] == cur_m_staff]
+            m_cur_df_cr = _filter_df_by_mtg_staff(m_cur_df_cr, cur_m_staff)
         if not m_cur_df_cr.empty:
             cr_f1, cr_f2, cr_f3 = st.columns([2.2, 1.0, 1.2])
             with cr_f1:
@@ -1088,7 +1127,7 @@ def render_meeting_dashboard_view(ctx):
             m_df_clean_pop = _get_meeting_clean_df_cached(len(df), _data_sig, _df=df)
             _cur_pop_all = m_df_clean_pop[(m_df_clean_pop["年月"] >= m_s_ym) & (m_df_clean_pop["年月"] <= m_e_ym)]
             if cur_m_staff != "（すべて）":
-                _cur_pop_all = _cur_pop_all[_cur_pop_all["担当者"] == cur_m_staff]
+                _cur_pop_all = _filter_df_by_mtg_staff(_cur_pop_all, cur_m_staff)
             _ly_pop_all = m_df_clean_pop[(m_df_clean_pop["年月"] >= m_ly_s_ym) & (m_df_clean_pop["年月"] <= m_ly_e_ym)]
             show_customer_yoy_product_diff_dialog(
                 _open_yoy_cust,

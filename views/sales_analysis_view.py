@@ -161,7 +161,17 @@ def build_meeting_top_customers_summary_df(df, target_meeting_ym, sel_staff="（
     term_start_ym, ly_term_start_ym, ly_term_end_ym = f"{f_year}年07月", f"{f_year - 1}年07月", f"{tgt_y - 1}年{tgt_m:02d}月"
 
     df_clean_tc = _exclude_smilekids_cust(df) if (df is not None and not df.empty) else pd.DataFrame()
-    df_scope = df_clean_tc if (df_clean_tc.empty or sel_staff == "（すべて）") else df_clean_tc[df_clean_tc["担当者"] == sel_staff]
+    _tc_dept_map = {
+        "__DEPT_1__": ("小泉", "水原", "西山", "松平", "河端"),
+        "__DEPT_2__": ("壯太", "壮太", "社長", "鈴木", "穴山", "川村", "田中"),
+    }
+    if df_clean_tc.empty or sel_staff == "（すべて）":
+        df_scope = df_clean_tc
+    elif sel_staff in _tc_dept_map:
+        _dk = _tc_dept_map[sel_staff]
+        df_scope = df_clean_tc[df_clean_tc["担当者"].astype(str).map(lambda x: any(k in x for k in _dk))]
+    else:
+        df_scope = df_clean_tc[df_clean_tc["担当者"] == sel_staff]
     cur_m_df = df_scope[df_scope["年月"] == target_meeting_ym] if not df_scope.empty else pd.DataFrame()
     ly_m_df = df_clean_tc[df_clean_tc["年月"] == ly_ym] if not df_clean_tc.empty else pd.DataFrame()
     cur_ytd_df = df_clean_tc[(df_clean_tc["年月"] >= term_start_ym) & (df_clean_tc["年月"] <= target_meeting_ym)] if not df_clean_tc.empty else pd.DataFrame()
