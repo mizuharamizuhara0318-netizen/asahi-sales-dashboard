@@ -2205,6 +2205,99 @@ def get_inventory_files_info():
         p_hc, m_hc = _direct_fetch_core_file_from_gdrive("発注検討", "発注検討表.xlsx")
     return (p_ao, m_ao), (p_ng, m_ng), (p_kk, m_kk), (p_hc, m_hc)
 
+_LAST_INV_LOAD_DIAG = ""
+
+
+def _fetch_drive_file_bytes_direct(keyword, exact_name):
+    if os.path.exists(BASE_SHARE):
+        return None, "", "local_share"
+    try:
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaIoBaseDownload
+        folder_id = str(st.secrets.get("folder_id", "")).strip()
+        raw_json = st.secrets.get("gcp_service_account_json", "")
+        if not folder_id:
+            return None, "", "no_folder_id"
+        if raw_json:
+            info = json.loads(raw_json, strict=False)
+        elif "gcp_service_account" in st.secrets:
+            info = dict(st.secrets["gcp_service_account"])
+        else:
+            return None, "", "no_sa"
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+        )
+        service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        esc_kw = keyword.replace("'", "\\'")
+        q = f"'{folder_id}' in parents and name contains '{esc_kw}' and trashed = false"
+        res = service.files().list(
+            q=q,
+            fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
+            orderBy="modifiedTime desc",
+            pageSize=20,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+        files = [f for f in res.get("files", []) if f.get("mimeType") != "application/vnd.google-apps.folder"]
+        if not files:
+            return None, "", f"not_found:{keyword}"
+        picked = next((f for f in files if f.get("name") == exact_name), files[0])
+        fid = picked["id"]
+        mtype = picked.get("mimeType", "")
+        if mtype == "application/vnd.google-apps.shortcut":
+            sc = picked.get("shortcutDetails") or {}
+            if sc.get("targetId"):
+                fid = sc["targetId"]
+                mtype = sc.get("targetMimeType", mtype)
+        buf = io.BytesIO()
+        if mtype == "application/vnd.google-apps.spreadsheet":
+            req = service.files().export_media(
+                fileId=fid,
+                mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        else:
+            req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+        dl = MediaIoBaseDownload(buf, req)
+        done = False
+        while not done:
+            _, done = dl.next_chunk()
+        raw = buf.getvalue()
+        if not raw:
+            return None, picked.get("name", ""), "empty_bytes"
+        try:
+            os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
+            tp = os.path.join(GDRIVE_SYNC_DIR, exact_name)
+            with open(tp + ".part", "wb") as wf:
+                wf.write(raw)
+            os.replace(tp + ".part", tp)
+        except Exception:
+            pass
+        return raw, picked.get("name", ""), ""
+    except Exception as _ex:
+        return None, "", f"{type(_ex).__name__}:{_ex}"
+
+
+def _strip_xlsx_filters_bytes(raw_bytes):
+    if not raw_bytes:
+        return None
+    try:
+        import zipfile
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml"):
+                    txt = data.decode("utf-8", errors="ignore")
+                    txt = re.sub(r"<autoFilter\b[^>]*>.*?</autoFilter>", "", txt, flags=re.S)
+                    txt = re.sub(r"<autoFilter\b[^>]*/>", "", txt)
+                    data = txt.encode("utf-8")
+                zout.writestr(item, data)
+        return out.getvalue()
+    except Exception:
+        return raw_bytes
+
+
 def _safe_clean_xlsx_bytes(path):
     try:
         import zipfile, io, re
@@ -2386,6 +2479,8 @@ def _overlay_smaregi_kakuho_on_masters(base_map, base_df, hacchu_map, b2b_info):
 
 @st.cache_resource(show_spinner=False, max_entries=1)
 def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=None):
+    global _LAST_INV_LOAD_DIAG
+    diag_parts = []
     logi_map = {}
     for p, _ in [ao_info, ng_info]:
         if p and os.path.exists(p):
@@ -2396,27 +2491,42 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                         continue
                     parse_logizard_dataframe_into_map(ldf, logi_map)
                     break
-                except Exception: continue
+                except Exception:
+                    continue
 
     kakuho_sum_map = {}
     kakuho_details_list = []
-    p_kk, _ = kk_info
-    if p_kk and os.path.exists(p_kk):
+
+    def _parse_kakuho_from_bytes(raw_b, tag):
+        if not raw_b:
+            return False, f"{tag}:no_bytes"
         try:
-            _kk_bytes = _safe_clean_xlsx_bytes(p_kk)
-            raw_k = pd.read_excel(io.BytesIO(_kk_bytes) if _kk_bytes else p_kk, header=None, engine="openpyxl")
+            cb = _strip_xlsx_filters_bytes(raw_b)
+            raw_k = pd.read_excel(io.BytesIO(cb), header=None, engine="openpyxl")
             h_idx = 3
             for i in range(min(20, len(raw_k))):
                 row_vals = [str(x).strip() for x in raw_k.iloc[i].values if pd.notna(x)]
-                if ("商品コード" in row_vals or "品番" in row_vals) and ("受注残数" in row_vals or "得意先名" in row_vals or "数量" in row_vals):
+                if ("商品コード" in row_vals or "品番" in row_vals) and (
+                    "受注残数" in row_vals or "得意先名" in row_vals or "数量" in row_vals
+                ):
                     h_idx = i
                     break
-            kdf = pd.read_excel(io.BytesIO(_kk_bytes) if _kk_bytes else p_kk, header=h_idx, engine="openpyxl")
+            kdf = pd.read_excel(io.BytesIO(cb), header=h_idx, engine="openpyxl")
+            cols_s = [str(c).strip() for c in kdf.columns]
+            c_sku = next((orig for orig, cs in zip(kdf.columns, cols_s) if cs in ("商品コード", "品番", "型番")), None)
+            c_rem = next((orig for orig, cs in zip(kdf.columns, cols_s) if cs in ("受注残数", "確保数", "残数")), None)
+            c_qty = next((orig for orig, cs in zip(kdf.columns, cols_s) if cs == "数量"), None)
+            if c_sku is None:
+                return False, f"{tag}:no_sku_col(h={h_idx},cols={cols_s[:6]})"
+            added = 0
             for _, r in kdf.iterrows():
-                sku = clean_code_str(r.get("商品コード", ""))
-                if not sku or sku in ["nan", "None", ""]: continue
-                rem_qty = int(clean_num(r.get("受注残数", r.get("数量", 0))))
-                if rem_qty == 0 and int(clean_num(r.get("数量", 0))) == 0: continue
+                sku = clean_code_str(r.get(c_sku, ""))
+                if not sku or sku in ("nan", "None", ""):
+                    continue
+                rem_qty = int(clean_num(r.get(c_rem, r.get(c_qty, 0)) if c_rem else r.get(c_qty, 0)))
+                q_alt = int(clean_num(r.get(c_qty, 0))) if c_qty else 0
+                if rem_qty == 0 and q_alt == 0:
+                    continue
                 kakuho_sum_map[sku] = kakuho_sum_map.get(sku, 0) + rem_qty
                 dt_v = r.get("受注日")
                 dt_ts = pd.to_datetime(dt_v, errors="coerce") if pd.notna(dt_v) else pd.NaT
@@ -2434,20 +2544,54 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                     "倉庫": str(r.get("倉庫名", "")).strip() if pd.notna(r.get("倉庫名")) else "",
                     "確保残数": rem_qty,
                     "納入期日": due_str,
-                    "備考": str(r.get("備考", "")).strip() if pd.notna(r.get("備考")) else ""
+                    "備考": str(r.get("備考", "")).strip() if pd.notna(r.get("備考")) else "",
                 })
-        except Exception: pass
+                added += 1
+            return added > 0, f"{tag}:ok({added})"
+        except Exception as _ek:
+            return False, f"{tag}:err({type(_ek).__name__}:{_ek})"
 
+    p_kk, _ = kk_info
+    kk_ok = False
+    if p_kk and os.path.exists(p_kk):
+        try:
+            with open(p_kk, "rb") as _fk:
+                _b_kk = _fk.read()
+            kk_ok, _m_kk = _parse_kakuho_from_bytes(_b_kk, f"local_kk({os.path.basename(p_kk)},{len(_b_kk)}B)")
+            diag_parts.append(_m_kk)
+        except Exception as _ek0:
+            diag_parts.append(f"local_kk_open_err:{_ek0}")
+    else:
+        diag_parts.append(f"local_kk:missing({p_kk})")
+
+    if not kk_ok and not os.path.exists(BASE_SHARE):
+        _d_kk_b, _d_kk_nm, _d_kk_err = _fetch_drive_file_bytes_direct("在庫確保", "在庫確保.xlsx")
+        if _d_kk_b:
+            kk_ok, _m_kk2 = _parse_kakuho_from_bytes(_d_kk_b, f"drive_kk({_d_kk_nm},{len(_d_kk_b)}B)")
+            diag_parts.append(_m_kk2)
+        else:
+            diag_parts.append(f"drive_kk_fail:{_d_kk_err}")
 
     hacchu_map = {}
-    p_hc, _ = hc_info
-    if p_hc and os.path.exists(p_hc):
+
+    def _parse_hacchu_from_bytes(raw_b, tag):
+        if not raw_b:
+            return False, f"{tag}:no_bytes"
         try:
-            _hc_bytes = _safe_clean_xlsx_bytes(p_hc)
-            hdf = pd.read_excel(io.BytesIO(_hc_bytes) if _hc_bytes else p_hc, engine="openpyxl")
+            cb = _strip_xlsx_filters_bytes(raw_b)
+            hdf = pd.read_excel(io.BytesIO(cb), engine="openpyxl")
+            if "品番" not in [str(c).strip() for c in hdf.columns]:
+                raw_h = pd.read_excel(io.BytesIO(cb), header=None, engine="openpyxl")
+                hi_h = 0
+                for ii in range(min(15, len(raw_h))):
+                    rv = [str(x).strip() for x in raw_h.iloc[ii].values if pd.notna(x)]
+                    if "品番" in rv or "商品センター" in rv:
+                        hi_h = ii
+                        break
+                hdf = pd.read_excel(io.BytesIO(cb), header=hi_h, engine="openpyxl")
             if not kakuho_details_list:
                 try:
-                    _xls_hc = pd.ExcelFile(io.BytesIO(_hc_bytes) if _hc_bytes else p_hc, engine="openpyxl")
+                    _xls_hc = pd.ExcelFile(io.BytesIO(cb), engine="openpyxl")
                     _kk_sh = next((s for s in _xls_hc.sheet_names if "確保" in str(s)), None)
                     if _kk_sh:
                         _rk2 = pd.read_excel(_xls_hc, sheet_name=_kk_sh, header=None)
@@ -2460,9 +2604,11 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                         _kdf2 = pd.read_excel(_xls_hc, sheet_name=_kk_sh, header=_hi2)
                         for _, _r2 in _kdf2.iterrows():
                             _sk2 = clean_code_str(_r2.get("商品コード", ""))
-                            if not _sk2 or _sk2 in ["nan", "None", ""]: continue
+                            if not _sk2 or _sk2 in ("nan", "None", ""):
+                                continue
                             _rq2 = int(clean_num(_r2.get("受注残数", _r2.get("数量", 0))))
-                            if _rq2 == 0: continue
+                            if _rq2 == 0:
+                                continue
                             kakuho_sum_map[_sk2] = kakuho_sum_map.get(_sk2, 0) + _rq2
                             kakuho_details_list.append({
                                 "商品コード": _sk2,
@@ -2479,6 +2625,10 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                 except Exception:
                     pass
             c_o = next((c for c in hdf.columns if "発注点" in str(c) and "5ヶ月" in str(c)), None)
+            c_o1 = next((c for c in hdf.columns if "1課" in str(c) and "発注点" in str(c)), None)
+            c_o2 = next((c for c in hdf.columns if "2課" in str(c) and "発注点" in str(c)), None)
+            if c_o is None and c_o1 is None:
+                c_o = next((c for c in hdf.columns if "発注点" in str(c)), None)
             c_safe = next((c for c in hdf.columns if "安全在庫" in str(c)), None)
             c_r = next((c for c in hdf.columns if "在庫数" in str(c) and "ロジザード" in str(c)), None)
             c_s = next((c for c in hdf.columns if "入荷予定" in str(c) and "日" not in str(c)), None)
@@ -2490,16 +2640,24 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
             c_ad = next((c for c in hdf.columns if "前回決定事項" in str(c)), None)
             c_ae = next((c for c in hdf.columns if str(c).strip() == "決定事項"), None)
             c_l = next((c for c in hdf.columns if "77期" in str(c)), None)
-
+            c_sku_h = next((c for c in hdf.columns if str(c).strip() == "品番"), None)
+            if c_sku_h is None:
+                return False, f"{tag}:no_hinban_col({[str(c) for c in hdf.columns][:6]})"
+            added_h = 0
             for _, r in hdf.iterrows():
-                sku = clean_code_str(r.get("品番", ""))
-                if not sku or sku in ["nan", "None"]: continue
+                sku = clean_code_str(r.get(c_sku_h, ""))
+                if not sku or sku in ("nan", "None", ""):
+                    continue
+                if c_o is not None:
+                    op_val = round(clean_num(r.get(c_o, 0)), 1)
+                else:
+                    op_val = round(clean_num(r.get(c_o1, 0)) + (clean_num(r.get(c_o2, 0)) if c_o2 else 0), 1)
                 hacchu_map[sku] = {
                     "center": str(r.get("商品センター", "")).strip() if pd.notna(r.get("商品センター")) else "",
                     "category": str(r.get("商品区分", "")).strip() if pd.notna(r.get("商品区分")) else "",
                     "color": str(r.get("カラー", "")).strip() if pd.notna(r.get("カラー")) else "",
                     "discontinued": str(r.get("処分品", "")).strip() if pd.notna(r.get("処分品")) else "",
-                    "order_point": round(clean_num(r.get(c_o, 0)), 1) if c_o else 0.0,
+                    "order_point": op_val,
                     "safety_stock": int(clean_num(r.get(c_safe, 0))) if c_safe else 0,
                     "sheet_logi_stock": int(clean_num(r.get(c_r, 0))) if c_r else 0,
                     "sheet_incoming": int(clean_num(r.get(c_s, 0))) if c_s else 0,
@@ -2510,14 +2668,40 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                     "ringbell_res": int(clean_num(r.get(c_ac, 0))) if c_ac else 0,
                     "prev_note": str(r.get(c_ad, "")).strip() if (c_ad and pd.notna(r.get(c_ad))) else "",
                     "decision": str(r.get(c_ae, "")).strip() if (c_ae and pd.notna(r.get(c_ae))) else "",
-                    "term77_qty": int(clean_num(r.get(c_l, 0))) if c_l else 0
+                    "term77_qty": int(clean_num(r.get(c_l, 0))) if c_l else 0,
                 }
-        except Exception: pass
+                added_h += 1
+            return added_h > 0, f"{tag}:ok({added_h})"
+        except Exception as _eh:
+            return False, f"{tag}:err({type(_eh).__name__}:{_eh})"
 
+    p_hc, _ = hc_info
+    hc_ok = False
+    if p_hc and os.path.exists(p_hc):
+        try:
+            with open(p_hc, "rb") as _fh:
+                _b_hc = _fh.read()
+            hc_ok, _m_hc = _parse_hacchu_from_bytes(_b_hc, f"local_hc({os.path.basename(p_hc)},{len(_b_hc)}B)")
+            diag_parts.append(_m_hc)
+        except Exception as _eh0:
+            diag_parts.append(f"local_hc_open_err:{_eh0}")
+    else:
+        diag_parts.append(f"local_hc:missing({p_hc})")
+
+    if not hc_ok and not os.path.exists(BASE_SHARE):
+        _d_hc_b, _d_hc_nm, _d_hc_err = _fetch_drive_file_bytes_direct("発注検討", "発注検討表.xlsx")
+        if _d_hc_b:
+            hc_ok, _m_hc2 = _parse_hacchu_from_bytes(_d_hc_b, f"drive_hc({_d_hc_nm},{len(_d_hc_b)}B)")
+            diag_parts.append(_m_hc2)
+        else:
+            diag_parts.append(f"drive_hc_fail:{_d_hc_err}")
+
+    _LAST_INV_LOAD_DIAG = " | ".join(diag_parts)
     _kdf = pd.DataFrame(kakuho_details_list)
     if not _kdf.empty and "商品コード" in _kdf.columns:
         _kdf = _kdf[_kdf["商品コード"].astype(str).str.strip() != ""]
     return logi_map, kakuho_sum_map, _kdf, hacchu_map
+
 
 def get_target_file_info():
     return find_file_multidir("*今期目標*.xls*")
@@ -7102,6 +7286,7 @@ def show_product_inventory_dialog(sku_code, prod_name):
             st.info("現在、弥生で確保（受注残）されている明細はありません。")
     else:
         st.info("現在、弥生で確保（受注残）されている明細はありません。")
+    st.caption(f"データ読込: 確保{len(yayoi_kakuho_map):,}品番({len(yayoi_kakuho_df) if yayoi_kakuho_df is not None else 0}行) / 発注表{len(hacchu_master_map):,}品番" + (f" | {_LAST_INV_LOAD_DIAG}" if (not hacchu_master_map or len(yayoi_kakuho_map) <= 5) else ""))
 
 
 @st.dialog("🏢 商品別 導入会社一覧（販売数・売上合計金額）", width="large")
