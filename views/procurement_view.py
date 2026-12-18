@@ -1087,6 +1087,19 @@ def apply_shared_edits(df_main: pd.DataFrame, shared_edits: Optional[dict]) -> p
     return out
 
 
+def _overlay_shared_edits_on_data(base_data: Optional[dict], shared_edits: Optional[dict]) -> Optional[dict]:
+    if base_data is None:
+        return None
+    if not isinstance(shared_edits, dict) or not shared_edits:
+        return base_data
+    m_df = apply_shared_edits(base_data["m_df"], shared_edits)
+    m_df = recompute_stock_flags(m_df)
+    out = dict(base_data)
+    out["m_df"] = m_df
+    out["summary"] = summarize_procurement(m_df)
+    return out
+
+
 def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sales_df,
                            extra_badges: Optional[Dict[str, str]] = None,
                            shared_edits: Optional[dict] = None) -> Optional[dict]:
@@ -1368,13 +1381,13 @@ def render_procurement_view(ctx: dict) -> None:
     save_edits_fn = ctx.get("save_proc_edits_fn")
     edits_nonce = int(st.session_state.get("_proc_edits_nonce", 0))
     shared_edits = _get_proc_edits_loader(st)(load_edits_fn, edits_nonce) if load_edits_fn else {}
-    edits_sig = json.dumps(shared_edits, sort_keys=True, ensure_ascii=False)
     sig = (_src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
            tuple(_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)),
-           len(sales_df) if sales_df is not None else 0, _max_dt, len(cost), edits_sig)
+           len(sales_df) if sales_df is not None else 0, _max_dt, len(cost))
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
-            "cost_by_code": cost, "sales_df": sales_df, "shared_edits": shared_edits}
-    data = builder(sig, args)
+            "cost_by_code": cost, "sales_df": sales_df}
+    base_data = builder(sig, args)
+    data = _overlay_shared_edits_on_data(base_data, shared_edits)
     if data is None:
         st.error("⚠️ 『発注検討表.xlsx』を読み込めませんでした。ファイル形式・共有権限を確認してください。")
         _det = globals().get("_LAST_PARSE_ERR", "")
@@ -1412,7 +1425,7 @@ def render_procurement_view(ctx: dict) -> None:
     _bar1, _bar2 = st.columns([3.2, 1.2])
     with _bar1:
         st.caption(
-            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力すると自動で Googleドライブ保存＆スタッフ全員共有されます（現在 {n_saved} 品番共有済み）"
+            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力し、「💾 入力を保存・全員共有」ボタン（または Ctrl+S）を押すとまとめて Googleドライブ保存＆全員共有されます（現在 {n_saved} 品番共有済み）"
         )
     with _bar2:
         if save_edits_fn is not None and n_saved > 0 and ctx.get("auth_role") == "admin":
@@ -1423,7 +1436,6 @@ def render_procurement_view(ctx: dict) -> None:
                     st.session_state["_proc_edits_nonce"] = edits_nonce + 1
                     st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
                     _get_proc_edits_loader(st).clear()
-                    builder.clear()
                     st.rerun()
 
     _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
@@ -1482,6 +1494,5 @@ def render_procurement_view(ctx: dict) -> None:
                 st.session_state["_proc_last_save_ok"] = bool(_ok)
                 st.session_state["_proc_edits_nonce"] = edits_nonce + 1
                 _get_proc_edits_loader(st).clear()
-                builder.clear()
                 st.rerun()
 

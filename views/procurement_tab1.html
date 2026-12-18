@@ -166,7 +166,7 @@
             <span class="kpi-pill">💰 決定事項の発注予定総額(新原価): <b id="planned-order-cost" style="color:#be123c; font-size:14px;">¥0</b></span>
             <span style="font-size:12px; color:#475569;">💡 「先週/今週売数」「今期」「74〜77期」「売上高・粗利額」をクリックすると販売先POPが開きます！</span>
         </div>
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><span id="shared-save-status" style="font-size:12px; font-weight:700; color:#047857;">☁️ 表の入力は自動保存＆全員共有されます</span><button id="btn-shared-save" class="btn-download" style="background:#059669;" onclick="flushSharedEdits(true)">💾 入力を保存・全員共有</button><button class="btn-download" onclick="exportEditedCSV()">📥 編集内容を反映したCSV出力</button></div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><span id="shared-save-status" style="font-size:12px; font-weight:700; color:#047857;">☁️ 入力後に右の「💾 入力を保存・全員共有」ボタンでまとめて保存されます</span><button id="btn-shared-save" class="btn-download" style="background:#059669;" onclick="flushSharedEdits(true)">💾 入力を保存・全員共有</button><button class="btn-download" onclick="exportEditedCSV()">📥 編集内容を反映したCSV出力</button></div>
     </div>
     <div class="table-wrap">
         <table>
@@ -1006,9 +1006,7 @@
                 dec: String(rowObj["決定事項"] || "").trim(),
                 odate: String(rowObj["発注日"] || "").trim()
             };
-            _updateSharedSaveUI("✏️ 未保存の変更あり（自動保存待ち...）");
-            if (_autoSaveTimer) clearTimeout(_autoSaveTimer);
-            _autoSaveTimer = setTimeout(function() { flushSharedEdits(false); }, 1500);
+            _updateSharedSaveUI("✏️ 未保存の変更あり（入力後に「💾 保存・全員共有」を押してください）");
         }
 
         function flushSharedEdits(manual) {
@@ -1048,6 +1046,13 @@
             if (m) {
                 const idx = Number(m[2]);
                 if (tableData[idx]) _queueRowForShare(tableData[idx]["品番"], tableData[idx]);
+            }
+        });
+
+        document.addEventListener("keydown", function(ev) {
+            if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "s") {
+                ev.preventDefault();
+                flushSharedEdits(true);
             }
         });
 
