@@ -529,22 +529,45 @@ def render_meeting_dashboard_view(ctx):
     m_bl_start_str = f"{m_s_y:04d}-{m_s_m:02d}-01"
     m_bl_end_str = (pd.Timestamp(year=m_e_y, month=m_e_m, day=1) + pd.offsets.MonthEnd(1)).strftime("%Y-%m-%d")
 
-    # --- A. 担当者ワンクリック切替バー ---
+    # --- A. 組織（全社/1課/2課）＆ 担当者ワンクリック切替バー ---
     _base_staff_order = ["小泉", "水原", "西山", "松平", "鈴木", "穴山", "川村", "田中", "原"]
     _extra_st = [s for s in cached_staff_list if s not in _base_staff_order and s not in ("", "安部", "萩原", "河端")]
-    _staff_bar_items = [
-        ("（すべて）", "🏢 全社"),
-        ("__DEPT_1__", "👥 1課"),
-        ("__DEPT_2__", "👥 2課"),
-    ] + [(s, s) for s in (_base_staff_order + _extra_st)]
-
-    st_cols = st.columns(len(_staff_bar_items))
+    _all_staff_order = _base_staff_order + _extra_st
     cur_m_staff = st.session_state.get("mtg_sel_staff", "（すべて）")
-    for s_i, (s_val, s_lbl) in enumerate(_staff_bar_items):
-        with st_cols[s_i]:
+    if "mtg_sel_dept" not in st.session_state:
+        st.session_state["mtg_sel_dept"] = cur_m_staff if cur_m_staff in _MTG_DEPT_MAP else "ALL"
+    cur_m_dept = st.session_state.get("mtg_sel_dept", "ALL")
+    if cur_m_dept == "__DEPT_1__":
+        _vis_staff = [s for s in _all_staff_order if _is_in_mtg_dept(s, "__DEPT_1__")]
+    elif cur_m_dept == "__DEPT_2__":
+        _vis_staff = [s for s in _all_staff_order if _is_in_mtg_dept(s, "__DEPT_2__")]
+    else:
+        _vis_staff = _all_staff_order
+    _org_items = [
+        ("（すべて）", "ALL", "🏢 全社"),
+        ("__DEPT_1__", "__DEPT_1__", "👥 1課" + (" ◀" if (cur_m_dept == "__DEPT_1__" and cur_m_staff != "__DEPT_1__") else "")),
+        ("__DEPT_2__", "__DEPT_2__", "👥 2課" + (" ◀" if (cur_m_dept == "__DEPT_2__" and cur_m_staff != "__DEPT_2__") else "")),
+    ]
+    _col_w = [1.15, 1.05, 1.05, 0.18] + [1.0] * len(_vis_staff)
+    st_cols = st.columns(_col_w)
+    for o_i, (o_val, o_dept, o_lbl) in enumerate(_org_items):
+        with st_cols[o_i]:
             if st.button(
-                s_lbl,
-                key=f"mtg_staff_pill_{s_i}_{s_val}",
+                o_lbl,
+                key=f"mtg_org_pill_{o_i}_{o_dept}",
+                type="primary" if cur_m_staff == o_val else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["mtg_sel_dept"] = o_dept
+                st.session_state["mtg_sel_staff"] = o_val
+                st.rerun()
+    with st_cols[3]:
+        st.markdown("<div style='border-left:2px solid #cbd5e1; height:32px; margin:2px auto; width:2px;'></div>", unsafe_allow_html=True)
+    for s_i, s_val in enumerate(_vis_staff):
+        with st_cols[4 + s_i]:
+            if st.button(
+                s_val,
+                key=f"mtg_staff_pill_{cur_m_dept}_{s_val}",
                 type="primary" if cur_m_staff == s_val else "secondary",
                 use_container_width=True,
             ):
@@ -898,6 +921,85 @@ def render_meeting_dashboard_view(ctx):
     if active_mtg_tab == "staff":
         st.caption(f"🗓️ {m_bl_note}")
         if not m_st_agg.empty:
+            if cur_m_staff == "（すべて）":
+                _d_defs = [
+                    ("1課", "__DEPT_1__"),
+                    ("2課", "__DEPT_2__"),
+                    ("その他", "__OTHER__"),
+                ]
+                _all_s_tot = int(m_st_agg["販売金額"].sum())
+                _d_rows_html = []
+                _gt = {"s": 0, "bl": 0, "tgt": 0, "ann": 0, "ly": 0, "pf": 0}
+                for _dlbl, _dkey in _d_defs:
+                    if _dkey == "__OTHER__":
+                        _dsub = m_st_agg[m_st_agg["担当者"].map(lambda x: (not _is_in_mtg_dept(x, "__DEPT_1__")) and (not _is_in_mtg_dept(x, "__DEPT_2__")))]
+                        _dt_keys = [k for k in staff_target_master.keys() if (not _is_in_mtg_dept(k, "__DEPT_1__")) and (not _is_in_mtg_dept(k, "__DEPT_2__"))]
+                    else:
+                        _dsub = m_st_agg[m_st_agg["担当者"].map(lambda x: _is_in_mtg_dept(x, _dkey))]
+                        _dt_keys = [k for k in staff_target_master.keys() if _is_in_mtg_dept(k, _dkey)]
+                    _ds = int(_dsub["販売金額"].sum()) if not _dsub.empty else 0
+                    _dbl = int(_dsub["未出荷注文残"].sum()) if not _dsub.empty else 0
+                    _dfc = _ds + _dbl
+                    _dtgt = int(sum(_m_calc_period_tgt(k) for k in _dt_keys))
+                    _dann = int(sum(_m_calc_ann_tgt(k) for k in _dt_keys))
+                    _dly = int(_dsub["前年売上額"].sum()) if (not _dsub.empty and "前年売上額" in _dsub.columns) else 0
+                    _dpf = int(_dsub["粗利額"].sum()) if (not _dsub.empty and "粗利額" in _dsub.columns) else 0
+                    if _dkey == "__OTHER__" and _ds == 0 and _dbl == 0 and _dtgt == 0 and _dly == 0:
+                        continue
+                    _gt["s"] += _ds; _gt["bl"] += _dbl; _gt["tgt"] += _dtgt; _gt["ann"] += _dann; _gt["ly"] += _dly; _gt["pf"] += _dpf
+                    _ach = f"{(_ds / _dtgt * 100):.1f}%" if _dtgt > 0 else "-"
+                    _fach = (f"✅ {(_dfc / _dtgt * 100):.1f}%" if _dfc >= _dtgt else f"{(_dfc / _dtgt * 100):.1f}%") if _dtgt > 0 else "-"
+                    _diff = _ds - _dtgt
+                    _yoy = f"{(_ds / _dly * 100):.1f}%" if _dly > 0 else "-"
+                    _mgn = f"{(_dpf / _ds * 100):.1f}%" if _ds > 0 else "-"
+                    _shr = f"{(_ds / _all_s_tot * 100):.1f}%" if _all_s_tot > 0 else "0.0%"
+                    _dc = "#15803d" if _diff >= 0 else "#dc2626"
+                    _d_rows_html.append(
+                        f"<tr><td style='font-weight:800; color:#1e3a8a; text-align:left;'>{_dlbl}</td>"
+                        f"<td>¥{_ds:,}</td><td>¥{_dbl:,}</td><td style='font-weight:700;'>¥{_dfc:,}</td>"
+                        f"<td>¥{_dtgt:,}</td><td style='font-weight:700;'>{_ach}</td><td style='font-weight:700;'>{_fach}</td>"
+                        f"<td style='color:{_dc}; font-weight:700;'>{_diff:+,}</td>"
+                        f"<td>¥{_dly:,}</td><td>{_yoy}</td><td>¥{_dpf:,}</td><td>{_mgn}</td><td>{_shr}</td></tr>"
+                    )
+                if _d_rows_html:
+                    _gfc = _gt["s"] + _gt["bl"]
+                    _gach = f"{(_gt['s'] / _gt['tgt'] * 100):.1f}%" if _gt["tgt"] > 0 else "-"
+                    _gfach = (f"✅ {(_gfc / _gt['tgt'] * 100):.1f}%" if _gfc >= _gt["tgt"] else f"{(_gfc / _gt['tgt'] * 100):.1f}%") if _gt["tgt"] > 0 else "-"
+                    _gdiff = _gt["s"] - _gt["tgt"]
+                    _gyoy = f"{(_gt['s'] / _gt['ly'] * 100):.1f}%" if _gt["ly"] > 0 else "-"
+                    _gmgn = f"{(_gt['pf'] / _gt['s'] * 100):.1f}%" if _gt["s"] > 0 else "-"
+                    _gdc = "#15803d" if _gdiff >= 0 else "#dc2626"
+                    _d_rows_html.append(
+                        f"<tr style='background:#eff6ff; font-weight:800; border-top:2px solid #93c5fd;'>"
+                        f"<td style='text-align:left; color:#0f172a;'>全社計</td>"
+                        f"<td>¥{_gt['s']:,}</td><td>¥{_gt['bl']:,}</td><td>¥{_gfc:,}</td>"
+                        f"<td>¥{_gt['tgt']:,}</td><td>{_gach}</td><td>{_gfach}</td>"
+                        f"<td style='color:{_gdc};'>{_gdiff:+,}</td>"
+                        f"<td>¥{_gt['ly']:,}</td><td>{_gyoy}</td><td>¥{_gt['pf']:,}</td><td>{_gmgn}</td><td>100.0%</td></tr>"
+                    )
+                    st.markdown(
+                        "<div style='margin:4px 0 10px 0; overflow-x:auto;'>"
+                        "<div style='font-size:12.5px; font-weight:800; color:#1e3a8a; margin-bottom:4px;'>🏢 課別サマリー（1課 ／ 2課 ／ その他 ／ 全社計）</div>"
+                        "<table style='width:100%; border-collapse:collapse; font-size:12.5px; background:#ffffff; border:1px solid #cbd5e1; font-variant-numeric:tabular-nums;'>"
+                        "<thead><tr style='background:#f1f5f9; color:#334155;'>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:left;'>部署</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>販売金額</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>未出荷注文残</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>着地見込(残含)</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>期間目標額</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>目標達成率</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>見込達成率</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>目標差額</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>前年売上額</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>前年比</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>粗利額</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>粗利率</th>"
+                        "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:right;'>構成比</th>"
+                        "</tr></thead><tbody>"
+                        + "".join(r.replace("<td>", "<td style='padding:5px 8px; border:1px solid #e2e8f0; text-align:right;'>").replace("<td style='", "<td style='padding:5px 8px; border:1px solid #e2e8f0; text-align:right; ") for r in _d_rows_html)
+                        + "</tbody></table></div>",
+                        unsafe_allow_html=True,
+                    )
             cols_st_m = [
                 "順位", "担当者", "販売金額", "未出荷注文残", "着地見込額(残含)",
                 "期間目標額", "目標達成率", "見込達成率(残含)", "目標差額", "見込目標差額",
@@ -915,7 +1017,7 @@ def render_meeting_dashboard_view(ctx):
                         kakuho_items_df=m_yayoi_kk_df, inc_kakuho=mtg_inc_kakuho, period_note=m_bl_note,
                     )
 
-            _sub_bl_o = m_b2b_ord_df if cur_m_staff == "（すべて）" else (m_b2b_ord_df[m_b2b_ord_df["担当者"] == normalize_target_staff_name(cur_m_staff)] if not m_b2b_ord_df.empty else pd.DataFrame())
+            _sub_bl_o = m_b2b_ord_df if cur_m_staff == "（すべて）" else (_filter_df_by_mtg_staff(m_b2b_ord_df, cur_m_staff) if cur_m_staff in _MTG_DEPT_MAP else (m_b2b_ord_df[m_b2b_ord_df["担当者"] == normalize_target_staff_name(cur_m_staff)] if not m_b2b_ord_df.empty else pd.DataFrame()))
             if not _sub_bl_o.empty:
                 with st.expander(f"⏳ 対象期間の未出荷注文内訳（{cur_staff_disp}：{len(_sub_bl_o)}件 / ¥{int(_sub_bl_o['未出荷金額'].sum()):,}）", expanded=(cur_m_staff != "（すべて）")):
                     _o_s = _sub_bl_o.sort_values(["未出荷金額", "受注日時"], ascending=[False, False]).reset_index(drop=True)

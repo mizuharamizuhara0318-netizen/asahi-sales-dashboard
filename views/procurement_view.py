@@ -622,16 +622,27 @@ def load_inventory_agg(sources: Iterable) -> pd.DataFrame:
 
 
 def apply_inventory(df_main: pd.DataFrame, agg: Optional[pd.DataFrame]) -> Tuple[pd.DataFrame, bool]:
-    """集計済み在庫を発注検討表へ反映（CSVに無いSKUは0）。agg が空なら何もしない。"""
-    return df_main, False  # Excel priority
+    """集計済みロジザード在庫CSVを発注検討表へ反映（商品別POP・AIとロジザード基準で統一）。"""
     if agg is None or agg.empty or df_main.empty:
         return df_main, False
+    try:
+        from core.inventory_calc import resolve_valid_incoming_qty
+    except Exception:
+        def resolve_valid_incoming_qty(li, si, nd, ref_dt=None):
+            return int(li) if int(li) > 0 else int(si)
     m = agg.drop_duplicates(COL_SKU).set_index(COL_SKU)
     out = df_main.copy()
-    for col, src in (("在庫数_ロジザード", "good_total_stock"),
-                     ("入荷予定数_ロジザード", "incoming_qty"),
-                     ("確保数_ロジザード", "logizard_reserved_qty")):
-        out[col] = out["品番_正規化"].map(m[src]).fillna(0).astype(int)
+    stock_src = "free_stock" if "free_stock" in m.columns else "good_total_stock"
+    out["在庫数_ロジザード"] = out["品番_正規化"].map(m[stock_src]).fillna(0).astype(int)
+    out["確保数_ロジザード"] = out["品番_正規化"].map(m["logizard_reserved_qty"]).fillna(0).astype(int)
+    uninsp_s = out["品番_正規化"].map(m["uninspected_qty"]).fillna(0).astype(int) if "uninspected_qty" in m.columns else pd.Series(0, index=out.index)
+    logi_inc_s = out["品番_正規化"].map(m["incoming_qty"]).fillna(0).astype(int) if "incoming_qty" in m.columns else pd.Series(0, index=out.index)
+    sheet_inc_s = pd.to_numeric(out["入荷予定数_ロジザード"], errors="coerce").fillna(0).astype(int)
+    ndate_s = out["入荷予定日_ロジザード"].fillna("").astype(str) if "入荷予定日_ロジザード" in out.columns else pd.Series("", index=out.index)
+    out["入荷予定数_ロジザード"] = [
+        int(resolve_valid_incoming_qty(li, si, nd)) + int(ui)
+        for li, si, nd, ui in zip(logi_inc_s, sheet_inc_s, ndate_s, uninsp_s)
+    ]
     return out, True
 
 
@@ -1302,7 +1313,7 @@ def _js_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
 
 
-def render_html(data: dict) -> str:
+def render_html(data: dict, initial_search: str = "") -> str:
     with open(_TEMPLATE_PATH, encoding="utf-8") as f:
         tpl = f.read()
     m_df = data["m_df"]
@@ -1324,6 +1335,14 @@ def render_html(data: dict) -> str:
     }
     for k, v in repl.items():
         tpl = tpl.replace(k, v)
+    if initial_search:
+        _init_js = (
+            "<script>(function(){try{var q=" + _js_json(str(initial_search)) + ";"
+            "var el=document.getElementById('js-search-kw');"
+            "if(el&&q){el.value=q;el.dispatchEvent(new Event('input',{bubbles:true}));}"
+            "}catch(e){}})();</script>"
+        )
+        tpl = tpl.replace("</body>", _init_js + "</body>") if "</body>" in tpl else (tpl + _init_js)
     return tpl
 
 
@@ -1487,19 +1506,22 @@ def render_procurement_view(ctx: dict) -> None:
             st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
             builder.clear()
             st.rerun()
+    _is_admin_p = (str(ctx.get("auth_role") or "") == "admin")
+    up_main = up_kk = up_ao = up_ng = None
     with head2:
-        with st.expander("📂 手動アップロード（未指定なら Googleドライブ同期済みファイルを使用）", expanded=False):
-            u1, u2 = st.columns(2)
-            up_main = u1.file_uploader("📋 発注検討表.xlsx", type=["xlsx"], key="proc_up_main")
-            up_kk = u2.file_uploader("📑 在庫確保.xlsx", type=["xlsx"], key="proc_up_kk")
-            u3, u4 = st.columns(2)
-            up_ao = u3.file_uploader("🏭 ロジザード在庫CSV（青山）", type=["csv"], key="proc_up_ao")
-            up_ng = u4.file_uploader("🏭 ロジザード在庫CSV（名古屋）", type=["csv"], key="proc_up_ng")
+        if _is_admin_p:
+            with st.expander("📂 手動アップロード（未指定なら Googleドライブ同期済みファイルを使用）", expanded=False):
+                u1, u2 = st.columns(2)
+                up_main = u1.file_uploader("📋 発注検討表.xlsx", type=["xlsx"], key="proc_up_main")
+                up_kk = u2.file_uploader("📑 在庫確保.xlsx", type=["xlsx"], key="proc_up_kk")
+                u3, u4 = st.columns(2)
+                up_ao = u3.file_uploader("🏭 ロジザード在庫CSV（青山）", type=["csv"], key="proc_up_ao")
+                up_ng = u4.file_uploader("🏭 ロジザード在庫CSV（名古屋）", type=["csv"], key="proc_up_ng")
 
     _gd_fetch = _get_gdrive_fetcher(st)
     _gd_main, _gd_mt, _gd_err = (None, "", "") if up_main is not None else _gd_fetch("発注検討表", "発注検討表.xlsx")
     _gd_kk, _, _ = (None, "", "") if up_kk is not None else _gd_fetch("在庫確保", "在庫確保.xlsx")
-    if _gd_err:
+    if _gd_err and _is_admin_p:
         st.caption(f"Drive direct fetch fallback: {_gd_err}")
     main_src = up_main if up_main is not None else (_gd_main or p_hc)
     kk_src = up_kk if up_kk is not None else (_gd_kk or p_kk)
@@ -1576,6 +1598,9 @@ def render_procurement_view(ctx: dict) -> None:
                     _get_proc_edits_loader(st).clear()
                     st.rerun()
 
+    _jump_sku_q = str(st.session_state.pop("_jump_proc_sku", "") or "").strip()
+    if _jump_sku_q:
+        st.info(f"🔍 商品POPから **{_jump_sku_q}** で絞り込み表示中（検索欄を消すと全件に戻ります）")
     _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
     _render_key = json.dumps(
         {
@@ -1586,13 +1611,14 @@ def render_procurement_view(ctx: dict) -> None:
             "max_dt": _max_dt,
             "reload_nonce": _reload_nonce,
             "sm_sig": _sm_sig,
+            "jump_sku": _jump_sku_q,
         },
         ensure_ascii=False,
         default=str,
     )
     _proc_comp = _get_proc_table_component()
     _comp_ret = _proc_comp(
-        html=render_html(data),
+        html=render_html(data, initial_search=_jump_sku_q),
         render_key=_render_key,
         height=740,
         ack_save_id=str(st.session_state.get("_proc_last_save_id", "")),

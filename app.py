@@ -3783,6 +3783,11 @@ def merge_and_save_procurement_edits(sku_updates=None, delete_skus=None, clear_a
                     cur.update(val)
                     latest[str(k)] = cur
     ok = save_procurement_edits_data(latest)
+    try:
+        if "_load_shared_proc_edits_cached" in globals():
+            _load_shared_proc_edits_cached.clear()
+    except Exception:
+        pass
     return latest, ok
 
 def _split_pref_and_addr(full_addr_str, fallback_pref=""):
@@ -6152,12 +6157,50 @@ def _get_inv_files_meta_for_freshness():
     }
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_shared_proc_edits_cached():
+    try:
+        d = load_saved_procurement_edits(prefer_drive=(not os.path.exists(BASE_SHARE)))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def _overlay_proc_shared_edits_on_hacchu(base_hm):
+    edits = _load_shared_proc_edits_cached()
+    if not edits:
+        return base_hm
+    out_hm = dict(base_hm or {})
+    for raw_k, ed in edits.items():
+        if not isinstance(ed, dict):
+            continue
+        sk = clean_code_str(ed.get("sku") or raw_k)
+        if not sk:
+            continue
+        entry = dict(out_hm.get(sk) or {})
+        if str(ed.get("dec", "") or "").strip():
+            entry["decision"] = str(ed.get("dec")).strip()
+        if str(ed.get("odate", "") or "").strip():
+            entry["order_date"] = str(ed.get("odate")).strip()
+        if str(ed.get("ndate", "") or "").strip():
+            entry["incoming_date"] = str(ed.get("ndate")).strip()
+        p1_v = int(clean_num(ed.get("p1", 0)))
+        p2_v = int(clean_num(ed.get("p2", 0)))
+        if p1_v + p2_v > 0:
+            entry["order_point"] = float(p1_v + p2_v)
+            entry["order_point_1"] = p1_v
+            entry["order_point_2"] = p2_v
+        if ed.get("updated_at"):
+            entry["shared_updated_at"] = str(ed.get("updated_at"))
+        out_hm[sk] = entry
+    return out_hm
+
 def ensure_inventory_masters():
     global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
     if "inventory" not in _loaded_master_flags:
         _li, _yk_map, _yk_df, _hm = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info)
-        logi_inv_map, hacchu_master_map = _li, _hm
-        yayoi_kakuho_map, yayoi_kakuho_df = _overlay_smaregi_kakuho_on_masters(_yk_map, _yk_df, _hm, _get_b2b_cache_file_info())
+        logi_inv_map = _li
+        hacchu_master_map = _overlay_proc_shared_edits_on_hacchu(_hm)
+        yayoi_kakuho_map, yayoi_kakuho_df = _overlay_smaregi_kakuho_on_masters(_yk_map, _yk_df, hacchu_master_map, _get_b2b_cache_file_info())
         _loaded_master_flags.add("inventory")
     return logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
 
@@ -6542,6 +6585,33 @@ VIEW_CATEGORIES = {
         MANUAL_VIEW_NAME,
     ],
 }
+def _regroup_view_categories(orig_cats):
+    all_v = [m for modes in orig_cats.values() for m in modes]
+    g_rules = [
+        ("🏛️ 経営・会議・売上分析", (
+            "営業会議", "得意先別", "商品別", "担当者別", "新商品売上", "上位社", "上位客先",
+        )),
+        ("📦 在庫・発注・B2B実務", (
+            "発注検討", "在庫・確保数", "楽楽B2B",
+        )),
+        ("🛒 EC・モール分析（Amazon・楽天）", (
+            "Amazon", "アマゾン", "楽天",
+        )),
+        ("🛠️ 営業支援・見積・AI・ガイド", ()),
+    ]
+    out = {k: [] for k, _ in g_rules}
+    for v in all_v:
+        placed = False
+        for g_name, kws in g_rules[:-1]:
+            if any(k in v for k in kws):
+                out[g_name].append(v)
+                placed = True
+                break
+        if not placed:
+            out[g_rules[-1][0]].append(v)
+    return {k: vs for k, vs in out.items() if vs}
+
+VIEW_CATEGORIES = _regroup_view_categories(VIEW_CATEGORIES)
 VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
 _qp_view_raw = st.query_params.get("view", "")
@@ -6630,23 +6700,24 @@ with st.sidebar:
     st.markdown("---")
     _cur_active_view = st.session_state["active_view_mode"]
     for _cat_idx, (_cat_name, _cat_modes) in enumerate(VIEW_CATEGORIES.items()):
-        st.markdown(f"<div class='sb-cat-title'>{_cat_name}</div>", unsafe_allow_html=True)
-        for _m_idx, _m_name in enumerate(_cat_modes):
-            _is_cur = (_m_name == _cur_active_view)
-            if st.button(
-                _m_name,
-                key=f"sb_nav_btn_{_cat_idx}_{_m_idx}",
-                type="primary" if _is_cur else "secondary",
-                use_container_width=True
-            ):
-                if not _is_cur:
-                    st.session_state["active_view_mode"] = _m_name
-                    st.session_state["main_view_mode_sel"] = _m_name
-                    try:
-                        st.query_params["view"] = _m_name
-                    except Exception:
-                        pass
-                    st.rerun()
+        _cat_has_cur = (_cur_active_view in _cat_modes)
+        with st.expander(_cat_name, expanded=_cat_has_cur):
+            for _m_idx, _m_name in enumerate(_cat_modes):
+                _is_cur = (_m_name == _cur_active_view)
+                if st.button(
+                    _m_name,
+                    key=f"sb_nav_btn_{_cat_idx}_{_m_idx}",
+                    type="primary" if _is_cur else "secondary",
+                    use_container_width=True
+                ):
+                    if not _is_cur:
+                        st.session_state["active_view_mode"] = _m_name
+                        st.session_state["main_view_mode_sel"] = _m_name
+                        try:
+                            st.query_params["view"] = _m_name
+                        except Exception:
+                            pass
+                        st.rerun()
 
     st.markdown("---")
     _sb_auto_close_on = st.toggle(
@@ -7258,15 +7329,23 @@ def show_product_inventory_dialog(sku_code, prod_name):
         unsafe_allow_html=True,
     )
 
+    _ord_dt_s = str(h_info.get("order_date", "") or "").strip()
+    _sh_upd_s = str(h_info.get("shared_updated_at", "") or "").strip()
+    _inc_tot_q = uninsp_q + inc_q
+    _dec_badge = f' <span style="font-size:11px; background:#dbeafe; color:#1e40af; padding:1px 6px; border-radius:4px;">共有更新 {_html_dlg.escape(_sh_upd_s)}</span>' if _sh_upd_s else ""
+    _ord_dt_html = f' &nbsp;|&nbsp; <b>発注日:</b> {_html_dlg.escape(_ord_dt_s)}' if _ord_dt_s else ""
     st.markdown(
         "".join([
-            '<div class="total-card" style="margin-bottom:12px; font-size:13px;">',
+            '<div class="total-card" style="margin-bottom:12px; font-size:13px; line-height:1.7;">',
             '<b>📊 発注検討表データ</b> &nbsp;|&nbsp; ',
-            f'<b>発注点(5ヶ月):</b> {ord_pt:,} 個 &nbsp;|&nbsp; ',
-            f'<b>発注検討差(フリー在庫 − 発注点):</b> <span style="color:{"#dc2626" if order_diff < 0 else "#15803d"}; font-weight:bold; font-size:15px;">{order_diff:+,} 個</span> &nbsp;|&nbsp; ',
+            f'<b>発注点:</b> {ord_pt:,} 個 &nbsp;|&nbsp; ',
+            f'<b>発注検討差(フリー − 発注点):</b> <span style="color:{"#dc2626" if order_diff < 0 else "#15803d"}; font-weight:bold; font-size:15px;">{order_diff:+,} 個</span> &nbsp;|&nbsp; ',
+            f'<b>入荷予定(未検含):</b> {_inc_tot_q:,} 個（予定日: <b>{_html_dlg.escape(inc_date_str)}</b>）',
+            _ord_dt_html,
+            '<br>',
             f'<b>丸藤確保:</b> {int(clean_num(h_info.get("marufuji_res", 0))):,} 個 &nbsp;|&nbsp; ',
             f'<b>リンベル確保:</b> {int(clean_num(h_info.get("ringbell_res", 0))):,} 個 &nbsp;|&nbsp; ',
-            f'<b>決定事項・備考:</b> <span style="color:#1e40af; font-weight:bold;">{_html_dlg.escape(note_str)}</span>',
+            f'<b>決定事項・備考:</b> <span style="color:#1e40af; font-weight:bold;">{_html_dlg.escape(note_str)}</span>{_dec_badge}',
             '</div>',
         ]),
         unsafe_allow_html=True,
@@ -7286,7 +7365,30 @@ def show_product_inventory_dialog(sku_code, prod_name):
             st.info("現在、弥生で確保（受注残）されている明細はありません。")
     else:
         st.info("現在、弥生で確保（受注残）されている明細はありません。")
-    st.caption(f"データ読込: 確保{len(yayoi_kakuho_map):,}品番({len(yayoi_kakuho_df) if yayoi_kakuho_df is not None else 0}行) / 発注表{len(hacchu_master_map):,}品番" + (f" | {_LAST_INV_LOAD_DIAG}" if (not hacchu_master_map or len(yayoi_kakuho_map) <= 5) else ""))
+    _jc1, _jc2, _jc3 = st.columns(3)
+    with _jc1:
+        if st.button("📋 この品番を発注検討表で開く", key=f"pop_jmp_proc_{sk_clean}", type="primary", use_container_width=True):
+            st.session_state["_jump_proc_sku"] = sk_clean
+            st.session_state["active_view_mode"] = PROCUREMENT_VIEW_NAME
+            try: st.query_params["view"] = PROCUREMENT_VIEW_NAME
+            except Exception: pass
+            st.rerun()
+    with _jc2:
+        if st.button("⚡ 楽楽B2B受注一覧を開く", key=f"pop_jmp_b2b_{sk_clean}", use_container_width=True):
+            _b2b_vn = "⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)"
+            st.session_state["active_view_mode"] = _b2b_vn
+            try: st.query_params["view"] = _b2b_vn
+            except Exception: pass
+            st.rerun()
+    with _jc3:
+        if st.button("🏭 在庫アラート一覧を開く", key=f"pop_jmp_inv_{sk_clean}", use_container_width=True):
+            _inv_vn = "🏭 在庫・確保数＆発注検討アラート"
+            st.session_state["active_view_mode"] = _inv_vn
+            try: st.query_params["view"] = _inv_vn
+            except Exception: pass
+            st.rerun()
+    if IS_ADMIN_ROLE or not hacchu_master_map or len(yayoi_kakuho_map) <= 5:
+        st.caption(f"データ読込: 確保{len(yayoi_kakuho_map):,}品番({len(yayoi_kakuho_df) if yayoi_kakuho_df is not None else 0}行) / 発注表{len(hacchu_master_map):,}品番" + (f" | {_LAST_INV_LOAD_DIAG}" if (not hacchu_master_map or len(yayoi_kakuho_map) <= 5) else ""))
 
 
 @st.dialog("🏢 商品別 導入会社一覧（販売数・売上合計金額）", width="large")
