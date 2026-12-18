@@ -517,12 +517,12 @@
         tableData.forEach((r, idx) => {
             r["_origIdx"] = idx;
             if (savedEdits[r["品番"]]) {
-                r["1課発注点"] = savedEdits[r["品番"]].p1 ?? r["1課発注点"];
-                r["2課発注点"] = savedEdits[r["品番"]].p2 ?? r["2課発注点"];
-                r["入荷予定日_ロジザード"] = cleanInvalidNdate(savedEdits[r["品番"]].ndate ?? r["入荷予定日_ロジザード"]);
-                r["決定事項"] = savedEdits[r["品番"]].dec ?? r["決定事項"];
-                r["発注日"] = savedEdits[r["品番"]].odate ?? r["発注日"];
-                const pSum = Number(r["1課発注点"] || 0); // 発注検討フラグ = 入荷後のフリー在庫 - 1種発注点
+                // [shared] r["1課発注点"] = savedEdits[r["品番"]].p1 ?? r["1課発注点"];
+                // [shared] r["2課発注点"] = savedEdits[r["品番"]].p2 ?? r["2課発注点"];
+                // [shared] r["入荷予定日_ロジザード"] = cleanInvalidNdate(savedEdits[r["品番"]].ndate ?? r["入荷予定日_ロジザード"]);
+                // [shared] r["決定事項"] = savedEdits[r["品番"]].dec ?? r["決定事項"];
+                // [shared] r["発注日"] = savedEdits[r["品番"]].odate ?? r["発注日"];
+                const pSum = Number(r["1課発注点"] || 0) + Number(r["2課発注点"] || 0); // 発注検討フラグ = 入荷後のフリー在庫 - 1種発注点
                 r["発注検討フラグ"] = Number(r["入荷後のフリー在庫"] || 0) - pSum;
             } else {
                 r["入荷予定日_ロジザード"] = cleanInvalidNdate(r["入荷予定日_ロジザード"]);
@@ -580,7 +580,7 @@
 
         function recalculateRow(origIdx) {
             const r = tableData[origIdx];
-            const pSum = Number(r["1課発注点"] || 0); // 発注検討フラグ = 入荷後のフリー在庫 - 1種発注点
+            const pSum = Number(r["1課発注点"] || 0) + Number(r["2課発注点"] || 0); // 発注検討フラグ = 入荷後のフリー在庫 - 1種発注点
             r["発注検討フラグ"] = Number(r["入荷後のフリー在庫"] || 0) - pSum;
 
             const flagCell = document.getElementById(`flag-${origIdx}`);

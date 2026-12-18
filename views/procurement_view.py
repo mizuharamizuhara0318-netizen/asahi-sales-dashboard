@@ -645,7 +645,7 @@ def recompute_stock_flags(df: pd.DataFrame) -> pd.DataFrame:
     out["確保数のズレ"] = out["確保数_ロジザード"] - out["在庫確保_弥生"]
     out["入荷後のフリー在庫"] = (out["在庫数_ロジザード"]
                           + out["入荷予定数_ロジザード"]) - out["在庫確保_弥生"]
-    out["発注検討フラグ"] = out["入荷後のフリー在庫"] - out["1課発注点"]  # =Z2-O2（マイナス=要発注）
+    out["発注検討フラグ"] = out["入荷後のフリー在庫"] - (out["1課発注点"] + out["2課発注点"])  # =Z2-O2（マイナス=要発注）
     return out
 
 
@@ -926,8 +926,170 @@ def filter_procurement_rows(df: pd.DataFrame, mode: str = "all", center: str = "
 # =============================================================================
 # 全体組み立て
 # =============================================================================
+DEPT1_STAFF_KEYS = ("小泉", "水原", "西山", "松平", "河端")
+DEPT2_STAFF_KEYS = ("鈴木", "穴山", "川村", "田中", "壯太", "壮太", "社長")
+ALLOC_RECENT_START = pd.Timestamp("2025-07-01")
+
+
+def _classify_staff_dept(name) -> int:
+    s = clean_str(name)
+    if not s:
+        return 0
+    for k in DEPT1_STAFF_KEYS:
+        if k in s:
+            return 1
+    for k in DEPT2_STAFF_KEYS:
+        if k in s:
+            return 2
+    if s == "原" or s.startswith("原 ") or s.startswith("原　") or "原壮太" in s or "原壯太" in s:
+        return 2
+    return 0
+
+
+def compute_dept_weights(
+    sales_df: Optional[pd.DataFrame],
+    df_yayoi: Optional[pd.DataFrame],
+    target_codes: Iterable[str],
+) -> Dict[str, Tuple[float, float]]:
+    targets = set(target_codes)
+    rec_d1: Dict[str, float] = {}
+    rec_d2: Dict[str, float] = {}
+    all_d1: Dict[str, float] = {}
+    all_d2: Dict[str, float] = {}
+    if (
+        sales_df is not None
+        and not sales_df.empty
+        and "商品コード" in sales_df.columns
+        and "担当者" in sales_df.columns
+        and "数量" in sales_df.columns
+    ):
+        cols = [c for c in ("日付_dt", "商品コード", "得意先名", "数量", "担当者") if c in sales_df.columns]
+        d = sales_df[cols]
+        if "得意先名" in d.columns:
+            d = d[d["得意先名"].astype(str) != "アマゾンセラー"]
+        if "日付_dt" in d.columns:
+            d = d[d["日付_dt"].notna() & (d["日付_dt"] >= HISTORY_START)]
+        if not d.empty:
+            c_str = d["商品コード"].astype(str)
+            c_mp = {u: normalize_code(u) for u in c_str.unique()}
+            s_str = d["担当者"].fillna("").astype(str)
+            s_mp = {u: _classify_staff_dept(u) for u in s_str.unique()}
+            d = d.assign(_c=c_str.map(c_mp), _dept=s_str.map(s_mp))
+            d = d[d["_c"].isin(targets) & d["_dept"].isin((1, 2))].copy()
+            if not d.empty:
+                d["_q"] = pd.to_numeric(d["数量"], errors="coerce").fillna(0.0)
+                for (code, dept), qv in d.groupby(["_c", "_dept"])["_q"].sum().items():
+                    if qv > 0:
+                        if dept == 1:
+                            all_d1[code] = float(qv)
+                        else:
+                            all_d2[code] = float(qv)
+                if "日付_dt" in d.columns:
+                    dr = d[d["日付_dt"] >= ALLOC_RECENT_START]
+                    if not dr.empty:
+                        for (code, dept), qv in dr.groupby(["_c", "_dept"])["_q"].sum().items():
+                            if qv > 0:
+                                if dept == 1:
+                                    rec_d1[code] = float(qv)
+                                else:
+                                    rec_d2[code] = float(qv)
+
+    kak_d1: Dict[str, float] = {}
+    kak_d2: Dict[str, float] = {}
+    if (
+        df_yayoi is not None
+        and not df_yayoi.empty
+        and "品番_正規化" in df_yayoi.columns
+        and "担当者名" in df_yayoi.columns
+        and "数量" in df_yayoi.columns
+    ):
+        ky = df_yayoi[["品番_正規化", "担当者名", "数量"]].copy()
+        ky["_dept"] = ky["担当者名"].map(_classify_staff_dept)
+        ky = ky[ky["品番_正規化"].isin(targets) & ky["_dept"].isin((1, 2))]
+        if not ky.empty:
+            ky["_q"] = pd.to_numeric(ky["数量"], errors="coerce").fillna(0.0)
+            for (code, dept), qv in ky.groupby(["品番_正規化", "_dept"])["_q"].sum().items():
+                if qv > 0:
+                    if dept == 1:
+                        kak_d1[code] = float(qv)
+                    else:
+                        kak_d2[code] = float(qv)
+
+    weights: Dict[str, Tuple[float, float]] = {}
+    for code in targets:
+        r1, r2 = rec_d1.get(code, 0.0), rec_d2.get(code, 0.0)
+        if r1 + r2 > 0:
+            s1, s2 = r1, r2
+        else:
+            s1, s2 = all_d1.get(code, 0.0), all_d2.get(code, 0.0)
+        w1 = max(0.0, s1) + max(0.0, kak_d1.get(code, 0.0))
+        w2 = max(0.0, s2) + max(0.0, kak_d2.get(code, 0.0))
+        weights[code] = (w1, w2)
+    return weights
+
+
+def allocate_dept_order_points(
+    df_main: pd.DataFrame,
+    dept_weights: Dict[str, Tuple[float, float]],
+) -> pd.DataFrame:
+    if df_main.empty:
+        return df_main
+    out = df_main.copy()
+    p1_list, p2_list = [], []
+    for cn, raw_p1, raw_p2 in zip(out["品番_正規化"], out["1課発注点"], out["2課発注点"]):
+        p1 = int(to_int(raw_p1))
+        p2 = int(to_int(raw_p2))
+        if p2 > 0 or p1 <= 0:
+            p1_list.append(p1)
+            p2_list.append(p2)
+            continue
+        w1, w2 = dept_weights.get(cn, (0.0, 0.0))
+        if w1 + w2 <= 0 or w2 <= 0:
+            p1_list.append(p1)
+            p2_list.append(0)
+        elif w1 <= 0:
+            p1_list.append(0)
+            p2_list.append(p1)
+        else:
+            np1 = int(round(p1 * (w1 / (w1 + w2))))
+            p1_list.append(np1)
+            p2_list.append(p1 - np1)
+    out["1課発注点"] = p1_list
+    out["2課発注点"] = p2_list
+    return out
+
+
+def apply_shared_edits(df_main: pd.DataFrame, shared_edits: Optional[dict]) -> pd.DataFrame:
+    if df_main.empty or not isinstance(shared_edits, dict) or not shared_edits:
+        return df_main
+    norm_edits = {}
+    for k, v in shared_edits.items():
+        if isinstance(v, dict):
+            norm_edits[normalize_code(k)] = v
+    if not norm_edits:
+        return df_main
+    out = df_main.copy()
+    for idx in out.index:
+        cn = out.at[idx, "品番_正規化"]
+        ed = norm_edits.get(cn)
+        if not ed:
+            continue
+        if "p1" in ed and ed["p1"] is not None:
+            out.at[idx, "1課発注点"] = to_int(ed["p1"])
+        if "p2" in ed and ed["p2"] is not None:
+            out.at[idx, "2課発注点"] = to_int(ed["p2"])
+        if "ndate" in ed and ed["ndate"] is not None:
+            out.at[idx, "入荷予定日_ロジザード"] = str(ed["ndate"]).strip()
+        if "dec" in ed and ed["dec"] is not None:
+            out.at[idx, "決定事項"] = str(ed["dec"]).strip()
+        if "odate" in ed and ed["odate"] is not None:
+            out.at[idx, "発注日"] = str(ed["odate"]).strip()
+    return out
+
+
 def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sales_df,
-                           extra_badges: Optional[Dict[str, str]] = None) -> Optional[dict]:
+                           extra_badges: Optional[Dict[str, str]] = None,
+                           shared_edits: Optional[dict] = None) -> Optional[dict]:
     """発注検討表の表示データ一式を作る。発注検討表.xlsx が読めなければ None。
 
     extra_badges: {正規化品番: バッジ文字列}（スマレジ注文との重複注意など、次ステップ用フック）
@@ -943,6 +1105,9 @@ def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sale
     y_totals, yayoi_detail, yayoi_rank, yayoi_search = build_yayoi_maps(df_yayoi)
     if not df_yayoi.empty:
         pass  # Excel priority
+    dept_weights = compute_dept_weights(sales_df, df_yayoi, df_main["品番_正規化"].unique())
+    df_main = allocate_dept_order_points(df_main, dept_weights)
+    df_main = apply_shared_edits(df_main, shared_edits)
     df_main = recompute_stock_flags(df_main)
 
     stats = build_sales_stats(sales_df, df_main["品番_正規化"].unique())
@@ -1094,6 +1259,25 @@ def _get_gdrive_fetcher(st):
     return _GDRIVE_FETCHER
 
 
+_PROC_EDITS_LOADER = None
+
+
+def _get_proc_edits_loader(st):
+    global _PROC_EDITS_LOADER
+    if _PROC_EDITS_LOADER is None:
+        @st.cache_data(ttl=30, show_spinner=False)
+        def _load_edits(_load_fn, nonce: int):
+            if _load_fn is None:
+                return {}
+            try:
+                res = _load_fn(prefer_drive=True)
+                return res if isinstance(res, dict) else {}
+            except Exception:
+                return {}
+        _PROC_EDITS_LOADER = _load_edits
+    return _PROC_EDITS_LOADER
+
+
 _BUILDER = None
 
 
@@ -1137,6 +1321,7 @@ def render_procurement_view(ctx: dict) -> None:
             except Exception as e:
                 st.warning(f"同期に失敗しました: {e}")
             _get_gdrive_fetcher(st).clear()
+            _get_proc_edits_loader(st).clear()
             builder.clear()
             st.rerun()
     with head2:
@@ -1166,11 +1351,16 @@ def render_procurement_view(ctx: dict) -> None:
         _max_dt = str(sales_df["日付_dt"].max()) if sales_df is not None and not sales_df.empty and "日付_dt" in sales_df.columns else ""
     except Exception:
         _max_dt = ""
+    load_edits_fn = ctx.get("load_proc_edits_fn")
+    save_edits_fn = ctx.get("save_proc_edits_fn")
+    edits_nonce = int(st.session_state.get("_proc_edits_nonce", 0))
+    shared_edits = _get_proc_edits_loader(st)(load_edits_fn, edits_nonce) if load_edits_fn else {}
+    edits_sig = json.dumps(shared_edits, sort_keys=True, ensure_ascii=False)
     sig = (_src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
            tuple(_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)),
-           len(sales_df) if sales_df is not None else 0, _max_dt, len(cost))
+           len(sales_df) if sales_df is not None else 0, _max_dt, len(cost), edits_sig)
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
-            "cost_by_code": cost, "sales_df": sales_df}
+            "cost_by_code": cost, "sales_df": sales_df, "shared_edits": shared_edits}
     data = builder(sig, args)
     if data is None:
         st.error("⚠️ 『発注検討表.xlsx』を読み込めませんでした。ファイル形式・共有権限を確認してください。")
@@ -1203,5 +1393,192 @@ def render_procurement_view(ctx: dict) -> None:
         st.caption(f"ℹ️ マスター重複品番: {s['dup_code_rows']:,} 行（総粗利は重複除外済）")
     if not inv_srcs:
         st.info("ℹ️ ロジザード在庫CSVが未検出のため、在庫・入荷・確保は発注検討表Excelの貼付値（参考）を表示しています。")
+
+    # --- Shared Edit Panel (Google Drive persistence for all staff) ---
+    if save_edits_fn is not None:
+        m_df_cur = data["m_df"]
+        n_saved = len(shared_edits) if isinstance(shared_edits, dict) else 0
+        with st.expander(
+            f"✏️ 決定事項・1課/2課発注点・入荷予定日・発注日を編集して全員に共有（現在 {n_saved} 件保存済）",
+            expanded=False,
+        ):
+            st.caption(
+                "ここで保存した内容は Googleドライブに保存され、スタッフ全員に共有されます（ログインや更新で消えません）。"
+            )
+            _ed_tab1, _ed_tab2 = st.tabs([
+                "✏️ 1品番をクイック編集・保存",
+                f"📋 複数品番を一括編集・共有済み一覧 ({n_saved}件)",
+            ])
+
+            _jst_now = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
+            _default_user = st.session_state.get("proc_editor_name", "")
+
+            with _ed_tab1:
+                _uniq_df = m_df_cur.drop_duplicates(subset=["品番_正規化"], keep="first").reset_index(drop=True)
+                _opts = []
+                _row_by_opt = {}
+                for _, _rr in _uniq_df.iterrows():
+                    _sk = str(_rr["品番"])
+                    _cn = str(_rr["品番_正規化"])
+                    _nm = str(_rr["商品区分"])[:20]
+                    _dc = str(_rr["決定事項"] or "").strip()
+                    _mark = "📌" if _cn in shared_edits else ""
+                    _p1_v = int(_rr["1課発注点"])
+                    _p2_v = int(_rr["2課発注点"])
+                    _lbl = f"{_mark}{_sk} ｜ {_nm} ｜ 1課:{_p1_v}/2課:{_p2_v}" + (f" ｜ 決定:{_dc[:18]}" if _dc else "")
+                    _opts.append(_lbl)
+                    _row_by_opt[_lbl] = _rr
+
+                if _opts:
+                    _sel_lbl = st.selectbox(
+                        "編集する品番を選択（品番・商品名で入力検索可）",
+                        options=_opts,
+                        key="proc_quick_sku_sel",
+                    )
+                    _sel_r = _row_by_opt[_sel_lbl]
+                    _sel_cn = str(_sel_r["品番_正規化"])
+                    _sel_sku = str(_sel_r["品番"])
+                    _prev_ed = shared_edits.get(_sel_cn, {}) if isinstance(shared_edits, dict) else {}
+                    if _prev_ed:
+                        st.info(
+                            f"📌 共有保存済み（最終更新: {_prev_ed.get('updated_at', '-')} / 担当: {_prev_ed.get('updated_by', '-')}）"
+                        )
+
+                    _fk = f"proc_qf_{_sel_cn}_{edits_nonce}"
+                    with st.form(key=_fk):
+                        _c1, _c2, _c3, _c4 = st.columns([1, 1, 1.2, 1.2])
+                        _in_p1 = _c1.number_input("1課発注点", min_value=0, step=10, value=max(0, int(_sel_r["1課発注点"])), key=f"{_fk}_p1")
+                        _in_p2 = _c2.number_input("2課発注点", min_value=0, step=10, value=max(0, int(_sel_r["2課発注点"])), key=f"{_fk}_p2")
+                        _in_nd = _c3.text_input("入荷予定日", value=str(_sel_r["入荷予定日_ロジザード"] or ""), placeholder="例: 12/25", key=f"{_fk}_nd")
+                        _in_od = _c4.text_input("発注日", value=str(_sel_r["発注日"] or ""), placeholder="例: 12/18", key=f"{_fk}_od")
+
+                        _d1, _d2 = st.columns([3, 1.2])
+                        _in_dec = _d1.text_input("決定事項", value=str(_sel_r["決定事項"] or ""), placeholder="例: 3000個発注 / 次回検討", key=f"{_fk}_dec")
+                        _in_who = _d2.text_input("記入者（任意）", value=_default_user, placeholder="例: 水原", key=f"{_fk}_who")
+
+                        _submitted = st.form_submit_button("💾 保存して全員に共有", type="primary")
+                        if _submitted:
+                            _who_s = str(_in_who or "").strip() or (ctx.get("auth_role") or "staff")
+                            if str(_in_who or "").strip():
+                                st.session_state["proc_editor_name"] = str(_in_who).strip()
+                            _upd = {
+                                _sel_cn: {
+                                    "sku": _sel_sku,
+                                    "p1": int(_in_p1),
+                                    "p2": int(_in_p2),
+                                    "ndate": str(_in_nd or "").strip(),
+                                    "dec": str(_in_dec or "").strip(),
+                                    "odate": str(_in_od or "").strip(),
+                                    "updated_at": _jst_now,
+                                    "updated_by": _who_s,
+                                }
+                            }
+                            _, _ok = save_edits_fn(sku_updates=_upd)
+                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                            _get_proc_edits_loader(st).clear()
+                            builder.clear()
+                            if _ok:
+                                st.success(f"✅ {_sel_sku} を保存して全員に共有しました！")
+                            else:
+                                st.warning("ローカルに保存しましたが、Googleドライブ同期を確認してください。")
+                            st.rerun()
+
+                    if _sel_cn in shared_edits:
+                        if st.button("↩️ この品番の手動編集をリセット（Excel/自動振り分け値に戻す）", key=f"proc_rst_{_sel_cn}"):
+                            save_edits_fn(delete_skus=[_sel_cn])
+                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                            _get_proc_edits_loader(st).clear()
+                            builder.clear()
+                            st.rerun()
+
+            with _ed_tab2:
+                _bf_col1, _bf_col2 = st.columns([2, 1.2])
+                _bulk_mode = _bf_col1.radio(
+                    "表示対象",
+                    options=["🚨 要発注のみ", "📌 共有保存済みのみ", "全品番"],
+                    horizontal=True,
+                    key="proc_bulk_filter_mode",
+                )
+                _bulk_who = _bf_col2.text_input("記入者（任意）", value=_default_user, placeholder="例: 水原", key="proc_bulk_who")
+
+                _base_b = m_df_cur.drop_duplicates(subset=["品番_正規化"], keep="first").copy()
+                if "要発注" in _bulk_mode:
+                    _base_b = _base_b[_base_b["発注検討フラグ"] < 0]
+                elif "共有保存" in _bulk_mode:
+                    _base_b = _base_b[_base_b["品番_正規化"].isin(set(shared_edits.keys()))]
+
+                if _base_b.empty:
+                    st.info("該当する品番がありません。")
+                else:
+                    _ed_rows = []
+                    for _, _rr in _base_b.iterrows():
+                        _cn = str(_rr["品番_正規化"])
+                        _meta = shared_edits.get(_cn, {}) if isinstance(shared_edits, dict) else {}
+                        _ed_rows.append({
+                            "_cn": _cn,
+                            "品番": str(_rr["品番"]),
+                            "商品区分": str(_rr["商品区分"]),
+                            "フリー在庫": int(_rr["入荷後のフリー在庫"]),
+                            "1課発注点": int(_rr["1課発注点"]),
+                            "2課発注点": int(_rr["2課発注点"]),
+                            "入荷予定日": str(_rr["入荷予定日_ロジザード"] or ""),
+                            "決定事項": str(_rr["決定事項"] or ""),
+                            "発注日": str(_rr["発注日"] or ""),
+                            "更新者": str(_meta.get("updated_by", "")),
+                            "更新日時": str(_meta.get("updated_at", "")),
+                        })
+                    _orig_ed_df = pd.DataFrame(_ed_rows)
+                    _disp_cols = ["品番", "商品区分", "フリー在庫", "1課発注点", "2課発注点", "入荷予定日", "決定事項", "発注日", "更新者", "更新日時"]
+                    _edited_df = st.data_editor(
+                        _orig_ed_df[_disp_cols],
+                        disabled=["品番", "商品区分", "フリー在庫", "更新者", "更新日時"],
+                        use_container_width=True,
+                        hide_index=True,
+                        height=340,
+                        key=f"proc_bulk_editor_{_bulk_mode}_{edits_nonce}",
+                    )
+                    if st.button("💾 変更行をまとめて保存して全員に共有", type="primary", key="proc_bulk_save_btn"):
+                        _who_b = str(_bulk_who or "").strip() or (ctx.get("auth_role") or "staff")
+                        if str(_bulk_who or "").strip():
+                            st.session_state["proc_editor_name"] = str(_bulk_who).strip()
+                        _changed = {}
+                        for _i in range(len(_orig_ed_df)):
+                            _o = _orig_ed_df.iloc[_i]
+                            _n = _edited_df.iloc[_i]
+                            _p1_o, _p1_n = to_int(_o["1課発注点"]), to_int(_n["1課発注点"])
+                            _p2_o, _p2_n = to_int(_o["2課発注点"]), to_int(_n["2課発注点"])
+                            _nd_o, _nd_n = clean_str(_o["入荷予定日"]), clean_str(_n["入荷予定日"])
+                            _dc_o, _dc_n = clean_str(_o["決定事項"]), clean_str(_n["決定事項"])
+                            _od_o, _od_n = clean_str(_o["発注日"]), clean_str(_n["発注日"])
+                            if (_p1_o, _p2_o, _nd_o, _dc_o, _od_o) != (_p1_n, _p2_n, _nd_n, _dc_n, _od_n):
+                                _changed[str(_o["_cn"])] = {
+                                    "sku": str(_o["品番"]),
+                                    "p1": _p1_n,
+                                    "p2": _p2_n,
+                                    "ndate": _nd_n,
+                                    "dec": _dc_n,
+                                    "odate": _od_n,
+                                    "updated_at": _jst_now,
+                                    "updated_by": _who_b,
+                                }
+                        if not _changed:
+                            st.info("変更された行はありませんでした。")
+                        else:
+                            save_edits_fn(sku_updates=_changed)
+                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                            _get_proc_edits_loader(st).clear()
+                            builder.clear()
+                            st.success(f"✅ {len(_changed)} 品番を保存して全員に共有しました！")
+                            st.rerun()
+
+                if n_saved > 0 and ctx.get("auth_role") == "admin":
+                    st.divider()
+                    _chk_clr = st.checkbox("全員の共有編集データを全件クリアする（会議後に新しいExcelへ切替時）", key="proc_clear_all_chk")
+                    if _chk_clr and st.button("🗑️ 共有編集を全件クリア", key="proc_clear_all_btn"):
+                        save_edits_fn(clear_all=True)
+                        st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                        _get_proc_edits_loader(st).clear()
+                        builder.clear()
+                        st.rerun()
 
     components.html(render_html(data), height=740, scrolling=False)

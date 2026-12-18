@@ -997,27 +997,33 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
 
 @st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False)
 def find_file_multidir(filename_pattern, exclude_substr=None):
-    search_dirs = [GDRIVE_SYNC_DIR, BASE_DIR, OTHER_DATA_DIR, BASE_SHARE]
-    best_file, best_mtime = None, 0
+    dir_tiers = (
+        [BASE_SHARE, GDRIVE_SYNC_DIR],
+        [BASE_DIR, OTHER_DATA_DIR],
+    )
     excl_list = (
         [exclude_substr] if isinstance(exclude_substr, str)
         else (list(exclude_substr) if exclude_substr else [])
     )
-    for d in search_dirs:
-        if os.path.exists(d):
-            fl = glob.glob(os.path.join(d, filename_pattern))
-            if fl:
-                fl = [f for f in fl if not os.path.basename(f).startswith(("~$", ".~"))]
-            if excl_list and fl:
-                fl = [f for f in fl if not any(ex in os.path.basename(f) for ex in excl_list)]
-            for f in fl:
-                try:
-                    mt = os.path.getmtime(f)
-                except Exception:
-                    continue
-                if mt > best_mtime:
-                    best_file, best_mtime = f, mt
-    return best_file, best_mtime
+    for search_dirs in dir_tiers:
+        best_file, best_mtime = None, 0
+        for d in search_dirs:
+            if d and os.path.exists(d):
+                fl = glob.glob(os.path.join(d, filename_pattern))
+                if fl:
+                    fl = [f for f in fl if not os.path.basename(f).startswith(("~$", ".~"))]
+                if excl_list and fl:
+                    fl = [f for f in fl if not any(ex in os.path.basename(f) for ex in excl_list)]
+                for f in fl:
+                    try:
+                        mt = os.path.getmtime(f)
+                    except Exception:
+                        continue
+                    if mt > best_mtime:
+                        best_file, best_mtime = f, mt
+        if best_file:
+            return best_file, best_mtime
+    return None, 0
 
 # ========================================================
 # ★ ☁️ Googleドライブ 双方向・高速差分同期エンジン
@@ -3309,6 +3315,61 @@ def merge_and_save_meeting_sheet(target_ym, cust_updates=None, reset_cust=None):
             latest[target_ym][cn] = val
     save_meeting_sheet_data(latest)
     return latest
+
+PROCUREMENT_EDITS_FILENAME = "procurement_shared_edits.json"
+
+def load_saved_procurement_edits(prefer_drive=False):
+    if prefer_drive:
+        remote = _fetch_latest_json_from_gdrive(PROCUREMENT_EDITS_FILENAME, dict)
+        if remote is not None:
+            _mirror_json_to_sync_cache(remote, PROCUREMENT_EDITS_FILENAME)
+            return remote
+    candidates = [
+        os.path.join(BASE_SHARE, PROCUREMENT_EDITS_FILENAME),
+        os.path.join(GDRIVE_SYNC_DIR, PROCUREMENT_EDITS_FILENAME),
+        os.path.join(BASE_DIR, PROCUREMENT_EDITS_FILENAME),
+    ]
+    data = _load_newest_json_from_paths(candidates, expected_type=dict)
+    return data if isinstance(data, dict) else {}
+
+def save_procurement_edits_data(data_dict):
+    share_f = os.path.join(BASE_SHARE, PROCUREMENT_EDITS_FILENAME)
+    sync_f = os.path.join(GDRIVE_SYNC_DIR, PROCUREMENT_EDITS_FILENAME)
+    target_f = share_f if os.path.exists(BASE_SHARE) else sync_f
+    ok_drive = False
+    try:
+        _atomic_write_json(target_f, data_dict, keep_backups=3)
+        _mirror_json_to_sync_cache(data_dict, PROCUREMENT_EDITS_FILENAME)
+        ok_drive = bool(upload_file_to_gdrive(target_f, PROCUREMENT_EDITS_FILENAME))
+    except Exception:
+        try:
+            _atomic_write_json(sync_f, data_dict, keep_backups=3)
+            ok_drive = bool(upload_file_to_gdrive(sync_f, PROCUREMENT_EDITS_FILENAME))
+        except Exception:
+            pass
+    return ok_drive or os.path.exists(share_f)
+
+def merge_and_save_procurement_edits(sku_updates=None, delete_skus=None, clear_all=False):
+    if clear_all:
+        latest = {}
+    else:
+        latest = load_saved_procurement_edits(prefer_drive=True)
+        if not isinstance(latest, dict):
+            latest = {}
+        if delete_skus:
+            for k in delete_skus:
+                latest.pop(str(k), None)
+        if sku_updates:
+            for k, val in sku_updates.items():
+                if isinstance(val, dict):
+                    cur = latest.get(str(k), {})
+                    if not isinstance(cur, dict):
+                        cur = {}
+                    cur.update(val)
+                    latest[str(k)] = cur
+    ok = save_procurement_edits_data(latest)
+    return latest, ok
+
 def _split_pref_and_addr(full_addr_str, fallback_pref=""):
     s = str(full_addr_str or "").strip()
     if not s or s.lower() == "nan":
@@ -6510,6 +6571,9 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "inv_files": get_inventory_files_info(),
         "sync_fn": sync_all_from_gdrive,
         "is_mobile_view": is_mobile_view,
+        "load_proc_edits_fn": load_saved_procurement_edits,
+        "save_proc_edits_fn": merge_and_save_procurement_edits,
+        "auth_role": st.session_state.get("auth_role", ""),
     })
 
 # ========================================================
