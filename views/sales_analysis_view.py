@@ -80,8 +80,9 @@ def _calc_b2b_unship_raw_all_cached(b_path, b_mtime, b_size, df_len, _cust_to_st
         with open(b_path, "r", encoding="utf-8") as f_b:
             b_orders = json.load(f_b).get("orders_map", {}).values()
         for od in b_orders:
+            st_cd = str(od.get("order_status", "")).strip()
             st_nm = str(od.get("order_status_name", "")).strip()
-            if "キャンセル" in st_nm or "取消" in st_nm:
+            if st_cd == "17" or "キャンセル" in st_nm or "取消" in st_nm or "在庫確保" in st_nm:
                 continue
             c_dt = str(od.get("commit_date", "") or "").strip()
             if c_dt and len(c_dt) >= 10 and not c_dt.startswith("0000"):

@@ -233,7 +233,7 @@ def sanitize_b2b_orders_for_rt_stock(
         st_cd = str(od.get("order_status", "") or "").strip().lower()
         st_nm = str(od.get("order_status_name", "") or "").strip()
         # ★ 重要：番号 "3" のハードコード除外は廃止（店舗独自ステータス誤除外防止）。名称判定で厳密除外！
-        if st_cd in ("cancel", "cancelled") or "キャンセル" in st_nm or "取消" in st_nm:
+        if st_cd in ("cancel", "cancelled", "17") or "キャンセル" in st_nm or "取消" in st_nm or "在庫確保" in st_nm:
             continue
         # 親まとめ注文の二重計上ガード
         if str(od.get("group_order_type", "0") or "0").strip() == "1":

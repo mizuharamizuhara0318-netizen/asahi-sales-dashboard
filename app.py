@@ -2192,8 +2192,77 @@ def get_inventory_files_info():
     p_hc, m_hc = find_file_multidir("*発注検討表*.xls*")
     return (p_ao, m_ao), (p_ng, m_ng), (p_kk, m_kk), (p_hc, m_hc)
 
+def _get_b2b_cache_file_info():
+    cands = [
+        os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
+        os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
+        os.path.join(BASE_DIR, "b2b_orders_cache.json"),
+    ]
+    best_p, best_mt = None, 0.0
+    for cp in cands:
+        if cp and os.path.exists(cp):
+            try:
+                mt = os.path.getmtime(cp)
+                if mt > best_mt:
+                    best_mt, best_p = mt, cp
+            except Exception:
+                pass
+    return best_p, best_mt
+
+
+def _merge_smaregi_kakuho_into_maps(b2b_path, kakuho_sum_map, kakuho_details_list):
+    if not b2b_path or not os.path.exists(b2b_path):
+        return
+    try:
+        with open(b2b_path, "r", encoding="utf-8") as fp:
+            orders_map = json.load(fp).get("orders_map") or {}
+    except Exception:
+        return
+    if not isinstance(orders_map, dict):
+        return
+    for od in orders_map.values():
+        if not isinstance(od, dict):
+            continue
+        st_cd = str(od.get("order_status", "") or "").strip()
+        st_nm = str(od.get("order_status_name", "") or "").strip()
+        if st_cd != "17" and "在庫確保" not in st_nm:
+            continue
+        if str(od.get("group_order_type", "0") or "0").strip() == "1":
+            continue
+        ord_no = clean_code_str(od.get("serial_order_id") or od.get("ec_order_id") or "")
+        cust = str(od.get("order_company_name") or od.get("order_name01") or "スマレジ確保").strip()
+        ord_raw = str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "").strip()
+        dt_str = ord_raw[:10].replace("-", "/") if (len(ord_raw) >= 10 and not ord_raw.startswith("0000")) else ""
+        due_raw = str(od.get("hasso_date") or od.get("shipping_date") or od.get("deliv_date") or "").strip()
+        due_str = due_raw[:10].replace("-", "/") if (len(due_raw) >= 10 and not due_raw.startswith("0000")) else ""
+        staff = str(od.get("customer_charge") or "").strip()
+        note = str(od.get("note") or od.get("order_message") or od.get("shop_memo") or "").strip()
+        for dt_i in (od.get("details") or []):
+            if not isinstance(dt_i, dict):
+                continue
+            sku = clean_code_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
+            if not sku or sku in ("nan", "None", ""):
+                continue
+            qty = int(clean_num(dt_i.get("product_quantity", 0)))
+            if qty == 0:
+                continue
+            kakuho_sum_map[sku] = kakuho_sum_map.get(sku, 0) + qty
+            kakuho_details_list.append({
+                "商品コード": sku,
+                "商品名": str(dt_i.get("product_name", "") or "").strip(),
+                "受注日": dt_str,
+                "受注番号": ord_no,
+                "得意先名": cust,
+                "担当者": staff,
+                "倉庫": "スマレジB2B(在庫確保)",
+                "確保残数": qty,
+                "納入期日": due_str,
+                "備考": note,
+            })
+
+
 @st.cache_resource(show_spinner=False, max_entries=1)
-def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
+def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=None):
     logi_map = {}
     for p, _ in [ao_info, ng_info]:
         if p and os.path.exists(p):
@@ -2244,6 +2313,9 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info):
                     "備考": str(r.get("備考", "")).strip() if pd.notna(r.get("備考")) else ""
                 })
         except Exception: pass
+
+    p_b2b = b2b_info[0] if isinstance(b2b_info, (list, tuple)) and len(b2b_info) >= 1 else _get_b2b_cache_file_info()[0]
+    _merge_smaregi_kakuho_into_maps(p_b2b, kakuho_sum_map, kakuho_details_list)
 
     hacchu_map = {}
     p_hc, _ = hc_info
@@ -5389,8 +5461,9 @@ def _calc_b2b_unship_raw_all_global(b_path, b_mtime, b_size, df_len, c2s_items):
         with open(b_path, "r", encoding="utf-8") as f_b:
             b_orders = json.load(f_b).get("orders_map", {}).values()
         for od in b_orders:
+            st_cd = str(od.get("order_status", "")).strip()
             st_nm = str(od.get("order_status_name", "")).strip()
-            if "キャンセル" in st_nm or "取消" in st_nm:
+            if st_cd == "17" or "キャンセル" in st_nm or "取消" in st_nm or "在庫確保" in st_nm:
                 continue
             c_dt = str(od.get("commit_date", "") or "").strip()
             if c_dt and len(c_dt) >= 10 and not c_dt.startswith("0000"):
@@ -5739,7 +5812,7 @@ def _get_inv_files_meta_for_freshness():
 def ensure_inventory_masters():
     global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
     if "inventory" not in _loaded_master_flags:
-        logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info)
+        logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, _get_b2b_cache_file_info())
         _loaded_master_flags.add("inventory")
     return logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
 
