@@ -2315,7 +2315,10 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
         except Exception: pass
 
     p_b2b = b2b_info[0] if isinstance(b2b_info, (list, tuple)) and len(b2b_info) >= 1 else _get_b2b_cache_file_info()[0]
-    _merge_smaregi_kakuho_into_maps(p_b2b, kakuho_sum_map, kakuho_details_list)
+    try:
+        _merge_smaregi_kakuho_into_maps(p_b2b, kakuho_sum_map, kakuho_details_list)
+    except Exception:
+        pass
 
     hacchu_map = {}
     p_hc, _ = hc_info
@@ -2358,7 +2361,10 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                 }
         except Exception: pass
 
-    return logi_map, kakuho_sum_map, pd.DataFrame(kakuho_details_list), hacchu_map
+    _kdf = pd.DataFrame(kakuho_details_list)
+    if not _kdf.empty and "商品コード" in _kdf.columns:
+        _kdf = _kdf[_kdf["商品コード"].astype(str).str.strip() != ""]
+    return logi_map, kakuho_sum_map, _kdf, hacchu_map
 
 def get_target_file_info():
     return find_file_multidir("*今期目標*.xls*")

@@ -1187,9 +1187,12 @@ def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sale
     df_sm_kk = _load_smaregi_kakuho_rows()
     if not df_sm_kk.empty:
         sm_totals = df_sm_kk.groupby("品番_正規化")["数量"].sum().to_dict()
+        _main_skus = set(df_main["品番_正規化"].astype(str))
+        _miss_skus = sorted(set(sm_totals.keys()) - _main_skus)
         df_main["在庫確保_弥生"] = df_main["在庫確保_弥生"] + df_main["品番_正規化"].map(sm_totals).fillna(0).astype(int)
         df_yayoi = pd.concat([df_yayoi, df_sm_kk], ignore_index=True) if not df_yayoi.empty else df_sm_kk
-        yayoi_label = (yayoi_label + " ＋ スマレジ在庫確保") if yayoi_label else "スマレジ在庫確保"
+        _miss_note = f"(表外{len(_miss_skus)}品番)" if _miss_skus else ""
+        yayoi_label = (yayoi_label + f" ＋ スマレジ{len(sm_totals)}品番{_miss_note}") if yayoi_label else f"スマレジ{len(sm_totals)}品番{_miss_note}"
     y_totals, yayoi_detail, yayoi_rank, yayoi_search = build_yayoi_maps(df_yayoi)
     if not df_yayoi.empty:
         pass  # Excel priority
