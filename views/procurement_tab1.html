@@ -166,7 +166,7 @@
             <span class="kpi-pill">💰 決定事項の発注予定総額(新原価): <b id="planned-order-cost" style="color:#be123c; font-size:14px;">¥0</b></span>
             <span style="font-size:12px; color:#475569;">💡 「先週/今週売数」「今期」「74〜77期」「売上高・粗利額」をクリックすると販売先POPが開きます！</span>
         </div>
-        <button class="btn-download" onclick="exportEditedCSV()">📥 編集内容を反映したCSV出力</button>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><span id="shared-save-status" style="font-size:12px; font-weight:700; color:#047857;">☁️ 表の入力は自動保存＆全員共有されます</span><button id="btn-shared-save" class="btn-download" style="background:#059669;" onclick="flushSharedEdits(true)">💾 入力を保存・全員共有</button><button class="btn-download" onclick="exportEditedCSV()">📥 編集内容を反映したCSV出力</button></div>
     </div>
     <div class="table-wrap">
         <table>
@@ -966,6 +966,112 @@
             a.click();
         }
         applyInstantFilter();
+
+        // --- Shared Drive Auto-Save & Manual-Save Bridge ---
+        const _origSaveToStorage = typeof saveToStorage === "function" ? saveToStorage : null;
+        let _dirtySharedEdits = {};
+        let _inFlightSnapshots = {};
+        let _autoSaveTimer = null;
+
+        function _normSkuJs(v) {
+            return String(v || "").trim().toUpperCase().replace(/[\s\u3000]/g, "").replace(/[\uff0d\u30fc\u2015]/g, "-");
+        }
+
+        function _updateSharedSaveUI(statusText) {
+            const btn = document.getElementById("btn-shared-save");
+            const st = document.getElementById("shared-save-status");
+            const cnt = Object.keys(_dirtySharedEdits).length;
+            if (btn) {
+                if (cnt > 0) {
+                    btn.textContent = "💾 入力を保存・全員共有 (" + cnt + "件未保存)";
+                    btn.style.background = "#dc2626";
+                } else {
+                    btn.textContent = "💾 入力を保存・全員共有";
+                    btn.style.background = "#059669";
+                }
+            }
+            if (st && statusText !== undefined) {
+                st.textContent = statusText;
+            }
+        }
+
+        function _queueRowForShare(code, rowObj) {
+            const cn = _normSkuJs((rowObj && rowObj["品番_正規化"]) || code);
+            if (!cn || !rowObj) return;
+            _dirtySharedEdits[cn] = {
+                sku: String(rowObj["品番"] || code || "").trim(),
+                p1: Number(rowObj["1課発注点"] || 0),
+                p2: Number(rowObj["2課発注点"] || 0),
+                ndate: String(rowObj["入荷予定日_ロジザード"] || "").trim(),
+                dec: String(rowObj["決定事項"] || "").trim(),
+                odate: String(rowObj["発注日"] || "").trim()
+            };
+            _updateSharedSaveUI("✏️ 未保存の変更あり（自動保存待ち...）");
+            if (_autoSaveTimer) clearTimeout(_autoSaveTimer);
+            _autoSaveTimer = setTimeout(function() { flushSharedEdits(false); }, 1500);
+        }
+
+        function flushSharedEdits(manual) {
+            if (_autoSaveTimer) {
+                clearTimeout(_autoSaveTimer);
+                _autoSaveTimer = null;
+            }
+            const keys = Object.keys(_dirtySharedEdits);
+            if (!keys.length) {
+                if (manual) _updateSharedSaveUI("✅ すべて保存・共有済みです");
+                return;
+            }
+            const payload = JSON.parse(JSON.stringify(_dirtySharedEdits));
+            const saveId = "sv_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
+            const snap = {};
+            keys.forEach(function(k) { snap[k] = JSON.stringify(payload[k]); });
+            _inFlightSnapshots[saveId] = snap;
+            _updateSharedSaveUI("⏳ Googleドライブへ保存中 (" + keys.length + "件)...");
+            window.parent.postMessage({
+                type: "proc_save_edits",
+                save_id: saveId,
+                edits: payload
+            }, "*");
+        }
+
+        saveToStorage = function(code, rowObj) {
+            if (_origSaveToStorage) {
+                try { _origSaveToStorage(code, rowObj); } catch (e) {}
+            }
+            _queueRowForShare(code, rowObj);
+        };
+
+        document.addEventListener("change", function(ev) {
+            const el = ev.target;
+            if (!el || !el.id) return;
+            const m = el.id.match(/^(point1|point2|ndate|dec|odate)-(\d+)$/);
+            if (m) {
+                const idx = Number(m[2]);
+                if (tableData[idx]) _queueRowForShare(tableData[idx]["品番"], tableData[idx]);
+            }
+        });
+
+        window.addEventListener("message", function(ev) {
+            const d = ev.data || {};
+            if (d.type === "proc_save_ack" && d.save_id) {
+                const snap = _inFlightSnapshots[d.save_id];
+                if (snap) {
+                    Object.keys(snap).forEach(function(k) {
+                        if (_dirtySharedEdits[k] && JSON.stringify(_dirtySharedEdits[k]) === snap[k]) {
+                            delete _dirtySharedEdits[k];
+                        }
+                    });
+                    delete _inFlightSnapshots[d.save_id];
+                }
+                const now = new Date();
+                const hhmm = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0") + ":" + String(now.getSeconds()).padStart(2, "0");
+                if (d.ok) {
+                    _updateSharedSaveUI("✅ Googleドライブに保存・全員共有済み (" + hhmm + ")");
+                } else {
+                    _updateSharedSaveUI("⚠️ 保存を確認してください (" + hhmm + ")");
+                }
+            }
+        });
     </script>
     </body>
     </html>

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  #proc-frame { width: 100%; height: 740px; border: 0; display: block; }
+</style>
+</head>
+<body>
+<iframe id="proc-frame"></iframe>
+<script>
+(function() {
+  var frame = document.getElementById("proc-frame");
+  var lastRenderKey = "";
+  var lastAckSent = "";
+
+  function sendToStreamlit(type, data) {
+    var msg = { isStreamlitMessage: true, type: type };
+    if (data) {
+      for (var k in data) {
+        if (Object.prototype.hasOwnProperty.call(data, k)) msg[k] = data[k];
+      }
+    }
+    window.parent.postMessage(msg, "*");
+  }
+
+  window.addEventListener("message", function(event) {
+    var d = event.data;
+    if (!d || typeof d !== "object") return;
+
+    if (d.type === "streamlit:render") {
+      var args = d.args || {};
+      var h = Number(args.height || 740);
+      frame.style.height = h + "px";
+      sendToStreamlit("streamlit:setFrameHeight", { height: h + 4 });
+
+      var rk = String(args.render_key || "");
+      if (rk !== lastRenderKey && typeof args.html === "string" && args.html.length > 0) {
+        lastRenderKey = rk;
+        frame.srcdoc = args.html;
+      }
+
+      var ackId = String(args.ack_save_id || "");
+      if (ackId && ackId !== lastAckSent && frame.contentWindow) {
+        lastAckSent = ackId;
+        try {
+          frame.contentWindow.postMessage({
+            type: "proc_save_ack",
+            save_id: ackId,
+            ok: Boolean(args.ack_ok)
+          }, "*");
+        } catch (e) {}
+      }
+    } else if (d.type === "proc_save_edits") {
+      sendToStreamlit("streamlit:setComponentValue", {
+        value: {
+          save_id: String(d.save_id || ""),
+          edits: d.edits || {}
+        }
+      });
+    }
+  });
+
+  sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+  sendToStreamlit("streamlit:setFrameHeight", { height: 744 });
+})();
+</script>
+</body>
+</html>

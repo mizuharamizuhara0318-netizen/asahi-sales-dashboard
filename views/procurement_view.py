@@ -1278,6 +1278,18 @@ def _get_proc_edits_loader(st):
     return _PROC_EDITS_LOADER
 
 
+_PROC_TABLE_COMP = None
+
+
+def _get_proc_table_component():
+    global _PROC_TABLE_COMP
+    if _PROC_TABLE_COMP is None:
+        import streamlit.components.v1 as _components
+        _cdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_proc_table_comp_v1")
+        _PROC_TABLE_COMP = _components.declare_component("procurement_table_v1", path=_cdir)
+    return _PROC_TABLE_COMP
+
+
 _BUILDER = None
 
 
@@ -1322,6 +1334,7 @@ def render_procurement_view(ctx: dict) -> None:
                 st.warning(f"同期に失敗しました: {e}")
             _get_gdrive_fetcher(st).clear()
             _get_proc_edits_loader(st).clear()
+            st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
             builder.clear()
             st.rerun()
     with head2:
@@ -1394,191 +1407,81 @@ def render_procurement_view(ctx: dict) -> None:
     if not inv_srcs:
         st.info("ℹ️ ロジザード在庫CSVが未検出のため、在庫・入荷・確保は発注検討表Excelの貼付値（参考）を表示しています。")
 
-    # --- Shared Edit Panel (Google Drive persistence for all staff) ---
-    if save_edits_fn is not None:
-        m_df_cur = data["m_df"]
-        n_saved = len(shared_edits) if isinstance(shared_edits, dict) else 0
-        with st.expander(
-            f"✏️ 決定事項・1課/2課発注点・入荷予定日・発注日を編集して全員に共有（現在 {n_saved} 件保存済）",
-            expanded=False,
-        ):
-            st.caption(
-                "ここで保存した内容は Googleドライブに保存され、スタッフ全員に共有されます（ログインや更新で消えません）。"
-            )
-            _ed_tab1, _ed_tab2 = st.tabs([
-                "✏️ 1品番をクイック編集・保存",
-                f"📋 複数品番を一括編集・共有済み一覧 ({n_saved}件)",
-            ])
+    # --- Direct Table Save & Share (Google Drive) ---
+    n_saved = len(shared_edits) if isinstance(shared_edits, dict) else 0
+    _bar1, _bar2 = st.columns([3.2, 1.2])
+    with _bar1:
+        st.caption(
+            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力すると自動で Googleドライブ保存＆スタッフ全員共有されます（現在 {n_saved} 品番共有済み）"
+        )
+    with _bar2:
+        if save_edits_fn is not None and n_saved > 0 and ctx.get("auth_role") == "admin":
+            with st.popover("🗑️ 共有メモを全件リセット"):
+                st.caption("会議後に新しい発注検討表Excelへ切り替える際に使います。")
+                if st.button("全件クリアを実行", type="primary", key="proc_clear_all_direct_btn"):
+                    save_edits_fn(clear_all=True)
+                    st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                    st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
+                    _get_proc_edits_loader(st).clear()
+                    builder.clear()
+                    st.rerun()
 
+    _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
+    _render_key = json.dumps(
+        {
+            "main": _src_sig(main_src, "main"),
+            "kk": _src_sig(kk_src, "kk"),
+            "inv": [_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)],
+            "sales_len": len(sales_df) if sales_df is not None else 0,
+            "max_dt": _max_dt,
+            "reload_nonce": _reload_nonce,
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    _proc_comp = _get_proc_table_component()
+    _comp_ret = _proc_comp(
+        html=render_html(data),
+        render_key=_render_key,
+        height=740,
+        ack_save_id=str(st.session_state.get("_proc_last_save_id", "")),
+        ack_ok=bool(st.session_state.get("_proc_last_save_ok", True)),
+        key="proc_table_interactive_v1",
+    )
+    if (
+        save_edits_fn is not None
+        and isinstance(_comp_ret, dict)
+        and _comp_ret.get("save_id")
+        and str(_comp_ret.get("save_id")) != str(st.session_state.get("_proc_last_save_id", ""))
+    ):
+        _sid = str(_comp_ret.get("save_id"))
+        _raw_ed = _comp_ret.get("edits") or {}
+        if isinstance(_raw_ed, dict) and _raw_ed:
             _jst_now = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
-            _default_user = st.session_state.get("proc_editor_name", "")
+            _who = str(ctx.get("auth_role") or "staff")
+            _updates = {}
+            for _k, _v in _raw_ed.items():
+                if not isinstance(_v, dict):
+                    continue
+                _cn = normalize_code(_k)
+                if not _cn:
+                    continue
+                _updates[_cn] = {
+                    "sku": clean_str(_v.get("sku") or _k),
+                    "p1": to_int(_v.get("p1", 0)),
+                    "p2": to_int(_v.get("p2", 0)),
+                    "ndate": clean_str(_v.get("ndate", "")),
+                    "dec": clean_str(_v.get("dec", "")),
+                    "odate": clean_str(_v.get("odate", "")),
+                    "updated_at": _jst_now,
+                    "updated_by": _who,
+                }
+            if _updates:
+                _, _ok = save_edits_fn(sku_updates=_updates)
+                st.session_state["_proc_last_save_id"] = _sid
+                st.session_state["_proc_last_save_ok"] = bool(_ok)
+                st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                _get_proc_edits_loader(st).clear()
+                builder.clear()
+                st.rerun()
 
-            with _ed_tab1:
-                _uniq_df = m_df_cur.drop_duplicates(subset=["品番_正規化"], keep="first").reset_index(drop=True)
-                _opts = []
-                _row_by_opt = {}
-                for _, _rr in _uniq_df.iterrows():
-                    _sk = str(_rr["品番"])
-                    _cn = str(_rr["品番_正規化"])
-                    _nm = str(_rr["商品区分"])[:20]
-                    _dc = str(_rr["決定事項"] or "").strip()
-                    _mark = "📌" if _cn in shared_edits else ""
-                    _p1_v = int(_rr["1課発注点"])
-                    _p2_v = int(_rr["2課発注点"])
-                    _lbl = f"{_mark}{_sk} ｜ {_nm} ｜ 1課:{_p1_v}/2課:{_p2_v}" + (f" ｜ 決定:{_dc[:18]}" if _dc else "")
-                    _opts.append(_lbl)
-                    _row_by_opt[_lbl] = _rr
-
-                if _opts:
-                    _sel_lbl = st.selectbox(
-                        "編集する品番を選択（品番・商品名で入力検索可）",
-                        options=_opts,
-                        key="proc_quick_sku_sel",
-                    )
-                    _sel_r = _row_by_opt[_sel_lbl]
-                    _sel_cn = str(_sel_r["品番_正規化"])
-                    _sel_sku = str(_sel_r["品番"])
-                    _prev_ed = shared_edits.get(_sel_cn, {}) if isinstance(shared_edits, dict) else {}
-                    if _prev_ed:
-                        st.info(
-                            f"📌 共有保存済み（最終更新: {_prev_ed.get('updated_at', '-')} / 担当: {_prev_ed.get('updated_by', '-')}）"
-                        )
-
-                    _fk = f"proc_qf_{_sel_cn}_{edits_nonce}"
-                    with st.form(key=_fk):
-                        _c1, _c2, _c3, _c4 = st.columns([1, 1, 1.2, 1.2])
-                        _in_p1 = _c1.number_input("1課発注点", min_value=0, step=10, value=max(0, int(_sel_r["1課発注点"])), key=f"{_fk}_p1")
-                        _in_p2 = _c2.number_input("2課発注点", min_value=0, step=10, value=max(0, int(_sel_r["2課発注点"])), key=f"{_fk}_p2")
-                        _in_nd = _c3.text_input("入荷予定日", value=str(_sel_r["入荷予定日_ロジザード"] or ""), placeholder="例: 12/25", key=f"{_fk}_nd")
-                        _in_od = _c4.text_input("発注日", value=str(_sel_r["発注日"] or ""), placeholder="例: 12/18", key=f"{_fk}_od")
-
-                        _d1, _d2 = st.columns([3, 1.2])
-                        _in_dec = _d1.text_input("決定事項", value=str(_sel_r["決定事項"] or ""), placeholder="例: 3000個発注 / 次回検討", key=f"{_fk}_dec")
-                        _in_who = _d2.text_input("記入者（任意）", value=_default_user, placeholder="例: 水原", key=f"{_fk}_who")
-
-                        _submitted = st.form_submit_button("💾 保存して全員に共有", type="primary")
-                        if _submitted:
-                            _who_s = str(_in_who or "").strip() or (ctx.get("auth_role") or "staff")
-                            if str(_in_who or "").strip():
-                                st.session_state["proc_editor_name"] = str(_in_who).strip()
-                            _upd = {
-                                _sel_cn: {
-                                    "sku": _sel_sku,
-                                    "p1": int(_in_p1),
-                                    "p2": int(_in_p2),
-                                    "ndate": str(_in_nd or "").strip(),
-                                    "dec": str(_in_dec or "").strip(),
-                                    "odate": str(_in_od or "").strip(),
-                                    "updated_at": _jst_now,
-                                    "updated_by": _who_s,
-                                }
-                            }
-                            _, _ok = save_edits_fn(sku_updates=_upd)
-                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
-                            _get_proc_edits_loader(st).clear()
-                            builder.clear()
-                            if _ok:
-                                st.success(f"✅ {_sel_sku} を保存して全員に共有しました！")
-                            else:
-                                st.warning("ローカルに保存しましたが、Googleドライブ同期を確認してください。")
-                            st.rerun()
-
-                    if _sel_cn in shared_edits:
-                        if st.button("↩️ この品番の手動編集をリセット（Excel/自動振り分け値に戻す）", key=f"proc_rst_{_sel_cn}"):
-                            save_edits_fn(delete_skus=[_sel_cn])
-                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
-                            _get_proc_edits_loader(st).clear()
-                            builder.clear()
-                            st.rerun()
-
-            with _ed_tab2:
-                _bf_col1, _bf_col2 = st.columns([2, 1.2])
-                _bulk_mode = _bf_col1.radio(
-                    "表示対象",
-                    options=["🚨 要発注のみ", "📌 共有保存済みのみ", "全品番"],
-                    horizontal=True,
-                    key="proc_bulk_filter_mode",
-                )
-                _bulk_who = _bf_col2.text_input("記入者（任意）", value=_default_user, placeholder="例: 水原", key="proc_bulk_who")
-
-                _base_b = m_df_cur.drop_duplicates(subset=["品番_正規化"], keep="first").copy()
-                if "要発注" in _bulk_mode:
-                    _base_b = _base_b[_base_b["発注検討フラグ"] < 0]
-                elif "共有保存" in _bulk_mode:
-                    _base_b = _base_b[_base_b["品番_正規化"].isin(set(shared_edits.keys()))]
-
-                if _base_b.empty:
-                    st.info("該当する品番がありません。")
-                else:
-                    _ed_rows = []
-                    for _, _rr in _base_b.iterrows():
-                        _cn = str(_rr["品番_正規化"])
-                        _meta = shared_edits.get(_cn, {}) if isinstance(shared_edits, dict) else {}
-                        _ed_rows.append({
-                            "_cn": _cn,
-                            "品番": str(_rr["品番"]),
-                            "商品区分": str(_rr["商品区分"]),
-                            "フリー在庫": int(_rr["入荷後のフリー在庫"]),
-                            "1課発注点": int(_rr["1課発注点"]),
-                            "2課発注点": int(_rr["2課発注点"]),
-                            "入荷予定日": str(_rr["入荷予定日_ロジザード"] or ""),
-                            "決定事項": str(_rr["決定事項"] or ""),
-                            "発注日": str(_rr["発注日"] or ""),
-                            "更新者": str(_meta.get("updated_by", "")),
-                            "更新日時": str(_meta.get("updated_at", "")),
-                        })
-                    _orig_ed_df = pd.DataFrame(_ed_rows)
-                    _disp_cols = ["品番", "商品区分", "フリー在庫", "1課発注点", "2課発注点", "入荷予定日", "決定事項", "発注日", "更新者", "更新日時"]
-                    _edited_df = st.data_editor(
-                        _orig_ed_df[_disp_cols],
-                        disabled=["品番", "商品区分", "フリー在庫", "更新者", "更新日時"],
-                        use_container_width=True,
-                        hide_index=True,
-                        height=340,
-                        key=f"proc_bulk_editor_{_bulk_mode}_{edits_nonce}",
-                    )
-                    if st.button("💾 変更行をまとめて保存して全員に共有", type="primary", key="proc_bulk_save_btn"):
-                        _who_b = str(_bulk_who or "").strip() or (ctx.get("auth_role") or "staff")
-                        if str(_bulk_who or "").strip():
-                            st.session_state["proc_editor_name"] = str(_bulk_who).strip()
-                        _changed = {}
-                        for _i in range(len(_orig_ed_df)):
-                            _o = _orig_ed_df.iloc[_i]
-                            _n = _edited_df.iloc[_i]
-                            _p1_o, _p1_n = to_int(_o["1課発注点"]), to_int(_n["1課発注点"])
-                            _p2_o, _p2_n = to_int(_o["2課発注点"]), to_int(_n["2課発注点"])
-                            _nd_o, _nd_n = clean_str(_o["入荷予定日"]), clean_str(_n["入荷予定日"])
-                            _dc_o, _dc_n = clean_str(_o["決定事項"]), clean_str(_n["決定事項"])
-                            _od_o, _od_n = clean_str(_o["発注日"]), clean_str(_n["発注日"])
-                            if (_p1_o, _p2_o, _nd_o, _dc_o, _od_o) != (_p1_n, _p2_n, _nd_n, _dc_n, _od_n):
-                                _changed[str(_o["_cn"])] = {
-                                    "sku": str(_o["品番"]),
-                                    "p1": _p1_n,
-                                    "p2": _p2_n,
-                                    "ndate": _nd_n,
-                                    "dec": _dc_n,
-                                    "odate": _od_n,
-                                    "updated_at": _jst_now,
-                                    "updated_by": _who_b,
-                                }
-                        if not _changed:
-                            st.info("変更された行はありませんでした。")
-                        else:
-                            save_edits_fn(sku_updates=_changed)
-                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
-                            _get_proc_edits_loader(st).clear()
-                            builder.clear()
-                            st.success(f"✅ {len(_changed)} 品番を保存して全員に共有しました！")
-                            st.rerun()
-
-                if n_saved > 0 and ctx.get("auth_role") == "admin":
-                    st.divider()
-                    _chk_clr = st.checkbox("全員の共有編集データを全件クリアする（会議後に新しいExcelへ切替時）", key="proc_clear_all_chk")
-                    if _chk_clr and st.button("🗑️ 共有編集を全件クリア", key="proc_clear_all_btn"):
-                        save_edits_fn(clear_all=True)
-                        st.session_state["_proc_edits_nonce"] = edits_nonce + 1
-                        _get_proc_edits_loader(st).clear()
-                        builder.clear()
-                        st.rerun()
-
-    components.html(render_html(data), height=740, scrolling=False)
