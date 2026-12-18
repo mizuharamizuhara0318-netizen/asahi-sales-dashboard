@@ -1498,6 +1498,12 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
         drive_csv_names = []
         master_detected_name = "未検出"
 
+        def _sync_priority_key(_it):
+            _nm = str(_it.get("name", "") or "")
+            if any(k in _nm for k in ("在庫確保", "発注検討", "ロジザード", "b2b_orders_cache", "procurement_shared_edits", "order_r", "マスター")):
+                return 0
+            return 1
+        items = sorted(items, key=_sync_priority_key)
         for item in items:
             mtype = item.get("mimeType", "")
             if mtype == "application/vnd.google-apps.folder":
@@ -1554,19 +1560,22 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
             target_path = os.path.join(GDRIVE_SYNC_DIR, fname)
             is_inventory_or_master = ("ロジザード" in fname or "在庫" in fname or "ランク" in fname or fname.lower().endswith((".xlsx", ".xls", ".json", ".png", ".jpg", ".jpeg", ".pdf")))
 
-            if fname.lower().endswith(".csv") and not is_inventory_or_master:
-                drive_csv_names.append(fname)
-                if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False, drive_mtime=mtime)
-                    local_meta[fid] = mtime
-                    downloaded_files.append(fname)
-            else:
-                if mtime:
-                    local_meta[f"__name__:{fname}"] = mtime
-                if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                    _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet, drive_mtime=mtime)
-                    local_meta[fid] = mtime
-                    downloaded_files.append(fname)
+            try:
+                if fname.lower().endswith(".csv") and not is_inventory_or_master:
+                    drive_csv_names.append(fname)
+                    if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
+                        _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=False, is_gsheet=False, drive_mtime=mtime)
+                        local_meta[fid] = mtime
+                        downloaded_files.append(fname)
+                else:
+                    if mtime:
+                        local_meta[f"__name__:{fname}"] = mtime
+                    if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
+                        _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet, drive_mtime=mtime)
+                        local_meta[fid] = mtime
+                        downloaded_files.append(fname)
+            except Exception:
+                continue
 
         # ③ 「アマゾン売上」直下および年別フォルダ（2026年・2025年等）の月次売上CSVのみ同期
         # （※「日別（24ヶ月・数百ファイル）」「広告」「セラースプライト」は起動遅延・メモリ圧迫を防ぐため各画面でオンデマンド同期）
@@ -2190,9 +2199,13 @@ def get_inventory_files_info():
     p_ng, m_ng = find_file_multidir("*ロジザード在庫*名古屋*.csv")
     p_kk, m_kk = find_file_multidir("*在庫確保*.xls*")
     p_hc, m_hc = find_file_multidir("*発注検討表*.xls*")
+    if (not p_kk or not os.path.exists(p_kk)) and "_direct_fetch_core_file_from_gdrive" in globals():
+        p_kk, m_kk = _direct_fetch_core_file_from_gdrive("在庫確保", "在庫確保.xlsx")
+    if (not p_hc or not os.path.exists(p_hc)) and "_direct_fetch_core_file_from_gdrive" in globals():
+        p_hc, m_hc = _direct_fetch_core_file_from_gdrive("発注検討", "発注検討表.xlsx")
     return (p_ao, m_ao), (p_ng, m_ng), (p_kk, m_kk), (p_hc, m_hc)
 
-def _safe_open_xlsx_no_filters(path):
+def _safe_clean_xlsx_bytes(path):
     try:
         import zipfile, io, re
         with open(path, "rb") as _fp:
@@ -2207,10 +2220,59 @@ def _safe_open_xlsx_no_filters(path):
                     txt = re.sub(r"<autoFilter\b[^>]*/>", "", txt)
                     data = txt.encode("utf-8")
                 zout.writestr(item, data)
-        out.seek(0)
-        return out
+        return out.getvalue()
     except Exception:
-        return path
+        try:
+            with open(path, "rb") as _fp2:
+                return _fp2.read()
+        except Exception:
+            return None
+
+
+def _safe_open_xlsx_no_filters(path):
+    b = _safe_clean_xlsx_bytes(path)
+    return io.BytesIO(b) if b else path
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _direct_fetch_core_file_from_gdrive(keyword, exact_name):
+    if os.path.exists(BASE_SHARE):
+        return None, 0
+    try:
+        service, folder_id = get_gdrive_service_and_folder(timeout_sec=25)
+        if not service or not folder_id:
+            return None, 0
+        esc_kw = keyword.replace("'", "\\'")
+        q = f"'{folder_id}' in parents and name contains '{esc_kw}' and trashed = false"
+        res = service.files().list(
+            q=q,
+            fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
+            orderBy="modifiedTime desc",
+            pageSize=20,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute()
+        files = [f for f in res.get("files", []) if f.get("mimeType") != "application/vnd.google-apps.folder"]
+        if not files:
+            return None, 0
+        picked = next((f for f in files if f.get("name") == exact_name), files[0])
+        fid = picked["id"]
+        mtype = picked.get("mimeType", "")
+        mtime = picked.get("modifiedTime", "")
+        if mtype == "application/vnd.google-apps.shortcut":
+            sc = picked.get("shortcutDetails") or {}
+            if sc.get("targetId"):
+                fid = sc["targetId"]
+                mtype = sc.get("targetMimeType", mtype)
+        is_gsheet = (mtype == "application/vnd.google-apps.spreadsheet")
+        os.makedirs(GDRIVE_SYNC_DIR, exist_ok=True)
+        target_path = os.path.join(GDRIVE_SYNC_DIR, exact_name)
+        _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet, drive_mtime=mtime)
+        if os.path.exists(target_path):
+            return target_path, os.path.getmtime(target_path)
+    except Exception:
+        pass
+    return None, 0
 
 
 def _get_b2b_cache_file_info():
@@ -2341,17 +2403,15 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
     p_kk, _ = kk_info
     if p_kk and os.path.exists(p_kk):
         try:
-            _kk_src = _safe_open_xlsx_no_filters(p_kk)
-            raw_k = pd.read_excel(_kk_src, header=None, engine="openpyxl")
+            _kk_bytes = _safe_clean_xlsx_bytes(p_kk)
+            raw_k = pd.read_excel(io.BytesIO(_kk_bytes) if _kk_bytes else p_kk, header=None, engine="openpyxl")
             h_idx = 3
             for i in range(min(20, len(raw_k))):
                 row_vals = [str(x).strip() for x in raw_k.iloc[i].values if pd.notna(x)]
                 if ("商品コード" in row_vals or "品番" in row_vals) and ("受注残数" in row_vals or "得意先名" in row_vals or "数量" in row_vals):
                     h_idx = i
                     break
-            if hasattr(_kk_src, "seek"):
-                _kk_src.seek(0)
-            kdf = pd.read_excel(_kk_src, header=h_idx, engine="openpyxl")
+            kdf = pd.read_excel(io.BytesIO(_kk_bytes) if _kk_bytes else p_kk, header=h_idx, engine="openpyxl")
             for _, r in kdf.iterrows():
                 sku = clean_code_str(r.get("商品コード", ""))
                 if not sku or sku in ["nan", "None", ""]: continue
@@ -2383,13 +2443,11 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
     p_hc, _ = hc_info
     if p_hc and os.path.exists(p_hc):
         try:
-            _hc_src = _safe_open_xlsx_no_filters(p_hc)
-            hdf = pd.read_excel(_hc_src, engine="openpyxl")
+            _hc_bytes = _safe_clean_xlsx_bytes(p_hc)
+            hdf = pd.read_excel(io.BytesIO(_hc_bytes) if _hc_bytes else p_hc, engine="openpyxl")
             if not kakuho_details_list:
                 try:
-                    if hasattr(_hc_src, "seek"):
-                        _hc_src.seek(0)
-                    _xls_hc = pd.ExcelFile(_hc_src, engine="openpyxl")
+                    _xls_hc = pd.ExcelFile(io.BytesIO(_hc_bytes) if _hc_bytes else p_hc, engine="openpyxl")
                     _kk_sh = next((s for s in _xls_hc.sheet_names if "確保" in str(s)), None)
                     if _kk_sh:
                         _rk2 = pd.read_excel(_xls_hc, sheet_name=_kk_sh, header=None)
@@ -7007,7 +7065,7 @@ def show_product_inventory_dialog(sku_code, prod_name):
             f'<div style="font-size:11px; color:#7f1d1d; margin-top:2px;">ロジ確保分: <b>{logi_res_q:,}</b> (ズレ: {res_gap:+,})</div>',
             '</div>',
             '<div style="border:1px solid #cbd5e1; border-top:4px solid #16a34a; border-radius:6px; padding:10px; background:#f0fdf4;">',
-            '<div style="font-size:12px; color:#166534;">✅ 有効フリー在庫（疑似RT即納 {_stk["rt_imm_free"]:,}）</div>',
+            f'<div style="font-size:12px; color:#166534;">✅ 有効フリー在庫（疑似RT即納 {int(_stk["rt_imm_free"]):,}）</div>',
             f'<div style="font-size:20px; font-weight:bold; color:{"#dc2626" if free_after_inc < 0 else "#15803d"}; margin-top:2px;">{free_after_inc:,} 個</div>',
             f'<div style="font-size:11px; color:#14532d; margin-top:2px;">直近30日出荷: <b>{q_30:,}個</b> (在庫目安: {_html_dlg.escape(days_left_str)})</div>',
             '</div>',
