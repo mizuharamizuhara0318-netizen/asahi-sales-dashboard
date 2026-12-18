@@ -43,6 +43,8 @@ def _is_in_mtg_dept(staff_val, dept_key):
     keys = _MTG_DEPT_MAP.get(dept_key)
     if not keys:
         return s == dept_key
+    if dept_key == "__DEPT_2__" and (s == "原" or s.startswith("原")):
+        return True
     return any(k in s for k in keys)
 
 
@@ -50,8 +52,7 @@ def _filter_df_by_mtg_staff(df_in, cur_m_staff, col="担当者"):
     if df_in is None or df_in.empty or cur_m_staff == "（すべて）" or col not in df_in.columns:
         return df_in
     if cur_m_staff in _MTG_DEPT_MAP:
-        keys = _MTG_DEPT_MAP[cur_m_staff]
-        return df_in[df_in[col].astype(str).map(lambda x: any(k in x for k in keys))]
+        return df_in[df_in[col].map(lambda x: _is_in_mtg_dept(x, cur_m_staff))]
     return df_in[df_in[col] == cur_m_staff]
 
 

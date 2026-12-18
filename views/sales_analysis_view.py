@@ -169,7 +169,7 @@ def build_meeting_top_customers_summary_df(df, target_meeting_ym, sel_staff="（
         df_scope = df_clean_tc
     elif sel_staff in _tc_dept_map:
         _dk = _tc_dept_map[sel_staff]
-        df_scope = df_clean_tc[df_clean_tc["担当者"].astype(str).map(lambda x: any(k in x for k in _dk))]
+        df_scope = df_clean_tc[df_clean_tc["担当者"].astype(str).map(lambda x: (sel_staff == "__DEPT_2__" and (x.strip() == "原" or x.strip().startswith("原"))) or any(k in x for k in _dk))]
     else:
         df_scope = df_clean_tc[df_clean_tc["担当者"] == sel_staff]
     cur_m_df = df_scope[df_scope["年月"] == target_meeting_ym] if not df_scope.empty else pd.DataFrame()
