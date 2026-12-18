@@ -2192,41 +2192,78 @@ def get_inventory_files_info():
     p_hc, m_hc = find_file_multidir("*発注検討表*.xls*")
     return (p_ao, m_ao), (p_ng, m_ng), (p_kk, m_kk), (p_hc, m_hc)
 
+def _safe_open_xlsx_no_filters(path):
+    try:
+        import zipfile, io, re
+        with open(path, "rb") as _fp:
+            raw = _fp.read()
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml"):
+                    txt = data.decode("utf-8", errors="ignore")
+                    txt = re.sub(r"<autoFilter\b[^>]*>.*?</autoFilter>", "", txt, flags=re.S)
+                    txt = re.sub(r"<autoFilter\b[^>]*/>", "", txt)
+                    data = txt.encode("utf-8")
+                zout.writestr(item, data)
+        out.seek(0)
+        return out
+    except Exception:
+        return path
+
+
 def _get_b2b_cache_file_info():
     cands = [
         os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
         os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
         os.path.join(BASE_DIR, "b2b_orders_cache.json"),
     ]
-    best_p, best_mt = None, 0.0
+    best_p, best_mt, best_sz = None, 0.0, 0
     for cp in cands:
         if cp and os.path.exists(cp):
             try:
                 mt = os.path.getmtime(cp)
                 if mt > best_mt:
-                    best_mt, best_p = mt, cp
+                    best_mt, best_p, best_sz = mt, cp, os.path.getsize(cp)
             except Exception:
                 pass
-    return best_p, best_mt
+    return best_p, round(best_mt, 1), best_sz
 
 
-def _merge_smaregi_kakuho_into_maps(b2b_path, kakuho_sum_map, kakuho_details_list):
+@st.cache_data(show_spinner=False, max_entries=2)
+def _extract_smaregi_kakuho_rows_fast(b2b_path, b2b_mtime, b2b_size):
     if not b2b_path or not os.path.exists(b2b_path):
-        return
+        return []
     try:
         with open(b2b_path, "r", encoding="utf-8") as fp:
-            orders_map = json.load(fp).get("orders_map") or {}
+            txt = fp.read()
     except Exception:
-        return
-    if not isinstance(orders_map, dict):
-        return
-    for od in orders_map.values():
-        if not isinstance(od, dict):
-            continue
-        st_cd = str(od.get("order_status", "") or "").strip()
-        st_nm = str(od.get("order_status_name", "") or "").strip()
-        if st_cd != "17" and "在庫確保" not in st_nm:
-            continue
+        return []
+    if '"17"' not in txt and "在庫確保" not in txt and "\u5728\u5eab\u78ba\u4fdd" not in txt:
+        return []
+    pat = re.compile(r'"order_status"\s*:\s*"17"|"order_status_name"\s*:\s*"[^"]*(?:在庫確保|\\u5728\\u5eab\\u78ba\\u4fdd)[^"]*"')
+    dec = json.JSONDecoder()
+    found_orders = {}
+    for m in pat.finditer(txt):
+        pos = m.start()
+        s0 = max(0, pos - 4000)
+        chunk = txt[s0:pos]
+        for km in reversed(list(re.finditer(r'"\s*:\s*\{', chunk))):
+            b_idx = s0 + km.end() - 1
+            try:
+                obj, e_idx = dec.raw_decode(txt, b_idx)
+                if e_idx >= m.end() and isinstance(obj, dict):
+                    st_cd = str(obj.get("order_status", "") or "").strip()
+                    st_nm = str(obj.get("order_status_name", "") or "").strip()
+                    if st_cd == "17" or "在庫確保" in st_nm:
+                        oid = str(obj.get("serial_order_id") or obj.get("ec_order_id") or b_idx)
+                        found_orders[oid] = obj
+                        break
+            except Exception:
+                continue
+    rows = []
+    for od in found_orders.values():
         if str(od.get("group_order_type", "0") or "0").strip() == "1":
             continue
         ord_no = clean_code_str(od.get("serial_order_id") or od.get("ec_order_id") or "")
@@ -2246,8 +2283,7 @@ def _merge_smaregi_kakuho_into_maps(b2b_path, kakuho_sum_map, kakuho_details_lis
             qty = int(clean_num(dt_i.get("product_quantity", 0)))
             if qty == 0:
                 continue
-            kakuho_sum_map[sku] = kakuho_sum_map.get(sku, 0) + qty
-            kakuho_details_list.append({
+            rows.append({
                 "商品コード": sku,
                 "商品名": str(dt_i.get("product_name", "") or "").strip(),
                 "受注日": dt_str,
@@ -2259,6 +2295,31 @@ def _merge_smaregi_kakuho_into_maps(b2b_path, kakuho_sum_map, kakuho_details_lis
                 "納入期日": due_str,
                 "備考": note,
             })
+    return rows
+
+
+def _overlay_smaregi_kakuho_on_masters(base_map, base_df, hacchu_map, b2b_info):
+    if not b2b_info or not b2b_info[0]:
+        return base_map, base_df
+    sm_rows = _extract_smaregi_kakuho_rows_fast(b2b_info[0], b2b_info[1], b2b_info[2])
+    if not sm_rows:
+        return base_map, base_df
+    out_map = dict(base_map or {})
+    hm = hacchu_map or {}
+    for row in sm_rows:
+        sku = row["商品コード"]
+        qty = int(row["確保残数"])
+        if sku not in out_map:
+            seed = int(hm.get(sku, {}).get("sheet_yayoi_res", 0) or 0)
+            out_map[sku] = seed + qty
+        else:
+            out_map[sku] = int(out_map[sku]) + qty
+    sm_df = pd.DataFrame(sm_rows)
+    if base_df is not None and not base_df.empty:
+        out_df = pd.concat([base_df, sm_df], ignore_index=True)
+    else:
+        out_df = sm_df
+    return out_map, out_df
 
 
 @st.cache_resource(show_spinner=False, max_entries=1)
@@ -2280,14 +2341,17 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
     p_kk, _ = kk_info
     if p_kk and os.path.exists(p_kk):
         try:
-            raw_k = pd.read_excel(p_kk, header=None)
+            _kk_src = _safe_open_xlsx_no_filters(p_kk)
+            raw_k = pd.read_excel(_kk_src, header=None, engine="openpyxl")
             h_idx = 3
-            for i in range(min(15, len(raw_k))):
+            for i in range(min(20, len(raw_k))):
                 row_vals = [str(x).strip() for x in raw_k.iloc[i].values if pd.notna(x)]
-                if "商品コード" in row_vals and ("受注残数" in row_vals or "得意先名" in row_vals):
+                if ("商品コード" in row_vals or "品番" in row_vals) and ("受注残数" in row_vals or "得意先名" in row_vals or "数量" in row_vals):
                     h_idx = i
                     break
-            kdf = pd.read_excel(p_kk, header=h_idx)
+            if hasattr(_kk_src, "seek"):
+                _kk_src.seek(0)
+            kdf = pd.read_excel(_kk_src, header=h_idx, engine="openpyxl")
             for _, r in kdf.iterrows():
                 sku = clean_code_str(r.get("商品コード", ""))
                 if not sku or sku in ["nan", "None", ""]: continue
@@ -2314,17 +2378,48 @@ def load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, b2b_info=N
                 })
         except Exception: pass
 
-    p_b2b = b2b_info[0] if isinstance(b2b_info, (list, tuple)) and len(b2b_info) >= 1 else _get_b2b_cache_file_info()[0]
-    try:
-        _merge_smaregi_kakuho_into_maps(p_b2b, kakuho_sum_map, kakuho_details_list)
-    except Exception:
-        pass
 
     hacchu_map = {}
     p_hc, _ = hc_info
     if p_hc and os.path.exists(p_hc):
         try:
-            hdf = pd.read_excel(p_hc)
+            _hc_src = _safe_open_xlsx_no_filters(p_hc)
+            hdf = pd.read_excel(_hc_src, engine="openpyxl")
+            if not kakuho_details_list:
+                try:
+                    if hasattr(_hc_src, "seek"):
+                        _hc_src.seek(0)
+                    _xls_hc = pd.ExcelFile(_hc_src, engine="openpyxl")
+                    _kk_sh = next((s for s in _xls_hc.sheet_names if "確保" in str(s)), None)
+                    if _kk_sh:
+                        _rk2 = pd.read_excel(_xls_hc, sheet_name=_kk_sh, header=None)
+                        _hi2 = 0
+                        for _ii in range(min(20, len(_rk2))):
+                            _rv2 = [str(x).strip() for x in _rk2.iloc[_ii].values if pd.notna(x)]
+                            if "商品コード" in _rv2 or "受注残数" in _rv2:
+                                _hi2 = _ii
+                                break
+                        _kdf2 = pd.read_excel(_xls_hc, sheet_name=_kk_sh, header=_hi2)
+                        for _, _r2 in _kdf2.iterrows():
+                            _sk2 = clean_code_str(_r2.get("商品コード", ""))
+                            if not _sk2 or _sk2 in ["nan", "None", ""]: continue
+                            _rq2 = int(clean_num(_r2.get("受注残数", _r2.get("数量", 0))))
+                            if _rq2 == 0: continue
+                            kakuho_sum_map[_sk2] = kakuho_sum_map.get(_sk2, 0) + _rq2
+                            kakuho_details_list.append({
+                                "商品コード": _sk2,
+                                "商品名": str(_r2.get("商品名/摘要", "")).strip() if pd.notna(_r2.get("商品名/摘要")) else "",
+                                "受注日": str(_r2.get("受注日", "")).strip()[:10] if pd.notna(_r2.get("受注日")) else "",
+                                "受注番号": clean_code_str(_r2.get("受注番号", "")),
+                                "得意先名": str(_r2.get("得意先名", "")).strip() if pd.notna(_r2.get("得意先名")) else "",
+                                "担当者": str(_r2.get("担当者名", "")).strip() if pd.notna(_r2.get("担当者名")) else "",
+                                "倉庫": str(_r2.get("倉庫名", "")).strip() if pd.notna(_r2.get("倉庫名")) else "",
+                                "確保残数": _rq2,
+                                "納入期日": str(_r2.get("納入期日", "")).strip()[:10] if pd.notna(_r2.get("納入期日")) else "",
+                                "備考": str(_r2.get("備考", "")).strip() if pd.notna(_r2.get("備考")) else "",
+                            })
+                except Exception:
+                    pass
             c_o = next((c for c in hdf.columns if "発注点" in str(c) and "5ヶ月" in str(c)), None)
             c_safe = next((c for c in hdf.columns if "安全在庫" in str(c)), None)
             c_r = next((c for c in hdf.columns if "在庫数" in str(c) and "ロジザード" in str(c)), None)
@@ -5818,7 +5913,9 @@ def _get_inv_files_meta_for_freshness():
 def ensure_inventory_masters():
     global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
     if "inventory" not in _loaded_master_flags:
-        logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info, _get_b2b_cache_file_info())
+        _li, _yk_map, _yk_df, _hm = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info)
+        logi_inv_map, hacchu_master_map = _li, _hm
+        yayoi_kakuho_map, yayoi_kakuho_df = _overlay_smaregi_kakuho_on_masters(_yk_map, _yk_df, _hm, _get_b2b_cache_file_info())
         _loaded_master_flags.add("inventory")
     return logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
 

@@ -1087,86 +1087,154 @@ def apply_shared_edits(df_main: pd.DataFrame, shared_edits: Optional[dict]) -> p
     return out
 
 
-def _overlay_shared_edits_on_data(base_data: Optional[dict], shared_edits: Optional[dict]) -> Optional[dict]:
-    if base_data is None:
-        return None
-    if not isinstance(shared_edits, dict) or not shared_edits:
-        return base_data
-    m_df = apply_shared_edits(base_data["m_df"], shared_edits)
-    m_df = recompute_stock_flags(m_df)
-    out = dict(base_data)
-    out["m_df"] = m_df
-    out["summary"] = summarize_procurement(m_df)
-    return out
+_SM_KAKUHO_MEM_CACHE: dict = {}
 
 
 def _find_b2b_cache_path_and_sig():
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cands = [
         os.path.join("G:\\", "マイドライブ", "売上ダッシュボード", "b2b_orders_cache.json"),
-        os.path.join("gdrive_sync", "b2b_orders_cache.json"),
+        os.path.join(_root, "_gdrive_sync_cache", "b2b_orders_cache.json"),
+        os.path.join("_gdrive_sync_cache", "b2b_orders_cache.json"),
+        os.path.join(_root, "b2b_orders_cache.json"),
         "b2b_orders_cache.json",
     ]
-    best_p, best_mt = None, 0.0
+    best_p, best_mt, best_sz = None, 0.0, 0
     for cp in cands:
         if cp and os.path.exists(cp):
             try:
                 mt = os.path.getmtime(cp)
                 if mt > best_mt:
-                    best_mt, best_p = mt, cp
+                    best_mt, best_p, best_sz = mt, cp, os.path.getsize(cp)
             except Exception:
                 pass
-    return best_p, (best_p, round(best_mt, 1)) if best_p else ("", 0.0)
+    return best_p, (best_p, round(best_mt, 1), best_sz) if best_p else ("", 0.0, 0)
 
 
 def _load_smaregi_kakuho_rows():
-    b_path, _ = _find_b2b_cache_path_and_sig()
+    b_path, sig = _find_b2b_cache_path_and_sig()
     if not b_path or not os.path.exists(b_path):
-        return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"])
+        return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"]), ""
+    cached = _SM_KAKUHO_MEM_CACHE.get(sig)
+    if cached is not None:
+        return cached
     try:
         with open(b_path, "r", encoding="utf-8") as fp:
-            orders_map = json.load(fp).get("orders_map") or {}
+            txt = fp.read()
     except Exception:
-        return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"])
+        return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"]), ""
     rows = []
-    for od in (orders_map.values() if isinstance(orders_map, dict) else []):
-        if not isinstance(od, dict):
-            continue
-        st_cd = str(od.get("order_status", "") or "").strip()
-        st_nm = str(od.get("order_status_name", "") or "").strip()
-        if st_cd != "17" and "在庫確保" not in st_nm:
-            continue
-        if str(od.get("group_order_type", "0") or "0").strip() == "1":
-            continue
-        ord_no = clean_str(od.get("serial_order_id") or od.get("ec_order_id") or "")
-        cust = clean_str(od.get("order_company_name") or od.get("order_name01") or "スマレジ確保")
-        ord_raw = clean_str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "")
-        ord_dt = ord_raw[:10].replace("-", "/") if (len(ord_raw) >= 10 and not ord_raw.startswith("0000")) else ""
-        due_raw = clean_str(od.get("hasso_date") or od.get("shipping_date") or od.get("deliv_date") or "")
-        due_dt = due_raw[:10].replace("-", "/") if (len(due_raw) >= 10 and not due_raw.startswith("0000")) else ""
-        note = clean_str(od.get("note") or od.get("order_message") or od.get("shop_memo") or "")
-        staff = clean_str(od.get("customer_charge") or "")
-        for dt_i in (od.get("details") or []):
-            if not isinstance(dt_i, dict):
+    if '"17"' in txt or "在庫確保" in txt or "\u5728\u5eab\u78ba\u4fdd" in txt:
+        pat = re.compile(r'"order_status"\s*:\s*"17"|"order_status_name"\s*:\s*"[^"]*(?:在庫確保|\\u5728\\u5eab\\u78ba\\u4fdd)[^"]*"')
+        dec = json.JSONDecoder()
+        found_orders = {}
+        for m in pat.finditer(txt):
+            pos = m.start()
+            s0 = max(0, pos - 4000)
+            chunk = txt[s0:pos]
+            for km in reversed(list(re.finditer(r'"\s*:\s*\{', chunk))):
+                b_idx = s0 + km.end() - 1
+                try:
+                    obj, e_idx = dec.raw_decode(txt, b_idx)
+                    if e_idx >= m.end() and isinstance(obj, dict):
+                        st_cd = str(obj.get("order_status", "") or "").strip()
+                        st_nm = str(obj.get("order_status_name", "") or "").strip()
+                        if st_cd == "17" or "在庫確保" in st_nm:
+                            oid = str(obj.get("serial_order_id") or obj.get("ec_order_id") or b_idx)
+                            found_orders[oid] = obj
+                            break
+                except Exception:
+                    continue
+        for od in found_orders.values():
+            if str(od.get("group_order_type", "0") or "0").strip() == "1":
                 continue
-            code = clean_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
-            qty = to_int(dt_i.get("product_quantity", 0))
-            if not code or qty == 0:
-                continue
-            rows.append({
-                "受注番号": ord_no,
-                "得意先名": cust,
-                "商品コード": code,
-                "数量": qty,
-                "受注日": ord_dt,
-                "納入期日": due_dt,
-                "倉庫名": "スマレジB2B(在庫確保)",
-                "備考": note,
-                "担当者名": staff,
-                "品番_正規化": normalize_code(code),
-            })
+            ord_no = clean_str(od.get("serial_order_id") or od.get("ec_order_id") or "")
+            cust = clean_str(od.get("order_company_name") or od.get("order_name01") or "スマレジ確保")
+            ord_raw = clean_str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "")
+            ord_dt = ord_raw[:10].replace("-", "/") if (len(ord_raw) >= 10 and not ord_raw.startswith("0000")) else ""
+            due_raw = clean_str(od.get("hasso_date") or od.get("shipping_date") or od.get("deliv_date") or "")
+            due_dt = due_raw[:10].replace("-", "/") if (len(due_raw) >= 10 and not due_raw.startswith("0000")) else ""
+            note = clean_str(od.get("note") or od.get("order_message") or od.get("shop_memo") or "")
+            staff = clean_str(od.get("customer_charge") or "")
+            for dt_i in (od.get("details") or []):
+                if not isinstance(dt_i, dict):
+                    continue
+                code = clean_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
+                qty = to_int(dt_i.get("product_quantity", 0))
+                if not code or qty == 0:
+                    continue
+                rows.append({
+                    "受注番号": ord_no,
+                    "得意先名": cust,
+                    "商品コード": code,
+                    "数量": qty,
+                    "受注日": ord_dt,
+                    "納入期日": due_dt,
+                    "倉庫名": "スマレジB2B(在庫確保)",
+                    "備考": note,
+                    "担当者名": staff,
+                    "品番_正規化": normalize_code(code),
+                })
     if not rows:
-        return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"])
-    return pd.DataFrame(rows)
+        res = (pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"]), "")
+    else:
+        df_sm = pd.DataFrame(rows)
+        sm_sig = "|".join(sorted(f"{r['受注番号']}:{r['品番_正規化']}:{r['数量']}" for r in rows))
+        res = (df_sm, sm_sig)
+    _SM_KAKUHO_MEM_CACHE.clear()
+    _SM_KAKUHO_MEM_CACHE[sig] = res
+    return res
+
+
+def _overlay_shared_edits_on_data(base_data: Optional[dict], shared_edits: Optional[dict], df_sm_kk: Optional[pd.DataFrame] = None) -> Optional[dict]:
+    if base_data is None:
+        return None
+    has_edits = isinstance(shared_edits, dict) and bool(shared_edits)
+    has_sm = df_sm_kk is not None and not df_sm_kk.empty
+    if not has_edits and not has_sm:
+        return base_data
+    out = dict(base_data)
+    m_df = base_data["m_df"].copy()
+    if has_sm:
+        sm_totals = df_sm_kk.groupby("品番_正規化")["数量"].sum().to_dict()
+        _main_skus = set(m_df["品番_正規化"].astype(str))
+        _miss_skus = sorted(set(sm_totals.keys()) - _main_skus)
+        m_df["在庫確保_弥生"] = m_df["在庫確保_弥生"] + m_df["品番_正規化"].map(sm_totals).fillna(0).astype(int)
+        y_det = dict(base_data.get("yayoi_detail") or {})
+        y_rk = dict(base_data.get("yayoi_rank") or {})
+        sm_cust_by_code = {}
+        for code, grp in df_sm_kk.groupby("品番_正規化", sort=False):
+            new_recs = [
+                {k: (int(v) if k == "数量" else str(v)) for k, v in rec.items()}
+                for rec in grp[["受注番号", "得意先名", "数量", "受注日", "納入期日", "倉庫名", "備考", "担当者名"]].to_dict("records")
+            ]
+            merged_recs = list(y_det.get(code) or []) + new_recs
+            y_det[code] = merged_recs
+            sm_cust_by_code[code] = " ".join(sorted({str(r["得意先名"]) for r in new_recs if r.get("得意先名")}))
+            _tmp_df = pd.DataFrame(merged_recs)
+            c_rank = (_tmp_df.groupby("得意先名", as_index=False)
+                      .agg(qty=("数量", "sum"), cnt=("受注番号", "count"), last_dt=("受注日", "max"))
+                      .sort_values("qty", ascending=False))
+            tot = c_rank["qty"].sum()
+            y_rk[code] = [{
+                "得意先名": str(r["得意先名"]), "数量": int(r["qty"]),
+                "構成比": f"{round(r['qty'] / tot * 100, 1) if tot > 0 else 0}%",
+                "伝票回数": int(r["cnt"]), "最終受注日": str(r["last_dt"] or "—"),
+            } for _, r in c_rank.iterrows()]
+        if "関連会社検索用" in m_df.columns:
+            m_df["関連会社検索用"] = m_df["関連会社検索用"].astype(str) + " " + m_df["品番_正規化"].map(sm_cust_by_code).fillna("")
+        out["yayoi_detail"] = y_det
+        out["yayoi_rank"] = y_rk
+        _miss_note = f"(表外{len(_miss_skus)}品番)" if _miss_skus else ""
+        base_lbl = str(base_data.get("yayoi_label") or "")
+        out["yayoi_label"] = (base_lbl + f" ＋ スマレジ{len(sm_totals)}品番{_miss_note}") if (base_lbl and base_lbl != "未検出") else f"スマレジ{len(sm_totals)}品番{_miss_note}"
+        out["yayoi_rows"] = int(base_data.get("yayoi_rows", 0)) + int(len(df_sm_kk))
+    if has_edits:
+        m_df = apply_shared_edits(m_df, shared_edits)
+    m_df = recompute_stock_flags(m_df)
+    out["m_df"] = m_df
+    out["summary"] = summarize_procurement(m_df)
+    return out
 
 
 def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sales_df,
@@ -1184,15 +1252,6 @@ def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sale
     df_main, used_csv = apply_inventory(df_main, agg)
 
     df_yayoi, yayoi_label = load_yayoi_reservations(kakuho_src, extra.get("sheet_yayoi_rows"))
-    df_sm_kk = _load_smaregi_kakuho_rows()
-    if not df_sm_kk.empty:
-        sm_totals = df_sm_kk.groupby("品番_正規化")["数量"].sum().to_dict()
-        _main_skus = set(df_main["品番_正規化"].astype(str))
-        _miss_skus = sorted(set(sm_totals.keys()) - _main_skus)
-        df_main["在庫確保_弥生"] = df_main["在庫確保_弥生"] + df_main["品番_正規化"].map(sm_totals).fillna(0).astype(int)
-        df_yayoi = pd.concat([df_yayoi, df_sm_kk], ignore_index=True) if not df_yayoi.empty else df_sm_kk
-        _miss_note = f"(表外{len(_miss_skus)}品番)" if _miss_skus else ""
-        yayoi_label = (yayoi_label + f" ＋ スマレジ{len(sm_totals)}品番{_miss_note}") if yayoi_label else f"スマレジ{len(sm_totals)}品番{_miss_note}"
     y_totals, yayoi_detail, yayoi_rank, yayoi_search = build_yayoi_maps(df_yayoi)
     if not df_yayoi.empty:
         pass  # Excel priority
@@ -1459,14 +1518,14 @@ def render_procurement_view(ctx: dict) -> None:
     save_edits_fn = ctx.get("save_proc_edits_fn")
     edits_nonce = int(st.session_state.get("_proc_edits_nonce", 0))
     shared_edits = _get_proc_edits_loader(st)(load_edits_fn, edits_nonce) if load_edits_fn else {}
-    _, _b2b_sig = _find_b2b_cache_path_and_sig()
     sig = (_src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
            tuple(_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)),
-           len(sales_df) if sales_df is not None else 0, _max_dt, len(cost), _b2b_sig)
+           len(sales_df) if sales_df is not None else 0, _max_dt, len(cost))
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
             "cost_by_code": cost, "sales_df": sales_df}
     base_data = builder(sig, args)
-    data = _overlay_shared_edits_on_data(base_data, shared_edits)
+    df_sm_kk, _sm_sig = _load_smaregi_kakuho_rows()
+    data = _overlay_shared_edits_on_data(base_data, shared_edits, df_sm_kk)
     if data is None:
         st.error("⚠️ 『発注検討表.xlsx』を読み込めませんでした。ファイル形式・共有権限を確認してください。")
         _det = globals().get("_LAST_PARSE_ERR", "")
@@ -1526,6 +1585,7 @@ def render_procurement_view(ctx: dict) -> None:
             "sales_len": len(sales_df) if sales_df is not None else 0,
             "max_dt": _max_dt,
             "reload_nonce": _reload_nonce,
+            "sm_sig": _sm_sig,
         },
         ensure_ascii=False,
         default=str,
