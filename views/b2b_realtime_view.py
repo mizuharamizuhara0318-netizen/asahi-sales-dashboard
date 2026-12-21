@@ -591,6 +591,31 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
                     break
                 offset_p += limit
 
+    # ステップ3：キャッシュ内の在庫確保(ID=17)伝票を serial_order_id で毎回最新化
+    _kk_oids = [
+        oid_k for oid_k, od_k in list(orders_map.items())
+        if oid_k and isinstance(od_k, dict) and (
+            str(od_k.get("order_status", "") or "").strip() == "17"
+            or "在庫確保" in str(od_k.get("order_status_name", "") or "")
+        )
+    ]
+    if _kk_oids:
+        _kk_ssl = _get_b2b_ssl_context()
+        for _ki, _koid in enumerate(_kk_oids):
+            if _ki > 0:
+                time.sleep(0.35)
+            try:
+                _qk = urllib.parse.urlencode({"serial_order_id": _koid, "limit": 5, "offset": 0})
+                _reqk = urllib.request.Request(f"{B2B_DOMAIN}/api/v1/orders.php?{_qk}", headers=headers, method="GET")
+                with urllib.request.urlopen(_reqk, timeout=20, context=_kk_ssl) as _respk:
+                    _dk = json.loads(_respk.read().decode("utf-8", errors="replace"))
+                for _odk in (_dk.get("orders") or []):
+                    if isinstance(_odk, dict) and str(_odk.get("serial_order_id", "")).strip() == _koid:
+                        orders_map[_koid] = _slim_b2b_order(_odk)
+                        break
+            except Exception:
+                pass
+
     if prog_bar is not None:
         prog_bar.empty()
     up_str = _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=(not silent))
