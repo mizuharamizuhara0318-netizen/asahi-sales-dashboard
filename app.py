@@ -7335,7 +7335,7 @@ def show_product_inventory_dialog(sku_code, prod_name):
         st.caption(f"データ読込: 確保{len(yayoi_kakuho_map):,}品番({len(yayoi_kakuho_df) if yayoi_kakuho_df is not None else 0}行) / 発注表{len(hacchu_master_map):,}品番" + (f" | {_LAST_INV_LOAD_DIAG}" if (not hacchu_master_map or len(yayoi_kakuho_map) <= 5) else ""))
 
 
-@st.dialog("🏢 商品別 導入会社一覧（販売数・売上合計金額）", width="large")
+@st.dialog("🏢 商品別 導入会社一覧（販売数・平均単価・売上合計金額）", width="large")
 def show_product_customers_dialog(sku_code, prod_name, sub_df, period_str):
     st.markdown(f"#### 📦 【{sku_code}】 {prod_name}")
     st.caption(f"指定期間: {period_str}")
@@ -7344,16 +7344,26 @@ def show_product_customers_dialog(sku_code, prod_name, sub_df, period_str):
         st.info("該当期間の導入会社データはありません。")
         return
 
-    tot_cnt = len(show_c_df)
-    tot_q = int(show_c_df["販売数"].sum())
-    tot_s = int(show_c_df["売上合計金額"].sum())
+    show_c_df = show_c_df.copy()
+    _q_num = pd.to_numeric(show_c_df["販売数"], errors="coerce").fillna(0)
+    _s_num = pd.to_numeric(show_c_df["売上合計金額"], errors="coerce").fillna(0)
+    if "平均単価" not in show_c_df.columns:
+        _u_vals = [int(round(s / q)) if q > 0 else 0 for s, q in zip(_s_num, _q_num)]
+        _ins_idx = list(show_c_df.columns).index("販売数") + 1
+        show_c_df.insert(_ins_idx, "平均単価", _u_vals)
 
-    c_d1, c_d2 = st.columns([3.2, 1.5])
+    tot_cnt = len(show_c_df)
+    tot_q = int(_q_num.sum())
+    tot_s = int(_s_num.sum())
+    tot_avg_u = int(round(tot_s / tot_q)) if tot_q > 0 else 0
+
+    c_d1, c_d2 = st.columns([3.4, 1.4])
     with c_d1:
         st.markdown(
             f"<div class='total-card' style='margin-bottom:0;'>"
             f"<b>導入社数:</b> <span style='color:#0f766e; font-weight:bold;'>{tot_cnt:,} 社</span> &nbsp;|&nbsp; "
             f"<b>販売数合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{tot_q:,} 個</span> &nbsp;|&nbsp; "
+            f"<b>平均単価:</b> <span style='color:#7c3aed; font-weight:bold;'>¥{tot_avg_u:,}</span> &nbsp;|&nbsp; "
             f"<b>売上合計金額:</b> <span style='color:#d93025; font-weight:bold;'>¥{tot_s:,}</span>"
             f"</div>",
             unsafe_allow_html=True,
