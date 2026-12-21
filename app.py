@@ -1468,7 +1468,7 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
         try:
             import httplib2
             import google_auth_httplib2
-            authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=25))
+            authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=45))
             service = build("drive", "v3", http=authed_http, cache_discovery=False)
         except Exception:
             service = build("drive", "v3", credentials=creds, cache_discovery=False)
@@ -1579,7 +1579,8 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
             if not fname.lower().endswith((".csv", ".xlsx", ".xls", ".json", ".png", ".jpg", ".jpeg", ".pdf")):
                 continue
 
-            if "order_r" in fname.lower() or "マスター" in fname:
+            is_order_r_master = ("order_r" in fname.lower() or "マスター" in fname)
+            if is_order_r_master:
                 master_detected_name = fname
 
             target_path = os.path.join(GDRIVE_SYNC_DIR, fname)
@@ -1599,7 +1600,12 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
                         _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet, drive_mtime=mtime)
                         local_meta[fid] = mtime
                         downloaded_files.append(fname)
-            except Exception:
+                    if is_order_r_master and os.path.exists(target_path):
+                        globals()["_LAST_ORDER_R_ERR"] = ""
+            except Exception as _dl_ex:
+                if is_order_r_master:
+                    globals()["_LAST_ORDER_R_ERR"] = f"Drive同期失敗({fname}): {type(_dl_ex).__name__}: {_dl_ex}"
+                    master_detected_name = f"{fname} (DL失敗:{type(_dl_ex).__name__})"
                 continue
 
         # ③ 「アマゾン売上」直下および年別フォルダ（2026年・2025年等）の月次売上CSVのみ同期
@@ -2787,11 +2793,48 @@ def load_staff_target_master(file_path, file_mtime):
 # ========================================================
 # ★ 👑 order_r（マスター）.xlsx 一括高速読込エンジン（重複完全排除・決定版）
 # ========================================================
+_LAST_ORDER_R_ERR = ""
+_ORDER_R_DIRECT_FETCH_COOLDOWN_SEC = 60.0
+_order_r_direct_fetch_last_ts = 0.0
+
+def _direct_fetch_order_r_from_gdrive():
+    """クラウド環境で order_r（マスター）.xlsx がローカルキャッシュに見つからない場合、Googleドライブから直接取得して保存する"""
+    global _LAST_ORDER_R_ERR, _order_r_direct_fetch_last_ts
+    if LOCAL_MEETING_MODE or os.path.exists(BASE_SHARE):
+        return None, 0
+    now_t = time.time()
+    if _order_r_direct_fetch_last_ts and (now_t - _order_r_direct_fetch_last_ts) < _ORDER_R_DIRECT_FETCH_COOLDOWN_SEC:
+        return None, 0
+    _order_r_direct_fetch_last_ts = now_t
+    last_err = ""
+    for kw in ("order_r", "マスター"):
+        raw_b, picked_nm, err_s = _fetch_drive_file_bytes_direct(kw, "order_r（マスター）.xlsx")
+        if raw_b:
+            tp = os.path.join(GDRIVE_SYNC_DIR, "order_r（マスター）.xlsx")
+            if os.path.exists(tp):
+                _LAST_ORDER_R_ERR = ""
+                try:
+                    find_file_multidir.clear()
+                except Exception:
+                    pass
+                try:
+                    return tp, os.path.getmtime(tp)
+                except Exception:
+                    return tp, time.time()
+        elif err_s:
+            last_err = err_s
+    if last_err:
+        _LAST_ORDER_R_ERR = f"Drive直接取得失敗: {last_err}"
+    return None, 0
+
 def get_order_r_master_info():
     for pat in ["*order_r*マスター*.xls*", "*order_r*.xls*", "*マスター*.xls*"]:
         p, m = find_file_multidir(pat)
         if p:
             return p, m
+    p_dl, m_dl = _direct_fetch_order_r_from_gdrive()
+    if p_dl:
+        return p_dl, m_dl
     return None, 0
 
 def _extract_jan_13digits(*texts):
@@ -3016,55 +3059,65 @@ def _build_order_r_parsed_dict(master_path):
             if "item" in s_names:
                 _, rows = _fast_read_xlsx_sheet_rows(wb, "item")
                 for r in rows:
-                    sk = clean_code_str(_cell(r, 1)) or clean_code_str(_cell(r, 4))
-                    if not sk:
+                    sk_a = clean_code_str(_cell(r, 1))
+                    sk_b = clean_code_str(_cell(r, 4))
+                    sk_list = (sk_a,) if (sk_a and sk_a == sk_b) else tuple(s for s in (sk_a, sk_b) if s)
+                    if not sk_list:
                         continue
                     raw_nm = _clean_s(_cell(r, 5))
                     cat_id = _cell(r, 14)
                     jan_str = _extract_jan_13digits(cat_id, raw_nm)
-                    if jan_str:
-                        res["jan_dict"][sk] = jan_str
+                    nm_clean = ""
                     if raw_nm:
-                        res["raw_title_dict"][sk] = raw_nm
                         nm_clean = raw_nm.split("】", 1)[-1] if "】" in raw_nm else raw_nm
                         nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
-                        res["full_title_dict"][sk] = nm_clean
                     std_p = int(clean_num(_cell(r, 9)))
-                    if std_p > 0:
-                        res["std_price_dict"][sk] = std_p
                     sell_p = int(clean_num(_cell(r, 8)))
-                    if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
-                        res["default_min_map"][sk] = sell_p
                     c_val = clean_num(_cell(r, 16))
-                    if c_val > 0:
-                        res["cost_dict"][sk] = c_val
+                    for sk in sk_list:
+                        if jan_str:
+                            res["jan_dict"][sk] = jan_str
+                        if raw_nm:
+                            res["raw_title_dict"][sk] = raw_nm
+                            res["full_title_dict"][sk] = nm_clean
+                        if std_p > 0:
+                            res["std_price_dict"][sk] = std_p
+                        if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
+                            res["default_min_map"][sk] = sell_p
+                        if c_val > 0:
+                            res["cost_dict"][sk] = c_val
 
             if "select" in s_names:
                 _, rows = _fast_read_xlsx_sheet_rows(wb, "select")
                 for r in rows:
-                    sk = clean_code_str(_cell(r, 0)) or clean_code_str(_cell(r, 7))
-                    if not sk:
+                    sk_a = clean_code_str(_cell(r, 0))
+                    sk_b = clean_code_str(_cell(r, 7))
+                    sk_list = (sk_a,) if (sk_a and sk_a == sk_b) else tuple(s for s in (sk_a, sk_b) if s)
+                    if not sk_list:
                         continue
                     raw_nm = _clean_s(_cell(r, 8))
                     cat_id = _cell(r, 16)
                     opt_d = _clean_s(_cell(r, 3))
                     jan_str = _extract_jan_13digits(cat_id, opt_d, raw_nm)
-                    if jan_str:
-                        res["jan_dict"][sk] = jan_str
+                    nm_clean = ""
                     if raw_nm:
-                        res["raw_title_dict"][sk] = raw_nm
                         nm_clean = raw_nm.split("】", 1)[-1].strip() if "】" in raw_nm else raw_nm.strip()
                         nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
-                        res["full_title_dict"][sk] = nm_clean
                     std_p = int(clean_num(_cell(r, 10)))
-                    if std_p > 0:
-                        res["std_price_dict"][sk] = std_p
                     sell_p = int(clean_num(_cell(r, 11)))
-                    if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
-                        res["default_min_map"][sk] = sell_p
                     c_val = clean_num(_cell(r, 9))
-                    if c_val > 0:
-                        res["cost_dict"][sk] = c_val
+                    for sk in sk_list:
+                        if jan_str:
+                            res["jan_dict"][sk] = jan_str
+                        if raw_nm:
+                            res["raw_title_dict"][sk] = raw_nm
+                            res["full_title_dict"][sk] = nm_clean
+                        if std_p > 0:
+                            res["std_price_dict"][sk] = std_p
+                        if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
+                            res["default_min_map"][sk] = sell_p
+                        if c_val > 0:
+                            res["cost_dict"][sk] = c_val
 
             if "注文者会社名" in s_names:
                 cols, rows = _fast_read_xlsx_sheet_rows(wb, "注文者会社名")
@@ -3154,41 +3207,51 @@ def _build_order_r_parsed_dict(master_path):
             if "item" in s_names:
                 idf = pd.read_excel(xls, sheet_name="item")
                 for r in idf.itertuples(index=False, name=None):
-                    sk = clean_code_str(_cell(r, 1)) or clean_code_str(_cell(r, 4))
-                    if not sk: continue
+                    sk_a = clean_code_str(_cell(r, 1))
+                    sk_b = clean_code_str(_cell(r, 4))
+                    sk_list = (sk_a,) if (sk_a and sk_a == sk_b) else tuple(s for s in (sk_a, sk_b) if s)
+                    if not sk_list: continue
                     raw_nm = _clean_s(_cell(r, 5))
                     jan_str = _extract_jan_13digits(_cell(r, 14), raw_nm)
-                    if jan_str: res["jan_dict"][sk] = jan_str
+                    nm_clean = ""
                     if raw_nm:
-                        res["raw_title_dict"][sk] = raw_nm
                         nm_clean = raw_nm.split("】", 1)[-1] if "】" in raw_nm else raw_nm
                         nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
-                        res["full_title_dict"][sk] = nm_clean
                     std_p = int(clean_num(_cell(r, 9)))
-                    if std_p > 0: res["std_price_dict"][sk] = std_p
                     sell_p = int(clean_num(_cell(r, 8)))
-                    if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
                     c_val = clean_num(_cell(r, 16))
-                    if c_val > 0: res["cost_dict"][sk] = c_val
+                    for sk in sk_list:
+                        if jan_str: res["jan_dict"][sk] = jan_str
+                        if raw_nm:
+                            res["raw_title_dict"][sk] = raw_nm
+                            res["full_title_dict"][sk] = nm_clean
+                        if std_p > 0: res["std_price_dict"][sk] = std_p
+                        if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
+                        if c_val > 0: res["cost_dict"][sk] = c_val
             if "select" in s_names:
                 sdf = pd.read_excel(xls, sheet_name="select")
                 for r in sdf.itertuples(index=False, name=None):
-                    sk = clean_code_str(_cell(r, 0)) or clean_code_str(_cell(r, 7))
-                    if not sk: continue
+                    sk_a = clean_code_str(_cell(r, 0))
+                    sk_b = clean_code_str(_cell(r, 7))
+                    sk_list = (sk_a,) if (sk_a and sk_a == sk_b) else tuple(s for s in (sk_a, sk_b) if s)
+                    if not sk_list: continue
                     raw_nm = _clean_s(_cell(r, 8))
                     jan_str = _extract_jan_13digits(_cell(r, 16), _clean_s(_cell(r, 3)), raw_nm)
-                    if jan_str: res["jan_dict"][sk] = jan_str
+                    nm_clean = ""
                     if raw_nm:
-                        res["raw_title_dict"][sk] = raw_nm
                         nm_clean = raw_nm.split("】", 1)[-1].strip() if "】" in raw_nm else raw_nm.strip()
                         nm_clean = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', nm_clean).strip()
-                        res["full_title_dict"][sk] = nm_clean
                     std_p = int(clean_num(_cell(r, 10)))
-                    if std_p > 0: res["std_price_dict"][sk] = std_p
                     sell_p = int(clean_num(_cell(r, 11)))
-                    if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
                     c_val = clean_num(_cell(r, 9))
-                    if c_val > 0: res["cost_dict"][sk] = c_val
+                    for sk in sk_list:
+                        if jan_str: res["jan_dict"][sk] = jan_str
+                        if raw_nm:
+                            res["raw_title_dict"][sk] = raw_nm
+                            res["full_title_dict"][sk] = nm_clean
+                        if std_p > 0: res["std_price_dict"][sk] = std_p
+                        if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
+                        if c_val > 0: res["cost_dict"][sk] = c_val
             if "注文者会社名" in s_names:
                 res["customer_df"] = pd.read_excel(xls, sheet_name="注文者会社名")
 
@@ -3217,7 +3280,7 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
         return None
     import pickle
     try:
-        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v4")
+        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v5")
     except Exception:
         sig = None
     pkl_path = os.path.join(GDRIVE_SYNC_DIR, "_order_r_master_cache_v2.pkl")
@@ -3226,6 +3289,7 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
             with open(pkl_path, "rb") as fp_r:
                 cached = pickle.load(fp_r)
             if isinstance(cached, dict) and cached.get("_sig") == sig and isinstance(cached.get("data"), dict):
+                globals()["_LAST_ORDER_R_ERR"] = ""
                 return cached["data"]
         except Exception:
             pass
@@ -3244,7 +3308,24 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
                         os.remove(tmp_copy_p)
                     except Exception:
                         pass
+        except Exception as _first_ex:
+            # autoFilter XML異常等で openpyxl 読込に失敗した場合はフィルター除去バイト列で再試行
+            tmp_clean_p = os.path.join(GDRIVE_SYNC_DIR, f"_tmp_order_r_clean_{os.getpid()}.xlsx")
+            try:
+                clean_b = _safe_clean_xlsx_bytes(master_path)
+                if not clean_b:
+                    raise _first_ex
+                with open(tmp_clean_p, "wb") as _cf:
+                    _cf.write(clean_b)
+                res = _build_order_r_parsed_dict(tmp_clean_p)
+            finally:
+                if os.path.exists(tmp_clean_p):
+                    try:
+                        os.remove(tmp_clean_p)
+                    except Exception:
+                        pass
         if sig is not None and res and (res.get("cost_dict") or res.get("jan_dict")):
+            globals()["_LAST_ORDER_R_ERR"] = ""
             try:
                 tmp_pkl = f"{pkl_path}.{os.getpid()}.tmp"
                 with open(tmp_pkl, "wb") as fp_w:
@@ -3254,7 +3335,18 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
                 pass
         gc.collect()
         return res
-    except Exception:
+    except Exception as _ord_ex:
+        globals()["_LAST_ORDER_R_ERR"] = f"マスター読込失敗({os.path.basename(str(master_path))}): {type(_ord_ex).__name__}: {_ord_ex}"
+        # 破損したキャッシュ側xlsxが残っている場合は削除して次回Drive再取得を可能にする
+        try:
+            _abs_m = os.path.abspath(str(master_path))
+            _abs_g = os.path.abspath(GDRIVE_SYNC_DIR)
+            if _abs_m.startswith(_abs_g) and os.path.exists(_abs_m) and (
+                os.path.getsize(_abs_m) == 0 or "BadZipFile" in type(_ord_ex).__name__ or "InvalidFile" in type(_ord_ex).__name__
+            ):
+                os.remove(_abs_m)
+        except Exception:
+            pass
         # Excelロック中や一時破損で読めなかった場合でも、既存の正常pklキャッシュがあれば複数拠点構造を補完して復旧利用する
         if os.path.exists(pkl_path):
             try:
@@ -6954,6 +7046,14 @@ else:
             except Exception:
                 inv_fresh_status = "在庫更新: 未取得"
             st.info(f"📁 {cost_status} | {grp_status} | {jan_status} | {hanko_status} | 🕒 {inv_fresh_status}")
+            _ord_mp_chk, _ = get_order_r_master_info()
+            _ord_err_chk = str(globals().get("_LAST_ORDER_R_ERR", "") or "").strip()
+            if (not _ord_mp_chk) or _ord_err_chk:
+                _err_detail_s = f"（詳細: `{_ord_err_chk}`）" if _ord_err_chk else ""
+                st.warning(
+                    "⚠️ **`order_r（マスター）.xlsx` が未同期/未読込のため、同梱の旧個別Excel（`select`シートJAN未収録）へフォールバック中です。**"
+                    f"{_err_detail_s} 右上の「🔄 最新データに更新」を実行して再同期してください。"
+                )
             _missing_masters_warn = []
             if not cost_master_dict:
                 _missing_masters_warn.append("原価マスタ")

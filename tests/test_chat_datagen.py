@@ -671,6 +671,51 @@ class TestChatDatagen(unittest.TestCase):
         self.assertEqual(m_unreg, [])
         self.assertEqual(h_unreg, "未登録架空ワークス")
 
+    def test_price_change_parser_resolves_select_sheet_13_and_12_digit_jan(self):
+        """selectシート相当のカラー展開SKU（13桁JAN・12桁JAN）を価格変更パーサー＆プレビューが漏れなく解決すること"""
+        dummy_skus = ["TST-01YE", "TST-01BL", "TST-02A", "TST-02B"]
+        dummy_jan = {
+            "TST-01YE": "4900000111111",
+            "TST-01BL": "4900000111112",
+            "TST-02A": "012345678901",  # 12桁JAN（UPC等）
+        }
+        dummy_titles = {
+            "TST-01YE": "テストバンド イエロー",
+            "TST-01BL": "テストバンド ブルー",
+            "TST-02A": "テストカバー A",
+            "TST-02B": "テストカバー B",
+        }
+        raw_txt = "テスト商事株式会社\n4900000111111 320円\n012345678901\t450"
+        parsed = parse_natural_order_or_price_text(
+            raw_txt,
+            all_skus=dummy_skus,
+            company_candidates=["テスト商事株式会社"],
+            jan_master_dict=dummy_jan,
+            jan_title_dict=dummy_titles,
+            mode="price",
+        )
+        self.assertEqual(parsed["company"], "テスト商事株式会社")
+        self.assertEqual(parsed["unresolved_lines"], [])
+        sku_prices = {it["sku"]: it["price"] for it in parsed["items"]}
+        self.assertEqual(sku_prices.get("TST-01YE"), 320)
+        self.assertEqual(sku_prices.get("TST-02A"), 450)
+
+        prev_df, lot_recs, _ = build_price_change_preview_rows(
+            "テスト商事株式会社",
+            parsed["items"],
+            member_cust_sku_map={("テスト商事株式会社", "TST-01YE"): 300},
+            cost_master_dict={"TST-01YE": 100, "TST-02A": 150},
+            member_default_min_map={"TST-01YE": 200, "TST-02A": 250},
+            jan_title_dict=dummy_titles,
+            jan_master_dict=dummy_jan,
+        )
+        jan_by_sku_df = dict(zip(prev_df["商品コード"], prev_df["JANコード"]))
+        jan_by_sku_rec = {r["商品コード"]: r.get("JANコード") for r in lot_recs}
+        self.assertEqual(jan_by_sku_df["TST-01YE"], "4900000111111")
+        self.assertEqual(jan_by_sku_df["TST-02A"], "012345678901")
+        self.assertEqual(jan_by_sku_rec["TST-01YE"], "4900000111111")
+        self.assertEqual(jan_by_sku_rec["TST-02A"], "012345678901")
+
 
 if __name__ == "__main__":
     unittest.main()

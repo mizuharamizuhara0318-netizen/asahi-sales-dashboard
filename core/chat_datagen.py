@@ -738,7 +738,7 @@ def _build_sku_lookup_index(all_skus, jan_master_dict=None, jan_title_dict=None,
         sk_s = str(sk).strip()
         j_raw = re.sub(r'\.0+$', '', str(jv or "").strip())
         j_s = re.sub(r'\D+', '', j_raw)
-        if sk_s and sk_s not in ex and len(j_s) in (8, 13):
+        if sk_s and sk_s not in ex and len(j_s) in (8, 12, 13):
             jan_to_sku[j_s] = sk_s
 
     name_pairs = []

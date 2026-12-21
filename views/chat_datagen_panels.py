@@ -838,6 +838,7 @@ def render_parent_sku_color_replace_panel(
                             u_pf = use_p - int(pc)
                             new_all.append({
                                 "選択": False, "登録区分": reg_t, "商品コード": c_sk, "商品名": pn,
+                                "JANコード": re.sub(r"\.0+$", "", str(pj or "").strip()),
                                 "最低下代": int(pm), "適用ランク": "手動入力" if (man_p > 0 and man_p != 99999) else pr,
                                 "登録単価": use_p, "単価原価": int(pc), "粗利額": u_pf,
                                 "粗利率": f"{(u_pf / use_p * 100):.1f}%" if use_p > 0 else "-",
