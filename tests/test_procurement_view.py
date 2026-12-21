@@ -224,5 +224,27 @@ class TestYayoi(unittest.TestCase):
         self.assertIn("甲社", search["A-1"])
 
 
+class TestSharedEditsProtection(unittest.TestCase):
+    def test_apply_shared_edits_updates_decision_by_normalized_sku(self):
+        df = _main_df()
+        df["発注日"] = ""
+        edits = {
+            "a－1": {"dec": "3000個発注", "odate": "12/21", "ndate": "1/15", "p1": 80, "p2": 20},
+        }
+        out = pv.apply_shared_edits(df, edits)
+        self.assertEqual(out.loc[0, "決定事項"], "3000個発注")
+        self.assertEqual(out.loc[0, "発注日"], "12/21")
+        self.assertEqual(out.loc[0, "入荷予定日_ロジザード"], "1/15")
+        self.assertEqual(int(out.loc[0, "1課発注点"]), 80)
+        self.assertEqual(int(out.loc[0, "2課発注点"]), 20)
+
+    def test_template_keeps_dirty_edits_when_save_fails_and_escapes_decision(self):
+        path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('if (d.ok) {', html)
+        self.assertIn('value="${escHtml(r["決定事項"] || "")}"', html)
+
+
 if __name__ == "__main__":
     unittest.main()

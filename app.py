@@ -793,38 +793,63 @@ def _load_newest_json_from_paths(paths, expected_type=None):
             continue
     return None
 
+_LAST_GDRIVE_FETCH_STATUS = ""
+_LAST_GDRIVE_UPLOAD_ERR = ""
+
+
+def get_last_gdrive_upload_error():
+    """直近の Googleドライブ保存エラー詳細（成功時は空文字）を返す"""
+    return str(_LAST_GDRIVE_UPLOAD_ERR or "")
+
+
 def _fetch_latest_json_from_gdrive(drive_filename, expected_type=None):
     """マージ保存直前にGoogleドライブ上の最新JSONを直接取得する（同時編集の上書き防止）"""
+    global _LAST_GDRIVE_FETCH_STATUS
     if os.path.exists(BASE_SHARE):
         # 社内PC（Gドライブ直結環境）ではローカルファイルが最新のため通信を省略
+        _LAST_GDRIVE_FETCH_STATUS = "local_share"
         return None
     try:
         service, folder_id = get_gdrive_service_and_folder()
         if not service or not folder_id:
+            _LAST_GDRIVE_FETCH_STATUS = "error:Googleドライブ未接続(secrets未設定または認証失敗)"
             return None
         from googleapiclient.http import MediaIoBaseDownload
         esc_fn = drive_filename.replace("'", "\\'")
         q = f"'{folder_id}' in parents and name = '{esc_fn}' and trashed = false"
         res = service.files().list(
             q=q,
-            fields="files(id, name, modifiedTime)",
+            fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
             orderBy="modifiedTime desc",
             supportsAllDrives=True,
             includeItemsFromAllDrives=True
         ).execute().get("files", [])
         if not res:
+            _LAST_GDRIVE_FETCH_STATUS = "not_found"
             return None
-        req = service.files().get_media(fileId=res[0]["id"], supportsAllDrives=True)
+        f0 = res[0]
+        fid = f0["id"]
+        if f0.get("mimeType") == "application/vnd.google-apps.shortcut":
+            sc_tid = (f0.get("shortcutDetails") or {}).get("targetId")
+            if sc_tid:
+                fid = sc_tid
+        req = service.files().get_media(fileId=fid, supportsAllDrives=True)
         fh = io.BytesIO()
         dl = MediaIoBaseDownload(fh, req)
         done = False
         while not done:
             _, done = dl.next_chunk()
-        data = json.loads(fh.getvalue().decode("utf-8", errors="replace"))
+        raw_txt = fh.getvalue().decode("utf-8-sig", errors="replace").strip()
+        if not raw_txt:
+            _LAST_GDRIVE_FETCH_STATUS = "ok"
+            return {} if expected_type is dict else ([] if expected_type is list else None)
+        data = json.loads(raw_txt)
         if expected_type is None or isinstance(data, expected_type):
+            _LAST_GDRIVE_FETCH_STATUS = "ok"
             return data
-    except Exception:
-        pass
+        _LAST_GDRIVE_FETCH_STATUS = f"error:JSON型不一致({type(data).__name__})"
+    except Exception as _ex:
+        _LAST_GDRIVE_FETCH_STATUS = f"error:{type(_ex).__name__}: {_ex}"
     return None
 
 # ========================================================
@@ -1836,26 +1861,44 @@ def _ensure_gdrive_subfolder_path(service, root_folder_id, subfolder_parts):
     return cur_fid
 
 def upload_file_to_gdrive(local_path, drive_filename=None, subfolder_parts=None):
+    global _LAST_GDRIVE_UPLOAD_ERR
+    _LAST_GDRIVE_UPLOAD_ERR = ""
     if LOCAL_MEETING_MODE:
+        _LAST_GDRIVE_UPLOAD_ERR = "ローカル会議モードのためDriveアップロード無効"
         return False
     service, folder_id = get_gdrive_service_and_folder()
     if not service or not folder_id or not os.path.exists(local_path):
-       return False
+        _LAST_GDRIVE_UPLOAD_ERR = "Googleドライブ未接続または送信元ファイル不在"
+        return False
     try:
-        from googleapiclient.http import MediaFileUpload
+        from googleapiclient.http import MediaFileUpload, MediaInMemoryUpload
         target_parent_id = _ensure_gdrive_subfolder_path(service, folder_id, subfolder_parts) if subfolder_parts else folder_id
         fname = drive_filename or os.path.basename(local_path)
-        esc_fn = fname.replace("'", "\'")
+        esc_fn = fname.replace("'", "\\'")
         q = f"'{target_parent_id}' in parents and name = '{esc_fn}' and trashed = false"
         res = service.files().list(
-            q=q, fields="files(id, name)",
-            supportsAllDrives=True, includeItemsFromAllDrives=True
+            q=q,
+            fields="files(id, name, mimeType, modifiedTime, shortcutDetails)",
+            orderBy="modifiedTime desc",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
         ).execute()
         existing = res.get("files", [])
-        media = MediaFileUpload(local_path, resumable=True)
+        is_small_json = fname.lower().endswith(".json") and (os.path.getsize(local_path) < 2 * 1024 * 1024)
+        if is_small_json:
+            with open(local_path, "rb") as _fp_up:
+                media = MediaInMemoryUpload(_fp_up.read(), mimetype="application/json", resumable=False)
+        else:
+            media = MediaFileUpload(local_path, resumable=True)
         if existing:
+            ex0 = existing[0]
+            target_fid = ex0["id"]
+            if ex0.get("mimeType") == "application/vnd.google-apps.shortcut":
+                sc_tid = (ex0.get("shortcutDetails") or {}).get("targetId")
+                if sc_tid:
+                    target_fid = sc_tid
             up_res = service.files().update(
-                fileId=existing[0]["id"], media_body=media, fields="id, modifiedTime", supportsAllDrives=True
+                fileId=target_fid, media_body=media, fields="id, modifiedTime", supportsAllDrives=True
             ).execute()
         else:
             meta = {"name": fname, "parents": [target_parent_id]}
@@ -1874,7 +1917,8 @@ def upload_file_to_gdrive(local_path, drive_filename=None, subfolder_parts=None)
             except Exception:
                 pass
         return True
-    except Exception:
+    except Exception as _ex:
+        _LAST_GDRIVE_UPLOAD_ERR = f"{type(_ex).__name__}: {_ex}"
         return False
 
 def _get_gdrive_file_size_safe(drive_filename):
@@ -3748,29 +3792,53 @@ def load_saved_procurement_edits(prefer_drive=False):
     return data if isinstance(data, dict) else {}
 
 def save_procurement_edits_data(data_dict):
+    global _LAST_GDRIVE_UPLOAD_ERR
     share_f = os.path.join(BASE_SHARE, PROCUREMENT_EDITS_FILENAME)
     sync_f = os.path.join(GDRIVE_SYNC_DIR, PROCUREMENT_EDITS_FILENAME)
-    target_f = share_f if os.path.exists(BASE_SHARE) else sync_f
+    base_copy_f = os.path.join(BASE_DIR, PROCUREMENT_EDITS_FILENAME)
+    has_share = os.path.exists(BASE_SHARE)
+    target_f = share_f if has_share else sync_f
     ok_drive = False
+    ok_local_share = False
     try:
         _atomic_write_json(target_f, data_dict, keep_backups=3)
-        _mirror_json_to_sync_cache(data_dict, PROCUREMENT_EDITS_FILENAME)
+        if has_share and os.path.exists(share_f):
+            ok_local_share = True
+        if os.path.abspath(target_f) != os.path.abspath(sync_f):
+            _mirror_json_to_sync_cache(data_dict, PROCUREMENT_EDITS_FILENAME)
+        if os.path.exists(base_copy_f):
+            try:
+                _atomic_write_json(base_copy_f, data_dict, keep_backups=0)
+            except Exception:
+                pass
         ok_drive = bool(upload_file_to_gdrive(target_f, PROCUREMENT_EDITS_FILENAME))
-    except Exception:
+    except Exception as _ex:
+        _LAST_GDRIVE_UPLOAD_ERR = f"{type(_ex).__name__}: {_ex}"
         try:
             _atomic_write_json(sync_f, data_dict, keep_backups=3)
             ok_drive = bool(upload_file_to_gdrive(sync_f, PROCUREMENT_EDITS_FILENAME))
-        except Exception:
-            pass
-    return ok_drive or os.path.exists(share_f)
+        except Exception as _ex2:
+            _LAST_GDRIVE_UPLOAD_ERR = f"{type(_ex2).__name__}: {_ex2}"
+    return ok_drive or ok_local_share
 
 def merge_and_save_procurement_edits(sku_updates=None, delete_skus=None, clear_all=False):
+    global _LAST_GDRIVE_UPLOAD_ERR
     if clear_all:
         latest = {}
     else:
         latest = load_saved_procurement_edits(prefer_drive=True)
         if not isinstance(latest, dict):
             latest = {}
+        # クラウド環境でDrive読込に失敗しローカルにも既存データが無い場合、空から上書きして既存データを消去する事故を防止
+        if (
+            not os.path.exists(BASE_SHARE)
+            and str(_LAST_GDRIVE_FETCH_STATUS or "").startswith("error:")
+            and not latest
+        ):
+            _LAST_GDRIVE_UPLOAD_ERR = (
+                f"既存データのGoogleドライブ読込に失敗したため上書き保護しました ({_LAST_GDRIVE_FETCH_STATUS})"
+            )
+            return latest, False
         if delete_skus:
             for k in delete_skus:
                 latest.pop(str(k), None)
@@ -7034,6 +7102,7 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "is_mobile_view": is_mobile_view,
         "load_proc_edits_fn": load_saved_procurement_edits,
         "save_proc_edits_fn": merge_and_save_procurement_edits,
+        "get_proc_save_err_fn": get_last_gdrive_upload_error,
         "auth_role": st.session_state.get("auth_role", ""),
     })
 

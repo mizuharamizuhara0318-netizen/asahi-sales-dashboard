@@ -48,7 +48,8 @@
           frame.contentWindow.postMessage({
             type: "proc_save_ack",
             save_id: ackId,
-            ok: Boolean(args.ack_ok)
+            ok: Boolean(args.ack_ok),
+            err: String(args.ack_err || "")
           }, "*");
         } catch (e) {}
       }

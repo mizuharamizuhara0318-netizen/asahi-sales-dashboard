@@ -686,7 +686,7 @@
                     <td class="w-num"><input type="number" class="cell-input-point" id="point2-${idx}" value="${r["2課発注点"]}" oninput="tableData[${idx}]['2課発注点']=Number(this.value); recalculateRow(${idx})" onkeydown="handleKeyDown(event, 'point2', ${idx})"></td>
                     <td class="w-num bg-cyan">${fmtNum(r["在庫数_ロジザード"])}</td>
                     <td class="w-num bg-cyan">${fmtNum(r["入荷予定数_ロジザード"])}</td>
-                    <td class="w-date bg-cyan"><input type="text" class="cell-input" id="ndate-${idx}" value="${r["入荷予定日_ロジザード"] || ""}" placeholder="日付入力" oninput="updateCell(${idx}, '入荷予定日_ロジザード', this.value)" onkeydown="handleKeyDown(event, 'ndate', ${idx})"></td>
+                    <td class="w-date bg-cyan"><input type="text" class="cell-input" id="ndate-${idx}" value="${escHtml(r["入荷予定日_ロジザード"] || "")}" placeholder="日付入力" oninput="updateCell(${idx}, '入荷予定日_ロジザード', this.value)" onkeydown="handleKeyDown(event, 'ndate', ${idx})"></td>
                     <td class="w-num bg-cyan">${fmtNum(r["確保数_ロジザード"])}</td>
                     <td class="w-num bg-cyan"><span class="click-link" onclick="openModal(${idx}, 'yayoi', '')">${fmtNum(r["在庫確保_弥生"])}</span></td>
                     <td class="w-num ${zureCls}" id="zure-${idx}"><span class="${zureLinkCls}" onclick="openModal(${idx}, 'zure', '')">${fmtNum(r["確保数のズレ"])}</span></td>
@@ -694,9 +694,9 @@
                     <td class="w-num ${flagCls}" id="flag-${idx}">${fmtNum(r["発注検討フラグ"])}</td>
                     <td class="w-num ${rateCls}">${fmtNum(r["在庫回転率"]) + "%"}</td>
                     <td class="w-num">${fmtNum(r["リンベル確保数"])}</td>
-                    <td class="w-prev-dec bg-yellow-ro" title="${r["前回決定事項"] || ""}">${r["前回決定事項"] || ""}</td>
-                    <td class="w-dec bg-yellow-edit"><input type="text" class="cell-input" id="dec-${idx}" value="${r["決定事項"] || ""}" oninput="updateCell(${idx}, '決定事項', this.value)" onkeydown="handleKeyDown(event, 'dec', ${idx})"></td>
-                    <td class="w-date bg-yellow-edit"><input type="text" class="cell-input" id="odate-${idx}" value="${r["発注日"] || ""}" oninput="updateCell(${idx}, '発注日', this.value)" onkeydown="handleKeyDown(event, 'odate', ${idx})"></td>
+                    <td class="w-prev-dec bg-yellow-ro" title="${escHtml(r["前回決定事項"] || "")}">${escHtml(r["前回決定事項"] || "")}</td>
+                    <td class="w-dec bg-yellow-edit"><input type="text" class="cell-input" id="dec-${idx}" value="${escHtml(r["決定事項"] || "")}" oninput="updateCell(${idx}, '決定事項', this.value)" onkeydown="handleKeyDown(event, 'dec', ${idx})"></td>
+                    <td class="w-date bg-yellow-edit"><input type="text" class="cell-input" id="odate-${idx}" value="${escHtml(r["発注日"] || "")}" oninput="updateCell(${idx}, '発注日', this.value)" onkeydown="handleKeyDown(event, 'odate', ${idx})"></td>
                 </tr>`;
             });
             tbody.innerHTML = html;
@@ -1061,19 +1061,25 @@
             if (d.type === "proc_save_ack" && d.save_id) {
                 const snap = _inFlightSnapshots[d.save_id];
                 if (snap) {
-                    Object.keys(snap).forEach(function(k) {
-                        if (_dirtySharedEdits[k] && JSON.stringify(_dirtySharedEdits[k]) === snap[k]) {
-                            delete _dirtySharedEdits[k];
-                        }
-                    });
+                    if (d.ok) {
+                        Object.keys(snap).forEach(function(k) {
+                            if (_dirtySharedEdits[k] && JSON.stringify(_dirtySharedEdits[k]) === snap[k]) {
+                                delete _dirtySharedEdits[k];
+                            }
+                        });
+                    }
                     delete _inFlightSnapshots[d.save_id];
                 }
                 const now = new Date();
                 const hhmm = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0") + ":" + String(now.getSeconds()).padStart(2, "0");
+                const stEl = document.getElementById("shared-save-status");
                 if (d.ok) {
+                    if (stEl) stEl.style.color = "#047857";
                     _updateSharedSaveUI("✅ Googleドライブに保存・全員共有済み (" + hhmm + ")");
                 } else {
-                    _updateSharedSaveUI("⚠️ 保存を確認してください (" + hhmm + ")");
+                    if (stEl) stEl.style.color = "#dc2626";
+                    const errBrief = d.err ? " [" + String(d.err).slice(0, 80) + "]" : "";
+                    _updateSharedSaveUI("❌ Googleドライブ保存失敗（未保存のまま保持中 / " + hhmm + "）" + errBrief);
                 }
             }
         });

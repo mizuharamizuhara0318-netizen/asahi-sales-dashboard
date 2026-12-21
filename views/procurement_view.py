@@ -1587,6 +1587,13 @@ def render_procurement_view(ctx: dict) -> None:
         st.caption(
             f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力し、「💾 入力を保存・全員共有」ボタン（または Ctrl+S）を押すとまとめて Googleドライブ保存＆全員共有されます（現在 {n_saved} 品番共有済み）"
         )
+    if not bool(st.session_state.get("_proc_last_save_ok", True)):
+        _err_txt = str(st.session_state.get("_proc_last_save_err", "") or "Googleドライブへの書き込みに失敗しました")
+        st.error(
+            f"🚨 **Googleドライブへの保存に失敗しています（このまま画面更新・コード更新すると入力が消えます）**\n\n"
+            f"原因: `{_err_txt}`\n\n"
+            f"※ 入力内容は画面の赤い「未保存」ボタンに保持されています。Googleドライブの `procurement_shared_edits.json` の編集権限（サービスアカウントが編集者になっているか）等を確認の上、再度「💾 入力を保存・全員共有」を押してください。"
+        )
     with _bar2:
         if save_edits_fn is not None and n_saved > 0 and ctx.get("auth_role") == "admin":
             with st.popover("🗑️ 共有メモを全件リセット"):
@@ -1623,6 +1630,7 @@ def render_procurement_view(ctx: dict) -> None:
         height=740,
         ack_save_id=str(st.session_state.get("_proc_last_save_id", "")),
         ack_ok=bool(st.session_state.get("_proc_last_save_ok", True)),
+        ack_err=str(st.session_state.get("_proc_last_save_err", "")),
         key="proc_table_interactive_v1",
     )
     if (
@@ -1655,8 +1663,18 @@ def render_procurement_view(ctx: dict) -> None:
                 }
             if _updates:
                 _, _ok = save_edits_fn(sku_updates=_updates)
+                _get_err_fn = ctx.get("get_proc_save_err_fn")
+                _save_err_msg = ""
+                if not _ok:
+                    try:
+                        _save_err_msg = str(_get_err_fn() or "") if callable(_get_err_fn) else ""
+                    except Exception:
+                        _save_err_msg = ""
+                    if not _save_err_msg:
+                        _save_err_msg = "Googleドライブへのアップロードが False を返しました"
                 st.session_state["_proc_last_save_id"] = _sid
                 st.session_state["_proc_last_save_ok"] = bool(_ok)
+                st.session_state["_proc_last_save_err"] = _save_err_msg
                 st.session_state["_proc_edits_nonce"] = edits_nonce + 1
                 _get_proc_edits_loader(st).clear()
                 st.rerun()
