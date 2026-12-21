@@ -1077,6 +1077,26 @@ def parse_sales_query(
     elif has_low_mgn_kw and not has_prod_target and not metric_filters:
         intent = "low_margin_audit"
         def_p = "fy"
+    elif (
+        ("確保割れ" not in q)
+        and (
+            any(k in q for k in (
+                "確保在庫", "在庫確保", "確保中", "確保一覧", "確保明細",
+                "確保分", "確保残", "確保してる", "確保している", "確保データ",
+                "確保状況", "誰が確保", "スマレジ確保", "弥生確保", "確保注文",
+                "確保伝票", "確保リスト"
+            ))
+            or (
+                ("確保" in q)
+                and not any(k in q for k in (
+                    "在庫", "フリー", "発注", "欠品", "入荷", "未検品", "即納",
+                    "売上", "販売", "金額", "単価", "提案", "比較", "アラート"
+                ))
+            )
+        )
+    ):
+        intent = "kakuho_list"
+        def_p = "month"
     elif has_inv_kw and has_prod_target:
         intent = "inventory"
         def_p = "month"

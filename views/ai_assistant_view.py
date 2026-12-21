@@ -68,6 +68,7 @@ from views.ai_query_engines import (
     execute_customer_proposal_query,
     execute_customer_sales_query,
     execute_inventory_query,
+    execute_kakuho_inventory_query,
     execute_low_margin_audit_query,
     execute_metric_filter_query,
     execute_morning_briefing_query,
@@ -631,6 +632,31 @@ def render_ai_assistant_view(ctx):
                 top_n=parsed.get("top_n"),
             )
             result["alt_customers"] = cand_customers[1:6]
+        elif intent == "kakuho_list":
+            _df_name_map_k = {}
+            if df is not None and not df.empty and "商品コード" in df.columns and "商品名" in df.columns:
+                _df_name_map_k = (
+                    df.dropna(subset=["商品コード", "商品名"])
+                    .drop_duplicates("商品コード")
+                    .set_index("商品コード")["商品名"]
+                    .astype(str)
+                    .to_dict()
+                )
+            result = execute_kakuho_inventory_query(
+                raw_query=active_prompt,
+                exact_skus=parsed.get("exact_skus"),
+                prefix_skus=parsed.get("prefix_skus"),
+                product_keywords=parsed.get("product_keywords"),
+                customers=parsed.get("customers"),
+                staff=parsed.get("staff"),
+                yayoi_kakuho_df=yayoi_kakuho_df,
+                yayoi_kakuho_map=yayoi_kakuho_map,
+                logi_inv_map=logi_inv_map,
+                hacchu_master_map=hacchu_master_map,
+                jan_title_dict=jan_title_dict,
+                b2b_rt_summary=b2b_rt_summary,
+                extra_name_map=_df_name_map_k,
+            )
         elif intent == "inventory":
             _q_for_fz = _clean_query_for_fuzzy(active_prompt)
             _is_alert_query = (

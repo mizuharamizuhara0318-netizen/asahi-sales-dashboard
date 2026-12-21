@@ -2467,3 +2467,319 @@ def execute_proposal_docs_query(
         "draft_text": "",
         "notebook_md": nb_md,
     }
+
+
+def execute_kakuho_inventory_query(
+    *,
+    raw_query="",
+    exact_skus=None,
+    prefix_skus=None,
+    product_keywords=None,
+    customers=None,
+    staff=None,
+    yayoi_kakuho_df=None,
+    yayoi_kakuho_map=None,
+    logi_inv_map=None,
+    hacchu_master_map=None,
+    jan_title_dict=None,
+    b2b_rt_summary=None,
+    extra_name_map=None,
+):
+    # Return reserved stock summary, detail rows, and customer totals (Yayoi + Smaregi)
+    q_str = str(raw_query or "")
+    q_low = q_str.lower()
+    logi = logi_inv_map or {}
+    yk_map = yayoi_kakuho_map or {}
+    hc = hacchu_master_map or {}
+    jt = jan_title_dict or {}
+    ex_names = extra_name_map or {}
+
+    LBL_SM = "⚡ スマレジ確保"
+    LBL_YY = "🔒 弥生確保"
+    C_SRC = "区分"
+    C_SKU = "商品コード"
+    C_NAME = "商品名"
+    C_QTY = "確保残数"
+    C_CUST = "得意先名"
+    C_STF = "担当者"
+    C_ODT = "受注日"
+    C_ONO = "受注番号"
+    C_WH = "倉庫"
+    C_DUE = "納入期日"
+    C_NOTE = "備考"
+    C_TOT = "確保合計"
+    C_AVAIL = "ロジ出荷可能"
+    C_FREE = "確保後フリー"
+
+    def _c_sku(v):
+        return str(v or "").strip().upper()
+
+    def _c_int(v):
+        try:
+            s = str(v or "").replace(",", "").strip()
+            return int(float(s)) if s else 0
+        except Exception:
+            return 0
+
+    def _classify_src(row_dict):
+        blob = " ".join(str(row_dict.get(k, "") or "") for k in (C_SRC, C_NOTE, C_WH, C_ONO)).lower()
+        if any(k in blob for k in ("スマレジ", "smaregi", "b2b", "楽楽")):
+            return LBL_SM
+        return LBL_YY
+
+    def _in_dept(st_s, d_num):
+        s = str(st_s or "").strip()
+        if not s:
+            return False
+        if d_num == 1:
+            return any(k in s for k in ("小泉", "水原", "西山", "松平", "河端"))
+        if d_num == 2:
+            if s == "原" or s.startswith("原"):
+                return True
+            return any(k in s for k in ("壯太", "壮太", "社長", "鈴木", "穴山", "川村", "田中"))
+        return False
+
+    records = []
+    seen_skus_in_df = set()
+    if yayoi_kakuho_df is not None and not yayoi_kakuho_df.empty:
+        qty_col = C_QTY if C_QTY in yayoi_kakuho_df.columns else ("数量" if "数量" in yayoi_kakuho_df.columns else None)
+        sku_col = C_SKU if C_SKU in yayoi_kakuho_df.columns else ("品番_正規化" if "品番_正規化" in yayoi_kakuho_df.columns else None)
+        if qty_col and sku_col:
+            for r in yayoi_kakuho_df.to_dict("records"):
+                sk = _c_sku(r.get(sku_col))
+                qv = _c_int(r.get(qty_col))
+                if not sk or qv <= 0:
+                    continue
+                seen_skus_in_df.add(sk)
+                pnm = str(r.get(C_NAME) or jt.get(sk) or (logi.get(sk) or {}).get("name") or ex_names.get(sk) or sk).strip()
+                records.append({
+                    C_SRC: _classify_src(r),
+                    C_SKU: sk,
+                    C_NAME: pnm,
+                    C_QTY: qv,
+                    C_CUST: str(r.get(C_CUST) or "-").strip(),
+                    C_STF: str(r.get(C_STF) or r.get("担当者名") or "-").strip(),
+                    C_ODT: str(r.get(C_ODT) or "").strip(),
+                    C_ONO: str(r.get(C_ONO) or "").strip(),
+                    C_WH: str(r.get(C_WH) or r.get("倉庫名") or "").strip(),
+                    C_DUE: str(r.get(C_DUE) or "").strip(),
+                    C_NOTE: str(r.get(C_NOTE) or "").strip(),
+                })
+
+    for raw_sk, raw_q in yk_map.items():
+        sk = _c_sku(raw_sk)
+        qv = _c_int(raw_q)
+        if sk and qv > 0 and sk not in seen_skus_in_df:
+            pnm = str(jt.get(sk) or (logi.get(sk) or {}).get("name") or ex_names.get(sk) or sk).strip()
+            records.append({
+                C_SRC: LBL_YY,
+                C_SKU: sk,
+                C_NAME: pnm,
+                C_QTY: qv,
+                C_CUST: "（明細なし）",
+                C_STF: "-",
+                C_ODT: "",
+                C_ONO: "",
+                C_WH: "",
+                C_DUE: "",
+                C_NOTE: "",
+            })
+
+    det_df = pd.DataFrame(records)
+    filter_tags = []
+
+    want_sm = any(k in q_low for k in ("スマレジ", "smaregi", "b2b", "楽楽"))
+    want_yy = ("弥生" in q_str)
+    if want_sm and not want_yy:
+        filter_tags.append("スマレジ確保のみ")
+        if not det_df.empty:
+            det_df = det_df[det_df[C_SRC] == LBL_SM]
+    elif want_yy and not want_sm:
+        filter_tags.append("弥生確保のみ")
+        if not det_df.empty:
+            det_df = det_df[det_df[C_SRC] == LBL_YY]
+
+    if ("1課" in q_str or "１課" in q_str) and not ("2課" in q_str or "２課" in q_str):
+        filter_tags.append("1課")
+        if not det_df.empty:
+            det_df = det_df[det_df[C_STF].map(lambda x: _in_dept(x, 1))]
+    elif ("2課" in q_str or "２課" in q_str) and not ("1課" in q_str or "１課" in q_str):
+        filter_tags.append("2課")
+        if not det_df.empty:
+            det_df = det_df[det_df[C_STF].map(lambda x: _in_dept(x, 2))]
+
+    if staff:
+        st_clean = str(staff).strip()
+        filter_tags.append(f"担当:{st_clean}")
+        if not det_df.empty:
+            if st_clean == "原":
+                det_df = det_df[det_df[C_STF].map(lambda x: str(x).strip() == "原" or str(x).strip().startswith("原") or "壯太" in str(x) or "壮太" in str(x) or "社長" in str(x))]
+            else:
+                det_df = det_df[det_df[C_STF].astype(str).str.contains(re.escape(st_clean), na=False)]
+
+    if customers:
+        c_list = [str(c).strip() for c in customers if str(c).strip()]
+        if c_list:
+            filter_tags.append("得意先:" + "/".join(c_list[:3]))
+            if not det_df.empty:
+                det_df = det_df[det_df[C_CUST].astype(str).map(lambda x: any(c in x for c in c_list))]
+
+    target_skus = [_c_sku(s) for s in (exact_skus or []) if _c_sku(s)]
+    for _, hits in (prefix_skus or []):
+        for h in hits:
+            ch = _c_sku(h)
+            if ch and ch not in target_skus:
+                target_skus.append(ch)
+    if target_skus:
+        filter_tags.append("品番:" + "/".join(target_skus[:5]))
+        if not det_df.empty:
+            det_df = det_df[det_df[C_SKU].isin(target_skus)]
+    elif product_keywords:
+        kw_strs = []
+        for k in product_keywords:
+            if isinstance(k, tuple):
+                kw_strs.extend([str(x).strip() for x in k if str(x).strip()])
+            elif str(k).strip():
+                kw_strs.append(str(k).strip())
+        _ign = {"確保", "在庫", "確保在庫", "在庫確保", "スマレジ", "弥生", "一覧", "明細", "注文"}
+        kw_strs = [k for k in kw_strs if k not in _ign]
+        if kw_strs:
+            filter_tags.append("商品:" + "/".join(kw_strs[:3]))
+            if not det_df.empty:
+                det_df = det_df[det_df.apply(lambda r: any(k.lower() in (str(r[C_SKU]) + " " + str(r[C_NAME])).lower() for k in kw_strs), axis=1)]
+
+    hdr_lbl = " ／ ".join(filter_tags) if filter_tags else "全社（弥生＋スマレジ）"
+
+    if det_df.empty:
+        empty_df = pd.DataFrame(columns=[C_SRC, C_SKU, C_NAME, C_QTY, C_CUST, C_STF, C_ODT, C_ONO])
+        return {
+            "title": "確保在庫一覧",
+            "pptx_title": f"確保在庫一覧（{hdr_lbl[:20]}）",
+            "summary_md": f"### 🔒 確保在庫一覧（対象：{hdr_lbl}）\n\n該当する確保在庫データは現在ありません。",
+            "metrics": [
+                {"label": "確保品番数", "value": "0 品番", "sub": hdr_lbl},
+                {"label": "確保在庫合計", "value": "0 個", "sub": "該当なし"},
+            ],
+            "insights": [f"条件「{hdr_lbl}」に一致する確保在庫は見つかりませんでした。"],
+            "summary_rows": [("対象", hdr_lbl), ("確保品番数", 0), ("確保合計数", 0)],
+            "df": empty_df,
+            "tabs": [("🔒 確保明細一覧", empty_df)],
+            "notebook_md": f"# 確保在庫一覧（{hdr_lbl}）\n\n該当なし",
+            "next_actions": [
+                ("🔒 全社の確保在庫一覧を見る", "確保在庫出して"),
+                ("🏭 確保割れ・要発注アラート", "確保割れ・要発注アラート一覧"),
+            ],
+        }
+
+    det_df = det_df.sort_values([C_ODT, C_QTY], ascending=[False, False]).reset_index(drop=True)
+
+    tot_qty = int(det_df[C_QTY].sum())
+    sm_qty = int(det_df.loc[det_df[C_SRC] == LBL_SM, C_QTY].sum())
+    yy_qty = int(det_df.loc[det_df[C_SRC] == LBL_YY, C_QTY].sum())
+    sm_cnt = int((det_df[C_SRC] == LBL_SM).sum())
+    yy_cnt = int((det_df[C_SRC] == LBL_YY).sum())
+    n_skus = int(det_df[C_SKU].nunique())
+    n_custs = int(det_df[C_CUST].nunique())
+    n_rows = int(len(det_df))
+
+    sku_rows = []
+    for sk, grp in det_df.groupby(C_SKU, sort=False):
+        q_sum = int(grp[C_QTY].sum())
+        q_sm = int(grp.loc[grp[C_SRC] == LBL_SM, C_QTY].sum())
+        q_yy = int(grp.loc[grp[C_SRC] == LBL_YY, C_QTY].sum())
+        l_inf = logi.get(sk) or {}
+        avail_q = _c_int(l_inf.get("avail_qty", l_inf.get("good_qty", 0)))
+        uninsp_q = _c_int(l_inf.get("uninspected_qty", 0))
+        inc_q = _c_int(l_inf.get("incoming_qty", 0))
+        h_inf = hc.get(sk) or {}
+        inc_dt = str(h_inf.get("incoming_date") or "").strip() or "-"
+        free_after_kk = avail_q - q_sum
+        cust_top = " / ".join(list(dict.fromkeys([c for c in grp[C_CUST].tolist() if c and c != "-"]))[:3])
+        st_top = " / ".join(list(dict.fromkeys([s for s in grp[C_STF].tolist() if s and s != "-"]))[:3]) or "-"
+        sku_rows.append({
+            C_SKU: sk,
+            C_NAME: str(grp[C_NAME].iloc[0]),
+            C_TOT: q_sum,
+            "弥生確保": q_yy,
+            "スマレジ確保": q_sm,
+            "明細件数": int(len(grp)),
+            C_AVAIL: avail_q,
+            C_FREE: free_after_kk,
+            "入荷予定(未検含)": inc_q + uninsp_q,
+            "入荷予定日": inc_dt,
+            "主な得意先": cust_top or "-",
+            C_STF: st_top,
+        })
+    sku_df = pd.DataFrame(sku_rows).sort_values(C_TOT, ascending=False).reset_index(drop=True)
+
+    cust_rows = []
+    for cname, grp in det_df.groupby(C_CUST, sort=False):
+        q_sum = int(grp[C_QTY].sum())
+        q_sm = int(grp.loc[grp[C_SRC] == LBL_SM, C_QTY].sum())
+        q_yy = int(grp.loc[grp[C_SRC] == LBL_YY, C_QTY].sum())
+        st_top = " / ".join(list(dict.fromkeys([s for s in grp[C_STF].tolist() if s and s != "-"]))[:3]) or "-"
+        last_dt = max([d for d in grp[C_ODT].tolist() if d] or [""]) or "-"
+        cust_rows.append({
+            C_CUST: cname,
+            C_STF: st_top,
+            C_TOT: q_sum,
+            "弥生確保": q_yy,
+            "スマレジ確保": q_sm,
+            "品番数": int(grp[C_SKU].nunique()),
+            "明細件数": int(len(grp)),
+            "最終受注日": last_dt,
+        })
+    cust_df = pd.DataFrame(cust_rows).sort_values(C_TOT, ascending=False).reset_index(drop=True)
+
+    short_skus = int((sku_df[C_FREE] < 0).sum()) if not sku_df.empty else 0
+    insights = [
+        f"**確保在庫サマリー**：**{n_skus:,}品番 / {n_rows:,}明細**（合計 **{tot_qty:,}個**：弥生 {yy_qty:,}個[{yy_cnt}件] ＋ スマレジ {sm_qty:,}個[{sm_cnt}件]）。"
+    ]
+    if not sku_df.empty:
+        t1 = sku_df.iloc[0]
+        t1_sku = str(t1[C_SKU])
+        t1_nm = str(t1[C_NAME])
+        t1_tot = int(t1[C_TOT])
+        t1_av = int(t1[C_AVAIL])
+        t1_fr = int(t1[C_FREE])
+        insights.append(
+            f"**最大確保品番**：**`{t1_sku}` {t1_nm}** が **{t1_tot:,}個**（ロジ出荷可能 {t1_av:,}個 ／ 確保後フリー {t1_fr:+,}個）。"
+        )
+    if short_skus > 0:
+        insights.append(f"**注意**：確保後フリー在庫がマイナスになっている品番が **{short_skus:,}品番** あります。")
+
+    det_cols = [C_SRC, C_ODT, C_ONO, C_CUST, C_STF, C_SKU, C_NAME, C_QTY, C_WH, C_DUE, C_NOTE]
+    det_disp = det_df[[c for c in det_cols if c in det_df.columns]].copy()
+
+    return {
+        "title": "確保在庫一覧",
+        "pptx_title": f"確保在庫レポート（{hdr_lbl[:20]}）",
+        "summary_md": f"### 🔒 確保在庫一覧（対象：{hdr_lbl} ／ **{n_skus:,} 品番 ・ {tot_qty:,} 個**）",
+        "metrics": [
+            {"label": "確保在庫 合計", "value": f"{tot_qty:,} 個", "sub": f"弥生 {yy_qty:,} ／ スマレジ {sm_qty:,}"},
+            {"label": "確保品番数", "value": f"{n_skus:,} 品番", "sub": f"確保後フリー<0：{short_skus:,}品番"},
+            {"label": "確保明細件数", "value": f"{n_rows:,} 件", "sub": f"弥生 {yy_cnt:,} ／ スマレジ {sm_cnt:,}"},
+            {"label": "対象得意先数", "value": f"{n_custs:,} 社", "sub": hdr_lbl},
+        ],
+        "insights": insights,
+        "summary_rows": [
+            ("対象", hdr_lbl),
+            ("確保品番数", n_skus),
+            ("確保在庫合計", tot_qty),
+            ("弥生確保合計", yy_qty),
+            ("スマレジ確保合計", sm_qty),
+        ],
+        "df": sku_df,
+        "tabs": [
+            (f"🔒 品番別 確保在庫（{len(sku_df)}品番）", sku_df),
+            (f"📋 確保明細一覧（{len(det_disp)}件）", det_disp),
+            (f"🏢 得意先別 確保集計（{len(cust_df)}社）", cust_df),
+        ],
+        "notebook_md": f"# 確保在庫一覧（{hdr_lbl}）\n\n{_df_to_simple_md(sku_df, max_rows=50)}\n\n## 確保明細\n\n{_df_to_simple_md(det_disp, max_rows=80)}",
+        "next_actions": [
+            ("⚡ スマレジの確保在庫だけ見る", "スマレジの確保在庫を出して"),
+            ("🔒 弥生の確保在庫だけ見る", "弥生の確保在庫を出して"),
+            ("🏭 確保割れ・要発注アラート", "確保割れ・要発注アラート一覧"),
+        ],
+    }
+
