@@ -873,6 +873,7 @@ def render_unregistered_99999_price_guide(
     k_ver,
     render_universal_table_fn=None,
     unregistered_price=99999,
+    jan_master_dict=None,
 ):
     """
     見積で『登録無し (¥99,999)』になった行に対し、
@@ -887,6 +888,7 @@ def render_unregistered_99999_price_guide(
         df=df,
         cost_master_dict=cost_master_dict,
         member_default_min_map=member_default_min_map,
+        jan_master_dict=jan_master_dict,
         norm_comp_fn=norm_comp_fn,
         unregistered_price=unregistered_price,
     )
@@ -992,8 +994,8 @@ def render_lotmember_natural_input_bar(
             key=txt_key,
             height=82,
             placeholder=(
-                "例：株式会社ナスコム ABO-2830Aを1200円、ABO-2710Aを480円に変更\n"
-                "（複数行コピペもOK：品番 と 新単価 を並べて貼り付け）"
+                "例：株式会社ナスコム ABO-2830Aを1200円、4962644942107を480円に変更\n"
+                "（複数行コピペもOK：品番／JANコード と 新単価 を並べて貼り付け）"
             ),
             label_visibility="collapsed",
         )
@@ -1057,6 +1059,7 @@ def render_lotmember_natural_input_bar(
                         cost_master_dict=cost_master_dict,
                         member_default_min_map=member_default_min_map,
                         jan_title_dict=jan_title_dict,
+                        jan_master_dict=jan_master_dict,
                         resolve_lot_price_fn=resolve_lot_price_fn,
                         resolve_sku_details_fn=resolve_sku_details_fn,
                         norm_comp_fn=norm_comp_fn,
@@ -1187,6 +1190,7 @@ def render_lotmember_natural_input_bar(
                         tc_l, combined_lot_items,
                         member_cust_sku_map=member_cust_sku_map, cost_master_dict=cost_master_dict,
                         member_default_min_map=member_default_min_map, jan_title_dict=jan_title_dict,
+                        jan_master_dict=jan_master_dict,
                         resolve_lot_price_fn=resolve_lot_price_fn, resolve_sku_details_fn=resolve_sku_details_fn,
                         norm_comp_fn=norm_comp_fn,
                     )
@@ -1427,6 +1431,7 @@ def render_clearance_and_proposal_studio(
                         cost_master_dict=cost_master_dict,
                         member_default_min_map=member_default_min_map,
                         jan_title_dict=jan_title_dict,
+                        jan_master_dict=jan_master_dict,
                         resolve_lot_price_fn=resolve_lot_price_fn,
                         resolve_sku_details_fn=get_sku_details_fn,
                         norm_comp_fn=norm_comp_fn,

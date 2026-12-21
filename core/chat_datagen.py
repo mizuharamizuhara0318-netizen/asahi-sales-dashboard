@@ -32,7 +32,8 @@ _CORP_SUFFIXES = (
 
 _SKU_FULL_RE = re.compile(r'(?<![A-Z0-9])[A-Z]{2,5}[-_]?[0-9]{1,5}[A-Z0-9]{0,6}(?![A-Z0-9])')
 _SKU_PARTIAL_RE = re.compile(r'(?<![A-Z0-9])(?:[0-9]{2,4}[A-Z]{1,3}|[0-9]{4,5})(?![A-Z0-9])')
-_JAN_13_RE = re.compile(r'(?<!\d)(4[59]\d{11})(?!\d)')
+_JAN_13_RE = re.compile(r'(?<!\d)(\d{13}|\d{8}|4[59]\d{4,5}[\s\-]\d{6,7})(?!\d)')
+_JAN_TAIL_RE = re.compile(r'(?<!\d)(\d{6,12})(?!\d)')
 _PRICE_RE = re.compile(r'(?:[@＠¥￥]\s*(\d[\d,]*)(?!\.\d)|(\d[\d,]*)(?!\.\d)\s*円)')
 _QTY_EXPLICIT_RE = re.compile(
     r'(?:[×xX\*]\s*(\d[\d,]*)|(\d[\d,]*)\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース|入|袋|足|巻|缶|冊|パック|(?:cs|CS|P)(?![A-Za-z])))'
@@ -735,8 +736,9 @@ def _build_sku_lookup_index(all_skus, jan_master_dict=None, jan_title_dict=None,
     jan_to_sku = {}
     for sk, jv in (jan_master_dict or {}).items():
         sk_s = str(sk).strip()
-        j_s = re.sub(r'\D+', '', str(jv or ""))
-        if sk_s and sk_s not in ex and len(j_s) == 13:
+        j_raw = re.sub(r'\.0+$', '', str(jv or "").strip())
+        j_s = re.sub(r'\D+', '', j_raw)
+        if sk_s and sk_s not in ex and len(j_s) in (8, 13):
             jan_to_sku[j_s] = sk_s
 
     name_pairs = []
@@ -935,9 +937,10 @@ def parse_natural_order_or_price_text(
         ln_up = ln_clean.upper()
         found_spans = []  # (start, end, sku_or_base, match_type, variant_list)
 
-        # JAN13桁
+        # JANコード（13桁 / 8桁 / ハイフン付きを完全一致）
         for m in _JAN_13_RE.finditer(ln_clean):
-            sk_j = jan_to_sku.get(m.group(1), "")
+            j_dig = re.sub(r'\D+', '', m.group(1))
+            sk_j = jan_to_sku.get(j_dig, "")
             if sk_j:
                 found_spans.append((m.start(), m.end(), sk_j, "JAN一致", []))
 
@@ -966,6 +969,19 @@ def parse_natural_order_or_price_text(
                     found_spans.append((m.start(), m.end(), sk_p, "部分品番一致", []))
                 elif v_cands_p:
                     found_spans.append((m.start(), m.end(), tok, "カラー選択", v_cands_p))
+        # JAN末尾6～12桁の部分検索（例：942107）
+        if not found_spans and jan_to_sku:
+            _mask_fn_j = lambda m: " " * len(m.group(0))
+            _ln_j_clean = _DATE_OR_TEL_RE.sub(_mask_fn_j, ln_clean)
+            _ln_j_clean = _PRICE_RE.sub(_mask_fn_j, _ln_j_clean)
+            _ln_j_clean = _QTY_EXPLICIT_RE.sub(_mask_fn_j, _ln_j_clean)
+            for m in _JAN_TAIL_RE.finditer(_ln_j_clean):
+                tok_j = m.group(1)
+                hits_j = list(dict.fromkeys(sk_v for j_k, sk_v in jan_to_sku.items() if j_k.endswith(tok_j)))
+                if len(hits_j) == 1:
+                    found_spans.append((m.start(), m.end(), hits_j[0], "JAN部分一致", []))
+                elif 2 <= len(hits_j) <= 12:
+                    found_spans.append((m.start(), m.end(), tok_j, "カラー選択", hits_j))
 
         found_spans.sort(key=lambda x: x[0])
 
@@ -1179,6 +1195,7 @@ def lookup_historical_price_guides(
     df=None,
     cost_master_dict=None,
     member_default_min_map=None,
+    jan_master_dict=None,
     norm_comp_fn=None,
     unregistered_price=99999,
 ):
@@ -1280,8 +1297,11 @@ def lookup_historical_price_guides(
         else:
             rec_p, rec_src = 0, "過去履歴なし（手動入力）"
 
+        _jm_g = jan_master_dict or {}
+        _jan_g = re.sub(r"\.0+$", "", str(_jm_g.get(sk) or _jm_g.get(str(sk).upper()) or "").strip()) or "-"
         guides.append({
             "商品コード": sk,
+            "JANコード": _jan_g,
             "単価原価": c_val,
             "最低下代": min_v,
             "同社過去見積": f"¥{es[0]:,} ({es[1]})" if es else "-",
@@ -1301,6 +1321,7 @@ def build_price_change_preview_rows(
     cost_master_dict=None,
     member_default_min_map=None,
     jan_title_dict=None,
+    jan_master_dict=None,
     resolve_lot_price_fn=None,
     resolve_sku_details_fn=None,
     norm_comp_fn=None,
@@ -1385,11 +1406,14 @@ def build_price_change_preview_rows(
         u_prof = (new_p - cost_v) if (new_p > 0 and new_p != int(unregistered_price)) else 0
         mgn_s = f"{(u_prof / new_p * 100):.1f}%" if (new_p > 0 and new_p != int(unregistered_price)) else "-"
 
+        _jm_b = jan_master_dict or {}
+        jan_v = re.sub(r"\.0+$", "", str(_jm_b.get(sk) or _jm_b.get(str(sk).upper()) or "").strip())
         preview_rows.append({
             "安全チェック": warn_str,
             "自動判定": reg_type,
             "商品コード": sk,
             "商品名": pname,
+            "JANコード": jan_v or "-",
             "現行根拠": cur_basis,
             "現行単価": disp_cur_price,
             "変更後単価": new_p,
@@ -1404,6 +1428,7 @@ def build_price_change_preview_rows(
             "登録区分": reg_type,
             "商品コード": sk,
             "商品名": pname,
+            "JANコード": jan_v,
             "最低下代": min_v,
             "適用ランク": "手動入力" if (new_p > 0 and new_p != int(unregistered_price)) else "登録無し",
             "登録単価": new_p,
@@ -2489,15 +2514,19 @@ def build_quote_copilot_response(
             is_unreg = (str(it.get("適用ランク", "")).strip() == "登録無し" or pv == int(unregistered_price) or pv <= 0)
             p_disp = "別途お見積り（確認中）" if is_unreg else f"¥{pv:,}"
             sub_disp = "要確認" if is_unreg else f"¥{qv * pv:,}"
+            _jan_m_raw = it.get("JANコード") or it.get("jan") or (ctx.get("jan_master_dict") or {}).get(sk) or (locals().get("jan_master_dict") or {}).get(sk) or ""
+            _jan_m = re.sub(r"\.0+$", "", str(_jan_m_raw or "").strip())
+            _jan_txt = f"（JAN：{_jan_m}）" if _jan_m else ""
             ext_rows.append({
                 "No.": idx_m,
                 "商品コード": sk,
                 "商品名": nm,
+                "JANコード": _jan_m or "-",
                 "数量": qv,
                 "ご提示単価(税抜)": p_disp,
                 "小計(税抜)": sub_disp,
             })
-            mail_item_lines.append(f"  {idx_m}. {sk} {nm}　数量：{qv:,}個 ／ 単価：{p_disp} ／ 小計：{sub_disp}")
+            mail_item_lines.append(f"  {idx_m}. {sk} {nm}{_jan_txt}　数量：{qv:,}個 ／ 単価：{p_disp} ／ 小計：{sub_disp}")
 
         n_ok = int(se_sum.get("ok_count", 0))
         n_sht = int(se_sum.get("shortage_count", 0))

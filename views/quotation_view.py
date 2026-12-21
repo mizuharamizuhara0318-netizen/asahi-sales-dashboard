@@ -648,6 +648,20 @@ def render_quotation_view(ctx):
                         continue
                     _cur_lp = int(clean_num(get_lot_price_for_comp_sku(new_lc, _sk_lc)))
                     _it_lc["登録区分"] = "更新 (u)" if _cur_lp > 0 else "新規 (n)"
+                    _nm_lc, _jan_lc, _pr_lc, _cost_lc, _min_lc, _rk_lc = get_sku_details(_sk_lc, "AUTO", new_lc)
+                    _pr_i = int(clean_num(_pr_lc))
+                    _cost_i = int(clean_num(_cost_lc))
+                    _prof_i = _pr_i - _cost_i
+                    _it_lc["商品名"] = _nm_lc or _it_lc.get("商品名", "")
+                    _it_lc["JANコード"] = re.sub(r"\.0+$", "", str(_jan_lc or jan_master_dict.get(_sk_lc, "") or "").strip())
+                    _it_lc["最低下代"] = int(clean_num(_min_lc))
+                    _it_lc["適用ランク"] = _rk_lc
+                    _it_lc["登録単価"] = _pr_i
+                    _it_lc["単価原価"] = _cost_i
+                    _it_lc["粗利額"] = _prof_i
+                    _it_lc["粗利率"] = f"{(_prof_i / _pr_i * 100):.1f}%" if _pr_i > 0 else "-"
+                if f"lot_rk_all_{s_key}" in st.session_state and BULK_RANK_OPTIONS:
+                    st.session_state[f"lot_rk_all_{s_key}"] = BULK_RANK_OPTIONS[0]
                 st.session_state[lot_ver_key] = int(st.session_state.get(lot_ver_key, 0)) + 1
 
         c_lot1, c_lot2, c_lot3 = st.columns([2.2, 1.0, 1.0])
@@ -724,12 +738,13 @@ def render_quotation_view(ctx):
             rk_all_k = f"lot_rk_all_{s_key}"
             st.selectbox("🏷️ 価格ランク一括指定", BULK_RANK_OPTIONS, key=rk_all_k, on_change=lambda: apply_rank_to_lot_items(st.session_state[rk_all_k], sel_lot_comp))
 
-        lot_cols_order = ["選択", "登録区分", "商品コード", "商品名", "最低下代", "適用ランク", "登録単価", "単価原価", "粗利額", "粗利率"]
+        lot_cols_order = ["選択", "登録区分", "商品コード", "商品名", "JANコード", "最低下代", "適用ランク", "登録単価", "単価原価", "粗利額", "粗利率"]
         if st.session_state[lot_items_key]:
             raw_lot_df = pd.DataFrame(st.session_state[lot_items_key])
             for c in lot_cols_order:
                 if c not in raw_lot_df.columns:
-                    raw_lot_df[c] = False if c == "選択" else ("更新 (u)" if c == "登録区分" else ("ロット単価" if c == "適用ランク" else ("-" if c == "粗利率" else 0)))
+                    raw_lot_df[c] = False if c == "選択" else ("更新 (u)" if c == "登録区分" else ("ロット単価" if c == "適用ランク" else ("" if c == "JANコード" else ("-" if c == "粗利率" else 0))))
+            raw_lot_df["JANコード"] = raw_lot_df.apply(lambda r: re.sub(r"\.0+$", "", str(r.get("JANコード", "") or jan_master_dict.get(str(r.get("商品コード", "")).strip(), "") or "").strip()), axis=1)
             raw_lot_df["最低下代"] = raw_lot_df["最低下代"].apply(lambda x: int(clean_num(x)))
             raw_lot_df["登録単価"] = raw_lot_df["登録単価"].apply(lambda x: int(clean_num(x)))
             raw_lot_df["単価原価"] = raw_lot_df["単価原価"].apply(lambda x: int(clean_num(x)))
@@ -737,7 +752,7 @@ def render_quotation_view(ctx):
             raw_lot_df["粗利率"] = raw_lot_df.apply(lambda r: f"{(r['粗利額'] / r['登録単価'] * 100):.1f}%" if r['登録単価'] > 0 else "-", axis=1)
             raw_lot_df = raw_lot_df[lot_cols_order]
         else:
-            raw_lot_df = pd.DataFrame([{"選択": False, "登録区分": "更新 (u)", "商品コード": "", "商品名": "", "最低下代": 0, "適用ランク": "ロット単価", "登録単価": 0, "単価原価": 0, "粗利額": 0, "粗利率": "-"}], columns=lot_cols_order)
+            raw_lot_df = pd.DataFrame([{"選択": False, "登録区分": "更新 (u)", "商品コード": "", "商品名": "", "JANコード": "", "最低下代": 0, "適用ランク": "ロット単価", "登録単価": 0, "単価原価": 0, "粗利額": 0, "粗利率": "-"}], columns=lot_cols_order)
 
         edited_lot_df = st.data_editor(
             raw_lot_df,
@@ -746,6 +761,7 @@ def render_quotation_view(ctx):
                 "登録区分": st.column_config.SelectboxColumn("A列：登録区分 (▼)", options=REG_TYPE_OPTIONS, required=True, width="small"),
                 "商品コード": st.column_config.SelectboxColumn("商品コード（検索・選択）", options=all_calc_codes, required=True, width="medium"),
                 "商品名": st.column_config.TextColumn("商品名", width="large"),
+                "JANコード": st.column_config.TextColumn("JANコード", disabled=True, width="medium"),
                 "最低下代": st.column_config.NumberColumn("最低下代", disabled=True, format="¥%d"),
                 "適用ランク": st.column_config.SelectboxColumn("適用ランク (▼)", options=STANDARD_RANKS, width="medium"),
                 "登録単価": st.column_config.NumberColumn("J列：登録単価（円）", min_value=0, step=1, format="¥%d"),
@@ -777,11 +793,12 @@ def render_quotation_view(ctx):
             cur_price = int(clean_num(row_l.get("登録単価", 0)))
             cur_cost = int(clean_num(row_l.get("単価原価", 0)))
             cur_name = str(row_l.get("商品名", "")).strip() if pd.notna(row_l.get("商品名")) else ""
+            cur_jan = re.sub(r"\.0+$", "", str(row_l.get("JANコード", "") if pd.notna(row_l.get("JANコード")) else "").strip())
             cur_min = int(clean_num(row_l.get("最低下代", 0)))
 
             if c_code != prev_code or cur_price == 0:
-                auto_name_chk, _, auto_price_chk, auto_cost_chk, auto_min_chk, applied_lbl_chk = get_sku_details(c_code, "AUTO", sel_lot_comp)
-                cur_name, cur_price, cur_cost, cur_min, cur_rank = auto_name_chk, int(auto_price_chk), int(auto_cost_chk), int(auto_min_chk), applied_lbl_chk
+                auto_name_chk, auto_jan_chk, auto_price_chk, auto_cost_chk, auto_min_chk, applied_lbl_chk = get_sku_details(c_code, "AUTO", sel_lot_comp)
+                cur_name, cur_jan, cur_price, cur_cost, cur_min, cur_rank = auto_name_chk, re.sub(r"\.0+$", "", str(auto_jan_chk or jan_master_dict.get(c_code, "") or "").strip()), int(auto_price_chk), int(auto_cost_chk), int(auto_min_chk), applied_lbl_chk
                 lot_needs_rerun = True
             else:
                 if cur_rank != prev_rank:
@@ -802,6 +819,7 @@ def render_quotation_view(ctx):
                 "登録区分": cur_reg,
                 "商品コード": c_code,
                 "商品名": cur_name,
+                "JANコード": cur_jan or re.sub(r"\.0+$", "", str(jan_master_dict.get(c_code, "") or "").strip()),
                 "最低下代": cur_min,
                 "適用ランク": cur_rank,
                 "登録単価": cur_price,
@@ -1270,6 +1288,7 @@ def render_quotation_view(ctx):
                     df=df,
                     cost_master_dict=cost_master_dict,
                     member_default_min_map=member_default_min_map,
+                    jan_master_dict=jan_master_dict,
                     norm_comp_fn=_norm_comp_key_strict,
                     k_items=k_items,
                     k_ver=k_ver,
