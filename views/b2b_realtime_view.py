@@ -592,13 +592,30 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
                 offset_p += limit
 
     # ステップ3：キャッシュ内の在庫確保(ID=17)伝票を serial_order_id で毎回最新化
-    _kk_oids = [
-        oid_k for oid_k, od_k in list(orders_map.items())
-        if oid_k and isinstance(od_k, dict) and (
-            str(od_k.get("order_status", "") or "").strip() == "17"
-            or "在庫確保" in str(od_k.get("order_status_name", "") or "")
-        )
-    ]
+    import datetime as _dt_mod
+    _kk_oids = []
+    _unsh_cands = []
+    _cut_180_s = (_dt_mod.date.today() - _dt_mod.timedelta(days=180)).strftime("%Y-%m-%d")
+    for oid_k, od_k in list(orders_map.items()):
+        if not oid_k or not isinstance(od_k, dict):
+            continue
+        _sc = str(od_k.get("order_status", "") or "").strip()
+        _sn = str(od_k.get("order_status_name", "") or "").strip()
+        if _sc == "17" or "在庫確保" in _sn:
+            _kk_oids.append(oid_k)
+            continue
+        if silent or (not commit_from_str):
+            if "キャンセル" in _sn or "取消" in _sn or _sc == "71":
+                continue
+            _cd = str(od_k.get("commit_date", "") or "").strip()
+            if _cd and len(_cd) >= 10 and not _cd.startswith("0000"):
+                continue
+            _od_d = str(od_k.get("plg_raku2_order_date", "") or "").strip()[:10].replace("/", "-")
+            if len(_od_d) == 10 and _cut_180_s <= _od_d < date_from_str:
+                _unsh_cands.append((_od_d, oid_k))
+    if _unsh_cands:
+        _unsh_cands.sort(reverse=True)
+        _kk_oids.extend([oid_u for _, oid_u in _unsh_cands[:25]])
     if _kk_oids:
         _kk_ssl = _get_b2b_ssl_context()
         for _ki, _koid in enumerate(_kk_oids):
