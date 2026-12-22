@@ -17,6 +17,12 @@ import pandas as pd
 import streamlit as st
 
 from core.chat_datagen import fuzzy_match_skus_by_jp_name
+from core.ai_chat_advisor import (
+    execute_cause_diagnosis_query,
+    execute_open_sales_consult_query,
+    execute_sales_mail_draft_query,
+    format_result_for_chat_bubble,
+)
 from core.inventory_calc import (
     compute_pseudo_rt_sku_stock,
     evaluate_four_source_freshness,
@@ -228,10 +234,41 @@ def render_ai_assistant_view(ctx):
                 st.rerun()
 
     # ==========================================================
-    # 上部コマンドバー（st.form 入力欄 ＋ 外側に「💡 質問例を選ぶ」プルダウン横並び）
+    # 表示モード切替（💬 チャットモード（LINE/ChatGPT風・β） ⇔ 🖥️ 分析コックピット（従来））
+    # ==========================================================
+    _UI_MODE_CHAT = "💬 チャットモード（LINE/ChatGPT風・β）"
+    _UI_MODE_COCKPIT = "🖥️ 分析コックピット（従来）"
+    _pend_ui_m = st.session_state.pop("_ai_pending_ui_mode", None)
+    if _pend_ui_m in (_UI_MODE_CHAT, _UI_MODE_COCKPIT):
+        st.session_state["ai_view_ui_mode_v1"] = _pend_ui_m
+    if st.session_state.get("ai_view_ui_mode_v1") not in (_UI_MODE_CHAT, _UI_MODE_COCKPIT):
+        st.session_state["ai_view_ui_mode_v1"] = _UI_MODE_CHAT if not is_stock_quick_mode else _UI_MODE_COCKPIT
+
+    _mcol1, _mcol2 = st.columns([3.8, 1.4])
+    with _mcol1:
+        _cur_ui_mode = st.radio(
+            "表示スタイル切替",
+            [_UI_MODE_CHAT, _UI_MODE_COCKPIT],
+            horizontal=True,
+            key="ai_view_ui_mode_v1",
+            label_visibility="collapsed",
+        )
+    with _mcol2:
+        if _cur_ui_mode == _UI_MODE_CHAT and hist:
+            if st.button("🧹 会話をリセット", key="ai_chat_reset_top_btn", use_container_width=True):
+                st.session_state["ai_ast_history"] = []
+                st.session_state["ai_ast_active_idx"] = -1
+                st.rerun()
+    is_chat_ui_mode = (_cur_ui_mode == _UI_MODE_CHAT) and (not is_stock_quick_mode)
+
+    # ==========================================================
+    # 上部コマンドバー（コックピットモード時のみ表示。チャットモード時は下部の st.chat_input を使用）
     # ==========================================================
     _AI_SAMPLE_PROMPTS = [
         "（質問例を選ぶ...）",
+        "【原因診断】和気産業の売上が落ちてる理由と対策を教えて",
+        "【メール】和気産業におすすめの提案メールを作って",
+        "【相談】今月なにを売ればいい？",
         "【JAN】4962644664603 の在庫と詳細",
         "【在庫】防災トイレの在庫数",
         "【口語】和気産業の単価いくら？",
@@ -257,40 +294,41 @@ def render_ai_assistant_view(ctx):
 
     quick_trigger = None
     force_fresh_query = False
-    col_cmd_form, col_cmd_ex = st.columns([5.15, 2.0])
-    with col_cmd_form:
-        with st.form("ai_cmd_search_form", clear_on_submit=False, border=False):
-            fc1, fc2, fc3 = st.columns([3.0, 1.15, 1.0])
-            with fc1:
-                typed_q = st.text_input(
-                    "質問・指示",
-                    key="ai_cmd_query_input",
-                    placeholder="例：4962644664603 ／ 防災トイレの在庫ある？ ／ 和気産業の単価いくら？ ／ 1位の商品の在庫は？",
-                    label_visibility="collapsed",
-                )
-            with fc2:
-                keep_ctx_chk = st.checkbox(
-                    "🔗 今の結果を深掘り",
-                    value=bool(prev_ctx_obj),
-                    disabled=not bool(prev_ctx_obj),
-                    key="ai_cmd_keep_ctx",
-                    help="ONにすると、現在表示中の分析条件を引き継いで絞り込み・並べ替えします。別テーマを調べる時はOFFにしてください。",
-                )
-            with fc3:
-                submitted_q = st.form_submit_button("🚀 分析・作成", type="primary", use_container_width=True)
-    with col_cmd_ex:
-        st.selectbox(
-            "💡 質問例を選ぶ",
-            _AI_SAMPLE_PROMPTS,
-            key="ai_sample_q_sel",
-            on_change=_on_pick_ai_sample_prompt,
-            label_visibility="collapsed",
-            help="質問例を選ぶと左の入力欄にセットされます（商品名や数量を書き換えてEnterまたは「分析・作成」を押してください）",
-        )
+    if not is_chat_ui_mode:
+        col_cmd_form, col_cmd_ex = st.columns([5.15, 2.0])
+        with col_cmd_form:
+            with st.form("ai_cmd_search_form", clear_on_submit=False, border=False):
+                fc1, fc2, fc3 = st.columns([3.0, 1.15, 1.0])
+                with fc1:
+                    typed_q = st.text_input(
+                        "質問・指示",
+                        key="ai_cmd_query_input",
+                        placeholder="例：和気産業の売上が落ちてる理由と対策 ／ 提案メールを作って ／ 4962644664603",
+                        label_visibility="collapsed",
+                    )
+                with fc2:
+                    keep_ctx_chk = st.checkbox(
+                        "🔗 今の結果を深掘り",
+                        value=bool(prev_ctx_obj),
+                        disabled=not bool(prev_ctx_obj),
+                        key="ai_cmd_keep_ctx",
+                        help="ONにすると、現在表示中の分析条件を引き継いで絞り込み・並べ替えします。別テーマを調べる時はOFFにしてください。",
+                    )
+                with fc3:
+                    submitted_q = st.form_submit_button("🚀 分析・作成", type="primary", use_container_width=True)
+        with col_cmd_ex:
+            st.selectbox(
+                "💡 質問例を選ぶ",
+                _AI_SAMPLE_PROMPTS,
+                key="ai_sample_q_sel",
+                on_change=_on_pick_ai_sample_prompt,
+                label_visibility="collapsed",
+                help="質問例を選ぶと左の入力欄にセットされます（商品名や数量を書き換えてEnterまたは「分析・作成」を押してください）",
+            )
 
-    if submitted_q and typed_q and typed_q.strip():
-        quick_trigger = typed_q.strip()
-        force_fresh_query = not keep_ctx_chk
+        if submitted_q and typed_q and typed_q.strip():
+            quick_trigger = typed_q.strip()
+            force_fresh_query = not keep_ctx_chk
 
     # ==========================================================
     # クエリ実行＆履歴追加（追加後は最新をアクティブ表示）
@@ -366,6 +404,59 @@ def render_ai_assistant_view(ctx):
                 "draft_text": "",
                 "notebook_md": "",
             }
+        elif intent == "mail_draft":
+            grp_targets, grp_disp, _ = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust) if cand_customers else ([], "", [])
+            result = execute_sales_mail_draft_query(
+                active_prompt,
+                df,
+                parsed["s_ym"],
+                parsed["e_ym"],
+                customers=grp_targets or cand_customers,
+                exact_skus=parsed["exact_skus"],
+                prefix_skus=parsed["prefix_skus"],
+                product_keywords=parsed["product_keywords"],
+                staff_name=active_bookmark_staff or "営業担当",
+                logi_inv_map=logi_inv_map,
+                jan_title_dict=jan_title_dict,
+                jan_master_dict=jan_master_dict,
+                member_cust_sku_map=member_cust_sku_map,
+                member_default_min_map=member_default_min_map,
+                norm_comp_fn=_norm_comp_key_strict,
+            )
+        elif intent == "cause_diagnosis":
+            grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust) if cand_customers else ([], "", [])
+            result = execute_cause_diagnosis_query(
+                df,
+                parsed["s_ym"],
+                parsed["e_ym"],
+                parsed["ly_s_ym"],
+                parsed["ly_e_ym"],
+                parsed["period_label"],
+                customers=grp_targets or cand_customers,
+                exact_skus=parsed["exact_skus"],
+                prefix_skus=parsed["prefix_skus"],
+                product_keywords=parsed["product_keywords"],
+                staff_filter=parsed["staff"],
+                logi_inv_map=logi_inv_map,
+                jan_title_dict=jan_title_dict,
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
+            if grp_alts:
+                result["alt_customers"] = grp_alts
+        elif intent == "open_consult":
+            result = execute_open_sales_consult_query(
+                active_prompt,
+                df,
+                parsed["s_ym"],
+                parsed["e_ym"],
+                parsed["ly_s_ym"],
+                parsed["ly_e_ym"],
+                parsed["period_label"],
+                staff_filter=parsed["staff"],
+                logi_inv_map=logi_inv_map,
+                jan_title_dict=jan_title_dict,
+                exclude_smilekids=parsed["exclude_smilekids"],
+            )
         elif intent == "meeting_prep":
             grp_targets, grp_disp, grp_alts = _resolve_target_customer_group(cand_customers, active_prompt, override_customer=ov_cust)
             result = build_customer_ace_dossier(
@@ -746,6 +837,123 @@ def render_ai_assistant_view(ctx):
         hist = st.session_state["ai_ast_history"]
 
     # ==========================================================
+    # 💬 チャットモード（LINE / ChatGPT 風の吹き出し会話＋下部固定入力欄）
+    # ==========================================================
+    if is_chat_ui_mode:
+        if not hist:
+            with st.chat_message("assistant"):
+                st.markdown(
+                    "こんにちは！**AI営業参謀（完全無料・社外送信ゼロ）**です。\n\n"
+                    "下の入力欄に話しかけるだけで、**売上30万行・在庫・登録単価**から即座に分析・原因診断・提案メール作成まで行います。\n"
+                    "まずは下のボタンをタップして試してみてください👇"
+                )
+                _starter_prompts = [
+                    ("🔍 売上減少の原因と対策を聞く", "和気産業の売上が落ちてる理由と対策を教えて"),
+                    ("✉️ おすすめ提案メールを作成", "和気産業におすすめの提案メールを作って"),
+                    ("🧭 今月なにを売ればいい？", "今月なにを売ればいい？"),
+                    ("📦 JANコードで在庫＆詳細照会", "4962644664603 の在庫と詳細"),
+                ]
+                _sc_row1 = st.columns(2)
+                for _si, (_slbl, _sprompt) in enumerate(_starter_prompts):
+                    with _sc_row1[_si % 2]:
+                        if st.button(_slbl, key=f"ai_chat_starter_{_si}", use_container_width=True):
+                            st.session_state["_ai_pending_prompt"] = _sprompt
+                            st.session_state["_ai_pending_fresh"] = True
+                            st.rerun()
+        else:
+            for _ci, _ch in enumerate(hist):
+                _c_q = str(_ch.get("query", ""))
+                _c_p = _ch.get("parsed") or {}
+                _c_r = _ch.get("result") or {}
+                _c_ts = str(_ch.get("ts", ""))
+                _is_last = (_ci == len(hist) - 1)
+
+                with st.chat_message("user"):
+                    st.markdown(f"{_c_q}  \n<span style='font-size:11px; color:#64748b;'>{_c_ts}</span>", unsafe_allow_html=True)
+
+                with st.chat_message("assistant"):
+                    _reply_md, _q_chips = format_result_for_chat_bubble(_c_q, _c_p, _c_r)
+                    if _c_p.get("inherited_note"):
+                        st.caption(f"🔗 {_c_p['inherited_note']}（期間：{_c_p.get('period_label', '')}）")
+                    for _rn_c in (_c_p.get("resolution_notes") or _c_r.get("resolution_notes") or [])[:2]:
+                        st.caption(f"💡 {_rn_c}")
+                    st.markdown(_reply_md)
+
+                    # メール本文ドラフトがある場合はそのままコピー可能なコード枠を表示
+                    if _c_r.get("draft_text"):
+                        st.markdown("**📋 作成メール本文（右上のコピーボタンでそのまま貼り付けOK）**")
+                        st.code(str(_c_r["draft_text"]), language="text")
+
+                    # 詳細テーブルは最新ターンのみ展開（過去ターンは折りたたんで会話をスッキリ維持）
+                    _c_df = _c_r.get("df")
+                    _c_tabs = [(tl, td) for tl, td in (_c_r.get("tabs") or []) if isinstance(td, pd.DataFrame) and not td.empty]
+                    if _c_tabs:
+                        with st.expander(f"📊 根拠データを見る（{_c_tabs[0][0]} ほか計{len(_c_tabs)}表）", expanded=_is_last and not bool(_c_r.get("draft_text"))):
+                            if len(_c_tabs) == 1:
+                                render_universal_table(_c_tabs[0][1].head(50), max_h=280)
+                            else:
+                                _ct_ui = st.tabs([tl for tl, _ in _c_tabs[:4]])
+                                for _ti, (_, _td) in enumerate(_c_tabs[:4]):
+                                    with _ct_ui[_ti]:
+                                        render_universal_table(_td.head(50), max_h=280)
+                    elif isinstance(_c_df, pd.DataFrame) and not _c_df.empty:
+                        with st.expander(f"📊 根拠データを見る（{len(_c_df):,}件）", expanded=_is_last):
+                            render_universal_table(_c_df.head(50), max_h=280)
+
+                    # 最新ターンのみ：クイック返信チップ＆業務画面直結・コックピット切替ボタンを表示
+                    if _is_last:
+                        if _q_chips:
+                            _qc_cols = st.columns(min(len(_q_chips), 3))
+                            for _qi, (_qlbl, _qtxt, _qfr) in enumerate(_q_chips[:3]):
+                                with _qc_cols[_qi]:
+                                    if st.button(_qlbl, key=f"ai_chat_qr_{_ci}_{_qi}", use_container_width=True):
+                                        st.session_state["_ai_pending_prompt"] = _qtxt
+                                        st.session_state["_ai_pending_fresh"] = _qfr
+                                        st.rerun()
+
+                        _ch_cust = (_c_p.get("customers") or (_c_r.get("top_customers") or [""]))[0]
+                        _ch_skus = list(_c_p.get("exact_skus") or _c_r.get("top_skus") or [])[:5]
+                        _ba1, _ba2, _ba3, _ba4 = st.columns([1.2, 1.2, 1.2, 1.4])
+                        with _ba1:
+                            if (_ch_cust or _ch_skus) and st.button("📝 見積を作成", key=f"ai_chat_to_q_{_ci}", use_container_width=True):
+                                st.session_state["_ai_transfer_to_quote"] = {
+                                    "tab": "quote",
+                                    "company": str(_ch_cust),
+                                    "items": [{"sku": s, "qty": int(_c_p.get("req_qty") or 1), "price": None} for s in _ch_skus],
+                                }
+                                st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                                st.rerun()
+                        with _ba2:
+                            if (_ch_cust or _ch_skus) and st.button("🏷️ 価格CSVへ", key=f"ai_chat_to_lot_{_ci}", use_container_width=True):
+                                st.session_state["_ai_transfer_to_quote"] = {
+                                    "tab": "lot",
+                                    "company": str(_ch_cust),
+                                    "raw_text": "\n".join(str(s) for s in _ch_skus),
+                                }
+                                st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                                st.rerun()
+                        with _ba3:
+                            if _ch_skus and st.button("📦 発注検討表", key=f"ai_chat_to_proc_{_ci}", use_container_width=True):
+                                st.session_state["_jump_proc_sku"] = str(_ch_skus[0])
+                                st.session_state["active_view_mode"] = "📦 発注検討表"
+                                st.rerun()
+                        with _ba4:
+                            if st.button("🖥️ 詳細コックピットで見る（PPTX/グラフ）", key=f"ai_chat_to_cockpit_{_ci}", use_container_width=True):
+                                st.session_state["ai_ast_active_idx"] = _ci
+                                st.session_state["_ai_pending_ui_mode"] = _UI_MODE_COCKPIT
+                                st.rerun()
+
+        _chat_user_msg = st.chat_input(
+            "何でも相談してください（例：和気産業の売上が落ちてる理由と対策を教えて ／ 提案メールを作って ／ JANコード）",
+            key="ai_chat_bottom_input_v1",
+        )
+        if _chat_user_msg and _chat_user_msg.strip():
+            st.session_state["_ai_pending_prompt"] = _chat_user_msg.strip()
+            st.session_state["_ai_pending_fresh"] = False
+            st.rerun()
+        st.stop()
+
+    # ==========================================================
     # 初期ウェルカム画面（履歴が空のとき：一発スタートは初期閉じexpanderに格納）
     # ==========================================================
     if not hist:
@@ -1048,6 +1256,10 @@ def render_ai_assistant_view(ctx):
         )
     elif res.get("summary_md"):
         st.markdown(res["summary_md"])
+
+    if res.get("draft_text"):
+        st.markdown("##### ✉️ 作成メール本文（右上のコピーボタンからそのまま貼り付けOK）")
+        st.code(str(res["draft_text"]), language="text")
 
     # 2.2) 💬 会話を広げる「次の2手目」ワンクリック提案バー（打たずに分析をどんどん展開！）
     if not res.get("is_proposal_docs") and (cur_parsed.get("intent") != "not_found"):

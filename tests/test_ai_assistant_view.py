@@ -929,6 +929,91 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertEqual(p_f2["intent"], "customer_price")
         self.assertIn("株式会社テスト商事", p_f2["customers"])
 
+    def test_advisor_cause_diagnosis_mail_draft_safety_and_open_consult(self):
+        """A+Bチャット機能：原因診断(数量/単価分解)・社外安全メール(原価/粗利/他社名除外)・オープン相談・吹き出し整形を検証"""
+        from core.ai_chat_advisor import (
+            execute_cause_diagnosis_query,
+            execute_open_sales_consult_query,
+            execute_sales_mail_draft_query,
+            format_result_for_chat_bubble,
+        )
+
+        df = pd.DataFrame([
+            # 前年同期：テスト商事が TST-01 を100個(10万円)購入
+            {"年月": "2025年11月", "担当者": "水原", "得意先名": "株式会社テスト商事", "商品コード": "TST-01", "商品名": "テスト防災セット", "数量": 100, "金額": 100000, "粗利額": 45000},
+            # 当期：テスト商事は TST-01 ゼロ（離脱）、他社(シークレット販売株式会社)は TST-02 を爆売れ
+            {"年月": "2026年11月", "担当者": "水原", "得意先名": "株式会社テスト商事", "商品コード": "TST-03", "商品名": "テストライト", "数量": 10, "金額": 10000, "粗利額": 4000},
+            {"年月": "2026年11月", "担当者": "小泉", "得意先名": "シークレット販売株式会社", "商品コード": "TST-02", "商品名": "テスト売れ筋トイレ", "数量": 300, "金額": 450000, "粗利額": 220000},
+        ])
+        common = dict(
+            all_customers=df["得意先名"].unique().tolist(),
+            all_skus=df["商品コード"].unique().tolist(),
+            all_staffs=["水原", "小泉"],
+            valid_ym=["2025年11月", "2026年11月"],
+            latest_ym="2026年11月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text(x) for x in df["商品名"].unique()],
+        )
+        inv_map = {
+            "TST-01": {"good_qty": 150, "name": "テスト防災セット"},
+            "TST-02": {"good_qty": 500, "name": "テスト売れ筋トイレ"},
+            "TST-03": {"good_qty": 80, "name": "テストライト"},
+        }
+        jan_map = {"TST-02": "4900000999999"}
+        title_map = {"TST-01": "テスト防災セット", "TST-02": "テスト売れ筋トイレ", "TST-03": "テストライト"}
+
+        # 1) 原因診断＆対策
+        p_cd = parse_sales_query("テスト商事の売上が落ちてる理由と対策を教えて", **common)
+        self.assertEqual(p_cd["intent"], "cause_diagnosis")
+        res_cd = execute_cause_diagnosis_query(
+            df, "2026年07月", "2026年11月", "2025年07月", "2025年11月", "今期",
+            customers=p_cd["customers"], logi_inv_map=inv_map, jan_title_dict=title_map,
+        )
+        self.assertIn("TST-01", res_cd["top_skus"])
+        self.assertIn("今年注文ゼロ", res_cd["chat_reply_md"])
+        self.assertIn("数量要因", res_cd["chat_reply_md"])
+        self.assertTrue(len(res_cd["quick_replies"]) >= 1)
+
+        # 2) 社外安全メール自動作成（直前の会話から引き継ぎも検証＆原価/粗利/他社名ゼロ保証）
+        p_ml = parse_sales_query(
+            "おすすめの提案メールを作って",
+            prev_context={"parsed": p_cd, "top_customers": res_cd["top_customers"], "top_skus": []},
+            **common,
+        )
+        self.assertEqual(p_ml["intent"], "mail_draft")
+        self.assertIn("株式会社テスト商事", p_ml["customers"])
+        res_ml = execute_sales_mail_draft_query(
+            "おすすめの提案メールを作って", df, "2026年07月", "2026年11月",
+            customers=p_ml["customers"],
+            staff_name="水原",
+            logi_inv_map=inv_map,
+            jan_title_dict=title_map,
+            jan_master_dict=jan_map,
+            member_default_min_map={"TST-02": 1200},
+        )
+        body = res_ml["draft_text"]
+        self.assertIn("件名：", body)
+        self.assertIn("株式会社テスト商事", body)
+        self.assertIn("TST-02", body)
+        self.assertIn("4900000999999", body)
+        # 社外秘ガード：原価・粗利・他社名が1文字も入らないこと
+        for forbidden in ("原価", "粗利", "シークレット販売"):
+            self.assertNotIn(forbidden, body)
+
+        # 3) オープン営業相談
+        p_oc = parse_sales_query("今月なにを売ればいい？", **common)
+        self.assertEqual(p_oc["intent"], "open_consult")
+        res_oc = execute_open_sales_consult_query(
+            "今月なにを売ればいい？", df, "2026年07月", "2026年11月", "2025年07月", "2025年11月", "今期",
+            logi_inv_map=inv_map, jan_title_dict=title_map,
+        )
+        self.assertIn("TST-02", res_oc["top_skus"])
+
+        # 4) チャット吹き出し整形
+        md_out, chips_out = format_result_for_chat_bubble("テスト", p_cd, res_cd)
+        self.assertIn("要因診断", md_out)
+        self.assertTrue(len(chips_out) >= 1)
+
 
 if __name__ == "__main__":
     unittest.main()

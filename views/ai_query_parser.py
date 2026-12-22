@@ -998,6 +998,19 @@ def parse_sales_query(
     has_price_disp_kw = any(k in q for k in ("単価バラつき", "単価ばらつき", "単価格差", "価格統制", "安売り", "安く売って", "卸単価が安"))
     has_cross_sell_kw = any(k in q for k in ("一緒に売れる", "ついで買い", "セット売れ", "セット提案", "併売", "クロスセル", "合わせ買い"))
     has_seasonal_kw = any(k in q for k in ("季節先取り", "ヒット予告", "来月売れる", "再来月売れる", "来月の売れ筋", "季節予告", "先行案内"))
+    has_mail_draft_kw = (
+        ("メール" in q or "文面" in q)
+        and any(k in q for k in ("作って", "作成", "書いて", "案", "ドラフト", "下書き", "提案", "フォロー", "値上げ", "改定", "お礼", "案内"))
+    )
+    has_cause_diag_kw = (
+        any(k in q for k in ("理由", "原因", "なぜ", "なんで", "どうして", "対策", "挽回策", "どうすれば"))
+        and any(k in q for k in ("落ち", "下が", "減", "悪い", "不振", "売れてない", "売れていない", "売れな", "伸び悩", "売上", "挽回", "対策"))
+    )
+    has_open_consult_kw = any(k in q for k in (
+        "なにを売れ", "何を売れ", "何売れ", "どこに営業", "どの会社に営業",
+        "粗利を上げ", "利益を上げ", "在庫が余", "在庫余", "余ってる在庫",
+        "おすすめ教えて", "何から売", "相談", "アドバイス",
+    ))
     trend_direction = "both" if has_both_trend_kw else ("down" if has_down_word else "up")
     trend_metric = "qty" if has_qty_word else "sales"
     proposal_mode = "proposed_but_slow" if has_proposed_slow_kw else ("unproposed" if has_unproposed_kw else "recommend")
@@ -1051,6 +1064,7 @@ def parse_sales_query(
         elif (not has_new_prod) and (not unresolved_terms) and (
             top_n is not None or bool(metric_filters) or sort_explicit or bool(axes) or exclude_sk
             or has_inv_kw or has_price_kw or has_trend_mover_kw or has_price_disp_kw or has_cross_sell_kw
+            or has_mail_draft_kw or has_cause_diag_kw
             or (period_explicit and (prev_had_prod or prev_had_cust))
         ):
             # ただし「今期で売れ数が100個以下の商品」のように新規の期間＋数値条件＋対象エンティティが揃っている場合は独立検索として扱う
@@ -1084,9 +1098,11 @@ def parse_sales_query(
                     exact_skus = list(prev_p.get("exact_skus") or [])
                 if not prefix_skus:
                     prefix_skus = list(prev_p.get("prefix_skus") or [])
-        # 2) 在庫深掘り（「これの在庫は？」）で商品条件が無ければ前の上位品番を引き継ぐ
-        if has_inv_kw and not (exact_skus or prefix_skus or product_keywords) and prev_top_skus:
-            exact_skus = list(prev_top_skus[:10])
+        # 2) 在庫深掘り（「これの在庫は？」）やメール作成（「それで提案メール作って」）で商品条件が無ければ前の上位品番を引き継ぐ
+        if (has_inv_kw or has_mail_draft_kw) and not (exact_skus or prefix_skus or product_keywords) and prev_top_skus:
+            exact_skus = list(prev_top_skus[:5 if has_mail_draft_kw else 10])
+        if (has_mail_draft_kw or has_cause_diag_kw) and (not matched_customers) and prev_top_custs:
+            matched_customers = [prev_top_custs[0]]
         # 3) 得意先・担当者・スマイルキッズ除外の引き継ぎ
         if (not matched_customers) and prev_had_cust and not has_new_prod:
             matched_customers = list(prev_p.get("customers") or [])
@@ -1118,10 +1134,19 @@ def parse_sales_query(
     has_prod_target = bool(exact_skus or prefix_skus or product_keywords)
     has_compare_kw = any(k in q for k in ("比較", "見比べ", "比べ", "並べ", "vs", "VS"))
 
-    # 意図の決定（商品提案資料・4大必殺機能・複数品番比較・ブリーフィング・リピート切れ・増減同時/急落急伸・新商品・提案/未提案・数値条件を優先）
-    if has_prop_board_kw and not has_price_kw and not has_price_disp_kw:
+    # 意図の決定（メール自動作成・原因診断・商品提案資料・4大必殺機能・複数品番比較・ブリーフィング・リピート切れ・増減同時/急落急伸・新商品・提案/未提案・数値条件を優先）
+    if has_mail_draft_kw:
+        intent = "mail_draft"
+        def_p = "1y"
+    elif has_cause_diag_kw and not metric_filters:
+        intent = "cause_diagnosis"
+        def_p = "fy"
+    elif has_prop_board_kw and not has_price_kw and not has_price_disp_kw:
         intent = "proposal_docs"
         def_p = "month"
+    elif has_open_consult_kw and not matched_customers and not has_prod_target and not metric_filters and not has_briefing_kw:
+        intent = "open_consult"
+        def_p = "fy"
     elif has_meeting_prep_kw and matched_customers:
         intent = "meeting_prep"
         def_p = "1y"
