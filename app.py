@@ -1037,7 +1037,13 @@ def find_file_multidir(filename_pattern, exclude_substr=None):
             if d and os.path.exists(d):
                 fl = glob.glob(os.path.join(d, filename_pattern))
                 if fl:
-                    fl = [f for f in fl if not os.path.basename(f).startswith(("~$", ".~"))]
+                    _is_xls_pat = ".xls" in str(filename_pattern or "").lower()
+                    fl = [
+                        f for f in fl
+                        if not os.path.basename(f).startswith(("~$", ".~"))
+                        and not os.path.basename(f).lower().endswith((".drive_mtime", ".tmp", ".part", ".bak", ".lock"))
+                        and ((not _is_xls_pat) or os.path.basename(f).lower().endswith((".xlsx", ".xls", ".xlsm")))
+                    ]
                 if excl_list and fl:
                     fl = [f for f in fl if not any(ex in os.path.basename(f) for ex in excl_list)]
                 for f in fl:

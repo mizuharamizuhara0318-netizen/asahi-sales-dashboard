@@ -407,6 +407,47 @@ class TestQuotationView(unittest.TestCase):
         self.assertEqual(out_del, [])
         self.assertEqual(called_save, [])
 
+    def test_find_file_multidir_ignores_drive_mtime_sidecar(self):
+        """order_r（マスター）.xlsx.drive_mtime が本体より新しい時刻でも本体.xlsxのみ返すことを検証"""
+        import ast, glob, os, tempfile
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+        with tempfile.TemporaryDirectory() as td:
+            real_xlsx = os.path.join(td, "order_r（マスター）.xlsx")
+            sidecar = os.path.join(td, "order_r（マスター）.xlsx.drive_mtime")
+            with open(real_xlsx, "wb") as fp:
+                fp.write(b"dummy")
+            os.utime(real_xlsx, (1700000000, 1700000000))
+            with open(sidecar, "w", encoding="utf-8") as fp:
+                fp.write("2026-12-21T08:00:00Z")
+            os.utime(sidecar, (1800000000, 1800000000))
+
+            class _DummySt:
+                @staticmethod
+                def cache_data(**kwargs):
+                    return lambda fn: fn
+
+            ns = {
+                "st": _DummySt,
+                "os": os,
+                "glob": glob,
+                "LOCAL_MEETING_MODE": False,
+                "BASE_SHARE": "/nonexistent_share",
+                "GDRIVE_SYNC_DIR": td,
+                "BASE_DIR": td,
+                "OTHER_DATA_DIR": "/nonexistent_other",
+            }
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name == "find_file_multidir":
+                    exec(ast.get_source_segment(src, node), ns)
+                    break
+
+            picked, mt = ns["find_file_multidir"]("*order_r*マスター*.xls*")
+            self.assertEqual(picked, real_xlsx)
+            self.assertEqual(int(mt), 1700000000)
+
 
 if __name__ == "__main__":
     unittest.main()
