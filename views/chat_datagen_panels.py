@@ -31,6 +31,14 @@ from core.inventory_calc import (
     evaluate_four_source_freshness,
     sanitize_b2b_orders_for_rt_stock,
 )
+from core.quote_excel_import import (
+    _cell_to_clean_str,
+    build_column_select_options,
+    col_index_to_excel_letter,
+    detect_sheet_and_columns,
+    extract_quote_items_from_sheet,
+    read_uploaded_spreadsheet_sheets,
+)
 from core.normalizers import _now_jst_safe, clean_num
 
 
@@ -1817,3 +1825,327 @@ def render_quote_copilot_assistant_panel(
                                 render_universal_table_fn(td, max_h=300)
                             else:
                                 st.dataframe(td, use_container_width=True, hide_index=True)
+
+
+def render_quote_excel_import_panel(
+    *,
+    s_key,
+    all_calc_codes,
+    est_cust_options,
+    cust_lookup=None,
+    jan_master_dict,
+    jan_title_dict,
+    excluded_skus,
+    norm_comp_fn,
+    get_sku_details_fn,
+    render_universal_table_fn=None,
+    k_items="",
+    k_ver="",
+    current_comp="",
+    load_presets_fn=None,
+    save_preset_fn=None,
+    delete_preset_fn=None,
+):
+    """
+    📥 簡易見積タブ上部：
+    『Excel / CSVファイルを取り込んで見積作成（形式バラバラOK・画面上で1クリック列補正・会社別プリセット記憶）』パネル
+    """
+    with st.expander("📥 Excel / CSVファイルから自動見積作成（形式バラバラOK・会社別プリセット記憶）", expanded=False):
+        st.caption(
+            "取引先からもらったExcel（.xlsx / .xls）やCSVをそのままドロップするだけで、"
+            "JAN・品番・数量列を自動判定します。列がズレた場合は下のプルダウンで選び直し、会社別に記憶できます。"
+        )
+
+        # 会社別プリセット一覧をセッションに保持（Drive共有対応）
+        _pk_cache = "_quote_excel_presets_cache_v1"
+        if _pk_cache not in st.session_state:
+            try:
+                st.session_state[_pk_cache] = load_presets_fn(prefer_drive=True) if callable(load_presets_fn) else {}
+            except TypeError:
+                st.session_state[_pk_cache] = load_presets_fn() if callable(load_presets_fn) else {}
+            except Exception:
+                st.session_state[_pk_cache] = {}
+        presets_dict = st.session_state.get(_pk_cache) or {}
+
+        up_f = st.file_uploader(
+            "見積依頼のExcel / CSVをドラッグ＆ドロップ",
+            type=["xlsx", "xlsm", "xls", "csv"],
+            key=f"qxl_uploader_{s_key}",
+            label_visibility="collapsed",
+        )
+        if up_f is None:
+            if presets_dict:
+                st.caption(f"💾 記憶済みの会社別プリセット（{len(presets_dict)}件）：" + " / ".join(sorted(presets_dict.keys())[:8]))
+            return
+
+        raw_bytes = up_f.getvalue()
+        f_sig = f"{up_f.name}|{len(raw_bytes)}|{hashlib.md5(raw_bytes[:8192]).hexdigest()}"
+        _parsed_cache_k = f"_qxl_file_parsed_{s_key}"
+        cached_f = st.session_state.get(_parsed_cache_k)
+        if not isinstance(cached_f, dict) or cached_f.get("sig") != f_sig:
+            sheets = read_uploaded_spreadsheet_sheets(raw_bytes, filename=up_f.name)
+            if not sheets:
+                st.error("⚠️ ファイルを読み込めませんでした。パスワード保護や破損がないか確認してください。")
+                return
+            det = detect_sheet_and_columns(
+                sheets,
+                filename=up_f.name,
+                all_skus=all_calc_codes,
+                jan_master_dict=jan_master_dict,
+                jan_title_dict=jan_title_dict,
+                excluded_skus=excluded_skus,
+                company_candidates=est_cust_options,
+                cust_lookup=cust_lookup,
+                norm_comp_fn=norm_comp_fn,
+            )
+            st.session_state[_parsed_cache_k] = {"sig": f_sig, "sheets": sheets, "det": det, "name": up_f.name}
+            # 新しいファイルになったら自動判定値を初期セット（一致する会社プリセットがあれば自動適用！）
+            best_sn = det["best_sheet"]
+            bm = (det["sheets_meta"] or {}).get(best_sn) or {}
+            auto_preset = None
+            det_comp = det.get("company") or current_comp or ""
+            if det_comp and det_comp in presets_dict:
+                auto_preset = det_comp
+            elif det_comp:
+                _dn = re.sub(r'[\s\u3000]+', '', str(det_comp))
+                for _pn in presets_dict.keys():
+                    if _pn and (_pn in det_comp or _dn in re.sub(r'[\s\u3000]+', '', _pn)):
+                        auto_preset = _pn
+                        break
+            use_cfg = presets_dict.get(auto_preset) if auto_preset else {}
+            init_sn = use_cfg.get("sheet_name") if (use_cfg.get("sheet_name") in sheets) else best_sn
+            st.session_state[f"qxl_sheet_{s_key}"] = init_sn
+            st.session_state[f"qxl_hdr_{s_key}"] = int(use_cfg["header_row"]) if ("header_row" in use_cfg and use_cfg["header_row"] is not None) else int(bm.get("header_row", 0))
+            st.session_state[f"qxl_jan_{s_key}"] = use_cfg.get("jan_col", bm.get("jan_col"))
+            st.session_state[f"qxl_sku_{s_key}"] = use_cfg.get("sku_col", bm.get("sku_col"))
+            st.session_state[f"qxl_qty_{s_key}"] = use_cfg.get("qty_col", bm.get("qty_col"))
+            st.session_state[f"qxl_prc_{s_key}"] = use_cfg.get("price_col", bm.get("price_col"))
+            st.session_state[f"qxl_nam_{s_key}"] = use_cfg.get("name_col", bm.get("name_col"))
+            st.session_state[f"qxl_skip0_{s_key}"] = bool(use_cfg.get("skip_zero_qty", True))
+            st.session_state[f"qxl_usep_{s_key}"] = bool(use_cfg.get("use_excel_price", False))
+            st.session_state[f"_qxl_applied_preset_{s_key}"] = auto_preset or ""
+            cached_f = st.session_state[_parsed_cache_k]
+
+        sheets = cached_f["sheets"]
+        det = cached_f["det"]
+        sheet_names = list(sheets.keys())
+        if st.session_state.get(f"qxl_sheet_{s_key}") not in sheet_names:
+            st.session_state[f"qxl_sheet_{s_key}"] = sheet_names[0]
+
+        if st.session_state.get(f"_qxl_applied_preset_{s_key}"):
+            st.info(f"💾 記憶済みプリセット **「{st.session_state[f'_qxl_applied_preset_{s_key}']}」** の列設定を自動適用しました。")
+
+        # プリセット選択＆保存バー
+        pr_names = ["（自動判定のまま）"] + sorted(presets_dict.keys())
+        pc1, pc2, pc3, pc4 = st.columns([1.9, 1.0, 1.9, 1.1])
+        with pc1:
+            sel_preset = st.selectbox("📂 会社別プリセットを呼出", pr_names, key=f"qxl_preset_pick_{s_key}")
+        with pc2:
+            st.write("")
+            if st.button("適用", key=f"qxl_preset_apply_{s_key}", use_container_width=True, disabled=(sel_preset == pr_names[0])):
+                pcfg = presets_dict.get(sel_preset) or {}
+                if pcfg.get("sheet_name") in sheet_names:
+                    st.session_state[f"qxl_sheet_{s_key}"] = pcfg["sheet_name"]
+                if "header_row" in pcfg and pcfg["header_row"] is not None:
+                    st.session_state[f"qxl_hdr_{s_key}"] = int(pcfg["header_row"])
+                for _ck, _sk in (("jan_col", "jan"), ("sku_col", "sku"), ("qty_col", "qty"), ("price_col", "prc"), ("name_col", "nam")):
+                    if _ck in pcfg:
+                        st.session_state[f"qxl_{_sk}_{s_key}"] = pcfg[_ck]
+                st.session_state[f"qxl_skip0_{s_key}"] = bool(pcfg.get("skip_zero_qty", True))
+                st.session_state[f"qxl_usep_{s_key}"] = bool(pcfg.get("use_excel_price", False))
+                st.session_state[f"_qxl_applied_preset_{s_key}"] = sel_preset
+                st.rerun()
+        default_save_nm = str(det.get("company") or current_comp or re.sub(r'\.[^.]+$', '', up_f.name)[:18]).strip()
+        with pc3:
+            save_nm = st.text_input("💾 この列設定を記憶する名前（会社名など）", value=default_save_nm, key=f"qxl_preset_save_nm_{s_key}")
+        with pc4:
+            st.write("")
+            if st.button("💾 記憶", key=f"qxl_preset_save_btn_{s_key}", use_container_width=True, disabled=(not callable(save_preset_fn))):
+                if save_nm.strip():
+                    new_cfg = {
+                        "sheet_name": st.session_state.get(f"qxl_sheet_{s_key}", sheet_names[0]),
+                        "header_row": int(st.session_state.get(f"qxl_hdr_{s_key}", 0)),
+                        "jan_col": st.session_state.get(f"qxl_jan_{s_key}"),
+                        "sku_col": st.session_state.get(f"qxl_sku_{s_key}"),
+                        "name_col": st.session_state.get(f"qxl_nam_{s_key}"),
+                        "qty_col": st.session_state.get(f"qxl_qty_{s_key}"),
+                        "price_col": st.session_state.get(f"qxl_prc_{s_key}"),
+                        "skip_zero_qty": bool(st.session_state.get(f"qxl_skip0_{s_key}", True)),
+                        "use_excel_price": bool(st.session_state.get(f"qxl_usep_{s_key}", False)),
+                    }
+                    updated_p, ok_p = save_preset_fn(save_nm.strip(), new_cfg)
+                    st.session_state[_pk_cache] = updated_p
+                    if ok_p:
+                        st.toast(f"✅ 「{save_nm.strip()}」の列ルールを保存・全員共有しました！")
+                    else:
+                        st.warning("⚠️ ローカル保存しましたが、Googleドライブへの同期に失敗しました。")
+                    st.rerun()
+
+        # シート・ヘッダー行・列割り当ての1クリック補正UI
+        sc1, sc2 = st.columns([1.8, 1.0])
+        with sc1:
+            def _on_sheet_chg():
+                sn_new = st.session_state.get(f"qxl_sheet_{s_key}", sheet_names[0])
+                m_new = (det["sheets_meta"] or {}).get(sn_new) or {}
+                st.session_state[f"qxl_hdr_{s_key}"] = int(m_new.get("header_row", 0))
+                st.session_state[f"qxl_jan_{s_key}"] = m_new.get("jan_col")
+                st.session_state[f"qxl_sku_{s_key}"] = m_new.get("sku_col")
+                st.session_state[f"qxl_qty_{s_key}"] = m_new.get("qty_col")
+                st.session_state[f"qxl_prc_{s_key}"] = m_new.get("price_col")
+                st.session_state[f"qxl_nam_{s_key}"] = m_new.get("name_col")
+
+            sel_sheet = st.selectbox("📄 対象シート", sheet_names, key=f"qxl_sheet_{s_key}", on_change=_on_sheet_chg)
+        cur_rows = sheets.get(sel_sheet) or []
+        max_hdr_opt = min(max(len(cur_rows) - 1, 0), 30)
+        hdr_opts = [-1] + list(range(0, max_hdr_opt + 1))
+        if st.session_state.get(f"qxl_hdr_{s_key}") not in hdr_opts:
+            st.session_state[f"qxl_hdr_{s_key}"] = 0 if 0 in hdr_opts else -1
+        with sc2:
+            sel_hdr = st.selectbox(
+                "📌 見出し行（1行目〜）",
+                hdr_opts,
+                format_func=lambda i: "見出しなし（1行目からデータ）" if i < 0 else f"{i + 1}行目",
+                key=f"qxl_hdr_{s_key}",
+            )
+
+        col_opts = build_column_select_options(cur_rows, sel_hdr)
+        col_ids = [c[0] for c in col_opts]
+        col_lbl_map = dict(col_opts)
+        for _sk_c in ("jan", "sku", "qty", "prc", "nam"):
+            if st.session_state.get(f"qxl_{_sk_c}_{s_key}") not in col_ids:
+                st.session_state[f"qxl_{_sk_c}_{s_key}"] = None
+
+        cc1, cc2, cc3, cc4, cc5 = st.columns(5)
+        with cc1:
+            sel_jan = st.selectbox("JAN列", col_ids, format_func=lambda x: col_lbl_map.get(x, "（指定なし）"), key=f"qxl_jan_{s_key}")
+        with cc2:
+            sel_sku = st.selectbox("品番列", col_ids, format_func=lambda x: col_lbl_map.get(x, "（指定なし）"), key=f"qxl_sku_{s_key}")
+        with cc3:
+            sel_qty = st.selectbox("数量列", col_ids, format_func=lambda x: col_lbl_map.get(x, "（指定なし）"), key=f"qxl_qty_{s_key}")
+        with cc4:
+            sel_prc = st.selectbox("希望単価列(任意)", col_ids, format_func=lambda x: col_lbl_map.get(x, "（指定なし）"), key=f"qxl_prc_{s_key}")
+        with cc5:
+            sel_nam = st.selectbox("商品名列(補助)", col_ids, format_func=lambda x: col_lbl_map.get(x, "（指定なし）"), key=f"qxl_nam_{s_key}")
+
+        oc1, oc2 = st.columns(2)
+        with oc1:
+            skip_zero = st.checkbox("数量が空欄・0の行はスキップ（カタログ一覧表に便利）", key=f"qxl_skip0_{s_key}")
+        with oc2:
+            use_xl_p = st.checkbox("Excelの単価列を優先反映（OFFなら社別ロット/ランク単価を自動計算）", key=f"qxl_usep_{s_key}")
+
+        # リアルタイム抽出＆プレビュー
+        extracted = extract_quote_items_from_sheet(
+            cur_rows,
+            header_row=sel_hdr,
+            jan_col=sel_jan,
+            sku_col=sel_sku,
+            name_col=sel_nam,
+            qty_col=sel_qty,
+            price_col=sel_prc,
+            skip_zero_qty=skip_zero,
+            use_excel_price=use_xl_p,
+            all_skus=all_calc_codes,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            excluded_skus=excluded_skus,
+        )
+        ex_items = extracted["items"]
+        ex_vars = extracted["variant_choices"]
+        ex_unres = extracted["unresolved_rows"]
+        ex_skip0 = extracted["skipped_zero_count"]
+
+        tgt_comp_prev = det.get("company") or current_comp or ""
+        if ex_items or ex_vars:
+            comp_disp_s = f" ／ 推定得意先: **{tgt_comp_prev}**" if tgt_comp_prev else ""
+            st.success(
+                f"✅ **{len(ex_items)}品目** を自動認識"
+                + (f"（＋カラー選択候補 {len(ex_vars)}件）" if ex_vars else "")
+                + (f" ／ 数量0・空欄スキップ {ex_skip0}行" if ex_skip0 else "")
+                + comp_disp_s
+            )
+            if ex_items:
+                prev_rows = []
+                for it_e in ex_items:
+                    sk_e = it_e["sku"]
+                    q_e = int(it_e["qty"])
+                    pn_e, pj_e, pp_e, pc_e, _, pr_e = get_sku_details_fn(sk_e, "AUTO", tgt_comp_prev)
+                    use_p_e = int(it_e["price"]) if (it_e.get("price") is not None and int(it_e["price"]) > 0) else int(pp_e)
+                    rk_e = "手動入力(Excel)" if (it_e.get("price") is not None and int(it_e["price"]) > 0) else pr_e
+                    prev_rows.append({
+                        "一致方法": it_e["match_type"],
+                        "商品コード": sk_e,
+                        "商品名": pn_e,
+                        "JANコード": re.sub(r"\.0+$", "", str(pj_e or (jan_master_dict or {}).get(sk_e, "") or "").strip()) or "-",
+                        "数量": q_e,
+                        "適用予定単価": use_p_e,
+                        "適用ランク": rk_e,
+                        "金額": q_e * use_p_e,
+                    })
+                prev_df = pd.DataFrame(prev_rows)
+                if render_universal_table_fn:
+                    render_universal_table_fn(prev_df, max_h=240)
+                else:
+                    st.dataframe(prev_df, use_container_width=True, hide_index=True)
+
+            if ex_unres:
+                st.warning(f"⚠️ 読み取れなかった行（{len(ex_unres)}件）：" + " / ".join(ex_unres[:5]))
+
+            ab1, ab2 = st.columns(2)
+            with ab1:
+                go_rep = st.button(f"⚡ この {len(ex_items) + len(ex_vars)}件 を見積フォームへ一括セット（入替）", type="primary", use_container_width=True, key=f"qxl_apply_rep_{s_key}")
+            with ab2:
+                go_add = st.button("➕ 今の明細に追加セット", use_container_width=True, key=f"qxl_apply_add_{s_key}")
+
+            if go_rep or go_add:
+                def _build_rows_from_xl(item_list, target_comp_n):
+                    out_r = []
+                    for _it in item_list:
+                        _sk = _it["sku"]
+                        _q = max(1, int(_it.get("qty") or 1))
+                        _n, _j, _p, _c, _m, _rk = get_sku_details_fn(_sk, "AUTO", target_comp_n)
+                        if _it.get("price") is not None and int(_it["price"]) > 0:
+                            _p = int(_it["price"])
+                            _rk = "手動入力"
+                        _tot = _q * int(_p)
+                        _pf = _tot - (_q * int(_c))
+                        out_r.append({
+                            "選択": False, "商品コード": _sk, "商品名": _n,
+                            "JANコード": re.sub(r"\.0+$", "", str(_j or (jan_master_dict or {}).get(_sk, "") or "").strip()),
+                            "最低下代": int(_m), "適用ランク": _rk, "数量": _q, "見積単価": int(_p),
+                            "合計金額": _tot, "単価原価": int(_c), "粗利額": _pf,
+                            "粗利率": f"{(_pf / _tot * 100):.1f}%" if _tot > 0 else "-",
+                        })
+                    return out_r
+
+                parsed_compat = {
+                    "company": det.get("company") or "",
+                    "company_matches": det.get("company_matches") or [],
+                    "company_hint": det.get("company_hint") or "",
+                    "items": ex_items,
+                    "variant_choices": ex_vars,
+                    "unresolved_lines": ex_unres,
+                }
+                trans = apply_quote_natural_parse_to_state(
+                    st.session_state,
+                    s_key=s_key,
+                    parsed=parsed_compat,
+                    action_mode="replace" if go_rep else "append",
+                    current_comp=current_comp,
+                    k_items=k_items,
+                    k_ver=k_ver,
+                    build_rows_fn=_build_rows_from_xl,
+                )
+                if trans.get("needs_rerun"):
+                    st.rerun()
+        else:
+            st.warning(
+                "商品が見つかりませんでした。上の **「📄 対象シート」「📌 見出し行」「JAN列 / 品番列 / 数量列」** をプルダウンで合わせてみてください。"
+                + (f"（数量0・空欄で {ex_skip0}行スキップ中 → チェックを外すと全行確認できます）" if ex_skip0 else "")
+            )
+            if cur_rows:
+                with st.expander("👁️ アップロード表の先頭10行を確認（列合わせの参考）", expanded=True):
+                    _raw_prev = pd.DataFrame(
+                        [[_cell_to_clean_str(c) for c in r[:12]] for r in cur_rows[:10]]
+                    )
+                    _raw_prev.columns = [f"{col_index_to_excel_letter(i)}列" for i in range(len(_raw_prev.columns))]
+                    st.dataframe(_raw_prev, use_container_width=True, hide_index=False)

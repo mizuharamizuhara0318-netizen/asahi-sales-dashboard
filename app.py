@@ -4008,6 +4008,70 @@ def merge_and_save_meeting_sheet(target_ym, cust_updates=None, reset_cust=None):
     save_meeting_sheet_data(latest)
     return latest
 
+QUOTE_EXCEL_PRESETS_FILENAME = "quote_excel_presets.json"
+
+def load_quote_excel_presets(prefer_drive=False):
+    if prefer_drive:
+        remote = _fetch_latest_json_from_gdrive(QUOTE_EXCEL_PRESETS_FILENAME, dict)
+        if remote is not None:
+            _mirror_json_to_sync_cache(remote, QUOTE_EXCEL_PRESETS_FILENAME)
+            return remote
+    candidates = [
+        os.path.join(BASE_SHARE, QUOTE_EXCEL_PRESETS_FILENAME),
+        os.path.join(GDRIVE_SYNC_DIR, QUOTE_EXCEL_PRESETS_FILENAME),
+        os.path.join(BASE_DIR, QUOTE_EXCEL_PRESETS_FILENAME),
+    ]
+    data = _load_newest_json_from_paths(candidates, expected_type=dict)
+    return data if isinstance(data, dict) else {}
+
+def _save_quote_excel_presets_dict(presets_dict):
+    is_local_share = os.path.exists(BASE_SHARE)
+    target_f = os.path.join(BASE_SHARE, QUOTE_EXCEL_PRESETS_FILENAME) if is_local_share else os.path.join(GDRIVE_SYNC_DIR, QUOTE_EXCEL_PRESETS_FILENAME)
+    wrote_path = None
+    try:
+        _atomic_write_json(target_f, presets_dict, keep_backups=3)
+        _mirror_json_to_sync_cache(presets_dict, QUOTE_EXCEL_PRESETS_FILENAME)
+        wrote_path = target_f
+    except Exception:
+        try:
+            fb_p = os.path.join(GDRIVE_SYNC_DIR, QUOTE_EXCEL_PRESETS_FILENAME)
+            _atomic_write_json(fb_p, presets_dict, keep_backups=3)
+            wrote_path = fb_p
+        except Exception:
+            return False
+    if is_local_share:
+        try:
+            upload_file_to_gdrive(wrote_path, QUOTE_EXCEL_PRESETS_FILENAME)
+        except Exception:
+            pass
+        return True
+    return bool(upload_file_to_gdrive(wrote_path, QUOTE_EXCEL_PRESETS_FILENAME))
+
+def save_quote_excel_preset(preset_name, preset_cfg):
+    """会社別Excel取込プリセットをDrive最新へマージ保存する"""
+    nm = str(preset_name or "").strip()
+    if not nm or not isinstance(preset_cfg, dict):
+        return load_quote_excel_presets(prefer_drive=False), False
+    is_local_share = os.path.exists(BASE_SHARE)
+    latest = load_quote_excel_presets(prefer_drive=True)
+    if (not is_local_share) and (not latest) and str(globals().get("_LAST_GDRIVE_FETCH_STATUS", "")) == "error":
+        return latest, False
+    merged = dict(latest)
+    merged[nm] = dict(preset_cfg)
+    ok = _save_quote_excel_presets_dict(merged)
+    return merged, ok
+
+def delete_quote_excel_preset(preset_name):
+    """会社別Excel取込プリセットを1件削除する"""
+    nm = str(preset_name or "").strip()
+    is_local_share = os.path.exists(BASE_SHARE)
+    latest = load_quote_excel_presets(prefer_drive=True)
+    if (not is_local_share) and (not latest) and str(globals().get("_LAST_GDRIVE_FETCH_STATUS", "")) == "error":
+        return latest, False
+    merged = {k: v for k, v in latest.items() if k != nm}
+    ok = _save_quote_excel_presets_dict(merged)
+    return merged, ok
+
 PROCUREMENT_EDITS_FILENAME = "procurement_shared_edits.json"
 
 def load_saved_procurement_edits(prefer_drive=False):
@@ -7962,6 +8026,9 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         "upsert_saved_quote": upsert_saved_quote,
         "delete_saved_quote": delete_saved_quote,
         "get_last_quote_save_status": get_last_quote_save_status,
+        "load_quote_excel_presets": load_quote_excel_presets,
+        "save_quote_excel_preset": save_quote_excel_preset,
+        "delete_quote_excel_preset": delete_quote_excel_preset,
         "create_lotmember_csv_bytes": create_lotmember_csv_bytes,
         "get_next_smaregi_order_id": get_next_smaregi_order_id,
         "_consume_smaregi_order_id": _consume_smaregi_order_id,

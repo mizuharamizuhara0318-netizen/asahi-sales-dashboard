@@ -25,6 +25,7 @@ from views.chat_datagen_panels import (
     render_lotmember_natural_input_bar,
     render_parent_sku_color_replace_panel,
     render_quote_copilot_assistant_panel,
+    render_quote_excel_import_panel,
     render_quote_natural_input_bar,
     render_unregistered_99999_price_guide,
 )
@@ -441,6 +442,9 @@ def render_quotation_view(ctx):
     upsert_saved_quote = ctx["upsert_saved_quote"]
     delete_saved_quote = ctx["delete_saved_quote"]
     get_last_quote_save_status = ctx.get("get_last_quote_save_status")
+    load_quote_excel_presets = ctx.get("load_quote_excel_presets")
+    save_quote_excel_preset = ctx.get("save_quote_excel_preset")
+    delete_quote_excel_preset = ctx.get("delete_quote_excel_preset")
     create_lotmember_csv_bytes = ctx["create_lotmember_csv_bytes"]
     get_next_smaregi_order_id = ctx["get_next_smaregi_order_id"]
     _consume_smaregi_order_id = ctx["_consume_smaregi_order_id"]
@@ -993,6 +997,25 @@ def render_quotation_view(ctx):
             k_items=k_items,
             k_ver=k_ver,
             current_comp=_cur_effective_comp,
+        )
+
+        render_quote_excel_import_panel(
+            s_key=s_key,
+            all_calc_codes=all_calc_codes,
+            est_cust_options=cust_options,
+            cust_lookup=cust_lookup,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            excluded_skus=EST_EXCLUDED_SKUS,
+            norm_comp_fn=_norm_comp_key_strict,
+            get_sku_details_fn=get_sku_details,
+            render_universal_table_fn=render_universal_table,
+            k_items=k_items,
+            k_ver=k_ver,
+            current_comp=_cur_effective_comp,
+            load_presets_fn=load_quote_excel_presets,
+            save_preset_fn=save_quote_excel_preset,
+            delete_preset_fn=delete_quote_excel_preset,
         )
 
         st.markdown(f"##### 🏢 提出先（得意先）の選択 &nbsp;<span style='font-size:13px; color:#2563eb;'>［作業担当: {est_staff}］</span>", unsafe_allow_html=True)
