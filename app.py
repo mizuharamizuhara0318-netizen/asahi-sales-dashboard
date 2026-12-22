@@ -913,6 +913,7 @@ def _read_b2b_token_remaining_days():
         pass
     return None, "missing"
 
+@st.cache_data(ttl=30, show_spinner=False, max_entries=8)
 def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""):
     now_jst = _now_jst_safe()
     pills = []
@@ -3360,16 +3361,18 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
         except Exception:
             pass
     try:
-        used_engine = "openpyxl"
+        import importlib.util as _ilu
+        _calamine_avail = bool(_ilu.find_spec("python_calamine"))
+        used_engine = "calamine" if _calamine_avail else "openpyxl"
         try:
-            res = _build_order_r_parsed_dict(master_path)
+            res = _build_order_r_parsed_dict(master_path, prefer_calamine=_calamine_avail)
         except PermissionError:
             # Excel等で開かれて排他ロック中の場合は一時コピー経由で安全に読み取る
             tmp_copy_p = os.path.join(GDRIVE_SYNC_DIR, f"_tmp_order_r_ro_{os.getpid()}.xlsx")
             try:
                 shutil.copy2(master_path, tmp_copy_p)
-                res = _build_order_r_parsed_dict(tmp_copy_p)
-                used_engine = "openpyxl-copy"
+                res = _build_order_r_parsed_dict(tmp_copy_p, prefer_calamine=_calamine_avail)
+                used_engine = f"{used_engine}-copy"
             finally:
                 if os.path.exists(tmp_copy_p):
                     try:
@@ -3377,12 +3380,14 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
                     except Exception:
                         pass
         except Exception as _first_ex:
-            # 1) Rust製 python-calamine で高速・堅牢フォールバック読込を試行
+            # 第1エンジン失敗時はもう一方のエンジン → フィルター除去バイト列の順で安全フォールバック
             try:
-                res = _build_order_r_parsed_dict(master_path, prefer_calamine=True)
-                used_engine = "calamine"
+                _alt_cal = not _calamine_avail
+                if _alt_cal and not _calamine_avail:
+                    raise _first_ex
+                res = _build_order_r_parsed_dict(master_path, prefer_calamine=_alt_cal)
+                used_engine = "calamine" if _alt_cal else "openpyxl-fb"
             except Exception:
-                # 2) autoFilter XML異常等で失敗した場合はフィルター除去バイト列で再試行
                 tmp_clean_p = os.path.join(GDRIVE_SYNC_DIR, f"_tmp_order_r_clean_{os.getpid()}.xlsx")
                 try:
                     clean_b = _safe_clean_xlsx_bytes(master_path)
@@ -3390,7 +3395,7 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
                         raise _first_ex
                     with open(tmp_clean_p, "wb") as _cf:
                         _cf.write(clean_b)
-                    res = _build_order_r_parsed_dict(tmp_clean_p)
+                    res = _build_order_r_parsed_dict(tmp_clean_p, prefer_calamine=False)
                     used_engine = "openpyxl-clean"
                 finally:
                     if os.path.exists(tmp_clean_p):
@@ -4698,19 +4703,49 @@ def load_and_prep_data(file_sig=""):
             _seen_pq_p.add(_npq)
             cache_candidates.append(_cand_pq)
 
-    loaded_pqs = []
+    existing_pqs = []
     for cf in cache_candidates:
         if os.path.exists(cf):
+            try:
+                existing_pqs.append((cf, os.path.getmtime(cf), os.path.getsize(cf)))
+            except Exception:
+                pass
+
+    # 最優先（Drive同期済または共有フォルダ）の最新Parquetが他候補以上のサイズ＆新しさなら1本のみ読込（30万行×2の重複読込＆メモリ倍増を回避）
+    if len(existing_pqs) >= 2:
+        p0, mt0, sz0 = existing_pqs[0]
+        max_other_sz = max(x[2] for x in existing_pqs[1:])
+        max_other_mt = max(x[1] for x in existing_pqs[1:])
+        if sz0 >= int(max_other_sz * 0.95) and mt0 >= (max_other_mt - 60):
+            read_targets = [p0]
+        else:
+            read_targets = [x[0] for x in existing_pqs]
+    else:
+        read_targets = [x[0] for x in existing_pqs]
+
+    loaded_pqs = []
+    for cf in read_targets:
+        try:
+            tmp_df = pd.read_parquet(cf)
+            if not tmp_df.empty:
+                loaded_pqs.append(tmp_df)
+        except Exception:
+            if cf == gdrive_pq:
+                try:
+                    os.remove(cf)
+                except Exception:
+                    pass
+    # 単一読込が万一失敗した場合は残り候補へ安全フォールバック
+    if not loaded_pqs and len(read_targets) < len(existing_pqs):
+        for cf, _, _ in existing_pqs:
+            if cf in read_targets:
+                continue
             try:
                 tmp_df = pd.read_parquet(cf)
                 if not tmp_df.empty:
                     loaded_pqs.append(tmp_df)
             except Exception:
-                if cf == gdrive_pq:
-                    try:
-                        os.remove(cf)
-                    except Exception:
-                        pass
+                pass
 
     _purged_ad_rows = False
     _purged_bad_amz_cached = False

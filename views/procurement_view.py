@@ -253,7 +253,10 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
     all_sheets: Dict[str, pd.DataFrame] = {}
     row_numfmts: List[List[str]] = []
     try:
-        wb = openpyxl.load_workbook(fix_corrupted_xlsx_filters(raw), read_only=True, data_only=True)
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        except Exception:
+            wb = openpyxl.load_workbook(fix_corrupted_xlsx_filters(raw), read_only=True, data_only=True)
         req = ["マスター (新) (3)", "在庫貼り付け", "入荷予定貼り付け", "確保貼り付け", "商品一覧表 (3)"]
         digit_sheets = [s for s in wb.sheetnames if str(s).strip().isdigit() and len(str(s).strip()) == 5]
         targets = [s for s in wb.sheetnames if str(s) in req]
@@ -785,12 +788,13 @@ def build_sales_stats(sales_df: Optional[pd.DataFrame], target_codes: Iterable[s
         if _nc not in d.columns:
             d[_nc] = 0
         d[_nc] = pd.to_numeric(d[_nc], errors="coerce").fillna(0)
-    d["_ki"] = ki_label_series(pd.to_datetime(d["日付_dt"]))
+    dt_col = d["日付_dt"] if pd.api.types.is_datetime64_any_dtype(d["日付_dt"]) else pd.to_datetime(d["日付_dt"])
+    d["_ki"] = ki_label_series(dt_col)
 
     this_start = max_dt - pd.Timedelta(days=6)
     prev_start = this_start - pd.Timedelta(days=7)
     prev_end = this_start - pd.Timedelta(days=1)
-    dn = pd.to_datetime(d["日付_dt"]).dt.normalize()
+    dn = dt_col.dt.normalize()
     m_this = (dn >= this_start) & (dn <= max_dt)
     m_prev = (dn >= prev_start) & (dn <= prev_end)
     m_now = d["_ki"] == KI_NOW_KEY
@@ -1310,7 +1314,7 @@ def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sale
 # HTML 生成（procurement_tab1.html テンプレートへ埋め込み）
 # =============================================================================
 def _js_json(obj) -> str:
-    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
 def render_html(data: dict, initial_search: str = "") -> str:
@@ -1462,6 +1466,19 @@ def _get_proc_table_component():
 _BUILDER = None
 
 
+_HTML_RENDER_CACHE: dict = {}
+
+
+def _render_html_cached(cache_key: str, data: dict, initial_search: str = "") -> str:
+    cached = _HTML_RENDER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    html_s = render_html(data, initial_search=initial_search)
+    _HTML_RENDER_CACHE.clear()
+    _HTML_RENDER_CACHE[cache_key] = html_s
+    return html_s
+
+
 def _get_cached_builder(st):
     global _BUILDER
     if _BUILDER is None:
@@ -1503,6 +1520,7 @@ def render_procurement_view(ctx: dict) -> None:
                 st.warning(f"同期に失敗しました: {e}")
             _get_gdrive_fetcher(st).clear()
             _get_proc_edits_loader(st).clear()
+            _HTML_RENDER_CACHE.clear()
             st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
             builder.clear()
             st.rerun()
@@ -1519,12 +1537,18 @@ def render_procurement_view(ctx: dict) -> None:
                 up_ng = u4.file_uploader("🏭 ロジザード在庫CSV（名古屋）", type=["csv"], key="proc_up_ng")
 
     _gd_fetch = _get_gdrive_fetcher(st)
-    _gd_main, _gd_mt, _gd_err = (None, "", "") if up_main is not None else _gd_fetch("発注検討表", "発注検討表.xlsx")
-    _gd_kk, _, _ = (None, "", "") if up_kk is not None else _gd_fetch("在庫確保", "在庫確保.xlsx")
+    _is_fresh_synced = lambda p: bool(
+        p and isinstance(p, str) and os.path.exists(p)
+        and (os.name == "nt" or "_gdrive_sync_cache" in p.replace("\\", "/"))
+    )
+    _has_local_hc = _is_fresh_synced(p_hc)
+    _has_local_kk = _is_fresh_synced(p_kk)
+    _gd_main, _gd_mt, _gd_err = (None, "", "") if (up_main is not None or _has_local_hc) else _gd_fetch("発注検討表", "発注検討表.xlsx")
+    _gd_kk, _, _ = (None, "", "") if (up_kk is not None or _has_local_kk) else _gd_fetch("在庫確保", "在庫確保.xlsx")
     if _gd_err and _is_admin_p:
         st.caption(f"Drive direct fetch fallback: {_gd_err}")
-    main_src = up_main if up_main is not None else (_gd_main or p_hc)
-    kk_src = up_kk if up_kk is not None else (_gd_kk or p_kk)
+    main_src = up_main if up_main is not None else (p_hc if _has_local_hc else (_gd_main or p_hc))
+    kk_src = up_kk if up_kk is not None else (p_kk if _has_local_kk else (_gd_kk or p_kk))
     inv_srcs = [s for s in ((up_ao if up_ao is not None else p_ao), (up_ng if up_ng is not None else p_ng)) if s]
     if main_src is None:
         st.error("⚠️ 発注検討表.xlsx が見つかりません。Googleドライブ同期ボタンか、上の手動アップロードをご利用ください。")
@@ -1624,8 +1648,12 @@ def render_procurement_view(ctx: dict) -> None:
         default=str,
     )
     _proc_comp = _get_proc_table_component()
+    _edits_sig = ""
+    if isinstance(shared_edits, dict) and shared_edits:
+        _edits_sig = f"{len(shared_edits)}:{max((str(v.get('updated_at', '')) for v in shared_edits.values() if isinstance(v, dict)), default='')}"
+    _html_cache_key = f"{_render_key}|ed:{edits_nonce}:{_edits_sig}"
     _comp_ret = _proc_comp(
-        html=render_html(data, initial_search=_jump_sku_q),
+        html=_render_html_cached(_html_cache_key, data, initial_search=_jump_sku_q),
         render_key=_render_key,
         height=740,
         ack_save_id=str(st.session_state.get("_proc_last_save_id", "")),
