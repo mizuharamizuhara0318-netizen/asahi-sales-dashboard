@@ -373,6 +373,40 @@ class TestQuotationView(unittest.TestCase):
             "📮 宛先・お届け先（和気産業株式会社｜大阪本館配送）",
         )
 
+    def test_quote_save_guard_blocks_overwrite_on_drive_fetch_error(self):
+        """クラウドでDrive取得エラー時に空リストで既存見積を上書きしない保護ロジックを検証"""
+        import ast, os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+        wanted = {"_estimate_uid", "get_last_quote_save_status", "upsert_saved_quote", "delete_saved_quote"}
+        called_save = []
+        ns = {
+            "os": os,
+            "SAVED_QUOTES_FILE": "/nonexistent_cloud_dir/saved_estimates.json",
+            "_LAST_QUOTE_SAVE_OK": True,
+            "_LAST_QUOTE_SAVE_ERR": "",
+            "_LAST_GDRIVE_FETCH_STATUS": "error",
+            "load_saved_quotes": lambda prefer_drive=False: [],
+            "save_quotes_list": lambda q_list, prev_snapshot=None: called_save.append(q_list),
+            "_now_jst_safe": lambda: __import__("datetime").datetime(2026, 12, 22, 12, 0, 0),
+        }
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                exec(ast.get_source_segment(src, node), ns)
+
+        out_up = ns["upsert_saved_quote"]({"q_no": "20261222-01", "cust_comp": "ダミー商事"})
+        self.assertEqual(out_up, [])
+        self.assertEqual(called_save, [])
+        ok, err = ns["get_last_quote_save_status"]()
+        self.assertFalse(ok)
+        self.assertIn("上書きを中止", err)
+
+        out_del = ns["delete_saved_quote"]({"q_no": "20261222-01", "cust_comp": "ダミー商事"})
+        self.assertEqual(out_del, [])
+        self.assertEqual(called_save, [])
+
 
 if __name__ == "__main__":
     unittest.main()

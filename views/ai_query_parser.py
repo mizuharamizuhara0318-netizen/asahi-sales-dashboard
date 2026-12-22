@@ -818,6 +818,69 @@ def _is_spec_refinement_clause(clause):
     return bool(re.search(r'\d+\s*(?:回分|枚入|連|L|l|W|w|個入|本入)|^単[1-4]$', s))
 
 
+_JAN_QUERY_FULL_RE = re.compile(r'(?<!\d)(\d{13}|\d{12}|\d{8}|4[59]\d{4,5}[\s\-]\d{6,7})(?!\d)')
+_JAN_QUERY_TAIL_RE = re.compile(r'(?<!\d)(\d{6,11})(?!\d)')
+
+
+def _extract_skus_from_jan_in_query(query, jan_master_dict):
+    """自然文クエリ内のJANコード（13桁/12桁/8桁/ハイフン付き/末尾6〜11桁）からSKU一覧を解決する純粋関数"""
+    if not query or not isinstance(jan_master_dict, dict) or not jan_master_dict:
+        return [], [], []
+    q = unicodedata.normalize("NFKC", str(query))
+    # 日付・電話番号・郵便番号はJANと誤認しないよう先にマスク
+    q_masked = re.sub(r'20\d{2}[/\-年]\d{1,2}[/\-月]?\d{0,2}日?', ' ', q)
+    q_masked = re.sub(r'0\d{1,4}-\d{1,4}-\d{3,4}|〒\s*\d{3}-?\d{4}', ' ', q_masked)
+    q_masked = re.sub(r'\d[\d,]*\s*(?:万円|千円|円|個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース|%|％)', ' ', q_masked)
+
+    jan_to_skus = {}
+    for sk, jv in jan_master_dict.items():
+        sk_s = str(sk or "").strip()
+        j_dig = re.sub(r'\D+', '', re.sub(r'\.0+$', '', str(jv or "").strip()))
+        if sk_s and len(j_dig) in (8, 12, 13):
+            jan_to_skus.setdefault(j_dig, [])
+            if sk_s not in jan_to_skus[j_dig]:
+                jan_to_skus[j_dig].append(sk_s)
+    if not jan_to_skus:
+        return [], [], []
+
+    found_skus = []
+    matched_toks = []
+    notes = []
+
+    # 1) フル桁JAN完全一致（13/12/8桁・ハイフン付き）
+    for m in _JAN_QUERY_FULL_RE.finditer(q_masked):
+        raw_tok = m.group(1)
+        dig = re.sub(r'\D+', '', raw_tok)
+        hits = jan_to_skus.get(dig) or []
+        if hits:
+            matched_toks.append(raw_tok)
+            for h in hits:
+                if h not in found_skus:
+                    found_skus.append(h)
+            notes.append(f"JAN `{dig}` → 品番 `{', '.join(hits[:3])}` を自動特定しました")
+
+    # 2) フル桁一致が無い場合のみ、JAN末尾6〜11桁の部分一致（西暦や金額・数量は除外済み）
+    if not found_skus:
+        for m in _JAN_QUERY_TAIL_RE.finditer(q_masked):
+            raw_tok = m.group(1)
+            if len(raw_tok) < 6:
+                continue
+            hits = []
+            for j_k, sk_vs in jan_to_skus.items():
+                if j_k.endswith(raw_tok):
+                    for sk_v in sk_vs:
+                        if sk_v not in hits:
+                            hits.append(sk_v)
+            if 1 <= len(hits) <= 8:
+                matched_toks.append(raw_tok)
+                for h in hits:
+                    if h not in found_skus:
+                        found_skus.append(h)
+                notes.append(f"JAN末尾 `{raw_tok}` → 品番 `{', '.join(hits[:4])}` を自動特定しました")
+
+    return found_skus, matched_toks, notes
+
+
 def parse_sales_query(
     query,
     *,
@@ -832,10 +895,15 @@ def parse_sales_query(
     override_customer="",
     override_sku="",
     prev_context=None,
+    jan_master_dict=None,
 ):
-    """営業スタッフの日本語指示を構造化コマンドへ変換する純粋関数（マルチターン深掘り引き継ぎ対応）"""
+    """営業スタッフの日本語指示を構造化コマンドへ変換する純粋関数（マルチターン深掘り引き継ぎ＆JAN直接検索対応）"""
     q = unicodedata.normalize("NFKC", str(query or "")).strip()
     exact_skus, prefix_skus = _extract_skus_from_query(q, all_skus)
+    jan_skus, jan_tokens, jan_notes = _extract_skus_from_jan_in_query(q, jan_master_dict)
+    for _jsk in jan_skus:
+        if _jsk not in exact_skus:
+            exact_skus.append(_jsk)
     if override_sku:
         exact_skus = [override_sku] + [s for s in exact_skus if s != override_sku]
     matched_customers = (
@@ -853,11 +921,11 @@ def parse_sales_query(
     exclude_sk = any(k in q for k in ("スマイルキッズ除外", "自社除外", "スマイルキッズを除"))
     period_explicit = _has_explicit_period(q)
 
-    has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表"))
+    has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表", "いくら", "何円", "売価", "仕切"))
     has_inv_kw = any(k in q for k in (
         "在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "いつ入る",
         "ある？", "ある?", "いける？", "いける?", "行ける？", "行ける?", "足りる？", "足りる?",
-        "出せる？", "出せる?", "何個ある", "いくつある",
+        "出せる？", "出せる?", "何個ある", "いくつある", "残ってる", "残数", "在庫いくつ",
     ))
 
     # 外出先5秒即答 在庫チャット向け：希望数量＆うろ覚え部分品番（2830 / 08PK）をキーワード抽出より前に厳密境界で抽出！
@@ -901,8 +969,10 @@ def parse_sales_query(
         prefix_skus=prefix_skus,
         matched_customers=matched_customers,
         staff=staff,
-        extra_strip_tokens=_partial_strip_tokens,
+        extra_strip_tokens=list(_partial_strip_tokens) + list(jan_tokens) + ["JAN", "jan", "JANコード", "janコード"],
     )
+    if jan_notes:
+        resolution_notes = list(jan_notes) + list(resolution_notes or [])
     has_staff_kw = any(k in q for k in ("達成", "目標", "着地", "未出荷"))
     has_risk_kw = any(k in q for k in ("ヤバい", "やばい", "離脱", "未発注", "ご無沙汰", "挽回", "攻める", "どこを攻め", "危ない", "フォロー先"))
     has_unproposed_kw = any(k in q for k in ("提案してない", "提案していない", "未提案", "まだ提案", "未導入", "導入してない", "導入していない", "買ってない", "買っていない", "未採用"))
@@ -941,7 +1011,7 @@ def parse_sales_query(
     prev_top_skus = (prev_context or {}).get("top_skus") or []
     explicit_reset = any(k in q for k in ("リセット", "別件", "最初から", "新しく"))
 
-    # 順位参照（「1位の会社」「2位の品番」等）を前の結果から即解決
+    # 順位参照（「1位の会社」「2位の品番」等）および指示代名詞（「その商品」「さっきの会社」等）を前の結果から即解決
     if prev_p and (not explicit_reset) and rank_kind == "customer" and rank_idx is not None and rank_idx < len(prev_top_custs):
         picked_c = prev_top_custs[rank_idx]
         if picked_c not in matched_customers:
@@ -951,11 +1021,25 @@ def parse_sales_query(
         if picked_s not in exact_skus:
             exact_skus = [picked_s] + exact_skus
 
+    _ref_prod_pronoun = any(k in q for k in ("その商品", "この商品", "その品番", "この品番", "さっきの商品", "さっきの品番", "それの", "これの"))
+    _ref_cust_pronoun = any(k in q for k in ("その会社", "この会社", "その得意先", "この得意先", "さっきの会社", "さっきの得意先", "そこの"))
+    if prev_p and (not explicit_reset) and _ref_prod_pronoun and not (exact_skus or prefix_skus):
+        _p_ref = (prev_top_skus[:1] if prev_top_skus else list(prev_p.get("exact_skus") or [])[:3])
+        for _ps in _p_ref:
+            if _ps not in exact_skus:
+                exact_skus.append(_ps)
+    if prev_p and (not explicit_reset) and _ref_cust_pronoun and not matched_customers:
+        _c_ref = (prev_top_custs[:1] if prev_top_custs else list(prev_p.get("customers") or [])[:1])
+        for _pc in _c_ref:
+            if _pc not in matched_customers:
+                matched_customers.append(_pc)
+
     has_new_prod = bool(exact_skus or prefix_skus or product_keywords)
     all_new_are_spec = bool(product_keywords) and all(_is_spec_refinement_clause(k) for k in product_keywords) and not (exact_skus or prefix_skus)
     has_followup_cue = any(k in q for k in (
         "その中で", "この中で", "そのうち", "このうち", "さらに", "続けて", "これの", "それを", "さっきの", "今の",
         "同じ条件", "追加で", "絞り", "絞って", "だけ", "のみ", "除外", "詳しく", "深掘り", "掘り下げ", "並べ替え", "並び替え",
+        "その商品", "この商品", "その品番", "この品番", "その会社", "この会社", "そこの", "じゃあ", "ちなみに", "ついでに",
     ))
     prev_had_prod = bool(prev_p and (prev_p.get("exact_skus") or prev_p.get("prefix_skus") or prev_p.get("product_keywords")))
     prev_had_cust = bool(prev_p and prev_p.get("customers"))
@@ -1098,6 +1182,10 @@ def parse_sales_query(
         intent = "kakuho_list"
         def_p = "month"
     elif has_inv_kw and has_prod_target:
+        intent = "inventory"
+        def_p = "month"
+    elif jan_skus and not has_sales_agg_kw and not has_price_kw and not has_compare_kw and not metric_filters and not matched_customers:
+        # JANコードのみ貼り付けた場合は、即座に在庫・商品名・標準単価が確認できる在庫カードへ直行
         intent = "inventory"
         def_p = "month"
     elif has_price_kw and matched_customers and not metric_filters:

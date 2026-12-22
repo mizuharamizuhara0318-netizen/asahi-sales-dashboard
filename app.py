@@ -3864,10 +3864,17 @@ def _estimate_uid(est):
         return u
     return f"{est.get('id', '')}|{est.get('q_no', '')}|{est.get('created_at', '')}|{est.get('cust_comp', '')}"
 
+_LAST_QUOTE_SAVE_OK = True
+_LAST_QUOTE_SAVE_ERR = ""
+
+def get_last_quote_save_status():
+    return bool(globals().get("_LAST_QUOTE_SAVE_OK", True)), str(globals().get("_LAST_QUOTE_SAVE_ERR", "") or "")
+
 def load_saved_quotes(prefer_drive=False):
     if prefer_drive:
         remote = _fetch_latest_json_from_gdrive("saved_estimates.json", list)
         if remote is not None:
+            _mirror_json_to_sync_cache(remote, "saved_estimates.json")
             return remote
     data = _load_newest_json_from_paths(
         [SAVED_QUOTES_FILE, LOCAL_QUOTES_FILE, os.path.join(GDRIVE_SYNC_DIR, "saved_estimates.json")],
@@ -3875,38 +3882,80 @@ def load_saved_quotes(prefer_drive=False):
     )
     return data if data is not None else []
 
-def save_quotes_list(q_list):
-    target_f = SAVED_QUOTES_FILE if os.path.exists(os.path.dirname(SAVED_QUOTES_FILE)) else LOCAL_QUOTES_FILE
+def save_quotes_list(q_list, prev_snapshot=None):
+    global _LAST_QUOTE_SAVE_OK, _LAST_QUOTE_SAVE_ERR
+    is_local_share = os.path.exists(os.path.dirname(SAVED_QUOTES_FILE))
+    target_f = SAVED_QUOTES_FILE if is_local_share else LOCAL_QUOTES_FILE
+    wrote_path = None
     try:
-        _atomic_write_json(target_f, q_list, keep_backups=3)
+        _atomic_write_json(target_f, q_list, keep_backups=5)
         _mirror_json_to_sync_cache(q_list, "saved_estimates.json")
-        upload_file_to_gdrive(target_f, "saved_estimates.json")
-    except Exception:
+        wrote_path = target_f
+    except Exception as e1:
         try:
-            _atomic_write_json(LOCAL_QUOTES_FILE, q_list, keep_backups=3)
+            _atomic_write_json(LOCAL_QUOTES_FILE, q_list, keep_backups=5)
             _mirror_json_to_sync_cache(q_list, "saved_estimates.json")
-            upload_file_to_gdrive(LOCAL_QUOTES_FILE, "saved_estimates.json")
+            wrote_path = LOCAL_QUOTES_FILE
+        except Exception as e2:
+            _LAST_QUOTE_SAVE_OK = False
+            _LAST_QUOTE_SAVE_ERR = f"ローカル保存失敗: {e1} / {e2}"
+            return False
+
+    # クラウド環境で件数が減る場合（削除等）は、上書き前に直前スナップショットをDrive側バックアップへ退避
+    if (not is_local_share) and isinstance(prev_snapshot, list) and len(prev_snapshot) > len(q_list or []):
+        try:
+            _bk_tmp = os.path.join(GDRIVE_SYNC_DIR, "saved_estimates_backup.json")
+            _atomic_write_json(_bk_tmp, prev_snapshot, keep_backups=0)
+            upload_file_to_gdrive(_bk_tmp, "saved_estimates_backup.json")
         except Exception:
             pass
 
+    if is_local_share:
+        try:
+            upload_file_to_gdrive(wrote_path, "saved_estimates.json")
+        except Exception:
+            pass
+        _LAST_QUOTE_SAVE_OK = True
+        _LAST_QUOTE_SAVE_ERR = ""
+        return True
+
+    up_ok = bool(upload_file_to_gdrive(wrote_path, "saved_estimates.json"))
+    _LAST_QUOTE_SAVE_OK = up_ok
+    _LAST_QUOTE_SAVE_ERR = "" if up_ok else (get_last_gdrive_upload_error() or "Googleドライブへのアップロードに失敗しました")
+    return up_ok
+
 def upsert_saved_quote(est_obj):
     """保存直前に最新JSONを読み直し、対象見積1件だけをマージ追加・更新する"""
+    global _LAST_QUOTE_SAVE_OK, _LAST_QUOTE_SAVE_ERR
+    is_local_share = os.path.exists(os.path.dirname(SAVED_QUOTES_FILE))
     latest = load_saved_quotes(prefer_drive=True)
+    if (not is_local_share) and (not latest) and str(globals().get("_LAST_GDRIVE_FETCH_STATUS", "")) == "error":
+        _LAST_QUOTE_SAVE_OK = False
+        _LAST_QUOTE_SAVE_ERR = "Googleドライブから最新見積一覧を取得できなかったため、既存データ保護のため上書きを中止しました。"
+        return latest
+    prev_snap = list(latest)
     new_item = dict(est_obj)
     if not new_item.get("uid"):
         new_item["uid"] = f"est_{_now_jst_safe().strftime('%Y%m%d%H%M%S%f')}"
     t_uid = _estimate_uid(new_item)
     merged = [x for x in latest if _estimate_uid(x) != t_uid]
     merged.insert(0, new_item)
-    save_quotes_list(merged)
+    save_quotes_list(merged, prev_snapshot=prev_snap)
     return merged
 
 def delete_saved_quote(est_obj):
     """保存直前に最新JSONを読み直し、対象見積1件だけを安全に削除する"""
+    global _LAST_QUOTE_SAVE_OK, _LAST_QUOTE_SAVE_ERR
+    is_local_share = os.path.exists(os.path.dirname(SAVED_QUOTES_FILE))
     latest = load_saved_quotes(prefer_drive=True)
+    if (not is_local_share) and (not latest) and str(globals().get("_LAST_GDRIVE_FETCH_STATUS", "")) == "error":
+        _LAST_QUOTE_SAVE_OK = False
+        _LAST_QUOTE_SAVE_ERR = "Googleドライブから最新見積一覧を取得できなかったため、削除を中止しました。"
+        return latest
+    prev_snap = list(latest)
     t_uid = _estimate_uid(est_obj)
     merged = [x for x in latest if _estimate_uid(x) != t_uid]
-    save_quotes_list(merged)
+    save_quotes_list(merged, prev_snapshot=prev_snap)
     return merged
 
 def load_saved_meeting_sheet_data(prefer_drive=False):
@@ -3944,7 +3993,10 @@ def save_meeting_sheet_data(data_dict):
 
 def merge_and_save_meeting_sheet(target_ym, cust_updates=None, reset_cust=None):
     """保存直前に最新JSONを読み直し、編集した月度・得意先分だけをマージ保存する"""
+    is_local_share = os.path.exists(os.path.dirname(SAVED_MEETING_FILE))
     latest = load_saved_meeting_sheet_data(prefer_drive=True)
+    if (not is_local_share) and (not latest) and str(globals().get("_LAST_GDRIVE_FETCH_STATUS", "")) == "error":
+        return latest
     if target_ym not in latest or not isinstance(latest.get(target_ym), dict):
         latest[target_ym] = {}
     if reset_cust and reset_cust in latest[target_ym] and isinstance(latest[target_ym][reset_cust], dict):
@@ -7909,6 +7961,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         "load_saved_quotes": load_saved_quotes,
         "upsert_saved_quote": upsert_saved_quote,
         "delete_saved_quote": delete_saved_quote,
+        "get_last_quote_save_status": get_last_quote_save_status,
         "create_lotmember_csv_bytes": create_lotmember_csv_bytes,
         "get_next_smaregi_order_id": get_next_smaregi_order_id,
         "_consume_smaregi_order_id": _consume_smaregi_order_id,

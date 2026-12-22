@@ -885,6 +885,50 @@ class TestAIAssistantView(unittest.TestCase):
         p8 = parse_sales_query("来月・再来月の季節先取り予告", **common)
         self.assertEqual(p8["intent"], "seasonal_preview")
 
+    def test_chat_plan_a_jan_lookup_colloquial_and_pronoun_followup(self):
+        """案Aチャット強化：JAN直接検索（13/12桁・末尾6桁）・口語価格質問・指示代名詞マルチターン引き継ぎを検証"""
+        common = dict(
+            all_customers=["株式会社テスト商事", "サンプル販売株式会社"],
+            all_skus=["TST-01YE", "TST-02BK", "TST-03A"],
+            all_staffs=["水原"],
+            valid_ym=["2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+            product_name_norms=[_norm_search_text("テスト光るバンド"), _norm_search_text("サンプル電池チェッカー")],
+            jan_master_dict={
+                "TST-01YE": "4900000123456",
+                "TST-02BK": "012345678901",
+            },
+        )
+        # 1) 13桁JANをそのまま貼る → 自動SKU解決＆在庫照会へ直行
+        p_jan13 = parse_sales_query("4900000123456", **common)
+        self.assertEqual(p_jan13["exact_skus"], ["TST-01YE"])
+        self.assertEqual(p_jan13["intent"], "inventory")
+        self.assertEqual(p_jan13["unresolved_terms"], [])
+
+        # 2) JAN末尾6桁＋売上ワード → 品番解決＆売上分析へ
+        p_jan_tail = parse_sales_query("123456 の今年度の売れ数", **common)
+        self.assertEqual(p_jan_tail["exact_skus"], ["TST-01YE"])
+        self.assertEqual(p_jan_tail["intent"], "product_sales")
+
+        # 3) 口語の単価質問（「テスト商事の単価いくら？」）
+        p_price = parse_sales_query("テスト商事の単価いくら？", **common)
+        self.assertEqual(p_price["intent"], "customer_price")
+        self.assertEqual(p_price["customers"], ["株式会社テスト商事"])
+
+        # 4) 指示代名詞マルチターン（「その商品の在庫ある？」「さっきの会社の単価いくら？」）
+        p_prev = parse_sales_query("テスト商事の売上", **common)
+        prev_ctx = {"parsed": p_prev, "top_customers": ["株式会社テスト商事"], "top_skus": ["TST-01YE"]}
+        p_f1 = parse_sales_query("その商品の在庫ある？", prev_context=prev_ctx, **common)
+        self.assertTrue(p_f1["is_followup"])
+        self.assertEqual(p_f1["intent"], "inventory")
+        self.assertIn("TST-01YE", p_f1["exact_skus"])
+
+        p_f2 = parse_sales_query("さっきの会社の仕切いくら？", prev_context=prev_ctx, **common)
+        self.assertTrue(p_f2["is_followup"])
+        self.assertEqual(p_f2["intent"], "customer_price")
+        self.assertIn("株式会社テスト商事", p_f2["customers"])
+
 
 if __name__ == "__main__":
     unittest.main()

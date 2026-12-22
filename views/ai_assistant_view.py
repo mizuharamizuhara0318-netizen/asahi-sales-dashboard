@@ -232,7 +232,10 @@ def render_ai_assistant_view(ctx):
     # ==========================================================
     _AI_SAMPLE_PROMPTS = [
         "（質問例を選ぶ...）",
+        "【JAN】4962644664603 の在庫と詳細",
         "【在庫】防災トイレの在庫数",
+        "【口語】和気産業の単価いくら？",
+        "【連続深掘り】1位の商品の在庫ある？",
         "【売上】今期100個しか売れてない商品",
         "【アラート】在庫・確保割れしている商品",
         "【推移】ここ1年で上がった・下がった商品比較",
@@ -262,7 +265,7 @@ def render_ai_assistant_view(ctx):
                 typed_q = st.text_input(
                     "質問・指示",
                     key="ai_cmd_query_input",
-                    placeholder="例：防災トイレの在庫数 ／ 今期100個しか売れてない商品 ／ 和気産業の商談準備",
+                    placeholder="例：4962644664603 ／ 防災トイレの在庫ある？ ／ 和気産業の単価いくら？ ／ 1位の商品の在庫は？",
                     label_visibility="collapsed",
                 )
             with fc2:
@@ -313,6 +316,7 @@ def render_ai_assistant_view(ctx):
             override_customer=ov_cust,
             override_sku=ov_sku,
             prev_context=use_prev_ctx,
+            jan_master_dict=jan_master_dict,
         )
 
         intent = parsed["intent"]
@@ -850,6 +854,31 @@ def render_ai_assistant_view(ctx):
             st.session_state["ai_ast_active_idx"] = -1
             st.rerun()
 
+    # 💬 会話タイムライン（直近のやり取りをチャット形式で一覧表示・1クリック切替）
+    if len(hist) >= 2:
+        with st.expander(f"💬 チャット会話ログ（全 {len(hist)} 件のやり取りを振り返る）", expanded=False):
+            for _ci, _ch in enumerate(hist):
+                _c_res = _ch.get("result") or {}
+                _c_title = str(_c_res.get("title") or "分析結果")
+                _c_kpis = _c_res.get("kpis") or []
+                _kpi_brief = " ｜ ".join(f"{k.get('label', '')}: {k.get('value', '')}" for k in _c_kpis[:3] if isinstance(k, dict) and k.get("value"))
+                _bg_cur = "#eff6ff" if _ci == act_idx else "#f8fafc"
+                _bd_cur = "#3b82f6" if _ci == act_idx else "#e2e8f0"
+                _tc1, _tc2 = st.columns([5.2, 1.0])
+                with _tc1:
+                    st.markdown(
+                        f"<div style='background:{_bg_cur}; border:1px solid {_bd_cur}; border-radius:8px; padding:7px 11px; margin-bottom:5px; font-size:12.5px;'>"
+                        f"<div><b>👤 [{_ch.get('ts', '')}]</b> {str(_ch.get('query', '')).replace('<', '&lt;')}</div>"
+                        f"<div style='color:#334155; margin-top:3px;'>🤖 <b>{_c_title}</b>"
+                        + (f" — {_kpi_brief}" if _kpi_brief else "")
+                        + "</div></div>",
+                        unsafe_allow_html=True,
+                    )
+                with _tc2:
+                    if st.button("開く" if _ci != act_idx else "表示中", key=f"ai_chatlog_open_{_ci}", disabled=(_ci == act_idx), use_container_width=True):
+                        st.session_state["ai_ast_active_idx"] = _ci
+                        st.rerun()
+
     # ==========================================================
     # メインステージ（選択中の1件のみを集中表示！）
     # ==========================================================
@@ -1051,6 +1080,40 @@ def render_ai_assistant_view(ctx):
                     if st.button(nlbl, key=f"ai_next_chip_{act_idx}_{nci}", use_container_width=True):
                         st.session_state["_ai_pending_prompt"] = nprompt
                         st.session_state["_ai_pending_fresh"] = nfresh
+                        st.rerun()
+
+        # 2.3) ⚡ 業務アクション直結バー（分析結果の得意先・品番をそのまま見積／価格変更CSV／発注検討表へ1クリック転送）
+        _act_cust = (cur_parsed.get("customers") or [None])[0] or top_c1 or ""
+        _act_skus = list(cur_parsed.get("exact_skus") or [])
+        if not _act_skus:
+            _act_skus = list((res.get("top_skus") or [])[:5])
+        if _act_cust or _act_skus:
+            _ac_btns = st.columns([1.05, 1.35, 1.45, 1.35])
+            with _ac_btns[0]:
+                st.caption("⚡ 業務へ直結：")
+            with _ac_btns[1]:
+                if st.button("📝 この条件で見積作成", key=f"ai_act_to_quote_{act_idx}", use_container_width=True):
+                    st.session_state["_ai_transfer_to_quote"] = {
+                        "tab": "quote",
+                        "company": str(_act_cust),
+                        "items": [{"sku": s, "qty": int(cur_parsed.get("req_qty") or 1), "price": None} for s in _act_skus[:8]],
+                    }
+                    st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                    st.rerun()
+            with _ac_btns[2]:
+                if st.button("🏷️ 価格登録CSVへ送る", key=f"ai_act_to_lot_{act_idx}", use_container_width=True):
+                    st.session_state["_ai_transfer_to_quote"] = {
+                        "tab": "lot",
+                        "company": str(_act_cust),
+                        "raw_text": "\n".join(str(s) for s in _act_skus[:10]),
+                    }
+                    st.session_state["active_view_mode"] = "🧮 簡易見積＆利益シミュレーター"
+                    st.rerun()
+            with _ac_btns[3]:
+                if _act_skus:
+                    if st.button(f"📦 発注検討表({str(_act_skus[0])[:10]})", key=f"ai_act_to_proc_{act_idx}", use_container_width=True):
+                        st.session_state["_jump_proc_sku"] = str(_act_skus[0])
+                        st.session_state["active_view_mode"] = "📦 発注検討表"
                         st.rerun()
 
     # 2.5) 💡 商品提案・進捗管理ダッシュボードと完全同一の「提案年月切替＋ツリー一覧＆詳細資料パネル」！

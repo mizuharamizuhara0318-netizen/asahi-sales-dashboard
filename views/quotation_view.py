@@ -440,6 +440,7 @@ def render_quotation_view(ctx):
     load_saved_quotes = ctx["load_saved_quotes"]
     upsert_saved_quote = ctx["upsert_saved_quote"]
     delete_saved_quote = ctx["delete_saved_quote"]
+    get_last_quote_save_status = ctx.get("get_last_quote_save_status")
     create_lotmember_csv_bytes = ctx["create_lotmember_csv_bytes"]
     get_next_smaregi_order_id = ctx["get_next_smaregi_order_id"]
     _consume_smaregi_order_id = ctx["_consume_smaregi_order_id"]
@@ -487,7 +488,10 @@ def render_quotation_view(ctx):
         )
 
     if "saved_estimates" not in st.session_state:
-        st.session_state.saved_estimates = load_saved_quotes()
+        try:
+            st.session_state.saved_estimates = load_saved_quotes(prefer_drive=True)
+        except TypeError:
+            st.session_state.saved_estimates = load_saved_quotes()
 
     est_staff_list = list(STAFF_MAP.values()) + ["（すべて表示）"]
     col_menu_left, col_menu_right = st.columns([2.3, 1.3])
@@ -1433,7 +1437,15 @@ def render_quotation_view(ctx):
             with btn_c1:
                 if st.button("💾 この見積を保存して一覧へ登録", use_container_width=True, key=f"save_btn_{s_key}"):
                     st.session_state.saved_estimates = upsert_saved_quote(current_estimate_obj)
-                    st.success("✅ 保存済み見積一覧に登録しました！（同時編集マージ保存＆バックアップ済）")
+                    _q_ok, _q_err = (get_last_quote_save_status() if callable(get_last_quote_save_status) else (True, ""))
+                    if _q_ok:
+                        st.success("✅ 保存済み見積一覧に登録しました！（Googleドライブ同期＆バックアップ済）")
+                    else:
+                        st.error(
+                            "🚨 **Googleドライブへの見積保存に失敗しました（コード更新・再起動すると消える可能性があります）**\n\n"
+                            f"原因: `{_q_err or 'アップロード失敗'}`\n\n"
+                            "※ Googleドライブの権限・通信状態を確認し、もう一度保存ボタンを押してください。"
+                        )
             with btn_c2:
                 st.download_button(
                     label="📥 御見積書（Excel・角印付き）",
@@ -1492,7 +1504,17 @@ def render_quotation_view(ctx):
             )
 
     elif tab_choice.startswith("📋"):
-        st.markdown(f"##### 📋 保存済み見積一覧（担当: {est_staff}）")
+        _lh1, _lh2 = st.columns([3.0, 1.3])
+        with _lh1:
+            st.markdown(f"##### 📋 保存済み見積一覧（担当: {est_staff}）")
+        with _lh2:
+            if st.button("🔄 最新一覧をDriveから再読込", use_container_width=True, key=f"reload_saved_quotes_btn_{s_key}"):
+                try:
+                    st.session_state.saved_estimates = load_saved_quotes(prefer_drive=True)
+                except TypeError:
+                    st.session_state.saved_estimates = load_saved_quotes()
+                st.toast(f"✅ 保存済み見積を最新化しました（全{len(st.session_state.saved_estimates)}件）")
+                st.rerun()
         if not staff_Filter_list:
             st.info(f"担当「{est_staff}」の保存された見積もりはありません。")
         else:
@@ -1582,7 +1604,11 @@ def render_quotation_view(ctx):
                         if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"del_est_yes_{idx_q}"):
                             st.session_state.pop(_est_del_key, None)
                             st.session_state.saved_estimates = delete_saved_quote(est)
-                            st.rerun()
+                            _d_ok, _d_err = (get_last_quote_save_status() if callable(get_last_quote_save_status) else (True, ""))
+                            if not _d_ok:
+                                st.error(f"🚨 Googleドライブからの削除反映に失敗しました: `{_d_err}`")
+                            else:
+                                st.rerun()
                     with dc_no:
                         st.write("")
                         if st.button("キャンセル", use_container_width=True, key=f"del_est_no_{idx_q}"):
