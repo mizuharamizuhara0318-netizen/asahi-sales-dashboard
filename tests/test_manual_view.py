@@ -79,6 +79,26 @@ class TestManualView(unittest.TestCase):
         self.assertEqual(len(quote_screens), 1)
         self.assertIn("簡易見積", quote_screens[0]["画面名"])
 
+    def test_v32_manual_and_removed_price_revision_consistency(self):
+        self.assertEqual(MANUAL_VERSION, "v3.2")
+        self.assertEqual(CHANGELOG_ENTRIES[0]["version"], "v3.2")
+
+        screen_names = [row["画面名"] for row in ALL_SCREEN_GUIDE]
+        self.assertTrue(any("発注検討表" in name for name in screen_names))
+        self.assertFalse(any("次回値上げ・価格改定シミュレーター" in name for name in screen_names))
+
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root_dir, "app.py"), "r", encoding="utf-8") as f:
+            app_src = f.read()
+        self.assertNotIn("次回値上げ・価格改定シミュレーター", app_src)
+        self.assertNotIn("views.price_revision_view", app_src)
+
+        html_txt, _ = load_manual_text_file(root_dir, MANUAL_HTML_FILENAME)
+        md_txt, _ = load_manual_text_file(root_dir, MANUAL_MD_FILENAME)
+        for keyword in ("チャットモード", "Excel", "発注検討表", "4962644664603"):
+            self.assertIn(keyword, md_txt)
+            self.assertIn(keyword, html_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

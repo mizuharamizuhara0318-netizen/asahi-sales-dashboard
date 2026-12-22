@@ -589,17 +589,6 @@ from views.proposals_view import (
     build_proposals_notebook_markdown,
     render_proposals_view,
 )
-from views.price_revision_view import (
-    REV_RANKS,
-    REV_RANK_MULTS,
-    _round_10,
-    _roundup_100,
-    _calc_rank_sell_price,
-    _calc_price_revision_row_metrics,
-    _parse_price_revision_raw_df,
-    load_price_revision_master,
-    render_price_revision_view,
-)
 from views.meeting_dashboard_view import (
     build_meeting_notebook_markdown,
     compute_meeting_core_pure,
@@ -6974,7 +6963,6 @@ VIEW_CATEGORIES = {
     ],
     "🧮 見積・価格改定": [
         '🧮 簡易見積＆利益シミュレーター',
-        '🚀 次回値上げ・価格改定シミュレーター',
         '🏷️ ランク価格マスタ一覧',
     ],
     "💡 企画・個別会議シート": [
@@ -7203,11 +7191,6 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
     ensure_hanko()
     ensure_raw_prod_title_map()
     ensure_inventory_masters()
-elif view_type == '🚀 次回値上げ・価格改定シミュレーター':
-    ensure_cost_master()
-    ensure_member_price_master()
-    ensure_lotmember_and_group_masters()
-    ensure_jan_master()
 elif view_type == '🏷️ ランク価格マスタ一覧':
     ensure_cost_master()
     ensure_member_price_master()
@@ -7331,7 +7314,7 @@ else:
             st.write("")
             st.info(f"📘 操作マニュアル **{MANUAL_VERSION}** ｜ 最終更新：**{MANUAL_UPDATED_AT}** ｜ URL直通：`?view=manual`")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
+        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
             st.write("")
             quick_choice = '当月'
         else:
@@ -8241,7 +8224,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     pname_norm_pairs = [(pn, _norm_search_text(pn)) for pn in uniq_pnames if pn]
     return first_seen, c2n, p_list, u_custs, cust_norm_pairs, sku_norm_pairs, pname_norm_pairs
 
-_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '🚀 次回値上げ・価格改定シミュレーター', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]
+_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]
 exclude_smilekids_ana = False
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs, _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = _build_sales_lookup_cache(
@@ -8587,30 +8570,6 @@ if view_type in SALES_ANALYSIS_VIEW_TYPES:
         "show_product_customers_dialog": show_product_customers_dialog,
         "show_product_inventory_dialog": show_product_inventory_dialog,
         "show_staff_backlog_dialog": show_staff_backlog_dialog,
-    })
-
-# ========================================================
-# ★ 🚀 次回値上げ・価格改定シミュレーター（views/price_revision_view.py へ分離済み）
-# ========================================================
-if view_type == '🚀 次回値上げ・価格改定シミュレーター':
-    render_price_revision_view({
-        "BASE_SHARE": BASE_SHARE,
-        "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
-        "IS_STAFF_ROLE": IS_STAFF_ROLE,
-        "member_group_master_dict": member_group_master_dict,
-        "jan_master_dict": jan_master_dict,
-        "member_cust_sku_map": member_cust_sku_map,
-        "cost_master_dict": cost_master_dict,
-        "lotmember_sku_meta_dict": lotmember_sku_meta_dict,
-        "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
-        "_is_heavy_price_revision_file": _is_heavy_price_revision_file,
-        "_download_gdrive_file_atomic": _download_gdrive_file_atomic,
-        "_atomic_write_json": _atomic_write_json,
-        "find_file_multidir": find_file_multidir,
-        "upload_file_to_gdrive": upload_file_to_gdrive,
-        "_extract_jan_13digits": _extract_jan_13digits,
-        "lookup_group_info_by_comp": lookup_group_info_by_comp,
-        "create_lotmember_csv_bytes": create_lotmember_csv_bytes,
     })
 
 # ========================================================
