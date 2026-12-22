@@ -1602,9 +1602,21 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
                         downloaded_files.append(fname)
                     if is_order_r_master and os.path.exists(target_path):
                         globals()["_LAST_ORDER_R_ERR"] = ""
+                        try:
+                            _d_st = _get_order_r_diag_state()
+                            _d_st["err"] = ""
+                            _d_st["path"] = target_path
+                            _d_st["size"] = os.path.getsize(target_path)
+                        except Exception:
+                            pass
             except Exception as _dl_ex:
                 if is_order_r_master:
-                    globals()["_LAST_ORDER_R_ERR"] = f"Drive同期失敗({fname}): {type(_dl_ex).__name__}: {_dl_ex}"
+                    _err_m = f"Drive同期失敗({fname}): {type(_dl_ex).__name__}: {_dl_ex}"
+                    globals()["_LAST_ORDER_R_ERR"] = _err_m
+                    try:
+                        _get_order_r_diag_state()["err"] = _err_m
+                    except Exception:
+                        pass
                     master_detected_name = f"{fname} (DL失敗:{type(_dl_ex).__name__})"
                 continue
 
@@ -2795,17 +2807,22 @@ def load_staff_target_master(file_path, file_mtime):
 # ========================================================
 _LAST_ORDER_R_ERR = ""
 _ORDER_R_DIRECT_FETCH_COOLDOWN_SEC = 60.0
-_order_r_direct_fetch_last_ts = 0.0
 
-def _direct_fetch_order_r_from_gdrive():
+@st.cache_resource(show_spinner=False)
+def _get_order_r_diag_state():
+    """リランをまたいで order_r（マスター）.xlsx の検出・読込診断情報を保持する共有辞書"""
+    return {"err": "", "path": "", "size": 0, "sheets": [], "engine": "", "fetch_ts": 0.0}
+
+def _direct_fetch_order_r_from_gdrive(force=False):
     """クラウド環境で order_r（マスター）.xlsx がローカルキャッシュに見つからない場合、Googleドライブから直接取得して保存する"""
-    global _LAST_ORDER_R_ERR, _order_r_direct_fetch_last_ts
+    global _LAST_ORDER_R_ERR
     if LOCAL_MEETING_MODE or os.path.exists(BASE_SHARE):
         return None, 0
+    diag = _get_order_r_diag_state()
     now_t = time.time()
-    if _order_r_direct_fetch_last_ts and (now_t - _order_r_direct_fetch_last_ts) < _ORDER_R_DIRECT_FETCH_COOLDOWN_SEC:
+    if (not force) and diag.get("fetch_ts") and (now_t - float(diag["fetch_ts"])) < _ORDER_R_DIRECT_FETCH_COOLDOWN_SEC:
         return None, 0
-    _order_r_direct_fetch_last_ts = now_t
+    diag["fetch_ts"] = now_t
     last_err = ""
     for kw in ("order_r", "マスター"):
         raw_b, picked_nm, err_s = _fetch_drive_file_bytes_direct(kw, "order_r（マスター）.xlsx")
@@ -2813,8 +2830,18 @@ def _direct_fetch_order_r_from_gdrive():
             tp = os.path.join(GDRIVE_SYNC_DIR, "order_r（マスター）.xlsx")
             if os.path.exists(tp):
                 _LAST_ORDER_R_ERR = ""
+                diag["err"] = ""
+                diag["path"] = tp
+                try:
+                    diag["size"] = os.path.getsize(tp)
+                except Exception:
+                    diag["size"] = len(raw_b)
                 try:
                     find_file_multidir.clear()
+                except Exception:
+                    pass
+                try:
+                    _load_order_r_all_sheets.clear()
                 except Exception:
                     pass
                 try:
@@ -2822,19 +2849,24 @@ def _direct_fetch_order_r_from_gdrive():
                 except Exception:
                     return tp, time.time()
         elif err_s:
-            last_err = err_s
+            last_err = f"{kw}:{err_s}"
     if last_err:
-        _LAST_ORDER_R_ERR = f"Drive直接取得失敗: {last_err}"
+        _LAST_ORDER_R_ERR = f"Drive直接取得失敗({last_err})"
+        diag["err"] = _LAST_ORDER_R_ERR
     return None, 0
 
 def get_order_r_master_info():
-    for pat in ["*order_r*マスター*.xls*", "*order_r*.xls*", "*マスター*.xls*"]:
+    # まず order_r を含むファイルを最優先で探す（無関係な別 *マスター*.xlsx を先に掴まない）
+    for pat in ["*order_r*マスター*.xls*", "*order_r*.xls*"]:
         p, m = find_file_multidir(pat)
         if p:
             return p, m
     p_dl, m_dl = _direct_fetch_order_r_from_gdrive()
     if p_dl:
         return p_dl, m_dl
+    p_fb, m_fb = find_file_multidir("*マスター*.xls*")
+    if p_fb:
+        return p_fb, m_fb
     return None, 0
 
 def _extract_jan_13digits(*texts):
@@ -2900,8 +2932,31 @@ def _normalize_cust_rank_label(raw_val, extra_valid_ranks=None):
             pass
     return ""
 
+class _CalamineBookAdapter:
+    """python-calamine を openpyxl read_only 互換インターフェースで扱う軽量アダプタ"""
+    def __init__(self, path):
+        from python_calamine import CalamineWorkbook
+        self._wb = CalamineWorkbook.from_path(path)
+        self.sheetnames = list(self._wb.sheet_names)
+
+    def _read_calamine_rows(self, sheet_name):
+        all_rows = self._wb.get_sheet_by_name(sheet_name).to_python()
+        if not all_rows:
+            return [], []
+        header = all_rows[0]
+        cols = [("" if c is None else str(c).strip()) for c in header]
+        return cols, all_rows[1:]
+
+    def close(self):
+        try:
+            self._wb.close()
+        except Exception:
+            pass
+
 def _fast_read_xlsx_sheet_rows(wb, sheet_name):
-    """openpyxl read_only モードで1シートの全行をリストで高速取得（ヘッダ＋データ行）"""
+    """openpyxl read_only / calamine モードで1シートの全行をリストで高速取得（ヘッダ＋データ行）"""
+    if hasattr(wb, "_read_calamine_rows"):
+        return wb._read_calamine_rows(sheet_name)
     ws = wb[sheet_name]
     it = ws.iter_rows(values_only=True)
     header = next(it, None)
@@ -2911,7 +2966,7 @@ def _fast_read_xlsx_sheet_rows(wb, sheet_name):
     rows = list(it)
     return cols, rows
 
-def _build_order_r_parsed_dict(master_path):
+def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
     res = {
         "cost_dict": {}, "cust_sku_map": {}, "cust_sku_counts": {}, "default_min_map": {},
         "sku_meta": {}, "grp_map": {}, "rank_df": pd.DataFrame(), "rank_price_map": {},
@@ -2940,11 +2995,12 @@ def _build_order_r_parsed_dict(master_path):
                     return i
         return fallback
 
-    use_openpyxl_ro = str(master_path).lower().endswith((".xlsx", ".xlsm"))
+    use_openpyxl_ro = prefer_calamine or str(master_path).lower().endswith((".xlsx", ".xlsm"))
     if use_openpyxl_ro:
-        wb = openpyxl.load_workbook(master_path, read_only=True, data_only=True)
+        wb = _CalamineBookAdapter(master_path) if prefer_calamine else openpyxl.load_workbook(master_path, read_only=True, data_only=True)
         try:
             s_names = wb.sheetnames
+            res["_sheet_names"] = list(s_names)
 
             if "新原価" in s_names:
                 _, rows = _fast_read_xlsx_sheet_rows(wb, "新原価")
@@ -3276,8 +3332,14 @@ _master_empty_retry_ts = {}
 
 @st.cache_resource(show_spinner=False, max_entries=1)
 def _load_order_r_all_sheets_cached(master_path, master_mtime):
+    diag = _get_order_r_diag_state()
     if not master_path or not os.path.exists(master_path):
         return None
+    diag["path"] = str(master_path)
+    try:
+        diag["size"] = os.path.getsize(master_path)
+    except Exception:
+        diag["size"] = 0
     import pickle
     try:
         sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v5")
@@ -3289,11 +3351,16 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
             with open(pkl_path, "rb") as fp_r:
                 cached = pickle.load(fp_r)
             if isinstance(cached, dict) and cached.get("_sig") == sig and isinstance(cached.get("data"), dict):
-                globals()["_LAST_ORDER_R_ERR"] = ""
-                return cached["data"]
+                c_data = cached["data"]
+                if c_data.get("cost_dict") or c_data.get("jan_dict"):
+                    globals()["_LAST_ORDER_R_ERR"] = ""
+                    diag["err"] = ""
+                    diag["engine"] = "pkl"
+                    return c_data
         except Exception:
             pass
     try:
+        used_engine = "openpyxl"
         try:
             res = _build_order_r_parsed_dict(master_path)
         except PermissionError:
@@ -3302,6 +3369,7 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
             try:
                 shutil.copy2(master_path, tmp_copy_p)
                 res = _build_order_r_parsed_dict(tmp_copy_p)
+                used_engine = "openpyxl-copy"
             finally:
                 if os.path.exists(tmp_copy_p):
                     try:
@@ -3309,34 +3377,50 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
                     except Exception:
                         pass
         except Exception as _first_ex:
-            # autoFilter XML異常等で openpyxl 読込に失敗した場合はフィルター除去バイト列で再試行
-            tmp_clean_p = os.path.join(GDRIVE_SYNC_DIR, f"_tmp_order_r_clean_{os.getpid()}.xlsx")
+            # 1) Rust製 python-calamine で高速・堅牢フォールバック読込を試行
             try:
-                clean_b = _safe_clean_xlsx_bytes(master_path)
-                if not clean_b:
-                    raise _first_ex
-                with open(tmp_clean_p, "wb") as _cf:
-                    _cf.write(clean_b)
-                res = _build_order_r_parsed_dict(tmp_clean_p)
-            finally:
-                if os.path.exists(tmp_clean_p):
-                    try:
-                        os.remove(tmp_clean_p)
-                    except Exception:
-                        pass
-        if sig is not None and res and (res.get("cost_dict") or res.get("jan_dict")):
-            globals()["_LAST_ORDER_R_ERR"] = ""
-            try:
-                tmp_pkl = f"{pkl_path}.{os.getpid()}.tmp"
-                with open(tmp_pkl, "wb") as fp_w:
-                    pickle.dump({"_sig": sig, "data": res}, fp_w, protocol=pickle.HIGHEST_PROTOCOL)
-                os.replace(tmp_pkl, pkl_path)
+                res = _build_order_r_parsed_dict(master_path, prefer_calamine=True)
+                used_engine = "calamine"
             except Exception:
-                pass
+                # 2) autoFilter XML異常等で失敗した場合はフィルター除去バイト列で再試行
+                tmp_clean_p = os.path.join(GDRIVE_SYNC_DIR, f"_tmp_order_r_clean_{os.getpid()}.xlsx")
+                try:
+                    clean_b = _safe_clean_xlsx_bytes(master_path)
+                    if not clean_b:
+                        raise _first_ex
+                    with open(tmp_clean_p, "wb") as _cf:
+                        _cf.write(clean_b)
+                    res = _build_order_r_parsed_dict(tmp_clean_p)
+                    used_engine = "openpyxl-clean"
+                finally:
+                    if os.path.exists(tmp_clean_p):
+                        try:
+                            os.remove(tmp_clean_p)
+                        except Exception:
+                            pass
+        diag["sheets"] = list(res.get("_sheet_names") or []) if isinstance(res, dict) else []
+        diag["engine"] = used_engine
+        if res and (res.get("cost_dict") or res.get("jan_dict")):
+            globals()["_LAST_ORDER_R_ERR"] = ""
+            diag["err"] = ""
+            if sig is not None:
+                try:
+                    tmp_pkl = f"{pkl_path}.{os.getpid()}.tmp"
+                    with open(tmp_pkl, "wb") as fp_w:
+                        pickle.dump({"_sig": sig, "data": res}, fp_w, protocol=pickle.HIGHEST_PROTOCOL)
+                    os.replace(tmp_pkl, pkl_path)
+                except Exception:
+                    pass
+        else:
+            _empty_msg = f"必須シート未検出({os.path.basename(str(master_path))} / シート:{diag['sheets'][:8]})"
+            globals()["_LAST_ORDER_R_ERR"] = _empty_msg
+            diag["err"] = _empty_msg
         gc.collect()
         return res
     except Exception as _ord_ex:
-        globals()["_LAST_ORDER_R_ERR"] = f"マスター読込失敗({os.path.basename(str(master_path))}): {type(_ord_ex).__name__}: {_ord_ex}"
+        _err_txt = f"マスター読込失敗({os.path.basename(str(master_path))}): {type(_ord_ex).__name__}: {_ord_ex}"
+        globals()["_LAST_ORDER_R_ERR"] = _err_txt
+        diag["err"] = _err_txt
         # 破損したキャッシュ側xlsxが残っている場合は削除して次回Drive再取得を可能にする
         try:
             _abs_m = os.path.abspath(str(master_path))
@@ -7046,14 +7130,31 @@ else:
             except Exception:
                 inv_fresh_status = "在庫更新: 未取得"
             st.info(f"📁 {cost_status} | {grp_status} | {jan_status} | {hanko_status} | 🕒 {inv_fresh_status}")
-            _ord_mp_chk, _ = get_order_r_master_info()
-            _ord_err_chk = str(globals().get("_LAST_ORDER_R_ERR", "") or "").strip()
-            if (not _ord_mp_chk) or _ord_err_chk:
-                _err_detail_s = f"（詳細: `{_ord_err_chk}`）" if _ord_err_chk else ""
+            _ord_data_chk, _ord_mp_chk, _ = _get_order_r_master_zero_copy()
+            _ord_diag = _get_order_r_diag_state()
+            _ord_err_chk = str(_ord_diag.get("err") or globals().get("_LAST_ORDER_R_ERR", "") or "").strip()
+            _ord_jan_ok = bool(isinstance(_ord_data_chk, dict) and len(_ord_data_chk.get("jan_dict") or {}) >= 1000)
+            if (not _ord_jan_ok) or _ord_err_chk:
+                _diag_parts = []
+                if _ord_mp_chk:
+                    _sz_mb = (os.path.getsize(_ord_mp_chk) / (1024 * 1024)) if os.path.exists(_ord_mp_chk) else 0.0
+                    _diag_parts.append(f"検出ファイル:`{os.path.basename(_ord_mp_chk)}` ({_sz_mb:.1f}MB)")
+                else:
+                    _diag_parts.append("検出ファイル:`未検出`")
+                if _ord_diag.get("sheets"):
+                    _diag_parts.append(f"シート:{len(_ord_diag['sheets'])}件")
+                if _ord_err_chk:
+                    _diag_parts.append(f"詳細:`{_ord_err_chk}`")
                 st.warning(
-                    "⚠️ **`order_r（マスター）.xlsx` が未同期/未読込のため、同梱の旧個別Excel（`select`シートJAN未収録）へフォールバック中です。**"
-                    f"{_err_detail_s} 右上の「🔄 最新データに更新」を実行して再同期してください。"
+                    "⚠️ **`order_r（マスター）.xlsx` が正常読込できていないため、同梱の旧個別Excel（`select`シートJAN未収録）へフォールバック中です。** "
+                    + " / ".join(_diag_parts)
                 )
+                if st.button("🔄 order_r（マスター）.xlsx を今すぐ再取得・再読込", key="btn_force_refetch_order_r_top"):
+                    _ord_diag["fetch_ts"] = 0.0
+                    _ord_diag["err"] = ""
+                    clear_all_app_caches()
+                    _direct_fetch_order_r_from_gdrive(force=True)
+                    st.rerun()
             _missing_masters_warn = []
             if not cost_master_dict:
                 _missing_masters_warn.append("原価マスタ")
