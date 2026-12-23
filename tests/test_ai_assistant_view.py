@@ -1044,6 +1044,52 @@ class TestAIAssistantView(unittest.TestCase):
             pk = parse_sales_query(q_k, **common)
             self.assertEqual(pk["intent"], "kakuho_list", msg=f"query={q_k}")
 
+    def test_kakuho_popup_shortens_product_name_and_renders_one_page_table(self):
+        """在庫確保明細POPの商品名を短い統一表記へ揃え、横スクロールなしの1ページHTMLテーブルを生成することを検証"""
+        from views.stock_chat_card import (
+            _build_compact_kakuho_table_html,
+            _extract_yayoi_kakuho_df,
+            _shorten_kakuho_prod_name,
+        )
+        self.assertEqual(
+            _shorten_kakuho_prod_name("青山1/（i30）【DMY-02】ダミー置き配プレート（4962644999999）", "DMY-02"),
+            "ダミー置き配プレート",
+        )
+        raw_df = pd.DataFrame([
+            {
+                "商品コード": "DMY-02",
+                "商品名": "青山1/（i30）【DMY-02】ダミー置き配プレート（4962644999999）",
+                "受注日": "2026/12/23",
+                "受注番号": "104764",
+                "得意先名": "ダミーベンダー",
+                "担当者": "水原",
+                "倉庫": "スマレジB2B(1課確保)",
+                "確保残数": 22,
+                "納入期日": "2026/12/24",
+                "備考": "",
+            },
+            {
+                "商品コード": "DMY-02",
+                "商品名": "ダミー置き配プレート",
+                "受注日": "2026/12/02",
+                "受注番号": "2810",
+                "得意先名": "ダミー商事",
+                "担当者": "",
+                "倉庫": "共通倉庫",
+                "確保残数": 100,
+                "納入期日": "",
+                "備考": "",
+            },
+        ])
+        out_df = _extract_yayoi_kakuho_df(raw_df, ["DMY-02"], jan_title_dict={"DMY-02": "ダミー置き配プレート"})
+        self.assertEqual(out_df["商品名"].tolist(), ["ダミー置き配プレート", "ダミー置き配プレート"])
+        html_tbl = _build_compact_kakuho_table_html(out_df)
+        self.assertIn("overflow-x:hidden", html_tbl)
+        self.assertIn("ダミー置き配プレート", html_tbl)
+        self.assertNotIn("青山1/（i30）", html_tbl)
+        self.assertIn("100", html_tbl)
+        self.assertIn("22", html_tbl)
+
 
 if __name__ == "__main__":
     unittest.main()

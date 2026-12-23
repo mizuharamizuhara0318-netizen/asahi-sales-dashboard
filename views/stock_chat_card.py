@@ -218,6 +218,89 @@ def _get_stock_inv_table_component():
     return _STOCK_INV_TBL_COMP_FUNC
 
 
+def _shorten_kakuho_prod_name(raw_name, sku_code="", jan_title_dict=None):
+    """確保明細の商品名を短い統一表記（例: マグネット式 置き配プレート...）へ整形する純粋ヘルパー"""
+    sk = clean_code_str(sku_code)
+    if sk and isinstance(jan_title_dict, dict):
+        jt = str(jan_title_dict.get(sk, "") or "").strip()
+        if jt and jt.lower() not in ("nan", "none"):
+            s_jt = jt.split("】", 1)[-1].strip() if "】" in jt else jt
+            s_jt = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', s_jt).strip()
+            if s_jt:
+                return s_jt
+    if raw_name is None or (isinstance(raw_name, float) and pd.isna(raw_name)):
+        return ""
+    s = str(raw_name).strip()
+    if not s or s.lower() in ("nan", "none"):
+        return ""
+    if "】" in s:
+        s = s.split("】", 1)[-1].strip()
+    s = re.sub(r'[\(（]\s*[\d０-９]{7,16}\s*[\)）]\s*$', '', s).strip()
+    return s
+
+
+def _build_compact_kakuho_table_html(df_k, max_h=420):
+    """在庫確保明細POP用：横スクロールなしで1ページに全項目が収まるコンパクトHTMLテーブルを生成する"""
+    if df_k is None or df_k.empty:
+        return ""
+    cols = list(df_k.columns)
+    nowrap_cols = {"商品コード", "受注日", "受注番号", "担当者", "確保残数", "納入期日"}
+    right_cols = {"確保残数"}
+    center_cols = {"受注日", "受注番号", "担当者", "納入期日"}
+
+    th_cells = []
+    for c in cols:
+        align = "right" if c in right_cols else ("center" if c in center_cols else "left")
+        th_cells.append(
+            f"<th style='border:1px solid #cbd5e1; padding:5px 6px; background:#f1f5f9; "
+            f"color:#0f172a; text-align:{align}; white-space:nowrap; font-size:11.5px; "
+            f"position:sticky; top:0; z-index:1;'>{_esc_1line(c)}</th>"
+        )
+
+    tr_rows = []
+    for idx, (_, row) in enumerate(df_k.iterrows()):
+        bg = "#ffffff" if idx % 2 == 0 else "#f8fafc"
+        td_cells = []
+        for c in cols:
+            v = row.get(c, "")
+            if v is None or (isinstance(v, float) and pd.isna(v)):
+                v_str = ""
+            elif c == "確保残数":
+                try:
+                    v_str = f"{int(round(float(v))):,}"
+                except Exception:
+                    v_str = str(v).strip()
+            else:
+                v_str = str(v).strip()
+            align = "right" if c in right_cols else ("center" if c in center_cols else "left")
+            ws_css = "white-space:nowrap;" if c in nowrap_cols else "white-space:normal; word-break:break-word;"
+            extra = "color:#dc2626; font-weight:800;" if c == "確保残数" else "color:#0f172a;"
+            width_hint = ""
+            if c == "商品名":
+                width_hint = "min-width:140px; max-width:230px;"
+            elif c == "得意先名":
+                width_hint = "min-width:110px; max-width:180px;"
+            elif c == "倉庫":
+                width_hint = "min-width:86px; max-width:125px;"
+            elif c == "備考":
+                width_hint = "min-width:60px; max-width:180px;"
+            td_cells.append(
+                f"<td style='border:1px solid #e2e8f0; padding:5px 6px; text-align:{align}; "
+                f"font-size:11.5px; line-height:1.35; font-variant-numeric:tabular-nums; "
+                f"{ws_css} {width_hint} {extra}'>{_esc_1line(v_str)}</td>"
+            )
+        tr_rows.append(f"<tr style='background:{bg};'>{''.join(td_cells)}</tr>")
+
+    return (
+        f"<div style='width:100%; max-height:{int(max_h)}px; overflow-y:auto; overflow-x:hidden; "
+        f"border:1px solid #cbd5e1; border-radius:6px; background:#ffffff;'>"
+        f"<table style='width:100%; border-collapse:collapse; table-layout:auto;'>"
+        f"<thead><tr>{''.join(th_cells)}</tr></thead>"
+        f"<tbody>{''.join(tr_rows)}</tbody>"
+        f"</table></div>"
+    )
+
+
 def _extract_yayoi_kakuho_df(yayoi_kakuho_df, target_skus, jan_title_dict=None):
     """指定SKU群の弥生・在庫確保明細DataFrameを整形抽出する純粋ヘルパー"""
     kakuho_cols_with_sku = ["商品コード", "商品名", "受注日", "受注番号", "得意先名", "担当者", "倉庫", "確保残数", "納入期日", "備考"]
@@ -229,17 +312,13 @@ def _extract_yayoi_kakuho_df(yayoi_kakuho_df, target_skus, jan_title_dict=None):
         return pd.DataFrame(columns=kakuho_cols_with_sku)
 
     def _safe_kakuho_name(r):
-        v_raw = r.get("商品名", "")
-        if v_raw is not None and not (isinstance(v_raw, float) and pd.isna(v_raw)):
-            s_v = str(v_raw).strip()
-            if s_v and s_v.lower() not in ("nan", "none"):
-                return s_v
-        return str((jan_title_dict or {}).get(clean_code_str(r.get("商品コード", "")), ""))
+        return _shorten_kakuho_prod_name(
+            r.get("商品名", ""),
+            sku_code=r.get("商品コード", ""),
+            jan_title_dict=jan_title_dict,
+        )
 
-    if "商品名" not in sub_k_raw.columns:
-        sub_k_raw["商品名"] = sub_k_raw["商品コード"].map(lambda s: str((jan_title_dict or {}).get(clean_code_str(s), "")))
-    else:
-        sub_k_raw["商品名"] = sub_k_raw.apply(_safe_kakuho_name, axis=1)
+    sub_k_raw["商品名"] = sub_k_raw.apply(_safe_kakuho_name, axis=1)
     sort_cols = [c for c in ("商品コード", "受注日", "受注番号") if c in sub_k_raw.columns]
     sort_asc = [True if c == "商品コード" else False for c in sort_cols]
     if sort_cols:
@@ -251,6 +330,12 @@ def _extract_yayoi_kakuho_df(yayoi_kakuho_df, target_skus, jan_title_dict=None):
 
 @st.dialog("🔒 在庫確保明細（弥生・スマレジ｜誰の確保か）", width="large")
 def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho_qty, all_kakuho_df=None, all_skus=None, render_universal_table_fn=None):
+    st.markdown(
+        "<style>"
+        "div[data-testid='stDialog'] div[role='dialog'] { width: min(1180px, 95vw) !important; max-width: min(1180px, 95vw) !important; }"
+        "</style>",
+        unsafe_allow_html=True,
+    )
     _brk_p = split_kakuho_breakdown_for_sku(active_kakuho_df, sku_code, total_kakuho_qty=total_kakuho_qty)
     _dept_p = format_smaregi_dept_breakdown_text(_brk_p, compact=False)
     _dept_p_sfx = f"［{_dept_p}］" if _dept_p else ""
@@ -259,9 +344,10 @@ def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho
         if _brk_p["smaregi_qty"] > 0
         else ""
     )
+    short_hdr_name = _shorten_kakuho_prod_name(prod_name, sku_code=sku_code)
     st.markdown(
         f"<div style='background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:10px 14px; margin-bottom:10px;'>"
-        f"<div style='font-size:16px; font-weight:900; color:#991b1b;'>📦 {_esc_1line(sku_code)}　{_esc_1line(prod_name)}</div>"
+        f"<div style='font-size:16px; font-weight:900; color:#991b1b;'>📦 {_esc_1line(sku_code)}　{_esc_1line(short_hdr_name)}</div>"
         f"<div style='font-size:13px; color:#7f1d1d; margin-top:4px;'>在庫確保数合計：<b>{int(total_kakuho_qty):,} 個</b>{_brk_txt} ｜ 該当明細：<b>{len(active_kakuho_df):,} 件</b></div>"
         f"</div>",
         unsafe_allow_html=True,
@@ -270,10 +356,7 @@ def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho
         _st_txt = " ／ ".join(f"{x['得意先名']}({x['数量']:,}個・{x['理由']})" for x in _brk_p["stale_items"][:5])
         st.warning(f"⏰ **長期確保・期日超過注意（スマレジ在庫確保）**：{_st_txt}。出荷済みやキャンセルの戻し忘れがないかご確認ください。")
     if active_kakuho_df is not None and not active_kakuho_df.empty:
-        if render_universal_table_fn:
-            render_universal_table_fn(active_kakuho_df, max_h=340)
-        else:
-            st.dataframe(active_kakuho_df, use_container_width=True, hide_index=True)
+        st.markdown(_build_compact_kakuho_table_html(active_kakuho_df, max_h=420), unsafe_allow_html=True)
     else:
         st.info(f"現在 **{sku_code}** の在庫確保明細（弥生・スマレジ）はありません。")
 
@@ -283,10 +366,7 @@ def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho
         and len(all_kakuho_df) > len(active_kakuho_df)
     ):
         with st.expander(f"📋 ヒットした全{len(all_skus)}品番の在庫確保明細をまとめて表示（全{len(all_kakuho_df):,}件）", expanded=False):
-            if render_universal_table_fn:
-                render_universal_table_fn(all_kakuho_df, max_h=280)
-            else:
-                st.dataframe(all_kakuho_df, use_container_width=True, hide_index=True)
+            st.markdown(_build_compact_kakuho_table_html(all_kakuho_df, max_h=340), unsafe_allow_html=True)
 
 
 def _esc_1line(val):
