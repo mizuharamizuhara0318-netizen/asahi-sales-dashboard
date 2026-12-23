@@ -486,6 +486,8 @@ class TestQuotationView(unittest.TestCase):
                     "加盟店名": "ダミーベンダー社",
                     "責任者姓": "山田",
                     "責任者名": "太郎",
+                    "マチダ": "ヤマダ",
+                    "責任者名カナ": "タロウ",
                     "メールアドレス": "dummy-v@example.com",
                     "電話番号": "06-0000-0000",
                     "郵便番号": "537-0003",
@@ -540,6 +542,9 @@ class TestQuotationView(unittest.TestCase):
         # グループ番号(8007)が入り、加盟店コード(1189)ではないこと
         self.assertEqual(rows[0]["注文者職種"], "8007")
         self.assertEqual(rows[1]["注文者職種"], "8007")
+        # 4列目見出しが「マチダ」でも姓カナが「ゴタントウシャ」にならず正しく出力されること
+        self.assertEqual(rows[0]["注文者お名前(フリガナ・姓)"], "ヤマダ")
+        self.assertEqual(rows[0]["注文者お名前(フリガナ名)"], "タロウ")
         # 単品商品は規格空欄、select商品は横軸・縦軸選択肢がそのまま入ること
         self.assertEqual(rows[0]["ご購入明細規格名(横軸選択肢)"], "")
         self.assertEqual(rows[0]["ご購入明細規格名(縦軸選択肢)"], "")

@@ -1373,7 +1373,7 @@ def render_quotation_view(ctx):
             cust_id_val = _raw_cid.replace(".0", "") if _raw_cid else -1
             cust_sei_val = _cm_str("責任者姓", "ご担当者")
             cust_mei_val = _cm_str("責任者名", "様")
-            cust_k_sei = _cm_str("責任者姓カナ", "")
+            cust_k_sei = _cm_str("責任者姓カナ", _cm_str("マチダ", ""))
             cust_k_mei = _cm_str("責任者名カナ", "")
             cust_email_val = _cm_str("メールアドレス", "")
             cust_fax_val = _cm_str("FAX番号", "")

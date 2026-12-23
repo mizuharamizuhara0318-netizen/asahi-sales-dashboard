@@ -4498,7 +4498,7 @@ def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map, overr
     if not cust_mei or cust_mei in ["様", "nan"]:
         cust_mei = _m_val(["責任者名", "注文者お名前(名)"], "様")
 
-    cust_k_sei = str(est_data.get("cust_kana_sei", "") or "").strip() or _m_val(["責任者姓カナ", "注文者お名前(フリガナ・姓)"], "ゴタントウシャ")
+    cust_k_sei = str(est_data.get("cust_kana_sei", "") or "").strip() or _m_val(["責任者姓カナ", "注文者お名前(フリガナ・姓)", "マチダ"], "ゴタントウシャ")
     cust_k_mei = str(est_data.get("cust_kana_mei", "") or "").strip() or _m_val(["責任者名カナ", "注文者お名前(フリガナ名)"], "サマ")
 
     # ★必須エラー対策①：注文者メールアドレス（マスタにあればマスタ値、無ければ社内アドレスをセット）
