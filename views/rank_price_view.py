@@ -112,11 +112,12 @@ def filter_and_format_rank_price_df(work_rk, sel_rank="（すべて）", search_
     if sel_rank != "（すべて）":
         filt_rank_df = filt_rank_df[filt_rank_df["ランク名"] == sel_rank]
     if search_kw and str(search_kw).strip():
-        kw_rp = str(search_kw).strip()
-        filt_rank_df = filt_rank_df[
-            filt_rank_df["商品番号"].str.contains(kw_rp, case=False, na=False)
-            | filt_rank_df["商品名"].str.contains(kw_rp, case=False, na=False)
-        ]
+        kws_rp = [k for k in str(search_kw).replace("　", " ").strip().split() if k]
+        for kw_rp in kws_rp:
+            filt_rank_df = filt_rank_df[
+                filt_rank_df["商品番号"].str.contains(kw_rp, case=False, na=False, regex=False)
+                | filt_rank_df["商品名"].str.contains(kw_rp, case=False, na=False, regex=False)
+            ]
 
     if filt_rank_df.empty:
         return pd.DataFrame(columns=RANK_PRICE_OUT_COLS)
@@ -132,6 +133,20 @@ def filter_and_format_rank_price_df(work_rk, sel_rank="（すべて）", search_
     return out_rank_df
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def _prepare_rank_price_df_cached(
+    cache_sig,
+    _raw_rank_df,
+    _df,
+    _jan_title_dict,
+    _cost_master_dict,
+):
+    c2n = build_rank_code_to_name_map(_df, _jan_title_dict)
+    return prepare_rank_price_df(
+        _raw_rank_df, c2n, _jan_title_dict, _cost_master_dict, allowed_ranks=ALLOWED_EXACT_RANKS
+    )
+
+
 def render_rank_price_view(ctx):
     """🏷️ ランク価格マスタ一覧画面を描画"""
     df = ctx["df"]
@@ -145,15 +160,23 @@ def render_rank_price_view(ctx):
 
     raw_rank_path, raw_rank_mtime = get_rank_price_file_info()
     raw_rank_df = load_rank_price_master(raw_rank_path, raw_rank_mtime)
+    _used_rank_mtime = raw_rank_mtime
     if raw_rank_df.empty and member_p_path and os.path.exists(member_p_path):
         raw_rank_df = load_rank_price_master(member_p_path, member_p_mtime)
+        _used_rank_mtime = member_p_mtime
     if raw_rank_df.empty:
         st.error("ランク価格データが見つかりませんでした。")
         st.stop()
 
-    code_to_name_map = build_rank_code_to_name_map(df, jan_title_dict)
-    work_rk = prepare_rank_price_df(
-        raw_rank_df, code_to_name_map, jan_title_dict, cost_master_dict, allowed_ranks=ALLOWED_EXACT_RANKS
+    _rk_cache_sig = (
+        len(raw_rank_df),
+        str(_used_rank_mtime),
+        len(df) if df is not None else 0,
+        len(jan_title_dict or {}),
+        len(cost_master_dict or {}),
+    )
+    work_rk = _prepare_rank_price_df_cached(
+        _rk_cache_sig, raw_rank_df, df, jan_title_dict, cost_master_dict
     )
 
     r_col1, r_col2, r_col3 = st.columns([1.5, 1.5, 1.0])
@@ -176,7 +199,7 @@ def render_rank_price_view(ctx):
     with r_top_c2:
         st.download_button(
             label="📥 ランク価格一覧をExcel保存",
-            data=generate_excel_bytes(out_rank_df, "ランク価格一覧"),
+            data=lambda _o=out_rank_df: generate_excel_bytes(_o, "ランク価格一覧"),
             file_name=f"ランク価格_{sel_rank}_{datetime.now().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,

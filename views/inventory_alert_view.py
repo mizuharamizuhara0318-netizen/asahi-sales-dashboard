@@ -156,13 +156,14 @@ def filter_and_sort_inventory_df(inv_df, filter_mode="（すべて表示）", se
         work_inv = work_inv[work_inv["判定"] == "✅ 適正"]
 
     if sel_wh != "（すべて）":
-        work_inv = work_inv[work_inv["倉庫"].str.contains(sel_wh, na=False)]
+        work_inv = work_inv[work_inv["倉庫"].str.contains(sel_wh, na=False, regex=False)]
     if kw_inv and str(kw_inv).strip():
-        kw_i = str(kw_inv).strip()
-        work_inv = work_inv[
-            work_inv["商品コード"].str.contains(kw_i, case=False, na=False)
-            | work_inv["商品名"].str.contains(kw_i, case=False, na=False)
-        ]
+        kws = [k for k in str(kw_inv).replace("　", " ").strip().split() if k]
+        for kw_i in kws:
+            work_inv = work_inv[
+                work_inv["商品コード"].str.contains(kw_i, case=False, na=False, regex=False)
+                | work_inv["商品名"].str.contains(kw_i, case=False, na=False, regex=False)
+            ]
 
     work_inv = work_inv.sort_values(by=["発注検討差", "有効フリー在庫"], ascending=[True, True]).reset_index(drop=True)
     work_inv.insert(0, "番号", range(1, len(work_inv) + 1))
@@ -194,6 +195,21 @@ def build_sku_kakuho_detail_df(yayoi_kakuho_df, sku):
     return sub[[c for c in KAKUHO_DETAIL_COLS if c in sub.columns]]
 
 
+@st.cache_data(show_spinner=False, max_entries=4)
+def _build_inventory_alert_df_cached(
+    cache_sig,
+    _df,
+    _max_date,
+    _jan_title_dict,
+    _logi_inv_map,
+    _yayoi_kakuho_map,
+    _hacchu_master_map,
+):
+    return build_inventory_alert_df(
+        _df, _max_date, _jan_title_dict, _logi_inv_map, _yayoi_kakuho_map, _hacchu_master_map
+    )
+
+
 def render_inventory_alert_view(ctx):
     """🏭 在庫・確保数＆発注検討アラート画面を描画"""
     df = ctx["df"]
@@ -206,8 +222,18 @@ def render_inventory_alert_view(ctx):
     is_mobile_view = ctx["is_mobile_view"]
     render_universal_table = ctx["render_universal_table"]
 
-    inv_df, all_inv_skus = build_inventory_alert_df(
-        df, max_date, jan_title_dict, logi_inv_map, yayoi_kakuho_map, hacchu_master_map
+    _inv_cache_sig = (
+        len(df) if df is not None else 0,
+        str(max_date),
+        len(jan_title_dict or {}),
+        len(logi_inv_map or {}),
+        sum(int(clean_num((v or {}).get("good_qty", 0))) for v in (logi_inv_map or {}).values()),
+        len(yayoi_kakuho_map or {}),
+        sum(int(clean_num(v)) for v in (yayoi_kakuho_map or {}).values()),
+        len(hacchu_master_map or {}),
+    )
+    inv_df, all_inv_skus = _build_inventory_alert_df_cached(
+        _inv_cache_sig, df, max_date, jan_title_dict, logi_inv_map, yayoi_kakuho_map, hacchu_master_map
     )
 
     f_col1, f_col2, f_col3, f_col4 = st.columns([1.6, 1.2, 1.8, 1.0])
@@ -240,7 +266,7 @@ def render_inventory_alert_view(ctx):
     with sum_c2:
         st.download_button(
             "📥 在庫・発注検討表をExcel保存",
-            data=generate_excel_bytes(work_inv, "在庫_発注検討一覧"),
+            data=lambda _w=work_inv: generate_excel_bytes(_w, "在庫_発注検討一覧"),
             file_name=f"在庫_発注検討一覧_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,

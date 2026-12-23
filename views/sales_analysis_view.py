@@ -545,7 +545,7 @@ def render_sales_analysis_views(ctx):
             st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>抽出期間:</b> <span style='color:#1a73e8; font-weight:bold;'>{period_text}</span> &nbsp;|&nbsp; <b>売上合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>{int(total_sales):,} 円</span></div>", unsafe_allow_html=True)
         with c_sum2:
             if not full_cust_df.empty:
-                st.download_button(label="📥 ランキングをExcel保存", data=generate_excel_bytes(full_cust_df, "得意先別ランキング"), file_name=f"得意先別ランキング_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+                st.download_button(label="📥 ランキングをExcel保存", data=lambda _d=full_cust_df: generate_excel_bytes(_d, "得意先別ランキング"), file_name=f"得意先別ランキング_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
 
         st.write("")
         if not show_df.empty:
@@ -590,7 +590,7 @@ def render_sales_analysis_views(ctx):
                         with sc1:
                             st.markdown(f"<div class='total-card' style='margin-bottom:6px; padding:7px 12px; font-size:13px;'><b>該当品目数:</b> <span style='color:#1a73e8; font-weight:bold;'>{s_cnt:,} 品目</span> &nbsp;|&nbsp; <b>数量合計:</b> {s_qty:,} 個 &nbsp;|&nbsp; <b>売上合計:</b> <span style='color:#d93025; font-weight:bold;'>¥{s_amt:,}</span></div>", unsafe_allow_html=True)
                         with sc2:
-                            st.download_button(label="📥 この得意先の内訳をExcel保存", data=generate_excel_bytes(side_prod_df, f"{target_side_cust}_商品内訳"), file_name=f"得意先別商品内訳_{target_side_cust}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"dl_side_cust_{target_side_cust}")
+                            st.download_button(label="📥 この得意先の内訳をExcel保存", data=lambda _d=side_prod_df, _c=target_side_cust: generate_excel_bytes(_d, f"{_c}_商品内訳"), file_name=f"得意先別商品内訳_{target_side_cust}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"dl_side_cust_{target_side_cust}")
                         clicked_side_prod = render_clickable_product_table(side_prod_df, comp_key=f"side_prod_tbl_{target_side_cust}", max_h=525)
                         if clicked_side_prod and isinstance(clicked_side_prod, dict) and clicked_side_prod.get("sku"):
                             last_sp_ts = st.session_state.get("_last_side_prod_click_ts", 0)
@@ -641,7 +641,7 @@ def render_sales_analysis_views(ctx):
                 with c_sum1:
                     st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>月別推移:</b> {len(m_agg):,} ヶ月 &nbsp;|&nbsp; <b>数量合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{int(m_agg['数量'].sum()):,} 個</span> &nbsp;|&nbsp; <b>販売金額合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(total_sales):,}</span></div>", unsafe_allow_html=True)
                 with c_sum2:
-                    st.download_button(label="📥 月別推移をExcel保存", data=generate_excel_bytes(m_agg, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
+                    st.download_button(label="📥 月別推移をExcel保存", data=lambda _d=m_agg: generate_excel_bytes(_d, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
 
                 st.bar_chart(m_agg.set_index("年月")[["販売金額"]], height=240, use_container_width=True)
                 m_tot_row = pd.DataFrame([{
@@ -717,7 +717,7 @@ def render_sales_analysis_views(ctx):
         with c_sum2:
             if not full_prod_df.empty:
                 _xl_title = "商品別売上ランキング_SKU合算" if is_sku_total_mode else "商品別売上ランキング_得意先別"
-                st.download_button(label="📥 Excelで保存", data=generate_excel_bytes(full_prod_df, _xl_title), file_name=f"{_xl_title}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+                st.download_button(label="📥 Excelで保存", data=lambda _d=full_prod_df, _t=_xl_title: generate_excel_bytes(_d, _t), file_name=f"{_xl_title}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
 
         st.write("")
         if not show_df.empty:
@@ -925,7 +925,7 @@ def render_sales_analysis_views(ctx):
                     unsafe_allow_html=True
                 )
             with c_sum2:
-                st.download_button(label="📥 Excelで保存", data=generate_excel_bytes(show_st_df, "担当者別分析"), file_name=f"担当者別売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+                st.download_button(label="📥 Excelで保存", data=lambda _d=show_st_df: generate_excel_bytes(_d, "担当者別分析"), file_name=f"担当者別売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
             st.write("")
             st.caption("💡 表内の **「🔍 未出荷注文残」** の金額をクリックすると、その担当者の未出荷注文一覧・商品明細POPが開きます（下の内訳パネルでも全員分を横断検索・Excel保存できます）。")
             clicked_st_bl = render_clickable_staff_backlog_table(show_st_df, comp_key="staff_backlog_clickable_tbl_v1", max_h=480)
@@ -993,31 +993,31 @@ def render_sales_analysis_views(ctx):
                     k_b = kw_bl.strip()
                     if not w_ord.empty:
                         w_ord = w_ord[
-                            w_ord["得意先名"].str.contains(k_b, case=False, na=False)
-                            | w_ord["受注ID"].str.contains(k_b, case=False, na=False)
-                            | w_ord["EC注文番号"].str.contains(k_b, case=False, na=False)
-                            | w_ord["商品概要"].str.contains(k_b, case=False, na=False)
+                            w_ord["得意先名"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_ord["受注ID"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_ord["EC注文番号"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_ord["商品概要"].str.contains(k_b, case=False, na=False, regex=False)
                         ]
                     if not w_ex.empty:
                         w_ex = w_ex[
-                            w_ex["得意先名"].str.contains(k_b, case=False, na=False)
-                            | w_ex["受注ID"].str.contains(k_b, case=False, na=False)
-                            | w_ex["EC注文番号"].str.contains(k_b, case=False, na=False)
-                            | w_ex["商品概要"].str.contains(k_b, case=False, na=False)
+                            w_ex["得意先名"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_ex["受注ID"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_ex["EC注文番号"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_ex["商品概要"].str.contains(k_b, case=False, na=False, regex=False)
                         ]
                     if not w_det.empty:
                         w_det = w_det[
-                            w_det["得意先名"].str.contains(k_b, case=False, na=False)
-                            | w_det["受注ID"].str.contains(k_b, case=False, na=False)
-                            | w_det["商品コード"].str.contains(k_b, case=False, na=False)
-                            | w_det["商品名"].str.contains(k_b, case=False, na=False)
+                            w_det["得意先名"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_det["受注ID"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_det["商品コード"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_det["商品名"].str.contains(k_b, case=False, na=False, regex=False)
                         ]
                     if not w_kk.empty:
                         w_kk = w_kk[
-                            w_kk["得意先名"].str.contains(k_b, case=False, na=False)
-                            | w_kk["受注番号"].str.contains(k_b, case=False, na=False)
-                            | w_kk["商品コード"].str.contains(k_b, case=False, na=False)
-                            | w_kk["商品名"].str.contains(k_b, case=False, na=False)
+                            w_kk["得意先名"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_kk["受注番号"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_kk["商品コード"].str.contains(k_b, case=False, na=False, regex=False)
+                            | w_kk["商品名"].str.contains(k_b, case=False, na=False, regex=False)
                         ]
 
                 bl_view_opts = [
@@ -1047,7 +1047,7 @@ def render_sales_analysis_views(ctx):
                         with bc1:
                             st.markdown(f"<div class='total-card' style='border-left-color:#ea580c; margin-bottom:6px;'><b>抽出伝票数:</b> {len(o_disp):,} 件 &nbsp;|&nbsp; <b>数量合計:</b> {int(w_ord['数量計'].sum()):,} 個 &nbsp;|&nbsp; <b>未出荷金額計:</b> <span style='color:#c2410c; font-weight:bold;'>¥{int(w_ord['未出荷金額'].sum()):,}</span></div>", unsafe_allow_html=True)
                         with bc2:
-                            st.download_button("📥 伝票一覧Excel", data=generate_excel_bytes(o_disp, "未出荷伝票一覧"), file_name=f"未出荷注文残_伝票一覧_{_now_jst_safe().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_panel_bl_ord")
+                            st.download_button("📥 伝票一覧Excel", data=lambda _d=o_disp: generate_excel_bytes(_d, "未出荷伝票一覧"), file_name=f"未出荷注文残_伝票一覧_{_now_jst_safe().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_panel_bl_ord")
                         render_universal_table(o_disp, max_h=420)
                     else:
                         st.info("条件に一致する未出荷伝票はありません。")
@@ -1080,7 +1080,7 @@ def render_sales_analysis_views(ctx):
                         with dc1:
                             st.markdown(f"<div class='total-card' style='border-left-color:#ea580c; margin-bottom:6px;'><b>抽出明細行数:</b> {len(d_disp):,} 行 &nbsp;|&nbsp; <b>数量合計:</b> {int(w_det['数量'].sum()):,} 個 &nbsp;|&nbsp; <b>金額計:</b> <span style='color:#c2410c; font-weight:bold;'>¥{int(w_det['金額'].sum()):,}</span></div>", unsafe_allow_html=True)
                         with dc2:
-                            st.download_button("📥 商品明細Excel", data=generate_excel_bytes(d_disp, "未出荷商品明細"), file_name=f"未出荷注文残_商品明細_{_now_jst_safe().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_panel_bl_det")
+                            st.download_button("📥 商品明細Excel", data=lambda _d=d_disp: generate_excel_bytes(_d, "未出荷商品明細"), file_name=f"未出荷注文残_商品明細_{_now_jst_safe().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_panel_bl_det")
                         render_universal_table(d_disp, max_h=420)
                     else:
                         st.info("条件に一致する商品明細はありません。")
@@ -1158,7 +1158,7 @@ def render_sales_analysis_views(ctx):
             with c_sum1:
                 st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>新商品 該当品目数:</b> <span style='color:#1a73e8; font-weight:bold;'>{len(show_np_df):,} 品目</span> &nbsp;|&nbsp; <b>新商品 売上合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(show_np_df['販売金額'].sum()):,}</span> &nbsp;|&nbsp; <b>現在の並び順:</b> <span style='color:#188038; font-weight:bold;'>{np_sort_col}（{'昇順' if is_asc else '降順'}）</span></div>", unsafe_allow_html=True)
             with c_sum2:
-                st.download_button(label="📥 Excelで保存", data=generate_excel_bytes(show_np_df, "新商品売上分析"), file_name=f"新商品売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+                st.download_button(label="📥 Excelで保存", data=lambda _d=show_np_df: generate_excel_bytes(_d, "新商品売上分析"), file_name=f"新商品売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
             st.write("")
             render_universal_table(show_np_df)
         else:
@@ -1291,7 +1291,7 @@ def render_sales_analysis_views(ctx):
                 time.sleep(0.4)
                 st.rerun()
 
-        st.download_button(label=f"📥 上位社 売上比較シート（{target_meeting_ym}）をExcel保存", data=generate_meeting_comparison_excel(cards_data, target_meeting_ym), file_name=f"営業会議_上位社売上比較シート_{target_meeting_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_btn_meeting_comp_v3")
+        st.download_button(label=f"📥 上位社 売上比較シート（{target_meeting_ym}）をExcel保存", data=lambda _c=cards_data, _ym=target_meeting_ym: generate_meeting_comparison_excel(_c, _ym), file_name=f"営業会議_上位社売上比較シート_{target_meeting_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_btn_meeting_comp_v3")
         st.markdown(f"#### 📊 {tgt_y}年{tgt_m}月度 上位{len(top_custs)}社 売上比較シート（担当: {sel_staff_m}）")
         if not cards_data:
             st.info(f"{target_meeting_ym}（担当: {sel_staff_m}）の売上データがありません。")
@@ -1331,7 +1331,7 @@ def render_sales_analysis_views(ctx):
             df, target_meeting_ym, sel_staff=sel_staff_tc, top_n=meeting_cust_count
         )
 
-        st.download_button(label=f"📥 上位客先別売上実績（{target_meeting_ym}）をExcel保存", data=generate_meeting_top_cust_excel(res_m_df_tot, title_sheet), file_name=f"営業会議_{title_sheet}_{target_meeting_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_btn_top_cust_v3")
+        st.download_button(label=f"📥 上位客先別売上実績（{target_meeting_ym}）をExcel保存", data=lambda _r=res_m_df_tot, _t=title_sheet: generate_meeting_top_cust_excel(_r, _t), file_name=f"営業会議_{title_sheet}_{target_meeting_ym}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_btn_top_cust_v3")
         st.markdown(f"### {title_sheet}（担当: {sel_staff_tc}）")
         render_universal_table(res_m_df_tot)
         st.stop()
@@ -1357,7 +1357,7 @@ def render_sales_analysis_views(ctx):
             with yc1:
                 st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>全 {len(full_cp):,} 品番計:</b> 当年 <b>¥{tot_cy_p:,}</b> ({tot_cy_qp:,}個) &nbsp;|&nbsp; 前年 <b>¥{tot_ly_p:,}</b> ({tot_ly_qp:,}個) &nbsp;|&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_p < 0 else '#15803d'}; font-weight:bold;'>{tot_diff_p:+,}円</span>（前年比 <b>{tot_yoy_p}</b>）</div>", unsafe_allow_html=True)
             with yc2:
-                st.download_button("📥 Excelで保存", data=generate_excel_bytes(full_cp, "商品別前年比較"), file_name=f"商品別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_prod_xlsx")
+                st.download_button("📥 Excelで保存", data=lambda _d=full_cp: generate_excel_bytes(_d, "商品別前年比較"), file_name=f"商品別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_prod_xlsx")
             st.write("")
             render_universal_table(show_cp)
         else:
@@ -1385,7 +1385,7 @@ def render_sales_analysis_views(ctx):
             with yc1:
                 st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>全 {len(full_cc):,} 社計:</b> 当年 <b>¥{tot_cy_c:,}</b> ({tot_cy_qc:,}個) &nbsp;|&nbsp; 前年 <b>¥{tot_ly_c:,}</b> ({tot_ly_qc:,}個) &nbsp;|&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_c < 0 else '#15803d'}; font-weight:bold;'>{tot_diff_c:+,}円</span>（前年比 <b>{tot_yoy_c}</b>）</div>", unsafe_allow_html=True)
             with yc2:
-                st.download_button("📥 Excelで保存", data=generate_excel_bytes(full_cc, "得意先別前年比較"), file_name=f"得意先別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_cust_xlsx")
+                st.download_button("📥 Excelで保存", data=lambda _d=full_cc: generate_excel_bytes(_d, "得意先別前年比較"), file_name=f"得意先別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_cust_xlsx")
             st.write("")
             render_universal_table(show_cc)
         else:

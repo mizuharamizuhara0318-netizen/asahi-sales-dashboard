@@ -8396,60 +8396,151 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-if view_type in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
-    filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
-elif view_type == '✨ 新商品売上分析（直近1年）':
-    true_new_skus = {sku for sku, f_dt in prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= one_year_ago_date}
-    filtered = df[(df["日付_dt"] >= one_year_ago_date) & (df["商品コード"].isin(true_new_skus))].copy()
-    period_text = f"{one_year_ago_date.strftime('%Y/%m/%d')} 〜 {max_date.strftime('%Y/%m/%d')}（直近1年間に初登場した新商品）"
-    ly_filtered = pd.DataFrame()
-else:
-    if date_mode == "年月で指定":
-        s_ym_calc, e_ym_calc = (ym_end, ym_start) if ym_start > ym_end else (ym_start, ym_end)
-        filtered = df[(df["年月"] >= s_ym_calc) & (df["年月"] <= e_ym_calc)]
-        period_text = f"{s_ym_calc} 〜 {e_ym_calc}" if s_ym_calc != e_ym_calc else f"{s_ym_calc}（単月）"
-        s_y, s_m = int(s_ym_calc[:4]), int(s_ym_calc[5:7])
-        e_y, e_m = int(e_ym_calc[:4]), int(e_ym_calc[5:7])
-        ly_filtered = df[(df["年月"] >= f"{s_y - 1}年{s_m:02d}月") & (df["年月"] <= f"{e_y - 1}年{e_m:02d}月")]
-        active_months_list = [int(ym[5:7]) for ym in valid_ym if s_ym_calc <= ym <= e_ym_calc]
+@st.cache_data(show_spinner=False, max_entries=12)
+def _compute_sales_filtered_cached(
+    data_sig,
+    view_key,
+    date_mode_v,
+    ym_s_v,
+    ym_e_v,
+    d_s_iso,
+    d_e_iso,
+    exclude_sk_v,
+    sel_cust_v,
+    search_cust_v,
+    chosen_sub_v,
+    matched_custs_len,
+    sel_staff_v,
+    sel_prod_v,
+    search_prod_v,
+    _df,
+    _valid_ym,
+    _prod_first_seen_dt,
+    _one_year_ago_date,
+    _max_date,
+    _cust_norm_pairs_v,
+    _sku_norm_pairs_v,
+    _pname_norm_pairs_v,
+):
+    s_y_r = s_m_r = e_y_r = e_m_r = None
+    dt_s_r = dt_e_r = None
+    act_m_r = []
+    if view_key == '✨ 新商品売上分析（直近1年）':
+        true_new_skus_r = {sku for sku, f_dt in _prod_first_seen_dt.items() if pd.notna(f_dt) and f_dt >= _one_year_ago_date}
+        flt = _df[(_df["日付_dt"] >= _one_year_ago_date) & (_df["商品コード"].isin(true_new_skus_r))].copy()
+        p_txt = f"{_one_year_ago_date.strftime('%Y/%m/%d')} 〜 {_max_date.strftime('%Y/%m/%d')}（直近1年間に初登場した新商品）"
+        ly_flt = pd.DataFrame()
+    elif date_mode_v == "年月で指定":
+        s_ym_c, e_ym_c = (ym_e_v, ym_s_v) if ym_s_v > ym_e_v else (ym_s_v, ym_e_v)
+        flt = _df[(_df["年月"] >= s_ym_c) & (_df["年月"] <= e_ym_c)]
+        p_txt = f"{s_ym_c} 〜 {e_ym_c}" if s_ym_c != e_ym_c else f"{s_ym_c}（単月）"
+        s_y_r, s_m_r = int(s_ym_c[:4]), int(s_ym_c[5:7])
+        e_y_r, e_m_r = int(e_ym_c[:4]), int(e_ym_c[5:7])
+        ly_flt = _df[(_df["年月"] >= f"{s_y_r - 1}年{s_m_r:02d}月") & (_df["年月"] <= f"{e_y_r - 1}年{e_m_r:02d}月")]
+        act_m_r = [int(ym[5:7]) for ym in _valid_ym if s_ym_c <= ym <= e_ym_c]
     else:
-        dt_s, dt_e = pd.to_datetime(d_start), pd.to_datetime(d_end)
-        if dt_s > dt_e: dt_s, dt_e = dt_e, dt_s
-        filtered = df[(df["日付_dt"] >= dt_s) & (df["日付_dt"] <= dt_e)]
-        period_text = f"{dt_s.strftime('%Y/%m/%d')} 〜 {dt_e.strftime('%Y/%m/%d')}"
-        ly_filtered = df[(df["日付_dt"] >= (dt_s - pd.DateOffset(years=1))) & (df["日付_dt"] <= (dt_e - pd.DateOffset(years=1)))]
-        active_months_list = [int(ym[5:7]) for ym in sorted(filtered["年月"].dropna().unique()) if len(ym) >= 7]
+        dt_s_r, dt_e_r = pd.to_datetime(d_s_iso), pd.to_datetime(d_e_iso)
+        if dt_s_r > dt_e_r:
+            dt_s_r, dt_e_r = dt_e_r, dt_s_r
+        flt = _df[(_df["日付_dt"] >= dt_s_r) & (_df["日付_dt"] <= dt_e_r)]
+        p_txt = f"{dt_s_r.strftime('%Y/%m/%d')} 〜 {dt_e_r.strftime('%Y/%m/%d')}"
+        ly_flt = _df[(_df["日付_dt"] >= (dt_s_r - pd.DateOffset(years=1))) & (_df["日付_dt"] <= (dt_e_r - pd.DateOffset(years=1)))]
+        act_m_r = [int(ym[5:7]) for ym in sorted(flt["年月"].dropna().unique()) if len(ym) >= 7]
 
-if view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '🛒 アマゾン日別注文数＆利益計算出力', '📢 Amazon広告ROAS・損益分岐分析', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
-    if exclude_smilekids_ana:
-        filtered = _exclude_smilekids_cust(filtered)
-        if not ly_filtered.empty:
-            ly_filtered = _exclude_smilekids_cust(ly_filtered)
-    if sel_cust != "（すべて）":
-        filtered = filtered[filtered["得意先名"] == sel_cust]
-        if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == sel_cust]
-    if search_cust.strip():
-        if len(matched_custs) > 1 and not chosen_sub_branch.startswith("（該当する全"):
-            filtered = filtered[filtered["得意先名"] == chosen_sub_branch]
-            if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["得意先名"] == chosen_sub_branch]
+    if exclude_sk_v:
+        flt = _exclude_smilekids_cust(flt)
+        if not ly_flt.empty:
+            ly_flt = _exclude_smilekids_cust(ly_flt)
+    if sel_cust_v != "（すべて）":
+        flt = flt[flt["得意先名"] == sel_cust_v]
+        if not ly_flt.empty:
+            ly_flt = ly_flt[ly_flt["得意先名"] == sel_cust_v]
+    if search_cust_v.strip():
+        if matched_custs_len > 1 and not chosen_sub_v.startswith("（該当する全"):
+            flt = flt[flt["得意先名"] == chosen_sub_v]
+            if not ly_flt.empty:
+                ly_flt = ly_flt[ly_flt["得意先名"] == chosen_sub_v]
         else:
-            filtered, _ = _filter_df_by_cust_keywords_fast(filtered, _cust_norm_pairs, search_cust)
-            if not ly_filtered.empty:
-                ly_filtered, _ = _filter_df_by_cust_keywords_fast(ly_filtered, _cust_norm_pairs, search_cust)
-    if sel_staff != "（すべて）":
-        filtered = filtered[filtered["担当者"] == sel_staff]
-        if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["担当者"] == sel_staff]
-    if sel_prod != "（すべて）":
-        code = sel_prod.split(" : ")[0]
-        filtered = filtered[filtered["商品コード"] == code]
-        if not ly_filtered.empty: ly_filtered = ly_filtered[ly_filtered["商品コード"] == code]
-    if search_prod.strip():
-        filtered = _filter_df_by_prod_keywords_fast(filtered, _sku_norm_pairs, _pname_norm_pairs, search_prod)
-        if not ly_filtered.empty:
-            ly_filtered = _filter_df_by_prod_keywords_fast(ly_filtered, _sku_norm_pairs, _pname_norm_pairs, search_prod)
+            flt, _ = _filter_df_by_cust_keywords_fast(flt, _cust_norm_pairs_v, search_cust_v)
+            if not ly_flt.empty:
+                ly_flt, _ = _filter_df_by_cust_keywords_fast(ly_flt, _cust_norm_pairs_v, search_cust_v)
+    if sel_staff_v != "（すべて）":
+        flt = flt[flt["担当者"] == sel_staff_v]
+        if not ly_flt.empty:
+            ly_flt = ly_flt[ly_flt["担当者"] == sel_staff_v]
+    if sel_prod_v != "（すべて）":
+        p_cd = sel_prod_v.split(" : ")[0]
+        flt = flt[flt["商品コード"] == p_cd]
+        if not ly_flt.empty:
+            ly_flt = ly_flt[ly_flt["商品コード"] == p_cd]
+    if search_prod_v.strip():
+        flt = _filter_df_by_prod_keywords_fast(flt, _sku_norm_pairs_v, _pname_norm_pairs_v, search_prod_v)
+        if not ly_flt.empty:
+            ly_flt = _filter_df_by_prod_keywords_fast(ly_flt, _sku_norm_pairs_v, _pname_norm_pairs_v, search_prod_v)
 
-    total_sales = int(filtered["金額"].sum()) if not filtered.empty else 0
+    tot_s = int(flt["金額"].sum()) if not flt.empty else 0
+    return flt, ly_flt, p_txt, act_m_r, tot_s, s_y_r, s_m_r, e_y_r, e_m_r, dt_s_r, dt_e_r
 
+_SKIP_GLOBAL_SALES_FILTER_VIEWS = {
+    '🏛️ 営業会議ダッシュボード（統合版）',
+    '📑 営業会議用：上位客先別売上実績',
+    '📊 営業会議用：上位社 売上比較シート',
+    '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)',
+    '💡 商品提案・進捗管理',
+    '📢 Amazon広告ROAS・損益分岐分析',
+    '🔍 Amazon売れ筋リサーチ',
+    '📦 Amazon注文・FBA出荷実績（SP-API）',
+    '🛒 アマゾン日別注文数＆利益計算出力',
+    '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)',
+    MANUAL_VIEW_NAME,
+    PROCUREMENT_VIEW_NAME,
+}
+
+if view_type in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
+    filtered, ly_filtered, period_text = pd.DataFrame(), pd.DataFrame(), ""
+    total_sales = 0
+else:
+    _d_s_iso = str(d_start) if date_mode != "年月で指定" else ""
+    _d_e_iso = str(d_end) if date_mode != "年月で指定" else ""
+    (
+        filtered,
+        ly_filtered,
+        period_text,
+        active_months_list,
+        total_sales,
+        s_y,
+        s_m,
+        e_y,
+        e_m,
+        dt_s,
+        dt_e,
+    ) = _compute_sales_filtered_cached(
+        _data_sig,
+        '✨ 新商品売上分析（直近1年）' if view_type == '✨ 新商品売上分析（直近1年）' else 'STANDARD',
+        date_mode,
+        ym_start if date_mode == "年月で指定" else "",
+        ym_end if date_mode == "年月で指定" else "",
+        _d_s_iso,
+        _d_e_iso,
+        bool(exclude_smilekids_ana),
+        sel_cust,
+        search_cust.strip(),
+        chosen_sub_branch,
+        len(matched_custs),
+        sel_staff,
+        sel_prod,
+        search_prod.strip(),
+        _df=df,
+        _valid_ym=valid_ym,
+        _prod_first_seen_dt=prod_first_seen_dt,
+        _one_year_ago_date=one_year_ago_date,
+        _max_date=max_date,
+        _cust_norm_pairs_v=_cust_norm_pairs,
+        _sku_norm_pairs_v=_sku_norm_pairs,
+        _pname_norm_pairs_v=_pname_norm_pairs,
+    )
+
+if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
     # ★ 全・通常売上分析画面 共通の「抽出条件バッジ ＋ 📘 Gemini Notebook / AI資料用出力(.md)」バー
     if _is_sales_analysis_view:
         _cond_cust_lbl = (

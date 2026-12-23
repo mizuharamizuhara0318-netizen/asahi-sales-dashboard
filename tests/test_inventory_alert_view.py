@@ -109,6 +109,13 @@ class TestInventoryAlertView(unittest.TestCase):
         self.assertEqual(det.iloc[0]["受注番号"], "200")
         self.assertTrue(build_sku_kakuho_detail_df(kk_df, "NO-MATCH").empty)
 
+        # 特殊記号（括弧・+など）やスペース区切りAND検索でも正規表現エラーにならず安全に絞り込めること
+        inv_sym = pd.DataFrame([
+            {"判定": "✅ 適正", "倉庫": "青山", "商品コード": "A-1", "商品名": "ライト(白)+予備", "良品在庫": 10, "未検品": 0, "入荷予定": 0, "弥生確保数": 0, "ロジ確保分": 0, "確保ズレ": 0, "有効フリー在庫": 10, "発注点(5ヶ月)": 5, "発注検討差": 5, "直近30日出荷": 1, "在庫日数目安": "30日分", "入荷予定日": "", "決定事項": ""},
+        ])
+        f_sym = filter_and_sort_inventory_df(inv_sym, kw_inv="(白)+ 予備")
+        self.assertEqual(len(f_sym), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

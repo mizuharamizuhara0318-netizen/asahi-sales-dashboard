@@ -82,6 +82,14 @@ class TestRankPriceView(unittest.TestCase):
         self.assertEqual(work.iloc[1]["商品番号"], "ABO-08PK")
         self.assertEqual(work.iloc[1]["商品名"], "ピンクライト")
 
+        # 特殊記号・スペース区切りAND検索でも正規表現エラーにならず安全に動作すること
+        work_sym = pd.DataFrame([
+            {"商品番号": "ABO-08PK", "商品名": "ピンクライト(LED)+電池", "ランク名": "1.1倍", "ロット単価": 500, "原価": 300},
+        ])
+        out_sym = filter_and_format_rank_price_df(work_sym, sel_rank="（すべて）", search_kw="(LED)+ 電池")
+        self.assertEqual(len(out_sym), 1)
+        self.assertEqual(out_sym.iloc[0]["商品番号"], "ABO-08PK")
+
 
 if __name__ == "__main__":
     unittest.main()
