@@ -926,18 +926,12 @@ def render_meeting_dashboard_view(ctx):
                 _d_defs = [
                     ("1課", "__DEPT_1__"),
                     ("2課", "__DEPT_2__"),
-                    ("その他", "__OTHER__"),
                 ]
-                _all_s_tot = int(m_st_agg["販売金額"].sum())
-                _d_rows_html = []
+                _d_items = []
                 _gt = {"s": 0, "bl": 0, "tgt": 0, "ann": 0, "ly": 0, "pf": 0}
                 for _dlbl, _dkey in _d_defs:
-                    if _dkey == "__OTHER__":
-                        _dsub = m_st_agg[m_st_agg["担当者"].map(lambda x: (not _is_in_mtg_dept(x, "__DEPT_1__")) and (not _is_in_mtg_dept(x, "__DEPT_2__")))]
-                        _dt_keys = [k for k in staff_target_master.keys() if (not _is_in_mtg_dept(k, "__DEPT_1__")) and (not _is_in_mtg_dept(k, "__DEPT_2__"))]
-                    else:
-                        _dsub = m_st_agg[m_st_agg["担当者"].map(lambda x: _is_in_mtg_dept(x, _dkey))]
-                        _dt_keys = [k for k in staff_target_master.keys() if _is_in_mtg_dept(k, _dkey)]
+                    _dsub = m_st_agg[m_st_agg["担当者"].map(lambda x: _is_in_mtg_dept(x, _dkey))]
+                    _dt_keys = [k for k in staff_target_master.keys() if _is_in_mtg_dept(k, _dkey)]
                     _ds = int(_dsub["販売金額"].sum()) if not _dsub.empty else 0
                     _dbl = int(_dsub["未出荷注文残"].sum()) if not _dsub.empty else 0
                     _dfc = _ds + _dbl
@@ -945,15 +939,17 @@ def render_meeting_dashboard_view(ctx):
                     _dann = int(sum(_m_calc_ann_tgt(k) for k in _dt_keys))
                     _dly = int(_dsub["前年売上額"].sum()) if (not _dsub.empty and "前年売上額" in _dsub.columns) else 0
                     _dpf = int(_dsub["粗利額"].sum()) if (not _dsub.empty and "粗利額" in _dsub.columns) else 0
-                    if _dkey == "__OTHER__" and _ds == 0 and _dbl == 0 and _dtgt == 0 and _dly == 0:
-                        continue
                     _gt["s"] += _ds; _gt["bl"] += _dbl; _gt["tgt"] += _dtgt; _gt["ann"] += _dann; _gt["ly"] += _dly; _gt["pf"] += _dpf
+                    _d_items.append((_dlbl, _ds, _dbl, _dfc, _dtgt, _dly, _dpf))
+                _dept_s_tot = _gt["s"]
+                _d_rows_html = []
+                for _dlbl, _ds, _dbl, _dfc, _dtgt, _dly, _dpf in _d_items:
                     _ach = f"{(_ds / _dtgt * 100):.1f}%" if _dtgt > 0 else "-"
                     _fach = (f"✅ {(_dfc / _dtgt * 100):.1f}%" if _dfc >= _dtgt else f"{(_dfc / _dtgt * 100):.1f}%") if _dtgt > 0 else "-"
                     _diff = _ds - _dtgt
                     _yoy = f"{(_ds / _dly * 100):.1f}%" if _dly > 0 else "-"
                     _mgn = f"{(_dpf / _ds * 100):.1f}%" if _ds > 0 else "-"
-                    _shr = f"{(_ds / _all_s_tot * 100):.1f}%" if _all_s_tot > 0 else "0.0%"
+                    _shr = f"{(_ds / _dept_s_tot * 100):.1f}%" if _dept_s_tot > 0 else "0.0%"
                     _dc = "#15803d" if _diff >= 0 else "#dc2626"
                     _d_rows_html.append(
                         f"<tr><td style='font-weight:800; color:#1e3a8a; text-align:left;'>{_dlbl}</td>"
@@ -980,7 +976,7 @@ def render_meeting_dashboard_view(ctx):
                     )
                     st.markdown(
                         "<div style='margin:4px 0 10px 0; overflow-x:auto;'>"
-                        "<div style='font-size:12.5px; font-weight:800; color:#1e3a8a; margin-bottom:4px;'>🏢 課別サマリー（1課 ／ 2課 ／ その他 ／ 全社計）</div>"
+                        "<div style='font-size:12.5px; font-weight:800; color:#1e3a8a; margin-bottom:4px;'>🏢 課別サマリー（1課 ／ 2課 ／ 全社計）</div>"
                         "<table style='width:100%; border-collapse:collapse; font-size:12.5px; background:#ffffff; border:1px solid #cbd5e1; font-variant-numeric:tabular-nums;'>"
                         "<thead><tr style='background:#f1f5f9; color:#334155;'>"
                         "<th style='padding:6px 8px; border:1px solid #cbd5e1; text-align:left;'>部署</th>"
