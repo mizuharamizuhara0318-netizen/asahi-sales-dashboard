@@ -239,21 +239,33 @@ def _shorten_kakuho_prod_name(raw_name, sku_code="", jan_title_dict=None):
     return s
 
 
-def _build_compact_kakuho_table_html(df_k, max_h=420):
-    """在庫確保明細POP用：横スクロールなしで1ページに全項目が収まるコンパクトHTMLテーブルを生成する"""
+def _format_kakuho_warehouse_short(val):
+    """POP表示用に倉庫名を簡潔表記へ変換する（データ本体は変更せず表示のみ整形）"""
+    s = str(val or "").strip()
+    if "スマレジ" in s:
+        if "1課" in s or "１課" in s:
+            return "スマレジ（1課）"
+        if "2課" in s or "２課" in s:
+            return "スマレジ（2課）"
+        return "スマレジ"
+    return s
+
+
+def _build_compact_kakuho_table_html(df_k, max_h=440):
+    """在庫確保明細POP用：横スクロールなしで1ページに全項目が収まる見やすいHTMLテーブルを生成する"""
     if df_k is None or df_k.empty:
         return ""
     cols = list(df_k.columns)
-    nowrap_cols = {"商品コード", "受注日", "受注番号", "担当者", "確保残数", "納入期日"}
+    nowrap_cols = {"商品コード", "受注日", "受注番号", "担当者", "倉庫", "確保残数", "納入期日"}
     right_cols = {"確保残数"}
-    center_cols = {"受注日", "受注番号", "担当者", "納入期日"}
+    center_cols = {"受注日", "受注番号", "担当者", "倉庫", "納入期日"}
 
     th_cells = []
     for c in cols:
         align = "right" if c in right_cols else ("center" if c in center_cols else "left")
         th_cells.append(
-            f"<th style='border:1px solid #cbd5e1; padding:5px 6px; background:#f1f5f9; "
-            f"color:#0f172a; text-align:{align}; white-space:nowrap; font-size:11.5px; "
+            f"<th style='border:1px solid #cbd5e1; padding:6px 7px; background:#f1f5f9; "
+            f"color:#0f172a; text-align:{align}; white-space:nowrap; font-size:12.5px; font-weight:800; "
             f"position:sticky; top:0; z-index:1;'>{_esc_1line(c)}</th>"
         )
 
@@ -270,23 +282,28 @@ def _build_compact_kakuho_table_html(df_k, max_h=420):
                     v_str = f"{int(round(float(v))):,}"
                 except Exception:
                     v_str = str(v).strip()
+            elif c == "倉庫":
+                v_str = _format_kakuho_warehouse_short(v)
             else:
                 v_str = str(v).strip()
             align = "right" if c in right_cols else ("center" if c in center_cols else "left")
             ws_css = "white-space:nowrap;" if c in nowrap_cols else "white-space:normal; word-break:break-word;"
-            extra = "color:#dc2626; font-weight:800;" if c == "確保残数" else "color:#0f172a;"
+            if c == "確保残数":
+                extra = "color:#dc2626; font-size:15px; font-weight:900; padding:6px 9px;"
+            elif c in ("受注日", "受注番号", "納入期日"):
+                extra = "color:#0f172a; font-size:13px; font-weight:600;"
+            else:
+                extra = "color:#0f172a; font-size:12.5px;"
             width_hint = ""
             if c == "商品名":
-                width_hint = "min-width:140px; max-width:230px;"
+                width_hint = "min-width:140px; max-width:240px;"
             elif c == "得意先名":
-                width_hint = "min-width:110px; max-width:180px;"
-            elif c == "倉庫":
-                width_hint = "min-width:86px; max-width:125px;"
+                width_hint = "min-width:110px; max-width:185px;"
             elif c == "備考":
                 width_hint = "min-width:60px; max-width:180px;"
             td_cells.append(
-                f"<td style='border:1px solid #e2e8f0; padding:5px 6px; text-align:{align}; "
-                f"font-size:11.5px; line-height:1.35; font-variant-numeric:tabular-nums; "
+                f"<td style='border:1px solid #e2e8f0; padding:6px 7px; text-align:{align}; "
+                f"line-height:1.4; font-variant-numeric:tabular-nums; "
                 f"{ws_css} {width_hint} {extra}'>{_esc_1line(v_str)}</td>"
             )
         tr_rows.append(f"<tr style='background:{bg};'>{''.join(td_cells)}</tr>")
@@ -346,9 +363,9 @@ def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho
     )
     short_hdr_name = _shorten_kakuho_prod_name(prod_name, sku_code=sku_code)
     st.markdown(
-        f"<div style='background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:10px 14px; margin-bottom:10px;'>"
-        f"<div style='font-size:16px; font-weight:900; color:#991b1b;'>📦 {_esc_1line(sku_code)}　{_esc_1line(short_hdr_name)}</div>"
-        f"<div style='font-size:13px; color:#7f1d1d; margin-top:4px;'>在庫確保数合計：<b>{int(total_kakuho_qty):,} 個</b>{_brk_txt} ｜ 該当明細：<b>{len(active_kakuho_df):,} 件</b></div>"
+        f"<div style='background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:12px 16px; margin-bottom:10px;'>"
+        f"<div style='font-size:16.5px; font-weight:900; color:#991b1b; line-height:1.4;'>📦 {_esc_1line(sku_code)}　{_esc_1line(short_hdr_name)}</div>"
+        f"<div style='font-size:16px; font-weight:700; color:#7f1d1d; margin-top:6px; line-height:1.5;'>在庫確保数合計：<b style='font-size:17px; color:#b91c1c;'>{int(total_kakuho_qty):,} 個</b>{_brk_txt} ｜ 該当明細：<b>{len(active_kakuho_df):,} 件</b></div>"
         f"</div>",
         unsafe_allow_html=True,
     )

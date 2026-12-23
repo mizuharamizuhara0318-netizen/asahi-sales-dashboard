@@ -1087,6 +1087,9 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertIn("overflow-x:hidden", html_tbl)
         self.assertIn("ダミー置き配プレート", html_tbl)
         self.assertNotIn("青山1/（i30）", html_tbl)
+        self.assertIn("スマレジ（1課）", html_tbl)
+        self.assertNotIn("スマレジB2B(1課確保)", html_tbl)
+        self.assertIn("font-size:15px", html_tbl)
         self.assertIn("100", html_tbl)
         self.assertIn("22", html_tbl)
 
