@@ -5,6 +5,7 @@
 """
 from datetime import datetime, timedelta
 import gc
+import hashlib
 import html
 import io
 import json
@@ -20,6 +21,13 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+from core.b2b_overwrite_guard import (
+    B2B_OVERWRITE_ALERTS_FILENAME,
+    delete_overwrite_alert,
+    detect_b2b_company_overwrites,
+    mark_all_overwrite_alerts_resolved,
+    mark_overwrite_alert_resolved,
+)
 from core.inventory_calc import (
     classify_kakuho_staff_dept,
     extract_sales_staff_from_b2b_order,
@@ -495,11 +503,298 @@ def _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=False):
     return now_str
 
 
+def _get_b2b_alerts_file_paths(ctx):
+    base_share = str(ctx.get("BASE_SHARE", "") or "")
+    gdrive_sync_dir = str(ctx.get("GDRIVE_SYNC_DIR", "") or "")
+    local_share_path = os.path.join(base_share, B2B_OVERWRITE_ALERTS_FILENAME) if base_share else ""
+    sync_cache_path = os.path.join(gdrive_sync_dir, B2B_OVERWRITE_ALERTS_FILENAME) if gdrive_sync_dir else ""
+    return local_share_path, sync_cache_path
+
+
+def _atomic_write_json_local(path, payload):
+    if not path:
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_p = f"{path}.{os.getpid()}.tmp"
+    with open(tmp_p, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, ensure_ascii=False, indent=2)
+    os.replace(tmp_p, path)
+
+
+def _sync_b2b_alerts_from_source(ctx, force_drive=False, min_check_interval=60):
+    """Googleドライブまたはローカル共有フォルダから b2b_overwrite_alerts.json の最新を取得する"""
+    local_share_path, sync_cache_path = _get_b2b_alerts_file_paths(ctx)
+    if local_share_path and os.path.exists(local_share_path):
+        if sync_cache_path:
+            try:
+                if (not os.path.exists(sync_cache_path)) or (
+                    os.path.getmtime(local_share_path) > os.path.getmtime(sync_cache_path)
+                ):
+                    os.makedirs(os.path.dirname(sync_cache_path) or ".", exist_ok=True)
+                    tmp_p = f"{sync_cache_path}.{os.getpid()}.tmp"
+                    with open(local_share_path, "rb") as f_in, open(tmp_p, "wb") as f_out:
+                        f_out.write(f_in.read())
+                    os.replace(tmp_p, sync_cache_path)
+                    return True
+            except Exception:
+                pass
+        return False
+
+    base_share = str(ctx.get("BASE_SHARE", "") or "")
+    if base_share and os.path.isdir(base_share):
+        return False
+
+    now_ts = time.time()
+    last_chk = float(st.session_state.get("_b2b_alerts_drive_check_ts", 0.0))
+    need_chk = force_drive or (not sync_cache_path) or (not os.path.exists(sync_cache_path)) or (
+        (now_ts - last_chk) >= min_check_interval
+    )
+    if not need_chk:
+        return False
+
+    st.session_state["_b2b_alerts_drive_check_ts"] = now_ts
+    fetch_fn = ctx.get("_fetch_latest_json_from_gdrive")
+    if not callable(fetch_fn):
+        return False
+    try:
+        raw = fetch_fn(B2B_OVERWRITE_ALERTS_FILENAME, expected_type=dict)
+        if isinstance(raw, dict) and isinstance(raw.get("alerts"), list) and sync_cache_path:
+            _atomic_write_json_local(sync_cache_path, raw)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _load_b2b_overwrite_alerts(ctx, check_drive=True, force_drive=False):
+    local_share_path, sync_cache_path = _get_b2b_alerts_file_paths(ctx)
+    if check_drive or force_drive:
+        _sync_b2b_alerts_from_source(ctx, force_drive=force_drive, min_check_interval=60)
+    cands = [p for p in (local_share_path, sync_cache_path) if p and os.path.exists(p)]
+    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for p in cands:
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                raw = json.load(fp)
+            if isinstance(raw, dict) and isinstance(raw.get("alerts"), list):
+                return [dict(a) for a in raw["alerts"] if isinstance(a, dict)]
+        except Exception:
+            continue
+    return []
+
+
+def _save_b2b_overwrite_alerts(ctx, alerts_list, sync_to_drive=True):
+    local_share_path, sync_cache_path = _get_b2b_alerts_file_paths(ctx)
+    base_share = str(ctx.get("BASE_SHARE", "") or "")
+    upload_file_to_gdrive = ctx.get("upload_file_to_gdrive")
+    payload = {
+        "alerts": [dict(a) for a in (alerts_list or []) if isinstance(a, dict)],
+        "updated_at": _now_jst().strftime("%Y/%m/%d %H:%M:%S"),
+    }
+    try:
+        if sync_cache_path:
+            _atomic_write_json_local(sync_cache_path, payload)
+        if local_share_path and base_share and os.path.isdir(base_share):
+            _atomic_write_json_local(local_share_path, payload)
+        elif sync_to_drive and callable(upload_file_to_gdrive) and sync_cache_path and os.path.exists(sync_cache_path):
+            upload_file_to_gdrive(sync_cache_path, B2B_OVERWRITE_ALERTS_FILENAME)
+    except Exception:
+        pass
+
+
+def _render_b2b_overwrite_order_card_html(snap, header_title, bg_color, border_color, title_color):
+    snap = snap if isinstance(snap, dict) else {}
+    comp = html.escape(str(snap.get("company") or "（会社名なし）"))
+    o_dt = html.escape(str(snap.get("order_date") or "-"))
+    st_nm = html.escape(str(snap.get("status") or "-"))
+    c_dt = html.escape(str(snap.get("commit_date") or ""))
+    shipped_badge = (
+        f'<span style="background:#dc2626;color:#fff;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:700;margin-left:6px;">出荷済 {c_dt}</span>'
+        if snap.get("shipped")
+        else f'<span style="background:#e2e8f0;color:#334155;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;margin-left:6px;">{st_nm}</span>'
+    )
+    tot_qty = int(snap.get("total_qty") or 0)
+    tot_amt = int(snap.get("total_amount") or 0)
+    items = snap.get("items") or []
+    rows_html = ""
+    for it in items[:25]:
+        cd = html.escape(str(it.get("code") or "-"))
+        nm = html.escape(str(it.get("name") or ""))
+        if len(nm) > 36:
+            nm = nm[:35] + "…"
+        q = int(it.get("qty") or 0)
+        pr = int(it.get("price") or 0)
+        am = int(it.get("amount") or (q * pr))
+        rows_html += (
+            f"<tr>"
+            f"<td style='padding:3px 5px;border-bottom:1px solid #e2e8f0;white-space:nowrap;font-weight:600;'>{cd}</td>"
+            f"<td style='padding:3px 5px;border-bottom:1px solid #e2e8f0;'>{nm}</td>"
+            f"<td style='padding:3px 5px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;'>{q:,}</td>"
+            f"<td style='padding:3px 5px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;'>¥{am:,}</td>"
+            f"</tr>"
+        )
+    if not rows_html:
+        rows_html = "<tr><td colspan='4' style='padding:6px;color:#64748b;text-align:center;'>商品明細なし</td></tr>"
+    extra_note = (
+        f"<div style='font-size:11px;color:#64748b;margin-top:4px;'>※他 {len(items) - 25} 明細あり</div>"
+        if len(items) > 25
+        else ""
+    )
+    return f"""
+    <div style="background:{bg_color};border:1px solid {border_color};border-radius:8px;padding:10px 12px;">
+      <div style="font-size:12px;font-weight:700;color:{title_color};margin-bottom:4px;">{html.escape(header_title)}</div>
+      <div style="font-size:15px;font-weight:800;color:#0f172a;margin-bottom:4px;">🏢 {comp}{shipped_badge}</div>
+      <div style="font-size:12px;color:#334155;margin-bottom:8px;">
+        受注日: <b>{o_dt}</b> ｜ 合計: <b>{tot_qty:,} 個</b> ／ <b>¥{tot_amt:,}</b>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:12px;background:#fff;border-radius:4px;overflow:hidden;">
+        <thead>
+          <tr style="background:#f8fafc;color:#475569;text-align:left;">
+            <th style="padding:4px 5px;border-bottom:1px solid #cbd5e1;">品番</th>
+            <th style="padding:4px 5px;border-bottom:1px solid #cbd5e1;">商品名</th>
+            <th style="padding:4px 5px;border-bottom:1px solid #cbd5e1;text-align:right;">数量</th>
+            <th style="padding:4px 5px;border-bottom:1px solid #cbd5e1;text-align:right;">小計</th>
+          </tr>
+        </thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+      {extra_note}
+    </div>
+    """
+
+
+def _render_b2b_overwrite_alerts_section(ctx, all_alerts):
+    """未対応の『別会社への注文番号上書きアラート』をB2B画面上部に表示する（0件の時は何も表示しない）"""
+    unresolved = [a for a in (all_alerts or []) if not a.get("resolved")]
+    if not unresolved:
+        return
+
+    st.markdown(
+        f"""
+        <div style="background:#fef2f2;border:2px solid #dc2626;border-radius:10px;padding:12px 16px;margin:6px 0 10px 0;">
+          <div style="font-size:16px;font-weight:800;color:#991b1b;">
+            🚨 別会社への注文番号上書きを検知しました（未対応 {len(unresolved)} 件）
+          </div>
+          <div style="font-size:12.5px;color:#7f1d1d;margin-top:4px;">
+            同じ注文番号（または受注ID）が別の得意先で上書きされたため、上書き前の元データ（会社名・出荷状態・商品明細）を自動退避しました。確認・対応が終わったら「✅ 対応済み（アラートを消す）」を押してください。
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if len(unresolved) >= 2:
+        _c_sp, _c_all = st.columns([4.0, 1.2])
+        with _c_all:
+            if st.button("✅ すべて対応済みにする", key="b2b_ow_resolve_all_btn", use_container_width=True):
+                latest = _load_b2b_overwrite_alerts(ctx, check_drive=True, force_drive=True) or all_alerts
+                updated = mark_all_overwrite_alerts_resolved(latest)
+                _save_b2b_overwrite_alerts(ctx, updated, sync_to_drive=True)
+                st.rerun()
+
+    for idx, al in enumerate(unresolved):
+        aid = str(al.get("alert_id") or f"idx_{idx}")
+        aid_h = hashlib.md5(aid.encode("utf-8")).hexdigest()[:10]
+        ec_oid = str(al.get("ec_order_id") or "").strip()
+        s_oid = str(al.get("serial_order_id") or "").strip()
+        det_at = str(al.get("detected_at") or "").strip()
+        match_by = str(al.get("match_by") or "").strip()
+        old_od = al.get("old_order") or {}
+        new_od = al.get("new_order") or {}
+        old_comp = str(old_od.get("company") or "不明")
+        new_comp = str(new_od.get("company") or "不明")
+
+        id_parts = []
+        if ec_oid:
+            id_parts.append(f"EC注文番号: **{ec_oid}**")
+        if s_oid:
+            id_parts.append(f"受注ID: **{s_oid}**")
+        id_label = " ／ ".join(id_parts) if id_parts else "注文番号不明"
+
+        with st.container(border=True):
+            c_hdr, c_btn = st.columns([3.8, 1.4])
+            with c_hdr:
+                st.markdown(f"🔴 {id_label}　｜　**{old_comp}** ➔ **{new_comp}**")
+                st.caption(f"検知日時: {det_at}　｜　検知根拠: {match_by}")
+                if old_od.get("shipped"):
+                    st.markdown(
+                        f"<div style='color:#b91c1c;font-size:12.5px;font-weight:700;margin-bottom:4px;'>"
+                        f"⚠️ 元の注文はすでに出荷済み（出荷日: {html.escape(str(old_od.get('commit_date') or '-'))}）でした。入金消込・発送履歴のズレにご注意ください。"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+            with c_btn:
+                if st.button("✅ 対応済み（アラートを消す）", key=f"b2b_ow_res_{idx}_{aid_h}", type="primary", use_container_width=True):
+                    latest = _load_b2b_overwrite_alerts(ctx, check_drive=True, force_drive=True) or all_alerts
+                    updated = mark_overwrite_alert_resolved(latest, aid)
+                    _save_b2b_overwrite_alerts(ctx, updated, sync_to_drive=True)
+                    st.rerun()
+
+            c_old, c_new = st.columns(2)
+            with c_old:
+                st.markdown(
+                    _render_b2b_overwrite_order_card_html(
+                        old_od,
+                        "📦 上書き前（元の注文・退避データ）",
+                        bg_color="#fff5f5",
+                        border_color="#fca5a5",
+                        title_color="#991b1b",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            with c_new:
+                st.markdown(
+                    _render_b2b_overwrite_order_card_html(
+                        new_od,
+                        "📝 上書き後（現在のスマレジ注文）",
+                        bg_color="#eff6ff",
+                        border_color="#93c5fd",
+                        title_color="#1d4ed8",
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+
+def _render_b2b_overwrite_history_expander(ctx, all_alerts):
+    """対応済みの過去アラート履歴をB2B画面最下部に折りたたみ表示する（0件の時は何も表示しない）"""
+    resolved = [a for a in (all_alerts or []) if a.get("resolved")]
+    if not resolved:
+        return
+    with st.expander(f"🗂️ 過去の別会社上書きアラート履歴（対応済 {len(resolved)} 件）", expanded=False):
+        st.caption("※対応済みにしたアラートの退避記録です。不要になった履歴は右の「🗑️ 削除」で消せます。")
+        for idx, al in enumerate(resolved[:30]):
+            aid = str(al.get("alert_id") or f"hist_{idx}")
+            aid_h = hashlib.md5(aid.encode("utf-8")).hexdigest()[:10]
+            ec_oid = str(al.get("ec_order_id") or "").strip()
+            s_oid = str(al.get("serial_order_id") or "").strip()
+            old_od = al.get("old_order") or {}
+            new_od = al.get("new_order") or {}
+            old_comp = str(old_od.get("company") or "不明")
+            new_comp = str(new_od.get("company") or "不明")
+            det_at = str(al.get("detected_at") or "-")
+            res_at = str(al.get("resolved_at") or "-")
+            id_txt = f"EC:{ec_oid}" if ec_oid else f"受注ID:{s_oid}"
+
+            c_info, c_del = st.columns([4.4, 0.8])
+            with c_info:
+                st.markdown(
+                    f"✅ **{id_txt}** ｜ {old_comp}（¥{int(old_od.get('total_amount') or 0):,} / {int(old_od.get('total_qty') or 0):,}個） ➔ {new_comp}（¥{int(new_od.get('total_amount') or 0):,} / {int(new_od.get('total_qty') or 0):,}個）"
+                )
+                st.caption(f"検知: {det_at} ／ 対応済: {res_at}")
+            with c_del:
+                if st.button("🗑️ 削除", key=f"b2b_ow_del_{idx}_{aid_h}", use_container_width=True):
+                    latest = _load_b2b_overwrite_alerts(ctx, check_drive=True, force_drive=True) or all_alerts
+                    updated = delete_overwrite_alert(latest, aid)
+                    _save_b2b_overwrite_alerts(ctx, updated, sync_to_drive=True)
+                    st.rerun()
+
+
 def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, max_pages=45, silent=False, commit_from_str=None, deep_180=False):
     if not access_token:
         return [], "アクセストークンが未設定です", ""
     cache_data = _load_b2b_orders_disk_cache(ctx)
     orders_map = cache_data.get("orders_map", {})
+    prev_orders_snapshot = dict(orders_map)
     headers = {
         "Authorization": f"Bearer {access_token}",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -662,6 +957,18 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
 
     if prog_bar is not None:
         prog_bar.empty()
+    try:
+        existing_alerts = _load_b2b_overwrite_alerts(ctx, check_drive=False)
+        merged_alerts, newly_added_alerts = detect_b2b_company_overwrites(
+            prev_orders_snapshot,
+            orders_map,
+            existing_alerts=existing_alerts,
+            detected_at=_now_jst().strftime("%Y/%m/%d %H:%M:%S"),
+        )
+        if newly_added_alerts:
+            _save_b2b_overwrite_alerts(ctx, merged_alerts, sync_to_drive=(not silent))
+    except Exception:
+        pass
     up_str = _save_b2b_orders_disk_cache(ctx, orders_map, sync_to_drive=(not silent))
     st.session_state["_last_b2b_auto_sync_ts"] = time.time()
     return list(orders_map.values()), "OK", up_str
@@ -996,6 +1303,7 @@ def render_b2b_realtime_view(ctx):
         st.write("")
         if st.button("⚡ ドライブから最新を読込", type="primary", use_container_width=True):
             cache_obj = _load_b2b_orders_disk_cache(ctx, check_drive=True, force_drive=True)
+            _load_b2b_overwrite_alerts(ctx, check_drive=True, force_drive=True)
             cached_orders_list = list(cache_obj.get("orders_map", {}).values())
             last_up_str = cache_obj.get("updated_at", "未取得")
             st.rerun()
@@ -1046,14 +1354,18 @@ def render_b2b_realtime_view(ctx):
             prev_ts = st.session_state.get("_last_b2b_auto_sync_ts", 0.0)
             if (time.time() - prev_ts) >= 290:
                 updated_now = _sync_b2b_cache_from_source(ctx, force_drive=False, min_check_interval=0)
+                alerts_updated_now = _sync_b2b_alerts_from_source(ctx, force_drive=False, min_check_interval=0)
                 st.session_state["_last_b2b_auto_sync_ts"] = time.time()
                 gc.collect()
-                if updated_now:
+                if updated_now or alerts_updated_now:
                     try:
                         st.rerun(scope="app")
                     except TypeError:
                         st.rerun()
         _b2b_background_poller()
+
+    b2b_overwrite_alerts = _load_b2b_overwrite_alerts(ctx, check_drive=True, force_drive=False)
+    _render_b2b_overwrite_alerts_section(ctx, b2b_overwrite_alerts)
 
     raw_orders = cached_orders_list
     if api_msg != "OK":
@@ -1092,6 +1404,7 @@ def render_b2b_realtime_view(ctx):
             st.markdown(f"##### 🔒 スマレジ在庫確保フォルダ（現在 {len(sm_kakuho_df):,} 明細 / 合計 {int(sm_kakuho_df['確保残数'].sum()):,} 個）")
             st.caption("※在庫確保フォルダの伝票は見込売上には含めず、ダッシュボード全画面の「在庫確保数」へ自動反映しています。")
             render_universal_table(sm_kakuho_df, max_h=380)
+        _render_b2b_overwrite_history_expander(ctx, b2b_overwrite_alerts)
         st.stop()
 
     # ========================================================
@@ -1799,4 +2112,5 @@ def render_b2b_realtime_view(ctx):
             render_universal_table(_sm_k_disp, max_h=500)
         else:
             st.info("現在、スマレジの「在庫確保」フォルダに入っている有効伝票はありません。")
+    _render_b2b_overwrite_history_expander(ctx, b2b_overwrite_alerts)
     st.stop()

@@ -8660,6 +8660,8 @@ def _build_b2b_ctx():
         "active_bookmark_staff": active_bookmark_staff,
         "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
         "upload_file_to_gdrive": upload_file_to_gdrive,
+        "_fetch_latest_json_from_gdrive": _fetch_latest_json_from_gdrive,
+        "_atomic_write_json": _atomic_write_json,
         "render_universal_table": render_universal_table,
     }
 
