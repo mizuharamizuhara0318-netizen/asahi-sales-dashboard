@@ -9,6 +9,7 @@ import unicodedata
 import pandas as pd
 
 from core.normalizers import _now_jst_safe
+from views.ai_help_guide import detect_help_guide_topic
 
 
 def _norm_search_text(val):
@@ -900,6 +901,48 @@ def parse_sales_query(
 ):
     """営業スタッフの日本語指示を構造化コマンドへ変換する純粋関数（マルチターン深掘り引き継ぎ＆JAN直接検索対応）"""
     q = unicodedata.normalize("NFKC", str(query or "")).strip()
+
+    # 操作方法・使い方・検索ガイド系の質問は最優先で図解ヘルプへルーティング（通常データ検索へ誤爆させない）
+    if (not override_customer) and (not override_sku):
+        _help_topic = detect_help_guide_topic(q)
+        if _help_topic:
+            s_ym_h, e_ym_h, ly_s_ym_h, ly_e_ym_h, p_lbl_h = _parse_period_from_query(
+                q, valid_ym, latest_ym, fiscal_year, default_mode="month"
+            )
+            return {
+                "raw_query": q,
+                "intent": "help_guide",
+                "help_topic": _help_topic,
+                "is_followup": False,
+                "inherited_note": "",
+                "exact_skus": [],
+                "prefix_skus": [],
+                "product_keywords": [],
+                "resolution_notes": [],
+                "unresolved_terms": [],
+                "alt_keywords": [],
+                "customers": [],
+                "staff": "",
+                "raise_pct": 0.0,
+                "proposal_mode": "recommend",
+                "has_slow_kw": False,
+                "trend_direction": "up",
+                "trend_metric": "sales",
+                "metric_filters": [],
+                "filter_entity": "product",
+                "top_n": None,
+                "sort_by": "sales",
+                "axes": [],
+                "exclude_smilekids": False,
+                "s_ym": s_ym_h,
+                "e_ym": e_ym_h,
+                "ly_s_ym": ly_s_ym_h,
+                "ly_e_ym": ly_e_ym_h,
+                "period_label": p_lbl_h,
+                "period_explicit": False,
+                "req_qty": 1,
+            }
+
     exact_skus, prefix_skus = _extract_skus_from_query(q, all_skus)
     jan_skus, jan_tokens, jan_notes = _extract_skus_from_jan_in_query(q, jan_master_dict)
     for _jsk in jan_skus:

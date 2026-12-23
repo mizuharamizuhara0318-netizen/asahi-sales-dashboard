@@ -46,6 +46,10 @@ from views.ai_deepdive_panel import (
     render_multi_sku_compare_tab,
     render_sku_oneclick_tab,
 )
+from views.ai_help_guide import (
+    build_help_guide_result,
+    render_help_guide_panel,
+)
 from views.stock_chat_card import (
     render_clickable_inventory_table_with_kakuho_popup,
     render_instant_stock_chat_card,
@@ -249,7 +253,7 @@ def render_ai_assistant_view(ctx):
 
     active_item_pre = hist[st.session_state["ai_ast_active_idx"]] if hist else None
     prev_ctx_obj = None
-    if active_item_pre and (active_item_pre.get("parsed") or {}).get("intent") not in (None, "not_found"):
+    if active_item_pre and (active_item_pre.get("parsed") or {}).get("intent") not in (None, "not_found", "help_guide"):
         prev_ctx_obj = {
             "parsed": active_item_pre["parsed"],
             "top_customers": (active_item_pre.get("result") or {}).get("top_customers") or [],
@@ -285,7 +289,7 @@ def render_ai_assistant_view(ctx):
     if st.session_state.get("ai_view_ui_mode_v1") not in (_UI_MODE_CHAT, _UI_MODE_COCKPIT):
         st.session_state["ai_view_ui_mode_v1"] = _UI_MODE_COCKPIT
 
-    _mcol1, _mcol2 = st.columns([3.8, 1.4])
+    _mcol1, _mcol2, _mcol3 = st.columns([3.2, 1.35, 1.15])
     with _mcol1:
         _cur_ui_mode = st.radio(
             "表示スタイル切替",
@@ -295,6 +299,12 @@ def render_ai_assistant_view(ctx):
             label_visibility="collapsed",
         )
     with _mcol2:
+        if st.button("📖 使い方・見積ガイド", key="ai_open_help_guide_top_btn", use_container_width=True, help="簡易見積・価格変更CSV・スマレジCSVの図解操作手順と、このチャットで検索できること一覧を開きます"):
+            st.session_state["_ai_pending_prompt"] = "このチャットで何が検索できるかと見積もりの操作方法を教えて"
+            st.session_state["_ai_pending_help_topic"] = "chat_search_guide"
+            st.session_state["_ai_pending_fresh"] = True
+            st.rerun()
+    with _mcol3:
         if _cur_ui_mode == _UI_MODE_CHAT and hist:
             if st.button("🧹 会話をリセット", key="ai_chat_reset_top_btn", use_container_width=True):
                 st.session_state["ai_ast_history"] = []
@@ -307,6 +317,10 @@ def render_ai_assistant_view(ctx):
     # ==========================================================
     _AI_SAMPLE_PROMPTS = [
         "（質問例を選ぶ...）",
+        "【使い方】このチャットで何が検索できるか教えて",
+        "【見積操作】新規見積作成の詳しい操作方法を教えて",
+        "【価格CSV】言葉入力とコピペで価格変更CSVを一括作成する方法",
+        "【スマレジCSV】保存済み見積一覧・スマレジ注文CSV出力のやり方",
         "【原因診断】和気産業の売上が落ちてる理由と対策を教えて",
         "【メール】和気産業におすすめの提案メールを作って",
         "【相談】今月なにを売ればいい？",
@@ -381,6 +395,7 @@ def render_ai_assistant_view(ctx):
     if active_prompt:
         ov_cust = st.session_state.pop("_ai_override_cust", "")
         ov_sku = st.session_state.pop("_ai_override_sku", "")
+        pending_help_topic = st.session_state.pop("_ai_pending_help_topic", None)
         use_prev_ctx = None if (force_fresh_query or pending_fresh or ov_cust or ov_sku) else prev_ctx_obj
         parsed = parse_sales_query(
             active_prompt,
@@ -397,6 +412,9 @@ def render_ai_assistant_view(ctx):
             prev_context=use_prev_ctx,
             jan_master_dict=jan_master_dict,
         )
+        if pending_help_topic:
+            parsed["intent"] = "help_guide"
+            parsed["help_topic"] = pending_help_topic
 
         intent = parsed["intent"]
         # ★ 日本語商品名のあいまい検索救済（品番未指定かつ通常一致0件の時のみ発動：ダンボールストッカー・ぶざー・といれ等の表記ゆれで0件を防ぐ！）
@@ -429,7 +447,9 @@ def render_ai_assistant_view(ctx):
         cand_customers = parsed["customers"]
         result = None
 
-        if intent == "not_found":
+        if intent == "help_guide":
+            result = build_help_guide_result(parsed.get("help_topic") or "chat_search_guide", raw_query=active_prompt)
+        elif intent == "not_found":
             unres = parsed.get("unresolved_terms") or []
             sugg = _suggest_similar_product_terms(unres, df)
             result = {
@@ -901,6 +921,8 @@ def render_ai_assistant_view(ctx):
                 "まずは下のボタンをタップして試してみてください👇"
             )
             _starter_prompts = [
+                ("📖 チャットで検索できること全集（図解）", "このチャットで何が検索できるか教えて"),
+                ("📝 新規見積＆CSV操作ガイド（図解）", "新規見積作成の詳しい操作方法を教えて"),
                 ("🔍 売上減少の原因と対策を聞く", "和気産業の売上が落ちてる理由と対策を教えて"),
                 ("✉️ おすすめ提案メールを作成", "和気産業におすすめの提案メールを作って"),
                 ("🧭 今月なにを売ればいい？", "今月なにを売ればいい？"),
@@ -1061,6 +1083,11 @@ def render_ai_assistant_view(ctx):
     st.markdown(f"#### 🎯 分析テーマ：`{cur_item['query']}`　`({cur_item['ts']})`")
     if cur_parsed.get("inherited_note"):
         st.caption(f"🔗 {cur_parsed['inherited_note']}（期間：{cur_parsed.get('period_label', '')}）")
+
+    # ★ 📖 図解付き操作ヘルプ＆検索ガイド（操作手順・見積・CSV・検索方法の質問は1画面で図解即答！）
+    if cur_parsed.get("intent") == "help_guide" or res.get("is_help_guide"):
+        render_help_guide_panel(res, act_idx=act_idx)
+        _finish_stage_and_stop()
 
     # ★ 外出先5秒即答 専用在庫チャットカード（intent == "inventory" かつ該当品番あり時はスクロールゼロで最上部即答！）
     if cur_parsed.get("intent") == "inventory":
