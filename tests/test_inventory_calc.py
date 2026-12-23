@@ -11,16 +11,27 @@ import unittest
 import pandas as pd
 
 from core.inventory_calc import (
+    SMAREGI_KAKUHO_DEPT1_LABEL,
+    SMAREGI_KAKUHO_DEPT2_LABEL,
+    SMAREGI_KAKUHO_WAREHOUSE_LABEL,
     build_stock_quick_reply_and_internal_memo,
+    classify_kakuho_staff_dept,
     compute_pseudo_rt_sku_stock,
     detect_yayoi_b2b_overlaps,
+    detect_yayoi_smaregi_kakuho_overlaps,
     evaluate_four_source_freshness,
+    extract_sales_staff_from_b2b_order,
+    extract_smaregi_kakuho_rows,
     find_instock_alternative_skus,
     find_same_series_skus,
+    format_smaregi_dept_breakdown_text,
+    is_smaregi_kakuho_order,
     parse_logizard_dataframe_into_map,
     record_and_verify_rt_stock_log,
     resolve_valid_incoming_qty,
     sanitize_b2b_orders_for_rt_stock,
+    sanitize_kakuho_note,
+    split_kakuho_breakdown_for_sku,
 )
 from views.ai_assistant_view import _clean_query_for_fuzzy, execute_inventory_query, parse_sales_query
 
@@ -435,6 +446,219 @@ class TestInventoryCalcAndStockChat(unittest.TestCase):
         # 直接 b2b_orders_map を渡した経路でも同じ結果になること
         ov_qty2, _ = detect_yayoi_b2b_overlaps(yayoi_df, "DMY-08PK", b2b_orders_map=b2b_orders, now_dt=now)
         self.assertEqual(ov_qty2, 35)
+
+    def test_smaregi_kakuho_extract_guards_breakdown_and_duplicate_reservation(self):
+        now = datetime(2026, 12, 22, 15, 0)
+        orders_map = {
+            # 1) 有効な在庫確保(ID=17)＋備考あり＋30日超の長期確保（長文ダミーフィールド混在でも取りこぼさない）
+            "5001": {
+                "serial_order_id": "5001",
+                "order_company_name": "株式会社サンプル商事",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "",
+                "plg_raku2_order_date": "2026-11-10 10:00:00",
+                "hasso_date": "2026-12-10",
+                "customer_charge": "水原",
+                "note": "年末催事用・12月末出荷予定",
+                "padding_blob": "X" * 6000,
+                "details": [
+                    {"product_code": "DMY-08PK", "product_name": "テストブザー", "product_quantity": 40},
+                    {"product_code": "DMY-ZERO", "product_name": "数量ゼロ", "product_quantity": 0},
+                    {"product_code": "DMY-NEG", "product_name": "負数", "product_quantity": -5},
+                ],
+            },
+            # 2) 出荷済(commit_dateあり)は在庫確保ステータスが残っていても除外
+            "5002": {
+                "serial_order_id": "5002",
+                "order_company_name": "テスト社B",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "2026-12-20",
+                "plg_raku2_order_date": "2026-12-18",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 99}],
+            },
+            # 3) キャンセル名称を含むものは除外
+            "5003": {
+                "serial_order_id": "5003",
+                "order_company_name": "テスト社C",
+                "order_status": "17",
+                "order_status_name": "在庫確保キャンセル",
+                "group_order_type": "0",
+                "commit_date": "",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 88}],
+            },
+            # 4) 親まとめ伝票(group_order_type=1)は除外
+            "5004": {
+                "serial_order_id": "5004",
+                "order_company_name": "テスト社D",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "1",
+                "commit_date": "",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 77}],
+            },
+        }
+        self.assertTrue(is_smaregi_kakuho_order(orders_map["5001"]))
+        self.assertFalse(is_smaregi_kakuho_order(orders_map["5002"]))
+        self.assertFalse(is_smaregi_kakuho_order(orders_map["5003"]))
+        self.assertFalse(is_smaregi_kakuho_order(orders_map["5004"]))
+
+        rows_std = extract_smaregi_kakuho_rows(orders_map, style="standard", now_dt=now)
+        self.assertEqual(len(rows_std), 1)
+        self.assertEqual(rows_std[0]["商品コード"], "DMY-08PK")
+        self.assertEqual(rows_std[0]["確保残数"], 40)
+        self.assertEqual(rows_std[0]["担当者"], "水原")
+        self.assertEqual(rows_std[0]["倉庫"], SMAREGI_KAKUHO_DEPT1_LABEL)
+        self.assertIn("年末催事用", rows_std[0]["備考"])
+        self.assertIn("⏰要確認", rows_std[0]["備考"])
+
+        rows_proc = extract_smaregi_kakuho_rows(orders_map, style="procurement", now_dt=now)
+        self.assertEqual(len(rows_proc), 1)
+        self.assertEqual(rows_proc[0]["数量"], 40)
+        self.assertEqual(rows_proc[0]["担当者名"], "水原")
+        self.assertEqual(rows_proc[0]["倉庫名"], SMAREGI_KAKUHO_DEPT1_LABEL)
+
+        # 弥生確保(50) ＋ スマレジ在庫確保(40) の内訳算出 ＆ 二重確保検知
+        merged_df = pd.DataFrame([
+            {"商品コード": "DMY-08PK", "得意先名": "サンプル商事(株)", "倉庫": "青山", "確保残数": 50, "受注日": "2026/12/15", "納入期日": ""},
+            rows_std[0],
+        ])
+        brk = split_kakuho_breakdown_for_sku(merged_df, "DMY-08PK", total_kakuho_qty=90, now_dt=now)
+        self.assertEqual(brk["yayoi_only_qty"], 50)
+        self.assertEqual(brk["smaregi_qty"], 40)
+        self.assertEqual(brk["smaregi_dept1_qty"], 40)
+        self.assertEqual(brk["smaregi_dept2_qty"], 0)
+        self.assertEqual(brk["stale_count"], 1)
+
+        ov_kk, ov_kk_list = detect_yayoi_smaregi_kakuho_overlaps(merged_df, "DMY-08PK")
+        self.assertEqual(ov_kk, 40)
+        self.assertEqual(len(ov_kk_list), 1)
+        self.assertEqual(ov_kk_list[0]["弥生確保"], 50)
+        self.assertEqual(ov_kk_list[0]["スマレジ在庫確保"], 40)
+
+        # 対策①(弥生確保 ⇄ スマレジ発送待ち)でスマレジ在庫確保行を「弥生確保」として誤カウントしないこと
+        b2b_unship = {
+            "u1": {
+                "order_status": "1", "order_status_name": "新規受付", "group_order_type": "0",
+                "commit_date": "", "plg_raku2_order_date": "2026-12-22",
+                "order_company_name": "サンプル商事",
+                "details": [{"product_code": "DMY-08PK", "product_quantity": 60}],
+            }
+        }
+        ov_b2b, ov_b2b_list = detect_yayoi_b2b_overlaps(merged_df, "DMY-08PK", b2b_orders_map=b2b_unship, now_dt=now)
+        self.assertEqual(ov_b2b, 50)  # 弥生50のみ対象（90にならない！）
+        self.assertEqual(ov_b2b_list[0]["弥生確保"], 50)
+
+    def test_smaregi_kakuho_dept1_dept2_routing_and_password_masking(self):
+        now = datetime(2026, 12, 22, 17, 30)
+        # 課判定単体チェック
+        self.assertEqual(classify_kakuho_staff_dept("営業担当：水原"), "1課")
+        self.assertEqual(classify_kakuho_staff_dept("小泉"), "1課")
+        self.assertEqual(classify_kakuho_staff_dept("川村"), "2課")
+        self.assertEqual(classify_kakuho_staff_dept("原"), "2課")
+        self.assertEqual(classify_kakuho_staff_dept("原社長"), "2課")
+        self.assertEqual(classify_kakuho_staff_dept(""), "")
+
+        # パスワード行除外チェック
+        safe_n = sanitize_kakuho_note("営業担当：水原\nグループ連番：3013\nパスワード：dummy_pw_999\n催事出荷分")
+        self.assertNotIn("dummy_pw_999", safe_n)
+        self.assertNotIn("パスワード", safe_n)
+        self.assertIn("催事出荷分", safe_n)
+
+        orders_map = {
+            # 1) 顧客備考（赤枠）から1課抽出＋パスワード除外
+            "6001": {
+                "serial_order_id": "6001",
+                "order_company_name": "ダミー庵心堂",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "",
+                "plg_raku2_order_date": "2026-12-20 10:00:00",
+                "customer_charge": "",
+                "customer_note": "営業担当：水原\nグループ連番：3013\nパスワード：dummy_secret_xyz",
+                "note": "年末展示会\nパスワード：dummy_secret_xyz",
+                "details": [{"product_code": "DMY-04BL", "product_name": "ダミーカバー", "product_quantity": 10}],
+            },
+            # 2) 右側営業担当者フィールドから2課抽出
+            "6002": {
+                "serial_order_id": "6002",
+                "order_company_name": "ダミー電器",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "",
+                "plg_raku2_order_date": "2026-12-21 10:00:00",
+                "sales_charge": "営業担当：川村",
+                "details": [{"product_code": "DMY-04BL", "product_name": "ダミーカバー", "product_quantity": 25}],
+            },
+            # 3) ひとことメモ(note)から2課（原）抽出
+            "6003": {
+                "serial_order_id": "6003",
+                "order_company_name": "ダミー商事",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "",
+                "plg_raku2_order_date": "2026-12-21 12:00:00",
+                "note": "営業担当：原 / 新規案件",
+                "details": [{"product_code": "DMY-04BL", "product_name": "ダミーカバー", "product_quantity": 5}],
+            },
+            # 4) API項目が空でも弥生売上マスタ(cust_to_staff_map)から1課（松平）へ自動補完
+            "6004": {
+                "serial_order_id": "6004",
+                "order_company_name": "テスト 商会",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "",
+                "plg_raku2_order_date": "2026-12-22 09:00:00",
+                "details": [{"product_code": "DMY-04BL", "product_name": "ダミーカバー", "product_quantity": 15}],
+            },
+            # 5) 担当未特定は従来ラベル（未分類）
+            "6005": {
+                "serial_order_id": "6005",
+                "order_company_name": "未登録ゲスト社",
+                "order_status": "17",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "commit_date": "",
+                "plg_raku2_order_date": "2026-12-22 10:00:00",
+                "details": [{"product_code": "DMY-04BL", "product_name": "ダミーカバー", "product_quantity": 3}],
+            },
+        }
+        c2s = {"テスト商会": "松平"}
+        rows = extract_smaregi_kakuho_rows(orders_map, style="standard", now_dt=now, cust_to_staff_map=c2s)
+        by_no = {r["受注番号"]: r for r in rows}
+
+        self.assertEqual(by_no["6001"]["担当者"], "水原")
+        self.assertEqual(by_no["6001"]["倉庫"], SMAREGI_KAKUHO_DEPT1_LABEL)
+        self.assertNotIn("dummy_secret_xyz", by_no["6001"]["備考"])
+        self.assertNotIn("パスワード", by_no["6001"]["備考"])
+
+        self.assertEqual(by_no["6002"]["担当者"], "川村")
+        self.assertEqual(by_no["6002"]["倉庫"], SMAREGI_KAKUHO_DEPT2_LABEL)
+
+        self.assertEqual(by_no["6003"]["担当者"], "原")
+        self.assertEqual(by_no["6003"]["倉庫"], SMAREGI_KAKUHO_DEPT2_LABEL)
+
+        self.assertEqual(by_no["6004"]["担当者"], "松平")
+        self.assertEqual(by_no["6004"]["倉庫"], SMAREGI_KAKUHO_DEPT1_LABEL)
+
+        self.assertEqual(by_no["6005"]["担当者"], "")
+        self.assertEqual(by_no["6005"]["倉庫"], SMAREGI_KAKUHO_WAREHOUSE_LABEL)
+
+        df_all = pd.DataFrame(rows)
+        brk = split_kakuho_breakdown_for_sku(df_all, "DMY-04BL", total_kakuho_qty=58, now_dt=now)
+        self.assertEqual(brk["smaregi_qty"], 58)
+        self.assertEqual(brk["smaregi_dept1_qty"], 25)  # 10 + 15
+        self.assertEqual(brk["smaregi_dept2_qty"], 30)  # 25 + 5
+        self.assertEqual(brk["smaregi_other_qty"], 3)
+        self.assertEqual(format_smaregi_dept_breakdown_text(brk, compact=True), "1課25・2課30・他3")
+        self.assertEqual(format_smaregi_dept_breakdown_text(brk, compact=False), "1課：25個 ／ 2課：30個 ／ 未分類：3個")
 
 
 if __name__ == "__main__":

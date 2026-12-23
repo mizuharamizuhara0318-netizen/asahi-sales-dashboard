@@ -807,7 +807,8 @@ def render_meeting_dashboard_view(ctx):
             cur_m_staff, one_year_ago_date.strftime("%Y-%m-%d"), str(max_date), len(jan_title_dict or {}),
             _df=df, _cust_to_staff_map=cached_cust_to_staff_map, _build_sales_lookup_cache=_build_sales_lookup_cache,
         )
-        _inv_sig_p = f"{ao_info[1]}|{ng_info[1]}|{kk_info[1]}|{hc_info[1]}"
+        _b2b_upd_p = str((ctx.get("b2b_cache_dict") or {}).get("updated_at", "") or "")
+        _inv_sig_p = f"{ao_info[1]}|{ng_info[1]}|{kk_info[1]}|{hc_info[1]}|{_b2b_upd_p}"
         _p_inv_df, _p_sh_cnt, _p_re_cnt = _build_meeting_inventory_alert_cached(
             _inv_sig_p, len(jan_title_dict or {}), len(df), str(max_date), len(jan_title_dict or {}),
             _logi_inv_map=logi_inv_map, _yayoi_kakuho_map=yayoi_kakuho_map,

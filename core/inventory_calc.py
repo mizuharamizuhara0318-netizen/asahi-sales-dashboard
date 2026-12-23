@@ -18,7 +18,416 @@ import unicodedata
 
 import pandas as pd
 
-from core.normalizers import _now_jst_safe, clean_code_str, clean_num, clean_product_name
+from core.normalizers import (
+    _now_jst_safe,
+    clean_code_str,
+    clean_cust_name,
+    clean_num,
+    clean_product_name,
+    normalize_target_staff_name,
+)
+
+
+SMAREGI_KAKUHO_WAREHOUSE_LABEL = "スマレジB2B(在庫確保)"
+SMAREGI_KAKUHO_DEPT1_LABEL = "スマレジB2B(1課確保)"
+SMAREGI_KAKUHO_DEPT2_LABEL = "スマレジB2B(2課確保)"
+
+KAKUHO_DEPT1_STAFF_KEYS = ("小泉", "水原", "西山", "松平", "河端")
+KAKUHO_DEPT2_STAFF_KEYS = ("鈴木", "穴山", "川村", "田中", "壯太", "壮太", "社長")
+_KNOWN_SALES_STAFF_NAMES = (
+    "小泉", "水原", "西山", "松平", "河端",
+    "鈴木", "穴山", "川村", "田中", "安部", "萩原", "壯太", "壮太", "社長",
+)
+_SENSITIVE_NOTE_LINE_RE = re.compile(r'(?:パスワード|password|passwd|pass\s*[:：]|pw\s*[:：]|ログインid)', re.IGNORECASE)
+_SALES_STAFF_LABEL_RE = re.compile(r'営業担当(?:者)?\s*[:：]\s*([^\s\r\n/／,、()（）\[\]【】]+)')
+
+
+def sanitize_kakuho_note(raw_note, *, max_len=300):
+    """備考・メモからパスワード等の機密行を除外し安全な表示用テキストのみ返す"""
+    txt = str(raw_note or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not txt:
+        return ""
+    safe_lines = []
+    for ln in txt.split("\n"):
+        s_ln = ln.strip()
+        if not s_ln:
+            continue
+        if _SENSITIVE_NOTE_LINE_RE.search(s_ln):
+            continue
+        safe_lines.append(s_ln)
+    return " / ".join(safe_lines)[:int(max_len)]
+
+
+def _extract_staff_name_from_text(raw_text, *, require_label=False):
+    """『営業担当：水原』や担当者名文字列から正規化済み営業担当名を抽出（パスワード行は無視）"""
+    safe_txt = sanitize_kakuho_note(raw_text, max_len=600)
+    if not safe_txt:
+        return ""
+    m = _SALES_STAFF_LABEL_RE.search(safe_txt)
+    if m:
+        cand = str(m.group(1) or "").strip()
+        if cand and cand not in ("--", "-", "なし", "未設定", "選択してください"):
+            return normalize_target_staff_name(cand)
+    if require_label:
+        return ""
+    if safe_txt in ("--", "-", "なし", "未設定", "選択してください"):
+        return ""
+    for k in _KNOWN_SALES_STAFF_NAMES:
+        if k in safe_txt:
+            return normalize_target_staff_name(k)
+    if safe_txt == "原" or safe_txt.startswith("原 ") or safe_txt.startswith("原　") or "原壮太" in safe_txt or "原壯太" in safe_txt:
+        return "原"
+    return ""
+
+
+def classify_kakuho_staff_dept(staff_name):
+    """営業担当者名から '1課' / '2課' / ''（未分類）を判定する純粋関数"""
+    s = str(staff_name or "").strip()
+    if not s:
+        return ""
+    for k in KAKUHO_DEPT1_STAFF_KEYS:
+        if k in s:
+            return "1課"
+    for k in KAKUHO_DEPT2_STAFF_KEYS:
+        if k in s:
+            return "2課"
+    if s == "原" or s.startswith("原 ") or s.startswith("原　") or "原壮太" in s or "原壯太" in s:
+        return "2課"
+    return ""
+
+
+def format_smaregi_kakuho_warehouse_label(dept):
+    """1課/2課区分に応じたスマレジ在庫確保の倉庫ラベルを返す"""
+    if dept == "1課":
+        return SMAREGI_KAKUHO_DEPT1_LABEL
+    if dept == "2課":
+        return SMAREGI_KAKUHO_DEPT2_LABEL
+    return SMAREGI_KAKUHO_WAREHOUSE_LABEL
+
+
+def extract_sales_staff_from_b2b_order(od, *, cust_to_staff_map=None):
+    """
+    スマレジEC・B2Bの1伝票辞書から営業担当名を安全抽出する純粋関数。
+    優先順位：
+      1) 営業担当者フィールド（sales_staff / sales_charge / charge / staff_name / customer_charge 等）
+      2) 顧客備考・ひとことメモ等の「営業担当：〇〇」（パスワード行は完全除外）
+      3) 得意先名 → 弥生売上担当マスタ（cust_to_staff_map）による補完
+    """
+    if not isinstance(od, dict):
+        return ""
+    # 1) 営業担当者系フィールド（明示優先キー → 汎用キー名一致）
+    priority_staff_keys = (
+        "sales_staff", "sales_charge", "sales_charge_name", "sales_staff_name",
+        "charge_name", "staff_name", "order_charge", "plg_raku2_sales_charge",
+        "plg_raku2_charge", "customer_charge",
+    )
+    checked_keys = set()
+    for k in priority_staff_keys:
+        checked_keys.add(k)
+        v = od.get(k)
+        if isinstance(v, (str, int, float)) and str(v).strip():
+            stf = _extract_staff_name_from_text(str(v), require_label=False)
+            if stf:
+                return stf
+    for k, v in od.items():
+        if k in checked_keys or not isinstance(v, str) or not v.strip():
+            continue
+        kl = str(k).lower()
+        if any(tok in kl for tok in ("charge", "staff", "tanto", "sales_rep")):
+            stf = _extract_staff_name_from_text(v, require_label=False)
+            if stf:
+                return stf
+
+    # 2) 赤枠「顧客備考」「ひとことメモ」等のテキストから『営業担当：〇〇』を抽出
+    priority_note_keys = (
+        "customer_note", "customer_memo", "customer_remark", "customer_biko",
+        "plg_raku2_customer_note", "note", "shop_memo", "order_message", "message",
+    )
+    checked_note_keys = set()
+    for k in priority_note_keys:
+        checked_note_keys.add(k)
+        v = od.get(k)
+        if isinstance(v, str) and v.strip():
+            stf = _extract_staff_name_from_text(v, require_label=True)
+            if stf:
+                return stf
+    for k, v in od.items():
+        if k in checked_note_keys or not isinstance(v, str) or not v.strip():
+            continue
+        kl = str(k).lower()
+        if any(tok in kl for tok in ("note", "memo", "biko", "remark")):
+            stf = _extract_staff_name_from_text(v, require_label=True)
+            if stf:
+                return stf
+
+    # 3) フォールバック：弥生売上の得意先→担当者マスタから補完
+    if isinstance(cust_to_staff_map, dict) and cust_to_staff_map:
+        raw_comp = str(od.get("order_company_name") or od.get("order_name01") or "").strip()
+        if raw_comp:
+            cand_keys = [raw_comp, clean_cust_name(raw_comp)]
+            nfkc_comp = re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", raw_comp))
+            if nfkc_comp and nfkc_comp not in cand_keys:
+                cand_keys.append(nfkc_comp)
+            for ck in cand_keys:
+                if ck and ck in cust_to_staff_map and str(cust_to_staff_map[ck] or "").strip():
+                    return normalize_target_staff_name(str(cust_to_staff_map[ck]).strip())
+            # 正規化キー照合（スペースや全半角差吸収）
+            for mk, mv in cust_to_staff_map.items():
+                if not mv:
+                    continue
+                mk_n = re.sub(r'[\s\u3000\xa0]+', '', unicodedata.normalize("NFKC", str(mk or "")))
+                if mk_n and mk_n == nfkc_comp:
+                    return normalize_target_staff_name(str(mv).strip())
+    return ""
+
+
+def format_smaregi_dept_breakdown_text(brk, *, compact=False):
+    """split_kakuho_breakdown_for_sku() の結果から1課/2課内訳ラベルを生成する"""
+    if not isinstance(brk, dict):
+        return ""
+    d1 = int(brk.get("smaregi_dept1_qty", 0) or 0)
+    d2 = int(brk.get("smaregi_dept2_qty", 0) or 0)
+    d_oth = int(brk.get("smaregi_other_qty", 0) or 0)
+    if (d1 + d2) <= 0:
+        return ""
+    if compact:
+        parts = []
+        if d1 > 0:
+            parts.append(f"1課{d1:,}")
+        if d2 > 0:
+            parts.append(f"2課{d2:,}")
+        if d_oth > 0:
+            parts.append(f"他{d_oth:,}")
+        return "・".join(parts)
+    parts = [f"1課：{d1:,}個", f"2課：{d2:,}個"]
+    if d_oth > 0:
+        parts.append(f"未分類：{d_oth:,}個")
+    return " ／ ".join(parts)
+
+
+def is_smaregi_kakuho_order(od):
+    """
+    スマレジEC・B2Bの1伝票が「有効な在庫確保フォルダ(ID=17)」伝票かを厳密判定する純粋関数。
+    - キャンセル・取消・親まとめ伝票(group_order_type==1)・出荷済(commit_dateあり)は除外する。
+    """
+    if not isinstance(od, dict):
+        return False
+    st_cd = str(od.get("order_status", "") or "").strip().lower()
+    st_nm = str(od.get("order_status_name", "") or "").strip()
+    if st_cd in ("cancel", "cancelled", "71") or "キャンセル" in st_nm or "取消" in st_nm:
+        return False
+    if str(od.get("group_order_type", "0") or "0").strip() == "1":
+        return False
+    c_dt = str(od.get("commit_date", "") or "").strip()
+    if c_dt and len(c_dt) >= 10 and not c_dt.startswith("0000"):
+        return False
+    return (st_cd == "17") or ("在庫確保" in st_nm)
+
+
+def _fmt_smaregi_ymd_slash(val):
+    s = str(val or "").strip()
+    if len(s) < 10 or s.startswith("0000"):
+        return ""
+    return s[:10].replace("-", "/")
+
+
+def _check_kakuho_row_stale(ord_dt_str, due_dt_str, *, ref_dt=None, stale_days=30):
+    """受注日から stale_days 超経過、または納入期日超過かを判定し (is_stale, reason_str) を返す"""
+    now = ref_dt or _now_jst_safe()
+    today_d = now.date()
+    reasons = []
+    due_dt = _parse_any_dt(due_dt_str, ref_year=now.year)
+    if due_dt is not None and due_dt.date() < today_d:
+        over_d = (today_d - due_dt.date()).days
+        reasons.append(f"期日超過{over_d}日")
+    ord_dt = _parse_any_dt(ord_dt_str, ref_year=now.year)
+    if ord_dt is not None:
+        age_d = (today_d - ord_dt.date()).days
+        if age_d > int(stale_days):
+            reasons.append(f"{age_d}日経過")
+    return bool(reasons), "・".join(reasons)
+
+
+def extract_smaregi_kakuho_rows(orders_map, *, style="standard", now_dt=None, stale_days=30, cust_to_staff_map=None):
+    """
+    b2b_orders_cache.json の orders_map（辞書またはリスト）から
+    スマレジ「在庫確保(ID=17)」フォルダの有効明細を正確に抽出する共通純粋関数。
+    - 正規表現4,000文字窓スキャンを廃止し、通常JSON辞書走査で取りこぼしゼロを保証。
+    - キャンセル・出荷済(commit_dateあり)・親まとめ伝票・数量<=0は除外。
+    - 営業担当名（営業担当者欄・赤枠の顧客備考/ひとことメモ・弥生得意先担当補完）から1課/2課を自動振り分け。
+    - style="standard": app.py / 在庫チャット / 在庫アラート / POP 用の列名
+    - style="procurement": views/procurement_view.py 用の列名
+    """
+    if isinstance(orders_map, dict):
+        order_iter = orders_map.values()
+    elif isinstance(orders_map, (list, tuple)):
+        order_iter = orders_map
+    else:
+        return []
+
+    seen_oids = set()
+    rows = []
+    for od in order_iter:
+        if not is_smaregi_kakuho_order(od):
+            continue
+        oid_key = str(od.get("serial_order_id") or od.get("ec_order_id") or "").strip()
+        if oid_key:
+            if oid_key in seen_oids:
+                continue
+            seen_oids.add(oid_key)
+        ord_no = clean_code_str(oid_key)
+        cust = str(od.get("order_company_name") or od.get("order_name01") or "スマレジ確保").strip()
+        ord_dt = _fmt_smaregi_ymd_slash(
+            od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or ""
+        )
+        due_dt = _fmt_smaregi_ymd_slash(
+            od.get("hasso_date") or od.get("shipping_date") or od.get("deliv_date") or ""
+        )
+        staff = extract_sales_staff_from_b2b_order(od, cust_to_staff_map=cust_to_staff_map)
+        dept = classify_kakuho_staff_dept(staff)
+        wh_label = format_smaregi_kakuho_warehouse_label(dept)
+        note = sanitize_kakuho_note(
+            od.get("note") or od.get("order_message") or od.get("message") or od.get("shop_memo") or "",
+            max_len=300,
+        )
+        is_stale, stale_reason = _check_kakuho_row_stale(ord_dt, due_dt, ref_dt=now_dt, stale_days=stale_days)
+        note_disp = (f"⏰要確認({stale_reason}) " + note).strip() if is_stale else note
+
+        for dt_i in (od.get("details") or []):
+            if not isinstance(dt_i, dict):
+                continue
+            sku = clean_code_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
+            if not sku or sku in ("nan", "None"):
+                continue
+            qty = int(clean_num(dt_i.get("product_quantity", 0)))
+            if qty <= 0:
+                continue
+            if style == "procurement":
+                rows.append({
+                    "受注番号": ord_no,
+                    "得意先名": cust,
+                    "商品コード": sku,
+                    "数量": qty,
+                    "受注日": ord_dt,
+                    "納入期日": due_dt,
+                    "倉庫名": wh_label,
+                    "備考": note_disp,
+                    "担当者名": staff,
+                })
+            else:
+                rows.append({
+                    "商品コード": sku,
+                    "商品名": str(dt_i.get("product_name", "") or "").strip(),
+                    "受注日": ord_dt,
+                    "受注番号": ord_no,
+                    "得意先名": cust,
+                    "担当者": staff,
+                    "倉庫": wh_label,
+                    "確保残数": qty,
+                    "納入期日": due_dt,
+                    "備考": note_disp,
+                })
+    return rows
+
+
+def _is_smaregi_kakuho_wh(val):
+    return "スマレジ" in str(val or "")
+
+
+def _detect_row_dept(wh_val, staff_val):
+    """倉庫ラベル（1課確保/2課確保）または担当者名から '1課' / '2課' / '' を判定"""
+    wh_s = str(wh_val or "")
+    if "1課" in wh_s or "１課" in wh_s:
+        return "1課"
+    if "2課" in wh_s or "２課" in wh_s:
+        return "2課"
+    return classify_kakuho_staff_dept(staff_val)
+
+
+def split_kakuho_breakdown_for_sku(yayoi_kakuho_df, target_sku, *, total_kakuho_qty=None, now_dt=None, stale_days=30):
+    """
+    指定SKUの確保内訳（弥生確保 vs スマレジ在庫確保フォルダ、および1課/2課別）と長期放置件数を算出する純粋関数。
+    """
+    sk_clean = clean_code_str(target_sku)
+    yayoi_only = 0
+    smaregi_qty = 0
+    smaregi_d1 = 0
+    smaregi_d2 = 0
+    smaregi_oth = 0
+    dept1_tot = 0
+    dept2_tot = 0
+    other_dept_tot = 0
+    yayoi_rows = 0
+    smaregi_rows = 0
+    stale_items = []
+
+    if sk_clean and yayoi_kakuho_df is not None and (not yayoi_kakuho_df.empty) and "商品コード" in yayoi_kakuho_df.columns:
+        sub = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].map(clean_code_str) == sk_clean]
+        for _, r in sub.iterrows():
+            q = int(clean_num(r.get("確保残数", r.get("受注残数", r.get("数量", 0)))))
+            if q <= 0:
+                continue
+            wh_v = r.get("倉庫", r.get("倉庫名", ""))
+            stf_v = r.get("担当者", r.get("担当者名", ""))
+            r_dept = _detect_row_dept(wh_v, stf_v)
+            if r_dept == "1課":
+                dept1_tot += q
+            elif r_dept == "2課":
+                dept2_tot += q
+            else:
+                other_dept_tot += q
+
+            if _is_smaregi_kakuho_wh(wh_v):
+                smaregi_qty += q
+                smaregi_rows += 1
+                if r_dept == "1課":
+                    smaregi_d1 += q
+                elif r_dept == "2課":
+                    smaregi_d2 += q
+                else:
+                    smaregi_oth += q
+                is_st, reason = _check_kakuho_row_stale(
+                    r.get("受注日", ""), r.get("納入期日", ""), ref_dt=now_dt, stale_days=stale_days
+                )
+                if is_st:
+                    stale_items.append({
+                        "受注番号": str(r.get("受注番号", "") or ""),
+                        "得意先名": str(r.get("得意先名", "") or ""),
+                        "数量": q,
+                        "受注日": str(r.get("受注日", "") or ""),
+                        "納入期日": str(r.get("納入期日", "") or ""),
+                        "理由": reason,
+                    })
+            else:
+                yayoi_only += q
+                yayoi_rows += 1
+
+    # 弥生詳細DFが空でも合算マップ値がある場合は安全に弥生側へ寄せる
+    if total_kakuho_qty is not None:
+        tot_i = max(0, int(clean_num(total_kakuho_qty)))
+        if (yayoi_only + smaregi_qty) == 0 and tot_i > 0:
+            yayoi_only = tot_i
+            other_dept_tot += tot_i
+        elif tot_i > (yayoi_only + smaregi_qty):
+            diff_y = tot_i - (yayoi_only + smaregi_qty)
+            yayoi_only += diff_y
+            other_dept_tot += diff_y
+
+    return {
+        "yayoi_only_qty": yayoi_only,
+        "smaregi_qty": smaregi_qty,
+        "smaregi_dept1_qty": smaregi_d1,
+        "smaregi_dept2_qty": smaregi_d2,
+        "smaregi_other_qty": smaregi_oth,
+        "dept1_qty": dept1_tot,
+        "dept2_qty": dept2_tot,
+        "other_dept_qty": other_dept_tot,
+        "total_qty": yayoi_only + smaregi_qty,
+        "yayoi_rows": yayoi_rows,
+        "smaregi_rows": smaregi_rows,
+        "stale_count": len(stale_items),
+        "stale_items": stale_items,
+    }
 
 
 def parse_logizard_dataframe_into_map(ldf, logi_map):
@@ -347,6 +756,9 @@ def detect_yayoi_b2b_overlaps(
     yayoi_by_comp = {}
     yayoi_disp_name = {}
     for _, r in sub_y.iterrows():
+        # スマレジ在庫確保フォルダ由来行は「弥生確保」から除外（誤カウント防止）
+        if _is_smaregi_kakuho_wh(r.get("倉庫", r.get("倉庫名", ""))):
+            continue
         raw_c = str(r.get("得意先名", "") or "").strip()
         nc = _norm(raw_c)
         q = int(clean_num(r.get("確保残数", r.get("受注残数", r.get("数量", 0)))))
@@ -390,6 +802,64 @@ def detect_yayoi_b2b_overlaps(
                 "得意先名": yayoi_disp_name.get(nc, nc),
                 "弥生確保": yq,
                 "スマレジ発送待ち": bq,
+                "かぶり疑い": ov,
+            })
+    return tot_ov, overlaps
+
+
+def detect_yayoi_smaregi_kakuho_overlaps(yayoi_kakuho_df, target_sku, *, norm_comp_fn=None):
+    """
+    移行期ガード：(正規化得意先名 × 商品コード) で「弥生確保」と「スマレジ在庫確保フォルダ」の
+    二重登録（両方に確保が入っている状態）を検知する純粋関数。
+    返り値: (overlap_total_qty, overlap_details_list)
+    """
+    sk_clean = clean_code_str(target_sku)
+    if not sk_clean or yayoi_kakuho_df is None or yayoi_kakuho_df.empty or "商品コード" not in yayoi_kakuho_df.columns:
+        return 0, []
+
+    sub = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].map(clean_code_str) == sk_clean]
+    if sub.empty:
+        return 0, []
+
+    def _norm(val):
+        if norm_comp_fn:
+            try:
+                nv = str(norm_comp_fn(val) or "").strip()
+                if nv:
+                    return nv
+            except Exception:
+                pass
+        return _default_norm_comp_for_overlap(val)
+
+    yayoi_by_comp = {}
+    smaregi_by_comp = {}
+    disp_name = {}
+    for _, r in sub.iterrows():
+        raw_c = str(r.get("得意先名", "") or "").strip()
+        nc = _norm(raw_c)
+        q = int(clean_num(r.get("確保残数", r.get("受注残数", r.get("数量", 0)))))
+        if not nc or q <= 0:
+            continue
+        disp_name.setdefault(nc, raw_c)
+        if _is_smaregi_kakuho_wh(r.get("倉庫", r.get("倉庫名", ""))):
+            smaregi_by_comp[nc] = smaregi_by_comp.get(nc, 0) + q
+        else:
+            yayoi_by_comp[nc] = yayoi_by_comp.get(nc, 0) + q
+
+    if not yayoi_by_comp or not smaregi_by_comp:
+        return 0, []
+
+    overlaps = []
+    tot_ov = 0
+    for nc, yq in yayoi_by_comp.items():
+        sq = smaregi_by_comp.get(nc, 0)
+        if sq > 0:
+            ov = min(yq, sq)
+            tot_ov += ov
+            overlaps.append({
+                "得意先名": disp_name.get(nc, nc),
+                "弥生確保": yq,
+                "スマレジ在庫確保": sq,
                 "かぶり疑い": ov,
             })
     return tot_ov, overlaps

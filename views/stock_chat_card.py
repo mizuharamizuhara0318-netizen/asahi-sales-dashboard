@@ -23,8 +23,11 @@ from core.inventory_calc import (
     build_stock_quick_reply_and_internal_memo,
     compute_pseudo_rt_sku_stock,
     detect_yayoi_b2b_overlaps,
+    detect_yayoi_smaregi_kakuho_overlaps,
     find_instock_alternative_skus,
     find_same_series_skus,
+    format_smaregi_dept_breakdown_text,
+    split_kakuho_breakdown_for_sku,
 )
 from core.normalizers import clean_code_str, clean_num
 
@@ -246,29 +249,40 @@ def _extract_yayoi_kakuho_df(yayoi_kakuho_df, target_skus, jan_title_dict=None):
     return sub_k_df[[c for c in kakuho_cols_with_sku if c in sub_k_df.columns]]
 
 
-@st.dialog("🔒 弥生・在庫確保明細（誰の確保か）", width="large")
+@st.dialog("🔒 在庫確保明細（弥生・スマレジ｜誰の確保か）", width="large")
 def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho_qty, all_kakuho_df=None, all_skus=None, render_universal_table_fn=None):
+    _brk_p = split_kakuho_breakdown_for_sku(active_kakuho_df, sku_code, total_kakuho_qty=total_kakuho_qty)
+    _dept_p = format_smaregi_dept_breakdown_text(_brk_p, compact=False)
+    _dept_p_sfx = f"［{_dept_p}］" if _dept_p else ""
+    _brk_txt = (
+        f"（弥生：<b>{_brk_p['yayoi_only_qty']:,} 個</b> ／ スマレジ在庫確保：<b>{_brk_p['smaregi_qty']:,} 個</b>{_dept_p_sfx}）"
+        if _brk_p["smaregi_qty"] > 0
+        else ""
+    )
     st.markdown(
         f"<div style='background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:10px 14px; margin-bottom:10px;'>"
         f"<div style='font-size:16px; font-weight:900; color:#991b1b;'>📦 {_esc_1line(sku_code)}　{_esc_1line(prod_name)}</div>"
-        f"<div style='font-size:13px; color:#7f1d1d; margin-top:4px;'>弥生確保数合計：<b>{int(total_kakuho_qty):,} 個</b> ｜ 該当明細：<b>{len(active_kakuho_df):,} 件</b></div>"
+        f"<div style='font-size:13px; color:#7f1d1d; margin-top:4px;'>在庫確保数合計：<b>{int(total_kakuho_qty):,} 個</b>{_brk_txt} ｜ 該当明細：<b>{len(active_kakuho_df):,} 件</b></div>"
         f"</div>",
         unsafe_allow_html=True,
     )
+    if _brk_p["stale_count"] > 0:
+        _st_txt = " ／ ".join(f"{x['得意先名']}({x['数量']:,}個・{x['理由']})" for x in _brk_p["stale_items"][:5])
+        st.warning(f"⏰ **長期確保・期日超過注意（スマレジ在庫確保）**：{_st_txt}。出荷済みやキャンセルの戻し忘れがないかご確認ください。")
     if active_kakuho_df is not None and not active_kakuho_df.empty:
         if render_universal_table_fn:
             render_universal_table_fn(active_kakuho_df, max_h=340)
         else:
             st.dataframe(active_kakuho_df, use_container_width=True, hide_index=True)
     else:
-        st.info(f"現在 **{sku_code}** の弥生・在庫確保明細はありません。")
+        st.info(f"現在 **{sku_code}** の在庫確保明細（弥生・スマレジ）はありません。")
 
     if (
         all_skus and len(all_skus) > 1
         and all_kakuho_df is not None and not all_kakuho_df.empty
         and len(all_kakuho_df) > len(active_kakuho_df)
     ):
-        with st.expander(f"📋 ヒットした全{len(all_skus)}品番の弥生確保明細をまとめて表示（全{len(all_kakuho_df):,}件）", expanded=False):
+        with st.expander(f"📋 ヒットした全{len(all_skus)}品番の在庫確保明細をまとめて表示（全{len(all_kakuho_df):,}件）", expanded=False):
             if render_universal_table_fn:
                 render_universal_table_fn(all_kakuho_df, max_h=280)
             else:
@@ -439,6 +453,12 @@ def render_instant_stock_chat_card(
         b2b_rt_summary=b2b_rt_summary,
         norm_comp_fn=norm_comp_fn,
     )
+    # 移行期ガード：弥生確保 ⇄ スマレジ在庫確保フォルダの二重確保検知
+    ov_kk_qty, ov_kk_list = detect_yayoi_smaregi_kakuho_overlaps(
+        yayoi_kakuho_df,
+        active_sk,
+        norm_comp_fn=norm_comp_fn,
+    )
 
     if safety_stock > 0:
         if is_below_safety:
@@ -470,14 +490,24 @@ def render_instant_stock_chat_card(
     free_num_color = "#dc2626" if is_below_safety else "#15803d"
     free_sub_color = "#b91c1c" if is_below_safety else "#166534"
 
-    # 弥生確保明細を事前抽出（③弥生確保数の件数表示＆クリックPOP表示に共通使用）
+    # 在庫確保明細を事前抽出（③在庫確保数の内訳表示＆クリックPOP表示に共通使用）
     sub_k_df = _extract_yayoi_kakuho_df(yayoi_kakuho_df, skus, jan_title_dict=jan_title_dict)
     active_k_df = _extract_yayoi_kakuho_df(yayoi_kakuho_df, [active_sk], jan_title_dict=jan_title_dict)
-    kakuho_sub_hint = (
-        f"🔍 クリックで誰の確保か表示（{len(active_k_df)}件）"
-        if (tot_kakuho_disp > 0 or not active_k_df.empty)
-        else "🔍 クリックで確保明細を確認（0件）"
-    )
+    kk_brk = split_kakuho_breakdown_for_sku(active_k_df, active_sk, total_kakuho_qty=tot_kakuho_disp)
+    _sm_dept_cmp = format_smaregi_dept_breakdown_text(kk_brk, compact=True)
+    if kk_brk["smaregi_qty"] > 0:
+        kakuho_box_title = "③ 🔒 在庫確保数"
+        _sm_sub_d = f"({_sm_dept_cmp})" if _sm_dept_cmp else ""
+        kakuho_sub_hint = f"弥生 {kk_brk['yayoi_only_qty']:,} / スマレジ {kk_brk['smaregi_qty']:,}{_sm_sub_d}（{len(active_k_df)}件・詳細）"
+        kakuho_formula_lbl = f"在庫確保 {tot_kakuho_disp:,}（弥生{kk_brk['yayoi_only_qty']:,}+スマレジ{kk_brk['smaregi_qty']:,}{_sm_sub_d}）"
+    else:
+        kakuho_box_title = "③ 🔒 在庫確保数"
+        kakuho_sub_hint = (
+            f"🔍 クリックで誰の確保か表示（{len(active_k_df)}件）"
+            if (tot_kakuho_disp > 0 or not active_k_df.empty)
+            else "🔍 クリックで確保明細を確認（0件）"
+        )
+        kakuho_formula_lbl = f"在庫確保 {tot_kakuho_disp:,}"
     kakuho_num_cls = "kakuho-click-num" if (tot_kakuho_disp > 0 or not active_k_df.empty) else ""
     safe_attr_sku = _esc_1line(active_sk).replace('"', '&quot;')
 
@@ -503,8 +533,8 @@ def render_instant_stock_chat_card(
         f'<div style="font-size:20px; font-weight:900; color:#ea580c;">{info["b2b_net_deduct"]:,} 個</div>',
         f'<div style="font-size:11px; color:#9a3412;">当日 {info.get("b2b_today_ordered", info["b2b_shipped_today"]):,} ・ 未出荷 {info.get("b2b_past_unshipped", info["b2b_unshipped"]):,}</div>',
         '</div>',
-        f'<div class="kakuho-click-box" data-sku="{safe_attr_sku}" title="クリックして弥生・在庫確保明細（誰の確保か）をポップアップ表示" style="flex:1; min-width:120px; background:#fef2f2; border:1.5px solid #fca5a5; border-radius:8px; padding:8px 10px;">',
-        '<div style="font-size:11px; color:#991b1b; font-weight:700;">③ 🔒 弥生確保数</div>',
+        f'<div class="kakuho-click-box" data-sku="{safe_attr_sku}" title="クリックして在庫確保明細（弥生・スマレジ｜誰の確保か）をポップアップ表示" style="flex:1; min-width:120px; background:#fef2f2; border:1.5px solid #fca5a5; border-radius:8px; padding:8px 10px;">',
+        f'<div style="font-size:11px; color:#991b1b; font-weight:700;">{kakuho_box_title}</div>',
         f'<div class="{kakuho_num_cls}" style="font-size:20px; font-weight:900; color:#dc2626;">{tot_kakuho_disp:,} 個</div>',
         f'<div style="font-size:11px; color:#991b1b; font-weight:700;">{kakuho_sub_hint}</div>',
         '</div>',
@@ -524,7 +554,7 @@ def render_instant_stock_chat_card(
         f'<span style="font-size:24px; font-weight:900; color:{free_num_color};">{disp_free:,} 個</span>',
         f'<span style="font-size:12px; color:{free_sub_color}; font-weight:700;">（未検品込みフリー：{free_with_uninsp:,} 個）</span>',
         '</div>',
-        f'<div style="font-size:11px; color:#15803d; margin-top:3px; word-break:break-word;">📐 ロジザード {info["avail_qty"]:,} − スマレジ注文 {info["b2b_net_deduct"]:,}（＝実動残 {logi_after_smaregi:,}） − 弥生確保 {tot_kakuho_disp:,} ＝ <b>{disp_free:,}個</b>{logi_res_note}</div>',
+        f'<div style="font-size:11px; color:#15803d; margin-top:3px; word-break:break-word;">📐 ロジザード {info["avail_qty"]:,} − スマレジ注文 {info["b2b_net_deduct"]:,}（＝実動残 {logi_after_smaregi:,}） − {kakuho_formula_lbl} ＝ <b>{disp_free:,}個</b>{logi_res_note}</div>',
         '</div>',
         '<div style="flex:1; min-width:180px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:9px 12px;">',
         '<div style="font-size:11.5px; color:#1e40af; font-weight:800;">🚢 次回入荷予定</div>',
@@ -560,6 +590,27 @@ def render_instant_stock_chat_card(
         st.warning(
             f"⚠️ **重複注意（対策①・安全側表示中）**：{ov_summary} が弥生確保とスマレジ発送待ちの両方にあります。"
             f"同一案件なら二重引きのため、実質フリー在庫は **＋{ov_qty:,}個（計 {disp_free + ov_qty:,}個）** です。"
+        )
+
+    # 移行期ガード：弥生確保 ⇄ スマレジ在庫確保フォルダ 二重確保警告
+    if ov_kk_qty > 0:
+        ov_kk_summary = " ／ ".join(
+            f"{x['得意先名']}（弥生確保 {x['弥生確保']:,}個 ⇄ スマレジ在庫確保 {x['スマレジ在庫確保']:,}個）"
+            for x in ov_kk_list
+        )
+        st.warning(
+            f"⚠️ **二重確保注意（弥生 ⇄ スマレジ在庫確保）**：{ov_kk_summary} が弥生確保とスマレジ在庫確保フォルダの両方に入っています。"
+            f"同一案件なら二重引きのため、実質フリー在庫は **＋{ov_kk_qty:,}個（計 {disp_free + ov_kk_qty:,}個）** です。"
+        )
+
+    # 長期放置・期日超過のスマレジ在庫確保アラート
+    if kk_brk["stale_count"] > 0:
+        _st_summary = " ／ ".join(
+            f"{x['得意先名']}（{x['数量']:,}個・{x['理由']}）" for x in kk_brk["stale_items"][:4]
+        )
+        st.info(
+            f"⏰ **長期確保注意（スマレジ在庫確保フォルダ）**：{_st_summary}。"
+            f"出荷済やキャンセルの戻し忘れがないか、上の「③在庫確保数」をクリックして明細をご確認ください。"
         )
 
     # 安全在庫割れ・出荷後割れアラート（未検品込みフリー在庫で判定）

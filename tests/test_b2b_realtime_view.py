@@ -186,6 +186,60 @@ class TestB2BRealtimeView(unittest.TestCase):
         self.assertTrue(_is_b2b_cloud_env("/nonexistent/share/path", os_name="posix"))
         self.assertTrue(_is_b2b_cloud_env("", os_name="posix"))
 
+    def test_slim_b2b_order_keeps_note_and_tables_exclude_kakuho_17(self):
+        raw = {
+            "serial_order_id": "4001",
+            "order_company_name": "テスト確保社",
+            "order_status": "17",
+            "order_status_name": "在庫確保",
+            "group_order_type": "0",
+            "plg_raku2_order_date": "2026-12-22 10:00:00",
+            "shop_memo": "年明け出荷分メモ" * 50,
+            "details": [{"product_code": "SKU-KK", "product_name": "確保品", "product_quantity": 20, "product_price_notax": 500}],
+        }
+        slim = _slim_b2b_order(raw)
+        self.assertIn("年明け出荷分メモ", slim["note"])
+        self.assertLessEqual(len(slim["note"]), 300)
+
+        # 在庫確保(17)と親まとめ伝票(group_order_type=1)は通常売上・未出荷残・在庫不足アラートから除外されること
+        parent_od = {
+            "serial_order_id": "4002",
+            "order_company_name": "親伝票社",
+            "order_status": "1",
+            "order_status_name": "新規受付",
+            "group_order_type": "1",
+            "plg_raku2_order_date": "2026-12-22 10:30:00",
+            "details": [{"product_code": "SKU-KK", "product_name": "確保品", "product_quantity": 50, "product_price_notax": 500}],
+        }
+        normal_od = {
+            "serial_order_id": "4003",
+            "order_company_name": "通常社",
+            "order_status": "1",
+            "order_status_name": "新規受付",
+            "group_order_type": "0",
+            "plg_raku2_order_date": "2026-12-22 11:00:00",
+            "details": [{"product_code": "SKU-KK", "product_name": "確保品", "product_quantity": 5, "product_price_notax": 500}],
+        }
+        hdr_df, det_df = build_b2b_tables_pure(
+            [slim, parent_od, normal_od],
+            d_from="2026-12-01",
+            d_to="2026-12-31",
+            basis_mode="🚚 出荷日基準（＋未出荷は受注日）",
+            cost_master_dict={},
+            cust_to_staff_map={},
+        )
+        self.assertEqual(len(hdr_df), 1)
+        self.assertEqual(int(hdr_df.iloc[0]["受注ID"]), 4003)
+        # 在庫30 - 確保済20 = フリー10 >= 通常未出荷5 → 二重引きされず在庫不足アラート0件！
+        kpi = compute_b2b_kpi_and_alerts_pure(
+            hdr_df, det_df,
+            today_str="2026-12-22",
+            today_slash="2026/12/22",
+            logi_inv_map={"SKU-KK": {"good_qty": 30}},
+            yayoi_kakuho_map={"SKU-KK": 20},
+        )
+        self.assertEqual(kpi["stock_alert_cnt"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

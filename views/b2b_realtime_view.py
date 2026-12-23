@@ -20,6 +20,12 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+from core.inventory_calc import (
+    classify_kakuho_staff_dept,
+    extract_sales_staff_from_b2b_order,
+    extract_smaregi_kakuho_rows,
+    sanitize_kakuho_note,
+)
 from core.normalizers import (
     clean_code_str,
     clean_cust_name,
@@ -349,6 +355,11 @@ def _slim_b2b_order(od):
             od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or ""
         ).strip(),
         "customer_charge": str(od.get("customer_charge", "") or "").strip(),
+        "sales_staff": extract_sales_staff_from_b2b_order(od),
+        "note": sanitize_kakuho_note(
+            od.get("note") or od.get("order_message") or od.get("message") or od.get("shop_memo") or "",
+            max_len=300,
+        ),
         "subtotal": od.get("subtotal", 0),
         "tax": od.get("tax", 0),
         "discount": od.get("discount", 0),
@@ -626,10 +637,26 @@ def fetch_b2b_orders_into_cache(ctx, date_from_str, date_to_str, access_token, m
                 _reqk = urllib.request.Request(f"{B2B_DOMAIN}/api/v1/orders.php?{_qk}", headers=headers, method="GET")
                 with urllib.request.urlopen(_reqk, timeout=20, context=_kk_ssl) as _respk:
                     _dk = json.loads(_respk.read().decode("utf-8", errors="replace"))
+                _found_k = False
                 for _odk in (_dk.get("orders") or []):
                     if isinstance(_odk, dict) and str(_odk.get("serial_order_id", "")).strip() == _koid:
                         orders_map[_koid] = _slim_b2b_order(_odk)
+                        _found_k = True
                         break
+                # スマレジ側で削除された在庫確保伝票（API正常応答で空配列）はキャッシュから安全除去しゾンビ化を防止
+                if (
+                    not _found_k
+                    and isinstance(_dk, dict)
+                    and (not _dk.get("error"))
+                    and isinstance(_dk.get("orders"), list)
+                    and len(_dk["orders"]) == 0
+                ):
+                    _prev_od = orders_map.get(_koid)
+                    if isinstance(_prev_od, dict) and (
+                        str(_prev_od.get("order_status", "") or "").strip() == "17"
+                        or "在庫確保" in str(_prev_od.get("order_status_name", "") or "")
+                    ):
+                        orders_map.pop(_koid, None)
             except Exception:
                 pass
 
@@ -649,8 +676,12 @@ def build_b2b_tables_pure(raw_orders, d_from, d_to, basis_mode, cost_master_dict
     for od in (raw_orders or []):
         oid = str(od.get("serial_order_id", "")).strip()
         comp = clean_cust_name(str(od.get("order_company_name", "")).strip()) or str(od.get("order_name01", "")).strip()
+        status_cd = str(od.get("order_status", "") or "").strip().lower()
         status_nm = str(od.get("order_status_name", "")).strip()
-        if "キャンセル" in status_nm or "取消" in status_nm:
+        # キャンセル・取消・在庫確保フォルダ(ID=17)・親まとめ伝票は通常受注（見込売上・在庫不足判定）から除外（二重引き防止）
+        if status_cd in ("cancel", "cancelled", "17") or "キャンセル" in status_nm or "取消" in status_nm or "在庫確保" in status_nm:
+            continue
+        if str(od.get("group_order_type", "0") or "0").strip() == "1":
             continue
 
         hasso_dt = str(od.get("hasso_date", "") or "").strip()
@@ -677,8 +708,10 @@ def build_b2b_tables_pure(raw_orders, d_from, d_to, basis_mode, cost_master_dict
             if ord_date_10 and not (d_from <= ord_date_10 <= d_to):
                 continue
 
-        staff_raw = str(od.get("customer_charge", "") or "").strip()
-        staff_nm = normalize_target_staff_name(staff_raw) if staff_raw else ""
+        staff_nm = extract_sales_staff_from_b2b_order(od, cust_to_staff_map=c2s_map)
+        if not staff_nm:
+            staff_raw = str(od.get("customer_charge", "") or "").strip()
+            staff_nm = normalize_target_staff_name(staff_raw) if staff_raw else ""
         if not staff_nm and comp:
             staff_nm = c2s_map.get(comp, "")
 
@@ -1042,8 +1075,23 @@ def render_b2b_realtime_view(ctx):
     hdr_df = hdr_df.copy()
     det_df = det_df.copy()
 
+    sm_kakuho_rows = extract_smaregi_kakuho_rows(
+        raw_orders, style="standard", cust_to_staff_map=cached_cust_to_staff_map
+    )
+    sm_kakuho_df = pd.DataFrame(sm_kakuho_rows) if sm_kakuho_rows else pd.DataFrame()
+    if not sm_kakuho_df.empty:
+        sm_kakuho_df.insert(
+            sm_kakuho_df.columns.get_loc("担当者") if "担当者" in sm_kakuho_df.columns else len(sm_kakuho_df.columns),
+            "課区分",
+            sm_kakuho_df["担当者"].map(lambda x: classify_kakuho_staff_dept(x) or "未分類"),
+        )
+
     if hdr_df.empty:
-        st.info("指定期間の受注データはありませんでした。")
+        st.info("指定期間の通常受注データはありませんでした。")
+        if not sm_kakuho_df.empty:
+            st.markdown(f"##### 🔒 スマレジ在庫確保フォルダ（現在 {len(sm_kakuho_df):,} 明細 / 合計 {int(sm_kakuho_df['確保残数'].sum()):,} 個）")
+            st.caption("※在庫確保フォルダの伝票は見込売上には含めず、ダッシュボード全画面の「在庫確保数」へ自動反映しています。")
+            render_universal_table(sm_kakuho_df, max_h=380)
         st.stop()
 
     # ========================================================
@@ -1703,11 +1751,13 @@ def render_b2b_realtime_view(ctx):
         """
         components.html(html_code, height=max_h + 135, scrolling=False)
 
-    tab_b2b_1, tab_b2b_2, tab_b2b_3 = st.tabs([
+    _tab_labels_b2b = [
         f"📋 ① 受注伝票一覧（{len(hdr_df):,} 件｜上部の4カードや会社名クリックでPOP表示）",
         f"🏆 ② 売れた商品ランキング（{len(prod_agg_df):,} 品目）",
-        f"📦 ③ 商品明細・リアルタイム注文一覧（{len(det_df):,} 行）"
-    ])
+        f"📦 ③ 商品明細・リアルタイム注文一覧（{len(det_df):,} 行）",
+        f"🔒 ④ 在庫確保フォルダ一覧（{len(sm_kakuho_df):,} 行｜見込売上外）",
+    ]
+    tab_b2b_1, tab_b2b_2, tab_b2b_3, tab_b2b_4 = st.tabs(_tab_labels_b2b)
 
     with tab_b2b_1:
         c_lim1, c_lim2 = st.columns([3.8, 1.2])
@@ -1722,4 +1772,31 @@ def render_b2b_realtime_view(ctx):
 
     with tab_b2b_3:
         render_universal_table(det_df.drop(columns=["粗利率_数値"], errors="ignore").head(500), max_h=520)
+
+    with tab_b2b_4:
+        if not sm_kakuho_df.empty:
+            _k_d1_qty = int(sm_kakuho_df.loc[sm_kakuho_df["課区分"] == "1課", "確保残数"].sum()) if "課区分" in sm_kakuho_df.columns else 0
+            _k_d2_qty = int(sm_kakuho_df.loc[sm_kakuho_df["課区分"] == "2課", "確保残数"].sum()) if "課区分" in sm_kakuho_df.columns else 0
+            _k_oth_qty = int(sm_kakuho_df.loc[~sm_kakuho_df["課区分"].isin(["1課", "2課"]), "確保残数"].sum()) if "課区分" in sm_kakuho_df.columns else 0
+            _k_dept_txt = f"（**1課：{ _k_d1_qty:,}個** ／ **2課：{ _k_d2_qty:,}個**" + (f" ／ 未分類：{_k_oth_qty:,}個）" if _k_oth_qty > 0 else "）")
+            st.info(
+                f"🔒 スマレジの「在庫確保」フォルダに入っている有効伝票です（全 **{len(sm_kakuho_df):,} 明細** ／ 合計 **{int(sm_kakuho_df['確保残数'].sum()):,} 個** {_k_dept_txt}）。"
+                f" 通常の見込み売上・未出荷受注残からは除外し、在庫チャット・在庫アラート・発注検討表の確保数へ自動合算しています。"
+            )
+            _k_dept_sel = st.radio(
+                "課区分で絞り込み",
+                ["すべて", "1課のみ", "2課のみ", "未分類のみ"],
+                horizontal=True,
+                key="b2b_kakuho_dept_filter",
+            )
+            _sm_k_disp = sm_kakuho_df
+            if _k_dept_sel == "1課のみ":
+                _sm_k_disp = sm_kakuho_df[sm_kakuho_df["課区分"] == "1課"]
+            elif _k_dept_sel == "2課のみ":
+                _sm_k_disp = sm_kakuho_df[sm_kakuho_df["課区分"] == "2課"]
+            elif _k_dept_sel == "未分類のみ":
+                _sm_k_disp = sm_kakuho_df[~sm_kakuho_df["課区分"].isin(["1課", "2課"])]
+            render_universal_table(_sm_k_disp, max_h=500)
+        else:
+            st.info("現在、スマレジの「在庫確保」フォルダに入っている有効伝票はありません。")
     st.stop()

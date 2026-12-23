@@ -22,6 +22,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from core.inventory_calc import extract_smaregi_kakuho_rows
 from core.inventory_logic import (
     COL_SKU,
     aggregate_inventory,
@@ -1126,78 +1127,50 @@ def _find_b2b_cache_path_and_sig():
     return best_p, (best_p, round(best_mt, 1), best_sz) if best_p else ("", 0.0, 0)
 
 
-def _load_smaregi_kakuho_rows():
+def _build_cust_to_staff_map_from_sales(sales_df) -> Dict[str, str]:
+    if sales_df is None or sales_df.empty:
+        return {}
+    if "得意先名" not in sales_df.columns or "担当者" not in sales_df.columns:
+        return {}
+    try:
+        sub = sales_df[["得意先名", "担当者"]].dropna()
+        sub = sub[sub["担当者"].astype(str).str.strip().ne("")]
+        if sub.empty:
+            return {}
+        return sub.groupby("得意先名")["担当者"].last().to_dict()
+    except Exception:
+        return {}
+
+
+def _load_smaregi_kakuho_rows(cust_to_staff_map=None):
     b_path, sig = _find_b2b_cache_path_and_sig()
     if not b_path or not os.path.exists(b_path):
         return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"]), ""
-    cached = _SM_KAKUHO_MEM_CACHE.get(sig)
+    c2s_len = len(cust_to_staff_map) if isinstance(cust_to_staff_map, dict) else 0
+    cache_key = (sig, c2s_len)
+    cached = _SM_KAKUHO_MEM_CACHE.get(cache_key)
     if cached is not None:
         return cached
     try:
         with open(b_path, "r", encoding="utf-8") as fp:
-            txt = fp.read()
+            data = json.load(fp)
     except Exception:
         return pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"]), ""
+    orders_map = data.get("orders_map") if isinstance(data, dict) else {}
+    raw_rows = extract_smaregi_kakuho_rows(orders_map, style="procurement", cust_to_staff_map=cust_to_staff_map)
     rows = []
-    if '"17"' in txt or "在庫確保" in txt or "\u5728\u5eab\u78ba\u4fdd" in txt:
-        pat = re.compile(r'"order_status"\s*:\s*"17"|"order_status_name"\s*:\s*"[^"]*(?:在庫確保|\\u5728\\u5eab\\u78ba\\u4fdd)[^"]*"')
-        dec = json.JSONDecoder()
-        found_orders = {}
-        for m in pat.finditer(txt):
-            pos = m.start()
-            s0 = max(0, pos - 4000)
-            chunk = txt[s0:pos]
-            for km in reversed(list(re.finditer(r'"\s*:\s*\{', chunk))):
-                b_idx = s0 + km.end() - 1
-                try:
-                    obj, e_idx = dec.raw_decode(txt, b_idx)
-                    if e_idx >= m.end() and isinstance(obj, dict):
-                        st_cd = str(obj.get("order_status", "") or "").strip()
-                        st_nm = str(obj.get("order_status_name", "") or "").strip()
-                        if st_cd == "17" or "在庫確保" in st_nm:
-                            oid = str(obj.get("serial_order_id") or obj.get("ec_order_id") or b_idx)
-                            found_orders[oid] = obj
-                            break
-                except Exception:
-                    continue
-        for od in found_orders.values():
-            if str(od.get("group_order_type", "0") or "0").strip() == "1":
-                continue
-            ord_no = clean_str(od.get("serial_order_id") or od.get("ec_order_id") or "")
-            cust = clean_str(od.get("order_company_name") or od.get("order_name01") or "スマレジ確保")
-            ord_raw = clean_str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "")
-            ord_dt = ord_raw[:10].replace("-", "/") if (len(ord_raw) >= 10 and not ord_raw.startswith("0000")) else ""
-            due_raw = clean_str(od.get("hasso_date") or od.get("shipping_date") or od.get("deliv_date") or "")
-            due_dt = due_raw[:10].replace("-", "/") if (len(due_raw) >= 10 and not due_raw.startswith("0000")) else ""
-            note = clean_str(od.get("note") or od.get("order_message") or od.get("shop_memo") or "")
-            staff = clean_str(od.get("customer_charge") or "")
-            for dt_i in (od.get("details") or []):
-                if not isinstance(dt_i, dict):
-                    continue
-                code = clean_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
-                qty = to_int(dt_i.get("product_quantity", 0))
-                if not code or qty == 0:
-                    continue
-                rows.append({
-                    "受注番号": ord_no,
-                    "得意先名": cust,
-                    "商品コード": code,
-                    "数量": qty,
-                    "受注日": ord_dt,
-                    "納入期日": due_dt,
-                    "倉庫名": "スマレジB2B(在庫確保)",
-                    "備考": note,
-                    "担当者名": staff,
-                    "品番_正規化": normalize_code(code),
-                })
+    for r in raw_rows:
+        r_copy = dict(r)
+        r_copy["品番_正規化"] = normalize_code(r_copy.get("商品コード", ""))
+        rows.append(r_copy)
     if not rows:
         res = (pd.DataFrame(columns=YAYOI_COLUMNS + ["品番_正規化"]), "")
     else:
         df_sm = pd.DataFrame(rows)
-        sm_sig = "|".join(sorted(f"{r['受注番号']}:{r['品番_正規化']}:{r['数量']}" for r in rows))
+        sm_sig = "|".join(sorted(f"{r['受注番号']}:{r['品番_正規化']}:{r['数量']}:{r.get('倉庫名', '')}:{r.get('担当者名', '')}" for r in rows))
         res = (df_sm, sm_sig)
     _SM_KAKUHO_MEM_CACHE.clear()
-    _SM_KAKUHO_MEM_CACHE[sig] = res
+    _SM_KAKUHO_MEM_CACHE[cache_key] = res
     return res
 
 
@@ -1244,6 +1217,12 @@ def _overlay_shared_edits_on_data(base_data: Optional[dict], shared_edits: Optio
         base_lbl = str(base_data.get("yayoi_label") or "")
         out["yayoi_label"] = (base_lbl + f" ＋ スマレジ{len(sm_totals)}品番{_miss_note}") if (base_lbl and base_lbl != "未検出") else f"スマレジ{len(sm_totals)}品番{_miss_note}"
         out["yayoi_rows"] = int(base_data.get("yayoi_rows", 0)) + int(len(df_sm_kk))
+        if _miss_skus:
+            out["smaregi_missing_df"] = df_sm_kk[df_sm_kk["品番_正規化"].isin(_miss_skus)][
+                [c for c in YAYOI_COLUMNS if c in df_sm_kk.columns]
+            ].reset_index(drop=True)
+        else:
+            out["smaregi_missing_df"] = pd.DataFrame(columns=YAYOI_COLUMNS)
     if has_edits:
         m_df = apply_shared_edits(m_df, shared_edits)
     m_df = recompute_stock_flags(m_df)
@@ -1570,7 +1549,13 @@ def render_procurement_view(ctx: dict) -> None:
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
             "cost_by_code": cost, "sales_df": sales_df}
     base_data = builder(sig, args)
-    df_sm_kk, _sm_sig = _load_smaregi_kakuho_rows()
+    if callable(ctx.get("sync_b2b_cache_fn")):
+        try:
+            ctx["sync_b2b_cache_fn"](min_check_interval=60)
+        except Exception:
+            pass
+    _proc_c2s_map = ctx.get("cached_cust_to_staff_map") or _build_cust_to_staff_map_from_sales(sales_df)
+    df_sm_kk, _sm_sig = _load_smaregi_kakuho_rows(cust_to_staff_map=_proc_c2s_map)
     data = _overlay_shared_edits_on_data(base_data, shared_edits, df_sm_kk)
     if data is None:
         st.error("⚠️ 『発注検討表.xlsx』を読み込めませんでした。ファイル形式・共有権限を確認してください。")
@@ -1594,6 +1579,12 @@ def render_procurement_view(ctx: dict) -> None:
         f"🔥 売上: **既存の売上データ**（〜{data['stats']['this_w_end'] or '未取得'}） ｜ "
         f"👑 総粗利(原価登録済のみ): **¥{s['total_gross_profit']:,}** ｜ 🚨 要発注: **{s['need_order']:,}** 件"
     )
+    _sm_miss_df = data.get("smaregi_missing_df")
+    if isinstance(_sm_miss_df, pd.DataFrame) and not _sm_miss_df.empty:
+        _miss_n_sku = int(_sm_miss_df["商品コード"].nunique()) if "商品コード" in _sm_miss_df.columns else len(_sm_miss_df)
+        with st.expander(f"⚠️ 発注検討表に掲載されていない品番のスマレジ在庫確保（{_miss_n_sku}品番 / {len(_sm_miss_df)}明細・見落とし防止）", expanded=False):
+            st.caption("発注検討表Excelのマスターに未掲載のため下の表には表示されませんが、スマレジ在庫確保フォルダに入っている注文です。")
+            st.dataframe(_sm_miss_df, use_container_width=True, hide_index=True)
     if s["cost_missing_count"] > 0:
         st.warning(
             f"⚠️ 原価が 0円／未登録の品番が **{s['cost_missing_count']:,}** 件あります"

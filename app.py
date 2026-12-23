@@ -474,8 +474,11 @@ from core.chat_datagen import (
     build_customer_master_entries,
 )
 from core.inventory_calc import (
+    extract_smaregi_kakuho_rows,
+    format_smaregi_dept_breakdown_text,
     parse_logizard_dataframe_into_map,
     resolve_valid_incoming_qty,
+    split_kakuho_breakdown_for_sku,
 )
 from core.normalizers import (
     STAFF_MAP,
@@ -1122,7 +1125,15 @@ def clear_caches_for_changed_files(changed_files):
         return
 
     if need_b2b:
-        for _fn_name in ("_parse_b2b_orders_json_cached", "_calc_b2b_unship_raw_all_global", "_calc_b2b_unship_raw_all_cached", "_build_b2b_tables_cached"):
+        for _fn_name in (
+            "_parse_b2b_orders_json_cached",
+            "_read_b2b_json_slim_cached",
+            "_extract_smaregi_kakuho_rows_fast",
+            "_build_meeting_inventory_alert_cached",
+            "_calc_b2b_unship_raw_all_global",
+            "_calc_b2b_unship_raw_all_cached",
+            "_build_b2b_tables_cached",
+        ):
             _fn_obj = globals().get(_fn_name)
             if _fn_obj is not None and hasattr(_fn_obj, "clear"):
                 try:
@@ -2445,76 +2456,25 @@ def _get_b2b_cache_file_info():
 
 
 @st.cache_data(show_spinner=False, max_entries=2)
-def _extract_smaregi_kakuho_rows_fast(b2b_path, b2b_mtime, b2b_size):
+def _extract_smaregi_kakuho_rows_fast(b2b_path, b2b_mtime, b2b_size, c2s_items=()):
+    """b2b_orders_cache.json からスマレジ「在庫確保(ID=17)」明細を共通純粋関数で正確に抽出する"""
     if not b2b_path or not os.path.exists(b2b_path):
         return []
     try:
         with open(b2b_path, "r", encoding="utf-8") as fp:
-            txt = fp.read()
+            data = json.load(fp)
     except Exception:
         return []
-    if '"17"' not in txt and "在庫確保" not in txt and "\u5728\u5eab\u78ba\u4fdd" not in txt:
-        return []
-    pat = re.compile(r'"order_status"\s*:\s*"17"|"order_status_name"\s*:\s*"[^"]*(?:在庫確保|\\u5728\\u5eab\\u78ba\\u4fdd)[^"]*"')
-    dec = json.JSONDecoder()
-    found_orders = {}
-    for m in pat.finditer(txt):
-        pos = m.start()
-        s0 = max(0, pos - 4000)
-        chunk = txt[s0:pos]
-        for km in reversed(list(re.finditer(r'"\s*:\s*\{', chunk))):
-            b_idx = s0 + km.end() - 1
-            try:
-                obj, e_idx = dec.raw_decode(txt, b_idx)
-                if e_idx >= m.end() and isinstance(obj, dict):
-                    st_cd = str(obj.get("order_status", "") or "").strip()
-                    st_nm = str(obj.get("order_status_name", "") or "").strip()
-                    if st_cd == "17" or "在庫確保" in st_nm:
-                        oid = str(obj.get("serial_order_id") or obj.get("ec_order_id") or b_idx)
-                        found_orders[oid] = obj
-                        break
-            except Exception:
-                continue
-    rows = []
-    for od in found_orders.values():
-        if str(od.get("group_order_type", "0") or "0").strip() == "1":
-            continue
-        ord_no = clean_code_str(od.get("serial_order_id") or od.get("ec_order_id") or "")
-        cust = str(od.get("order_company_name") or od.get("order_name01") or "スマレジ確保").strip()
-        ord_raw = str(od.get("plg_raku2_order_date") or od.get("order_date") or od.get("create_date") or "").strip()
-        dt_str = ord_raw[:10].replace("-", "/") if (len(ord_raw) >= 10 and not ord_raw.startswith("0000")) else ""
-        due_raw = str(od.get("hasso_date") or od.get("shipping_date") or od.get("deliv_date") or "").strip()
-        due_str = due_raw[:10].replace("-", "/") if (len(due_raw) >= 10 and not due_raw.startswith("0000")) else ""
-        staff = str(od.get("customer_charge") or "").strip()
-        note = str(od.get("note") or od.get("order_message") or od.get("shop_memo") or "").strip()
-        for dt_i in (od.get("details") or []):
-            if not isinstance(dt_i, dict):
-                continue
-            sku = clean_code_str(dt_i.get("product_code") or dt_i.get("order_product_code") or "")
-            if not sku or sku in ("nan", "None", ""):
-                continue
-            qty = int(clean_num(dt_i.get("product_quantity", 0)))
-            if qty == 0:
-                continue
-            rows.append({
-                "商品コード": sku,
-                "商品名": str(dt_i.get("product_name", "") or "").strip(),
-                "受注日": dt_str,
-                "受注番号": ord_no,
-                "得意先名": cust,
-                "担当者": staff,
-                "倉庫": "スマレジB2B(在庫確保)",
-                "確保残数": qty,
-                "納入期日": due_str,
-                "備考": note,
-            })
-    return rows
+    orders_map = data.get("orders_map") if isinstance(data, dict) else {}
+    c2s_map = dict(c2s_items) if c2s_items else None
+    return extract_smaregi_kakuho_rows(orders_map, style="standard", cust_to_staff_map=c2s_map)
 
 
-def _overlay_smaregi_kakuho_on_masters(base_map, base_df, hacchu_map, b2b_info):
+def _overlay_smaregi_kakuho_on_masters(base_map, base_df, hacchu_map, b2b_info, cust_to_staff_map=None):
     if not b2b_info or not b2b_info[0]:
         return base_map, base_df
-    sm_rows = _extract_smaregi_kakuho_rows_fast(b2b_info[0], b2b_info[1], b2b_info[2])
+    c2s_items = tuple(sorted((str(k), str(v)) for k, v in (cust_to_staff_map or {}).items() if k and v))
+    sm_rows = _extract_smaregi_kakuho_rows_fast(b2b_info[0], b2b_info[1], b2b_info[2], c2s_items=c2s_items)
     if not sm_rows:
         return base_map, base_df
     out_map = dict(base_map or {})
@@ -6478,8 +6438,57 @@ def _read_b2b_json_slim_cached(file_path, file_mtime):
         return {"orders_map": {}, "updated_at": ""}
 
 
+def _sync_b2b_cache_lightweight_if_needed(min_check_interval=60):
+    """
+    クラウド環境（スタッフモード含む）で在庫チャット・在庫アラート・発注検討表を開いた際、
+    b2b_orders_cache.json 1ファイルだけの modifiedTime を軽量確認（最大60秒に1回）して
+    スマレジ在庫確保・最新注文をタイムラグ少なく自動反映する。ローカルGドライブ直結時は即スキップ。
+    """
+    if LOCAL_MEETING_MODE or os.path.exists(BASE_SHARE):
+        return False
+    b2b_dst = os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json")
+    now_ts = time.time()
+    last_chk = float(st.session_state.get("_b2b_lw_drive_check_ts", 0.0))
+    if os.path.exists(b2b_dst) and (now_ts - last_chk) < float(min_check_interval):
+        return False
+    st.session_state["_b2b_lw_drive_check_ts"] = now_ts
+    marker_p = b2b_dst + ".drive_mtime"
+    saved_mt = ""
+    if os.path.exists(marker_p):
+        try:
+            with open(marker_p, "r", encoding="utf-8") as fm:
+                saved_mt = fm.read().strip()
+        except Exception:
+            saved_mt = ""
+    service, folder_id = get_gdrive_service_and_folder(timeout_sec=12)
+    if not service or not folder_id:
+        return False
+    try:
+        q = f"'{folder_id}' in parents and name = 'b2b_orders_cache.json' and trashed = false"
+        res = service.files().list(
+            q=q,
+            fields="files(id, name, modifiedTime)",
+            orderBy="modifiedTime desc",
+            pageSize=3,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute().get("files", [])
+        if not res:
+            return False
+        it0 = res[0]
+        drive_mt = str(it0.get("modifiedTime", "") or "").strip()
+        if (not os.path.exists(b2b_dst)) or (drive_mt and drive_mt != saved_mt):
+            _download_gdrive_file_atomic(service, it0["id"], b2b_dst, copy_to_base=True, is_gsheet=False, drive_mtime=drive_mt)
+            clear_caches_for_changed_files(["b2b_orders_cache.json"])
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _load_b2b_cache_for_stock_chat():
-    """在庫チャット疑似RT用の軽量B2Bキャッシュ読込（API非実行・60秒キャッシュ）"""
+    """在庫チャット疑似RT用の軽量B2Bキャッシュ読込（API非実行・60秒キャッシュ＋クラウド軽量鮮度確認）"""
+    _sync_b2b_cache_lightweight_if_needed(min_check_interval=60)
     cands = [
         os.path.join(BASE_SHARE, "b2b_orders_cache.json"),
         os.path.join(GDRIVE_SYNC_DIR, "b2b_orders_cache.json"),
@@ -6587,10 +6596,14 @@ def _overlay_proc_shared_edits_on_hacchu(base_hm):
 def ensure_inventory_masters():
     global logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
     if "inventory" not in _loaded_master_flags:
+        _sync_b2b_cache_lightweight_if_needed(min_check_interval=60)
         _li, _yk_map, _yk_df, _hm = load_inventory_and_order_data(ao_info, ng_info, kk_info, hc_info)
         logi_inv_map = _li
         hacchu_master_map = _overlay_proc_shared_edits_on_hacchu(_hm)
-        yayoi_kakuho_map, yayoi_kakuho_df = _overlay_smaregi_kakuho_on_masters(_yk_map, _yk_df, hacchu_master_map, _get_b2b_cache_file_info())
+        yayoi_kakuho_map, yayoi_kakuho_df = _overlay_smaregi_kakuho_on_masters(
+            _yk_map, _yk_df, hacchu_master_map, _get_b2b_cache_file_info(),
+            cust_to_staff_map=globals().get("cached_cust_to_staff_map"),
+        )
         _loaded_master_flags.add("inventory")
     return logi_inv_map, yayoi_kakuho_map, yayoi_kakuho_df, hacchu_master_map
 
@@ -7440,6 +7453,7 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "cost_master_dict": cost_master_dict,
         "inv_files": get_inventory_files_info(),
         "sync_fn": sync_all_from_gdrive,
+        "sync_b2b_cache_fn": _sync_b2b_cache_lightweight_if_needed,
         "is_mobile_view": is_mobile_view,
         "load_proc_edits_fn": load_saved_procurement_edits,
         "save_proc_edits_fn": merge_and_save_procurement_edits,
@@ -7685,6 +7699,14 @@ def show_product_inventory_dialog(sku_code, prod_name):
 
     st.markdown(f"#### 🎯 【{_html_dlg.escape(sk_clean)}】 {_html_dlg.escape(str(prod_name or _stk['name']))} &nbsp; {badge_html}", unsafe_allow_html=True)
 
+    _kk_brk_dlg = split_kakuho_breakdown_for_sku(yayoi_kakuho_df, sk_clean, total_kakuho_qty=y_res)
+    _kk_dept_dlg = format_smaregi_dept_breakdown_text(_kk_brk_dlg, compact=True)
+    _kk_sm_dlg_txt = f"スマレジ:{_kk_brk_dlg['smaregi_qty']:,}({_kk_dept_dlg})" if _kk_dept_dlg else f"スマレジ:{_kk_brk_dlg['smaregi_qty']:,}"
+    _kk_brk_sub = (
+        f"弥生:{_kk_brk_dlg['yayoi_only_qty']:,} / {_kk_sm_dlg_txt} ｜ ロジ確保:<b>{logi_res_q:,}</b>"
+        if _kk_brk_dlg["smaregi_qty"] > 0
+        else f"ロジ確保分: <b>{logi_res_q:,}</b> (ズレ: {res_gap:+,})"
+    )
     st.markdown(
         "".join([
             '<div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:10px; margin-top:10px; margin-bottom:12px;">',
@@ -7699,9 +7721,9 @@ def show_product_inventory_dialog(sku_code, prod_name):
             f'<div style="font-size:11px; color:#64748b; margin-top:2px;">入荷予定日: <b>{_html_dlg.escape(inc_date_str)}</b></div>',
             '</div>',
             '<div style="border:1px solid #cbd5e1; border-top:4px solid #dc2626; border-radius:6px; padding:10px; background:#fef2f2;">',
-            '<div style="font-size:12px; color:#991b1b;">🔒 弥生確保 / B2B差引</div>',
+            '<div style="font-size:12px; color:#991b1b;">🔒 在庫確保 / B2B差引</div>',
             f'<div style="font-size:20px; font-weight:bold; color:#dc2626; margin-top:2px;">{y_res:,} / {b2b_ded:,}</div>',
-            f'<div style="font-size:11px; color:#7f1d1d; margin-top:2px;">ロジ確保分: <b>{logi_res_q:,}</b> (ズレ: {res_gap:+,})</div>',
+            f'<div style="font-size:11px; color:#7f1d1d; margin-top:2px;">{_kk_brk_sub}</div>',
             '</div>',
             '<div style="border:1px solid #cbd5e1; border-top:4px solid #16a34a; border-radius:6px; padding:10px; background:#f0fdf4;">',
             f'<div style="font-size:12px; color:#166534;">✅ 有効フリー在庫（疑似RT即納 {int(_stk["rt_imm_free"]):,}）</div>',
@@ -7727,7 +7749,7 @@ def show_product_inventory_dialog(sku_code, prod_name):
         unsafe_allow_html=True,
     )
 
-    st.markdown("##### 🔒 弥生・在庫確保の得意先別内訳（受注日が新しい順）")
+    st.markdown("##### 🔒 在庫確保の得意先別内訳（弥生・スマレジ｜受注日が新しい順）")
     if yayoi_kakuho_df is not None and not yayoi_kakuho_df.empty and "商品コード" in yayoi_kakuho_df.columns:
         sub_k = yayoi_kakuho_df[yayoi_kakuho_df["商品コード"].map(clean_code_str) == sk_clean]
         sort_kc = [c for c in ("受注日", "受注番号") if c in sub_k.columns]

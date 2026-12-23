@@ -245,6 +245,33 @@ class TestSharedEditsProtection(unittest.TestCase):
         self.assertIn('if (d.ok) {', html)
         self.assertIn('value="${escHtml(r["決定事項"] || "")}"', html)
 
+    def test_overlay_smaregi_kakuho_tracks_missing_skus_and_updates_totals(self):
+        base_data = {
+            "m_df": _main_df().assign(cost_missing=False, 売上高=0),
+            "yayoi_detail": {},
+            "yayoi_rank": {},
+            "yayoi_label": "在庫確保.xlsx",
+            "yayoi_rows": 0,
+        }
+        df_sm = pd.DataFrame([
+            {
+                "受注番号": "S-101", "得意先名": "スマレジ社A", "商品コード": "A-1", "数量": 15,
+                "受注日": "2026/12/22", "納入期日": "", "倉庫名": "スマレジB2B(在庫確保)",
+                "備考": "催事用", "担当者名": "水原", "品番_正規化": "A-1",
+            },
+            {
+                "受注番号": "S-102", "得意先名": "スマレジ社B", "商品コード": "NEW-999", "数量": 25,
+                "受注日": "2026/12/22", "納入期日": "", "倉庫名": "スマレジB2B(在庫確保)",
+                "備考": "新商品", "担当者名": "小泉", "品番_正規化": "NEW-999",
+            },
+        ])
+        out = pv._overlay_shared_edits_on_data(base_data, None, df_sm)
+        self.assertEqual(int(out["m_df"].loc[0, "在庫確保_弥生"]), 35)  # 20 + 15
+        miss_df = out.get("smaregi_missing_df")
+        self.assertIsNotNone(miss_df)
+        self.assertEqual(len(miss_df), 1)
+        self.assertEqual(miss_df.iloc[0]["商品コード"], "NEW-999")
+
 
 if __name__ == "__main__":
     unittest.main()
