@@ -2927,6 +2927,7 @@ def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
         "cost_dict": {}, "cust_sku_map": {}, "cust_sku_counts": {}, "default_min_map": {},
         "sku_meta": {}, "grp_map": {}, "rank_df": pd.DataFrame(), "rank_price_map": {},
         "jan_dict": {}, "full_title_dict": {}, "raw_title_dict": {}, "std_price_dict": {},
+        "select_spec_dict": {},
         "customer_df": pd.DataFrame(), "cust_options": ["（手動入力）"],
         "cust_lookup": {}, "cust_lookup_norm": {}, "cust_rank_map": {},
     }
@@ -2939,6 +2940,13 @@ def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
             return ""
         s = str(val).strip()
         return "" if s.lower() in ("nan", "none") else s
+
+    def _raw_spec_s(val):
+        """selectシートの横軸・縦軸選択肢文字列をスマレジマスタ完全一致のまま保持（内部スペース等を改変しない）"""
+        if val is None or (isinstance(val, float) and math.isnan(val)):
+            return ""
+        s = str(val).replace("_x000D_", "").replace("\r", "").replace("\n", "")
+        return "" if s.strip().lower() in ("", "nan", "none") else s
 
     def _col_idx(cols, candidates, fallback=None):
         for cand in candidates:
@@ -3110,6 +3118,8 @@ def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
                     raw_nm = _clean_s(_cell(r, 8))
                     cat_id = _cell(r, 16)
                     opt_d = _clean_s(_cell(r, 3))
+                    spec_h = _raw_spec_s(_cell(r, 3))
+                    spec_v = _raw_spec_s(_cell(r, 5))
                     jan_str = _extract_jan_13digits(cat_id, opt_d, raw_nm)
                     nm_clean = ""
                     if raw_nm:
@@ -3124,6 +3134,8 @@ def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
                         if raw_nm:
                             res["raw_title_dict"][sk] = raw_nm
                             res["full_title_dict"][sk] = nm_clean
+                        if spec_h or spec_v:
+                            res["select_spec_dict"][sk] = (spec_h, spec_v)
                         if std_p > 0:
                             res["std_price_dict"][sk] = std_p
                         if sk not in res["default_min_map"] and 50 <= sell_p < 90000:
@@ -3248,6 +3260,8 @@ def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
                     sk_list = (sk_a,) if (sk_a and sk_a == sk_b) else tuple(s for s in (sk_a, sk_b) if s)
                     if not sk_list: continue
                     raw_nm = _clean_s(_cell(r, 8))
+                    spec_h = _raw_spec_s(_cell(r, 3))
+                    spec_v = _raw_spec_s(_cell(r, 5))
                     jan_str = _extract_jan_13digits(_cell(r, 16), _clean_s(_cell(r, 3)), raw_nm)
                     nm_clean = ""
                     if raw_nm:
@@ -3261,6 +3275,8 @@ def _build_order_r_parsed_dict(master_path, prefer_calamine=False):
                         if raw_nm:
                             res["raw_title_dict"][sk] = raw_nm
                             res["full_title_dict"][sk] = nm_clean
+                        if spec_h or spec_v:
+                            res["select_spec_dict"][sk] = (spec_h, spec_v)
                         if std_p > 0: res["std_price_dict"][sk] = std_p
                         if sk not in res["default_min_map"] and 50 <= sell_p < 90000: res["default_min_map"][sk] = sell_p
                         if c_val > 0: res["cost_dict"][sk] = c_val
@@ -3298,7 +3314,7 @@ def _load_order_r_all_sheets_cached(master_path, master_mtime):
         diag["size"] = 0
     import pickle
     try:
-        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v5")
+        sig = (os.path.basename(master_path), int(master_mtime or 0), os.path.getsize(master_path), "v6")
     except Exception:
         sig = None
     pkl_path = os.path.join(GDRIVE_SYNC_DIR, "_order_r_master_cache_v2.pkl")
@@ -4525,11 +4541,25 @@ def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map, overr
         ship_addr1 = cust_addr1
         ship_addr2 = cust_addr2
 
-    # 職種コード・クーポン名（ランク名）を6〜7行目と同じルールで取得
-    job_code = clean_code_str(est_data.get("cust_job_id", "") or _m_val(["職種", "職種ID", "注文者職種", "加盟店コード"], ""))
+    # 職種コード（22列目）・クーポン名（ランク名）をExcel原本(order_r1)と同じルールで取得
+    # ※order_r1 は『注文者会社名』17列目の「グループ番号」を参照（18列目の「加盟店コード」は使わない）
+    job_code = clean_code_str(
+        est_data.get("cust_job_id", "")
+        or _m_val(["グループ番号", "職種", "職種ID", "注文者職種"], "")
+    )
     if not job_code and "member_group_master_dict" in globals():
         g_info = lookup_group_info_by_comp(comp_raw, member_group_master_dict)
-        job_code = clean_code_str(g_info.get("member_code", ""))
+        job_code = clean_code_str(g_info.get("group_no", ""))
+
+    # 規格あり商品（selectシート）の横軸・縦軸選択肢マップを取得（order_r1の109・110列目と完全一致）
+    _spec_map_active = globals().get("select_spec_map") or {}
+    if not _spec_map_active and "_get_order_r_master_zero_copy" in globals():
+        try:
+            _om_tmp, _, _ = _get_order_r_master_zero_copy()
+            if isinstance(_om_tmp, dict) and _om_tmp.get("select_spec_dict"):
+                _spec_map_active = _om_tmp["select_spec_dict"]
+        except Exception:
+            pass
 
     raw_rank = _m_val(["加盟店ランク", "クーポン名"], "") or str(est_data.get("rank_name", "") or "").strip()
     coupon_nm = str(raw_rank).split(":")[-1].strip() if ":" in str(raw_rank) else str(raw_rank).strip()
@@ -4563,6 +4593,10 @@ def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map, overr
         # 6〜7行目と同じく標準販売価格が空欄なら 0 をセット
         std_p_raw = (std_price_map or {}).get(sku, 0)
         std_p = int(clean_num(std_p_raw)) if std_p_raw not in ["", None] else 0
+
+        _spec_pair = _spec_map_active.get(sku) if isinstance(_spec_map_active, dict) else None
+        spec_h = str(_spec_pair[0]) if (_spec_pair and len(_spec_pair) >= 1 and _spec_pair[0]) else ""
+        spec_v = str(_spec_pair[1]) if (_spec_pair and len(_spec_pair) >= 2 and _spec_pair[1]) else ""
 
         r_dict = {col: "" for col in ORDER_CSV_COLUMNS}
         r_dict.update({
@@ -4618,6 +4652,8 @@ def create_smaregi_order_csv_bytes(est_data, raw_title_map, std_price_map, overr
             'ご購入明細商品コード': sku,
             'ご購入明細商品名': full_prod_name,
             'ご購入明細消費税区分': "別",
+            'ご購入明細規格名(横軸選択肢)': spec_h,
+            'ご購入明細規格名(縦軸選択肢)': spec_v,
             'ご購入明細消費税課税規則': 3,
             'ご購入明細送料区分': "別",
             'ご購入明細手数料区分': "別",

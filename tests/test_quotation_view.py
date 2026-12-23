@@ -448,6 +448,179 @@ class TestQuotationView(unittest.TestCase):
             self.assertEqual(picked, real_xlsx)
             self.assertEqual(int(mt), 1700000000)
 
+    def test_create_smaregi_order_csv_bytes_uses_group_no_and_select_specs(self):
+        """
+        スマレジ注文CSV出力の回帰テスト（ダミーデータのみ）:
+        1) 22列目「注文者職種」に『注文者会社名』17列目の「グループ番号」が入り、18列目「加盟店コード」が誤混入しないこと
+        2) selectシート由来商品に「ご購入明細規格名(横軸選択肢)」「ご購入明細規格名(縦軸選択肢)」が出力され、単品商品は空欄になること
+        """
+        import ast, csv, os
+        from datetime import datetime, timedelta
+        from core.normalizers import ORDER_CSV_COLUMNS, clean_code_str, clean_num
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+
+        wanted_funcs = {"_fmt_zip_hyphen", "_split_pref_and_addr", "_norm_comp_key_strict", "create_smaregi_order_csv_bytes"}
+        order_cols = list(ORDER_CSV_COLUMNS)
+
+        self.assertIsInstance(order_cols, list)
+        self.assertIn("注文者職種", order_cols)
+        self.assertIn("ご購入明細規格名(横軸選択肢)", order_cols)
+
+        ns = {
+            "pd": pd,
+            "re": re,
+            "unicodedata": unicodedata,
+            "datetime": datetime,
+            "timedelta": timedelta,
+            "clean_code_str": clean_code_str,
+            "clean_num": clean_num,
+            "ORDER_CSV_COLUMNS": order_cols,
+            "get_next_smaregi_order_id": lambda: "61223801",
+            "jan_master_dict": {"DMY-ITEM": "4962644000001", "DMY-SELBE": "4962644000002"},
+            "est_cust_lookup": {
+                "ダミーベンダー社": {
+                    "加盟店名": "ダミーベンダー社",
+                    "責任者姓": "山田",
+                    "責任者名": "太郎",
+                    "メールアドレス": "dummy-v@example.com",
+                    "電話番号": "06-0000-0000",
+                    "郵便番号": "537-0003",
+                    "都道府県": "大阪府",
+                    "住所１": "大阪市東成区1-1-1",
+                    "グループ番号": "8007",
+                    "加盟店コード": "1189",
+                    "加盟店ランク": "オ－プン価格",
+                },
+                "ダミー諸口社": {
+                    "加盟店名": "ダミー諸口社",
+                    "責任者姓": "佐藤",
+                    "責任者名": "花子",
+                    "メールアドレス": "dummy-s@example.com",
+                    "電話番号": "06-0000-0001",
+                    "郵便番号": "537-0003",
+                    "都道府県": "大阪府",
+                    "住所１": "大阪市東成区2-2-2",
+                    "グループ番号": "",
+                    "加盟店コード": "140",
+                    "加盟店ランク": "オ－プン価格",
+                },
+            },
+            "est_cust_lookup_norm": {},
+            "customer_master_df": pd.DataFrame(),
+            "member_group_master_dict": {
+                "ダミーベンダー社": {"group_no": "8007", "member_code": "1189"},
+            },
+            "lookup_group_info_by_comp": lambda comp, m: m.get(comp, {}),
+            "select_spec_map": {
+                "DMY-SELBE": ("ベージュ（4962644000002）", "Mサイズ"),
+            },
+        }
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+                exec(ast.get_source_segment(src, node), ns)
+
+        est_v = {
+            "cust_comp": "ダミーベンダー社",
+            "payment": "銀行振込",
+            "items": [
+                {"商品コード": "DMY-ITEM", "商品名": "単品テスト", "数量": 5, "見積単価": 300},
+                {"商品コード": "DMY-SELBE", "商品名": "規格テスト", "数量": 10, "見積単価": 200},
+            ],
+        }
+        raw_titles = {"DMY-ITEM": "【DMY-ITEM】単品テスト", "DMY-SELBE": "【DMY-SEL】規格テスト"}
+        std_prices = {"DMY-ITEM": 800, "DMY-SELBE": 600}
+
+        csv_bytes = ns["create_smaregi_order_csv_bytes"](est_v, raw_titles, std_prices, override_ec_order_id="61223899")
+        rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("cp932"))))
+        self.assertEqual(len(rows), 2)
+        # グループ番号(8007)が入り、加盟店コード(1189)ではないこと
+        self.assertEqual(rows[0]["注文者職種"], "8007")
+        self.assertEqual(rows[1]["注文者職種"], "8007")
+        # 単品商品は規格空欄、select商品は横軸・縦軸選択肢がそのまま入ること
+        self.assertEqual(rows[0]["ご購入明細規格名(横軸選択肢)"], "")
+        self.assertEqual(rows[0]["ご購入明細規格名(縦軸選択肢)"], "")
+        self.assertEqual(rows[1]["ご購入明細規格名(横軸選択肢)"], "ベージュ（4962644000002）")
+        self.assertEqual(rows[1]["ご購入明細規格名(縦軸選択肢)"], "Mサイズ")
+
+        # グループ番号が空の諸口社では加盟店コード(140)が誤混入しないこと
+        est_s = {
+            "cust_comp": "ダミー諸口社",
+            "payment": "銀行振込",
+            "items": [{"商品コード": "DMY-ITEM", "商品名": "単品テスト", "数量": 2, "見積単価": 300}],
+        }
+        csv_bytes_s = ns["create_smaregi_order_csv_bytes"](est_s, raw_titles, std_prices, override_ec_order_id="61223900")
+        rows_s = list(csv.DictReader(io.StringIO(csv_bytes_s.decode("cp932"))))
+        self.assertEqual(rows_s[0]["注文者職種"], "")
+
+    def test_build_order_r_parsed_dict_extracts_select_specs(self):
+        """order_r の select シートから横軸・縦軸選択肢を select_spec_dict に抽出できることを検証"""
+        import ast, math, os, tempfile
+        from core.normalizers import clean_code_str, clean_num
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+
+        wanted_funcs = {
+            "_fast_read_xlsx_sheet_rows",
+            "_extract_jan_13digits",
+            "_norm_comp_key_strict",
+            "_normalize_cust_rank_label",
+            "_build_order_r_parsed_dict",
+        }
+        ns = {
+            "pd": pd,
+            "re": re,
+            "math": math,
+            "unicodedata": unicodedata,
+            "openpyxl": openpyxl,
+            "clean_code_str": clean_code_str,
+            "clean_num": clean_num,
+            "build_customer_master_entries": lambda *a, **kw: {
+                "cust_options": ["（手動入力）"],
+                "cust_lookup": {},
+                "cust_lookup_norm": {},
+                "cust_rank_map": {},
+            },
+        }
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+                exec(ast.get_source_segment(src, node), ns)
+
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_p = os.path.join(td, "dummy_order_r.xlsx")
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "select"
+            ws.append([
+                "商品番号", "商品管理番号（商品URL）", "選択肢タイプ",
+                "項目選択肢別在庫用横軸選択肢", "項目選択肢別在庫用横軸選択肢子番号",
+                "項目選択肢別在庫用縦軸選択肢", "項目選択肢別在庫用縦軸選択肢子番号",
+                "商品番号.1", "商品名", "原価", "表示価格", "販売価格",
+            ])
+            ws.append([
+                "DMY-101", "DMY-101", "i",
+                "グレー（4962644999999 ）", None,
+                None, None,
+                "DMY-101", "青山1/【DMY-101】ダミードアレバー", 176, 1200, 314,
+            ])
+            ws.append([
+                "DMY-202BK", "DMY-202", "i",
+                "ブラック（4962644888888）", "BK",
+                "Lサイズ", None,
+                "DMY-202BK", "青山1/【DMY-202】ダミーストッカー", 600, 3000, 930,
+            ])
+            wb.save(xlsx_p)
+
+            parsed = ns["_build_order_r_parsed_dict"](xlsx_p, prefer_calamine=False)
+            self.assertEqual(parsed["select_spec_dict"]["DMY-101"], ("グレー（4962644999999 ）", ""))
+            self.assertEqual(parsed["select_spec_dict"]["DMY-202BK"], ("ブラック（4962644888888）", "Lサイズ"))
+
 
 if __name__ == "__main__":
     unittest.main()
