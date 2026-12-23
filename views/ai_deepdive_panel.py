@@ -550,7 +550,7 @@ def render_sku_oneclick_tab(
     # 上位8品番の1クリック切替チップボタン（親リストから即ジャンプ！）
     top_chips = res_skus[:8]
     if top_chips:
-        st.caption("👆 気になる品番をクリックすると、下の360°カルテが即切り替わります（上の防災トイレ等の分析結果は消えません）：")
+        st.caption("👆 気になる品番をクリックすると、下の品番別詳細が即切り替わります（上の検索結果は消えません）：")
         for row_s in range(0, len(top_chips), 4):
             chunk = top_chips[row_s: row_s + 4]
             ccols = st.columns(len(chunk))
@@ -637,16 +637,28 @@ def render_sku_oneclick_tab(
                 st.markdown(f"- {ins}")
             dos_tabs_ok = [(tl, td) for tl, td in dos["tabs"] if not td.empty]
             if dos_tabs_ok:
-                d_pptx = generate_sales_assistant_pptx_bytes(dos, query_text=f"{active_sk} 商品カルテ", created_date=today_s, mode="meeting")
-                d_xlsx = generate_multisheet_excel_bytes_fn(
-                    [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "一覧", td) for tl, td in dos_tabs_ok],
-                    summary_rows=dos["summary_rows"], insights=dos["insights"], sort_by="qty",
-                )
                 b1, b2 = st.columns(2)
                 with b1:
-                    st.download_button(f"📊 {active_sk} PPTX", data=d_pptx, file_name=f"{active_sk}_カルテ_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", use_container_width=True, key=f"ai_dos_pptx_{act_idx}_{active_sk}")
+                    st.download_button(
+                        f"📊 {active_sk} PPTX",
+                        data=lambda _d=dos, _sk=active_sk, _dt=today_s: generate_sales_assistant_pptx_bytes(_d, query_text=f"{_sk} 品番別詳細", created_date=_dt, mode="meeting"),
+                        file_name=f"{active_sk}_詳細_{today_fn}.pptx",
+                        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        use_container_width=True,
+                        key=f"ai_dos_pptx_{act_idx}_{active_sk}",
+                    )
                 with b2:
-                    st.download_button(f"📥 {active_sk} Excel", data=d_xlsx, file_name=f"{active_sk}_カルテ_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_dos_xlsx_{act_idx}_{active_sk}")
+                    st.download_button(
+                        f"📥 {active_sk} Excel",
+                        data=lambda _ot=dos_tabs_ok, _sr=dos["summary_rows"], _ins=dos["insights"]: generate_multisheet_excel_bytes_fn(
+                            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "一覧", td) for tl, td in _ot],
+                            summary_rows=_sr, insights=_ins, sort_by="qty",
+                        ),
+                        file_name=f"{active_sk}_詳細_{today_fn}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key=f"ai_dos_xlsx_{act_idx}_{active_sk}",
+                    )
 
         rel_props = match_proposals_for_sku(active_sk, dos["name"], proposals_list or [], limit=15)
         mv_df = dos.get("movers_df") if isinstance(dos.get("movers_df"), pd.DataFrame) else pd.DataFrame()
@@ -828,16 +840,29 @@ def render_multi_sku_compare_tab(
 
         cmp_tabs_ok = [(tl, td) for tl, td in cmp_res["tabs"] if not td.empty]
         if cmp_tabs_ok:
-            c_pptx = generate_sales_assistant_pptx_bytes(cmp_res, query_text=f"{' vs '.join(cmp_skus)} 比較", created_date=today_s, mode="meeting")
-            c_xlsx = generate_multisheet_excel_bytes_fn(
-                [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "比較", td) for tl, td in cmp_tabs_ok],
-                summary_rows=cmp_res["summary_rows"], insights=cmp_res["insights"], sort_by="qty",
-            )
             cb1, cb2 = st.columns(2)
             with cb1:
-                st.download_button("📊 この複数品番比較を PowerPoint (.pptx) 保存", data=c_pptx, file_name=f"品番比較_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", type="primary", use_container_width=True, key=f"ai_cmp_pptx_{act_idx}")
+                st.download_button(
+                    "📊 この複数品番比較を PowerPoint (.pptx) 保存",
+                    data=lambda _cr=cmp_res, _cs=list(cmp_skus), _dt=today_s: generate_sales_assistant_pptx_bytes(_cr, query_text=f"{' vs '.join(_cs)} 比較", created_date=_dt, mode="meeting"),
+                    file_name=f"品番比較_{today_fn}.pptx",
+                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"ai_cmp_pptx_{act_idx}",
+                )
             with cb2:
-                st.download_button("📥 この複数品番比較を Excel (.xlsx) 保存", data=c_xlsx, file_name=f"品番比較_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_cmp_xlsx_{act_idx}")
+                st.download_button(
+                    "📥 この複数品番比較を Excel (.xlsx) 保存",
+                    data=lambda _ot=cmp_tabs_ok, _sr=cmp_res["summary_rows"], _ins=cmp_res["insights"]: generate_multisheet_excel_bytes_fn(
+                        [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "比較", td) for tl, td in _ot],
+                        summary_rows=_sr, insights=_ins, sort_by="qty",
+                    ),
+                    file_name=f"品番比較_{today_fn}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                    key=f"ai_cmp_xlsx_{act_idx}",
+                )
 
         ct1, ct2 = st.tabs([
             f"📊 横並びスペック＆実績比較（{len(cmp_res['summary_df'])}品番）",
@@ -960,9 +985,9 @@ def render_inline_sku_and_cust_inspector(
     cust_pool = res_custs + [c for c in all_customers if c not in res_custs]
 
     with st.container(border=True):
-        st.markdown("**🔬 エース深掘り ＆ 見比べボード（親リストを消さずに1クリック切替・複数徹底比較）**")
+        st.markdown("**🔍 詳細確認・比較ボード（検索結果を残したまま1クリック切替・複数比較）**")
         insp_t1, insp_t2, insp_t3 = st.tabs([
-            "⚡ 品番を1クリック切替（360°カルテ）",
+            "⚡ 品番別詳細（1クリック切替）",
             "⚖️ 複数品番を並べて徹底比較",
             "🏢 複数会社を並べて徹底比較",
         ])

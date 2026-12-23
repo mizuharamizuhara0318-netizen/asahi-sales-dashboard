@@ -1020,7 +1020,7 @@ def render_customer_ace_dossier_panel(
     with st.container(border=True):
         h1, h2 = st.columns([4.2, 0.9])
         with h1:
-            st.markdown(f"##### 🏢 AI営業・得意先360°攻略カルテ：**{c_nm}**（{dossier['period_label']}）")
+            st.markdown(f"##### 🏢 取引先別詳細：**{c_nm}**（{dossier['period_label']}）")
         with h2:
             if st.button("✖️ 閉じる", key=f"ai_close_cdos_{act_idx}", use_container_width=True):
                 st.session_state.pop(f"_ai_clicked_cust_{act_idx}", None)
@@ -1057,16 +1057,29 @@ def render_customer_ace_dossier_panel(
                 st.markdown(f"- {ins}")
             ok_tabs = [(tl, td) for tl, td in dossier["tabs"] if not td.empty]
             if ok_tabs:
-                p_prop = generate_sales_assistant_pptx_bytes(dossier, query_text=f"{c_nm} ご提案", created_date=today_s, mode="proposal")
-                x_all = generate_multisheet_excel_bytes_fn(
-                    [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "一覧", td) for tl, td in ok_tabs],
-                    summary_rows=dossier["summary_rows"], insights=dossier["insights"], sort_by="sales",
-                )
                 b1, b2 = st.columns(2)
                 with b1:
-                    st.download_button("🤝 この会社への提案書PPTX", data=p_prop, file_name=f"{c_nm[:18]}_提案書_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", type="primary", use_container_width=True, key=f"ai_cdos_pptx_{act_idx}_{c_nm[:10]}")
+                    st.download_button(
+                        "🤝 この会社への提案書PPTX",
+                        data=lambda _dos=dossier, _c=c_nm, _d=today_s: generate_sales_assistant_pptx_bytes(_dos, query_text=f"{_c} ご提案", created_date=_d, mode="proposal"),
+                        file_name=f"{c_nm[:18]}_提案書_{today_fn}.pptx",
+                        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"ai_cdos_pptx_{act_idx}_{c_nm[:10]}",
+                    )
                 with b2:
-                    st.download_button("📥 攻略カルテExcel", data=x_all, file_name=f"{c_nm[:18]}_攻略カルテ_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_cdos_xlsx_{act_idx}_{c_nm[:10]}")
+                    st.download_button(
+                        "📥 取引先別詳細Excel",
+                        data=lambda _ot=ok_tabs, _sr=dossier["summary_rows"], _ins=dossier["insights"]: generate_multisheet_excel_bytes_fn(
+                            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or "一覧", td) for tl, td in _ot],
+                            summary_rows=_sr, insights=_ins, sort_by="sales",
+                        ),
+                        file_name=f"{c_nm[:18]}_取引先詳細_{today_fn}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key=f"ai_cdos_xlsx_{act_idx}_{c_nm[:10]}",
+                    )
 
         if ok_tabs:
             ui_t = st.tabs([tl for tl, _ in ok_tabs])
@@ -1116,10 +1129,10 @@ def render_clickable_ai_table(df_data, clickable_prod_func, comp_key, max_h=420)
 
             if c == "得意先名" and val_str and val_str not in ("合計", "【合計】", "-"):
                 safe_c = _html.escape(val_str, quote=True)
-                cells.append(f"<td style='text-align:left;'><span class='sku-link' data-sku=\"CUST::{safe_c}\" title='クリックで360°得意先攻略カルテを表示'>🏢 {esc_v}</span></td>")
+                cells.append(f"<td style='text-align:left;'><span class='sku-link' data-sku=\"CUST::{safe_c}\" title='クリックで取引先別詳細を表示'>🏢 {esc_v}</span></td>")
             elif c == "商品コード" and val_str and val_str not in ("合計", "【合計】", "-"):
                 safe_s = _html.escape(val_str, quote=True)
-                cells.append(f"<td style='text-align:left;'><span class='sku-link' data-sku=\"SKU::{safe_s}\" title='クリックで360°商品カルテへ切替'>📦 {esc_v}</span></td>")
+                cells.append(f"<td style='text-align:left;'><span class='sku-link' data-sku=\"SKU::{safe_s}\" title='クリックで品番別詳細へ切替'>📦 {esc_v}</span></td>")
             else:
                 is_neg = (_is_num and val < 0) or (val_str.startswith("-") and c in ("増減額", "売上増減", "数量増減", "単価乖離")) or any(k in val_str for k in ("🚨", "📉"))
                 st_ex = "color:#dc2626; font-weight:700;" if is_neg else ("color:#16a34a; font-weight:700;" if any(k in val_str for k in ("✅", "📈", "🌟")) else "color:#0f172a;")

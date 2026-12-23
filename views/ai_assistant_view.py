@@ -100,6 +100,36 @@ from views.ai_export_ui_helpers import (
 AI_ASSISTANT_VIEW_NAME = "🤖 AI営業アシスタント（チャット抽出）"
 
 
+@st.cache_data(show_spinner=False, max_entries=2)
+def _build_ai_customers_and_skus_cached(
+    df_len,
+    lot_len,
+    rank_len,
+    jan_len,
+    cost_len,
+    logi_len,
+    _df,
+    _member_cust_sku_map,
+    _est_cust_rank_map,
+    _jan_title_dict,
+    _cost_master_dict,
+    _logi_inv_map,
+):
+    """毎リランの30万行 unique() 走査＋全マスタ結合ソートをキャッシュ化する"""
+    all_customers = sorted(
+        set(_df["得意先名"].dropna().astype(str).unique().tolist() if (_df is not None and not _df.empty and "得意先名" in _df.columns) else [])
+        | {str(k[0]) for k in (_member_cust_sku_map or {}).keys() if k and k[0]}
+        | set((_est_cust_rank_map or {}).keys())
+    )
+    all_skus = sorted(
+        set(_df["商品コード"].dropna().astype(str).unique().tolist() if (_df is not None and not _df.empty and "商品コード" in _df.columns) else [])
+        | set((_jan_title_dict or {}).keys())
+        | set((_cost_master_dict or {}).keys())
+        | set((_logi_inv_map or {}).keys())
+    )
+    return all_customers, all_skus
+
+
 def render_ai_assistant_view(ctx):
     """🤖 AI営業参謀（1画面コックピット・選択式深掘り・問題解決・資料作成フォロー）を描画"""
     df = ctx["df"]
@@ -139,9 +169,8 @@ def render_ai_assistant_view(ctx):
         anchor_dt=freshness_info.get("anchor_dt"),
     )
 
-    # 商品提案・進捗管理ダッシュボード連携用コンテキスト＆データ読込（未反映の12月追加・削除も初回自動同期）
+    # 商品提案・進捗管理ダッシュボード連携用コンテキスト（2.6MB JSON＋Driveスキャンは提案系操作時のみオンデマンド読込）
     prop_ctx = None
-    all_proposals_list = []
     if ctx.get("BASE_DIR") and ctx.get("GDRIVE_SYNC_DIR") and ctx.get("_load_newest_json_from_paths"):
         prop_ctx = {
             "BASE_DIR": ctx.get("BASE_DIR", ""),
@@ -156,26 +185,34 @@ def render_ai_assistant_view(ctx):
             "upload_file_to_gdrive": ctx.get("upload_file_to_gdrive"),
             "_clickable_prod_table_func": ctx.get("_clickable_prod_table_func"),
         }
-        try:
-            if not st.session_state.get("_prop_auto_scan_checked"):
-                st.session_state["_prop_auto_scan_checked"] = True
-                if _count_unindexed_local_proposal_files(prop_ctx) > 0:
-                    scan_and_rebuild_proposals_drive_cache(prop_ctx)
-            all_proposals_list = load_saved_proposals(prop_ctx) or []
-        except Exception:
-            all_proposals_list = []
+    _prop_cache_box = {"loaded": False, "items": []}
+
+    def _get_proposals_list_lazy():
+        if _prop_cache_box["loaded"]:
+            return _prop_cache_box["items"]
+        _prop_cache_box["loaded"] = True
+        if prop_ctx is not None:
+            try:
+                if not st.session_state.get("_prop_auto_scan_checked"):
+                    st.session_state["_prop_auto_scan_checked"] = True
+                    if _count_unindexed_local_proposal_files(prop_ctx) > 0:
+                        scan_and_rebuild_proposals_drive_cache(prop_ctx)
+                _prop_cache_box["items"] = load_saved_proposals(prop_ctx) or []
+            except Exception:
+                _prop_cache_box["items"] = []
+        return _prop_cache_box["items"]
 
     st.markdown(
         """
         <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a,#0369a1); color:#fff; padding:14px 18px; border-radius:12px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
             <div>
-                <div style="font-size:19px; font-weight:800;">🤖 AI営業参謀コックピット（会話深掘り・クリック攻略カルテ・資料自動作成）</div>
+                <div style="font-size:19px; font-weight:800;">🤖 AI営業アシスタント（在庫・売上・提案サポート）</div>
                 <div style="font-size:12px; color:#e0f2fe; margin-top:3px;">
-                    🆓 完全無料・🔒 社外送信ゼロ ｜ <b>連続会話分析・表クリック360°攻略カルテ・商談1分ブリーフ・単価統制・ついで買い発掘・季節先取り・商品提案連動</b>を1画面で完結
+                    売上・在庫・登録単価から即座に検索・確認・資料作成（社外送信ゼロ）
                 </div>
             </div>
             <div style="background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.35); border-radius:999px; padding:4px 12px; font-size:11.5px; font-weight:700; color:#f0f9ff;">
-                🏆 v3.0 エース完全体
+                🔒 社内専用・確定データ集計
             </div>
         </div>
         """,
@@ -185,16 +222,19 @@ def render_ai_assistant_view(ctx):
     sku_norm_pairs, pname_norm_pairs, all_prod_norms = _build_ai_search_index_cached(
         len(df), len(jan_title_dict or {}), len(logi_inv_map or {}), df, jan_title_dict, logi_inv_map
     )
-    all_customers = sorted(
-        set(df["得意先名"].dropna().astype(str).unique().tolist() if not df.empty else [])
-        | {str(k[0]) for k in (member_cust_sku_map or {}).keys() if k and k[0]}
-        | set((est_cust_rank_map or {}).keys())
-    )
-    all_skus = sorted(
-        set(df["商品コード"].dropna().astype(str).unique().tolist() if not df.empty else [])
-        | set((jan_title_dict or {}).keys())
-        | set((cost_master_dict or {}).keys())
-        | set((logi_inv_map or {}).keys())
+    all_customers, all_skus = _build_ai_customers_and_skus_cached(
+        len(df),
+        len(member_cust_sku_map or {}),
+        len(est_cust_rank_map or {}),
+        len(jan_title_dict or {}),
+        len(cost_master_dict or {}),
+        len(logi_inv_map or {}),
+        df,
+        member_cust_sku_map,
+        est_cust_rank_map,
+        jan_title_dict,
+        cost_master_dict,
+        logi_inv_map,
     )
 
     if "ai_ast_history" not in st.session_state:
@@ -533,7 +573,7 @@ def render_ai_assistant_view(ctx):
                 result["alt_customers"] = grp_alts
         elif intent == "proposal_docs":
             result = execute_proposal_docs_query(
-                all_proposals_list,
+                _get_proposals_list_lazy(),
                 active_prompt,
                 staff_filter=parsed["staff"],
                 exact_skus=parsed["exact_skus"],
@@ -856,8 +896,8 @@ def render_ai_assistant_view(ctx):
     if is_chat_ui_mode and not hist:
         with st.chat_message("assistant"):
             st.markdown(
-                "こんにちは！**AI営業参謀（完全無料・社外送信ゼロ）**です。\n\n"
-                "下の入力欄に話しかけるだけで、**売上30万行・在庫・登録単価**から即座に分析・原因診断・提案メール作成まで行います。\n"
+                "こんにちは！**AI営業アシスタント（社内専用・確定データ集計）**です。\n\n"
+                "下の入力欄に話しかけるだけで、**売上・在庫・登録単価**から即座に検索・原因診断・提案メール作成まで行います。\n"
                 "まずは下のボタンをタップして試してみてください👇"
             )
             _starter_prompts = [
@@ -1257,25 +1297,37 @@ def render_ai_assistant_view(ctx):
             prop_ctx,
             act_idx,
             current_user=active_bookmark_staff or "水原",
-            all_proposals_list=all_proposals_list,
+            all_proposals_list=_get_proposals_list_lazy(),
             filter_init=res.get("proposal_filter_init") or {},
         )
         tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
         if tabs_data:
             with st.expander("📊 会議資料出力（PowerPoint / Excel / Notebook用.md）＆ 担当者別ポイント集計表", expanded=False):
-                pptx_meeting = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
-                excel_bytes = generate_multisheet_excel_bytes(
-                    [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
-                    summary_rows=res.get("summary_rows"),
-                    insights=insights,
-                    sort_by="sales",
-                )
                 safe_fn = re.sub(r'[\\/*?:"<>|]', '_', str(res.get("title", "商品提案資料")))[:55]
                 pdl1, pdl2, pdl3 = st.columns(3)
                 with pdl1:
-                    st.download_button("📊 会議用 PowerPoint (.pptx)", data=pptx_meeting, file_name=f"{safe_fn}_{today_fn}.pptx", mime="application/vnd.openxmlformats-officedocument.presentationml.presentation", use_container_width=True, key=f"ai_pdoc_pptx_{act_idx}")
+                    st.download_button(
+                        "📊 会議用 PowerPoint (.pptx)",
+                        data=lambda _r=res, _q=cur_item["query"], _d=today_s: generate_sales_assistant_pptx_bytes(_r, query_text=_q, created_date=_d, mode="meeting"),
+                        file_name=f"{safe_fn}_{today_fn}.pptx",
+                        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        use_container_width=True,
+                        key=f"ai_pdoc_pptx_{act_idx}",
+                    )
                 with pdl2:
-                    st.download_button(f"📥 Excel（全{len(tabs_data)}シート）", data=excel_bytes, file_name=f"{safe_fn}_{today_fn}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=f"ai_pdoc_xlsx_{act_idx}")
+                    st.download_button(
+                        f"📥 Excel（全{len(tabs_data)}シート）",
+                        data=lambda _td=tabs_data, _sr=res.get("summary_rows"), _ins=insights: generate_multisheet_excel_bytes(
+                            [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(_td)],
+                            summary_rows=_sr,
+                            insights=_ins,
+                            sort_by="sales",
+                        ),
+                        file_name=f"{safe_fn}_{today_fn}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key=f"ai_pdoc_xlsx_{act_idx}",
+                    )
                 with pdl3:
                     nb_txt_p = res.get("notebook_md") or ""
                     st.download_button("📘 Notebook用 (.md)", data=nb_txt_p.encode("utf-8"), file_name=f"{safe_fn}_{today_fn}.md", mime="text/markdown", use_container_width=True, key=f"ai_pdoc_md_{act_idx}")
@@ -1286,7 +1338,7 @@ def render_ai_assistant_view(ctx):
                             render_universal_table(ptd.head(300), max_h=340)
         _finish_stage_and_stop()
 
-    # 3) 🔬 エース深掘り ＆ 見比べスタジオ（KPI直下に統合！1クリック360°カルテ＋複数比較＋単体アクション＋条件切替）
+    # 3) 🔍 詳細確認・比較メニュー（KPI直下に統合！1クリック品番別詳細＋複数比較＋単体アクション＋条件切替）
     tabs_data = [(t_lbl, t_df) for t_lbl, t_df in (res.get("tabs") or []) if isinstance(t_df, pd.DataFrame) and not t_df.empty]
     res_custs = []
     res_skus = []
@@ -1311,9 +1363,9 @@ def render_ai_assistant_view(ctx):
     period_label_cur = cur_parsed.get("period_label", "")
 
     with st.container(border=True):
-        st.markdown("**🔬 エース深掘り ＆ 見比べスタジオ（親の分析結果を消さずに 1クリック切替・複数徹底比較・単体深掘り）**")
+        st.markdown("**🔍 詳細確認・比較メニュー（検索結果を残したまま 1クリック詳細・複数比較・条件変更）**")
         st_t1, st_t2, st_t3, st_t4, st_t5 = st.tabs([
-            "⚡ 品番1クリック深掘り（360°カルテ）",
+            "⚡ 品番別詳細（1クリック切替）",
             "⚖️ 複数品番を並べて徹底比較",
             "🏢 複数会社を並べて徹底比較",
             "🎯 会社・商品の単体アクション",
@@ -1344,7 +1396,7 @@ def render_ai_assistant_view(ctx):
                 norm_comp_fn=_norm_comp_key_strict,
                 render_universal_table=render_universal_table,
                 generate_multisheet_excel_bytes_fn=generate_multisheet_excel_bytes,
-                proposals_list=all_proposals_list,
+                proposals_list=_get_proposals_list_lazy() if res_skus else [],
                 prop_ctx=prop_ctx,
             )
 
@@ -1510,30 +1562,29 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_prompt"] = " ".join(parts) + "にして"
                     st.rerun()
 
-    # 4) 📑 資料作成フォローセンター（PPTX・Excelはセッションキャッシュで2回目以降0ms高速化！）
+    # 4) 📑 資料作成フォローセンター（PPTX・Excelはボタン押下時オンデマンド生成＋セッションキャッシュで表示0ms高速化！）
     if tabs_data:
         _dl_sig = f"{cur_item['query']}|{cur_item['ts']}|{len(tabs_data)}"
         _dl_cache = st.session_state.setdefault("_ai_dl_bytes_cache", {})
         if _dl_cache.get("sig") != _dl_sig:
+            _dl_cache.clear()
             _dl_cache["sig"] = _dl_sig
-            _dl_cache["pptx_m"] = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="meeting")
-            _dl_cache["pptx_p"] = generate_sales_assistant_pptx_bytes(res, query_text=cur_item["query"], created_date=today_s, mode="proposal")
-            _dl_cache["xlsx"] = generate_multisheet_excel_bytes(
-                [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(tabs_data)],
-                summary_rows=res.get("summary_rows"),
-                insights=insights,
-                sort_by=res.get("sort_by", "sales"),
-            )
-        pptx_meeting = _dl_cache["pptx_m"]
-        pptx_proposal = _dl_cache["pptx_p"]
-        excel_bytes = _dl_cache["xlsx"]
+
+        def _get_or_build_dl(slot_key, builder_fn):
+            if slot_key not in _dl_cache:
+                _dl_cache[slot_key] = builder_fn()
+            return _dl_cache[slot_key]
+
         safe_fn = re.sub(r'[\\/*?:"<>|]', '_', str(res.get("title", "営業資料")))[:55]
 
         dl1, dl2, dl3 = st.columns(3)
         with dl1:
             st.download_button(
                 "📊 営業会議用 PowerPoint (.pptx)",
-                data=pptx_meeting,
+                data=lambda _r=res, _q=cur_item["query"], _d=today_s: _get_or_build_dl(
+                    "pptx_m",
+                    lambda: generate_sales_assistant_pptx_bytes(_r, query_text=_q, created_date=_d, mode="meeting"),
+                ),
                 file_name=f"{safe_fn}_会議資料_{today_fn}.pptx",
                 mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 type="primary",
@@ -1544,7 +1595,10 @@ def render_ai_assistant_view(ctx):
         with dl2:
             st.download_button(
                 "🤝 商談・提案書 PowerPoint (.pptx)",
-                data=pptx_proposal,
+                data=lambda _r=res, _q=cur_item["query"], _d=today_s: _get_or_build_dl(
+                    "pptx_p",
+                    lambda: generate_sales_assistant_pptx_bytes(_r, query_text=_q, created_date=_d, mode="proposal"),
+                ),
                 file_name=f"{safe_fn}_ご提案資料_{today_fn}.pptx",
                 mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 use_container_width=True,
@@ -1554,7 +1608,15 @@ def render_ai_assistant_view(ctx):
         with dl3:
             st.download_button(
                 f"📥 グラフ付Excel（全{len(tabs_data)}シート）",
-                data=excel_bytes,
+                data=lambda _td=tabs_data, _sr=res.get("summary_rows"), _ins=insights, _sb=res.get("sort_by", "sales"): _get_or_build_dl(
+                    "xlsx",
+                    lambda: generate_multisheet_excel_bytes(
+                        [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(_td)],
+                        summary_rows=_sr,
+                        insights=_ins,
+                        sort_by=_sb,
+                    ),
+                ),
                 file_name=f"{safe_fn}_{today_fn}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
@@ -1591,7 +1653,7 @@ def render_ai_assistant_view(ctx):
         def _render_ai_result_table(t_df_in, tab_i):
             has_click_cols = _click_fn is not None and ("得意先名" in t_df_in.columns or "商品コード" in t_df_in.columns)
             if has_click_cols:
-                st.caption("👆 表内の **🏢 得意先名** をクリックすると下に『360°得意先攻略カルテ』、**📦 商品コード** をクリックすると上の『360°商品カルテ』が即開きます！")
+                st.caption("👆 表内の **🏢 得意先名** をクリックすると下に『取引先別詳細』、**📦 商品コード** をクリックすると上の『品番別詳細』が開きます。")
                 ev = render_clickable_ai_table(t_df_in.head(250), _click_fn, comp_key=f"ai_res_clk_{act_idx}_{tab_i}", max_h=420)
                 if ev and isinstance(ev, dict) and ev.get("sku"):
                     ts_k = f"_ai_tbl_clk_ts_{act_idx}_{tab_i}"
@@ -1604,7 +1666,7 @@ def render_ai_assistant_view(ctx):
                         elif raw_tok.startswith("SKU::"):
                             picked_sk_c = raw_tok[5:]
                             st.session_state[f"_ai_pending_inline_sku_{act_idx}"] = picked_sk_c
-                            st.toast(f"📦 「{picked_sk_c}」を上の『⚡ 品番1クリック深掘り（360°カルテ）』へセットしました！")
+                            st.toast(f"📦 「{picked_sk_c}」を上の『⚡ 品番別詳細』へセットしました！")
                             st.rerun()
             else:
                 render_universal_table(t_df_in.head(300), max_h=420)

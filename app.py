@@ -7312,9 +7312,10 @@ else:
             hanko_status = "角印: **読込完了**" if hanko_bytes else "⚠️ 印鑑未検出"
             grp_status = f"グループ管理: **{len(member_group_master_dict):,} 件**" if member_group_master_dict else "⚠️ グループ未検出"
             try:
+                _b2b_up_fast, _b2b_mt_fast = _read_b2b_cache_updated_at_fast()
                 inv_fresh_status = format_inventory_freshness_badge(
                     _get_inv_files_meta_for_freshness(),
-                    _load_b2b_cache_for_stock_chat(),
+                    {"updated_at": _b2b_up_fast or _b2b_mt_fast},
                 )
             except Exception:
                 inv_fresh_status = "在庫更新: 未取得"
@@ -8085,7 +8086,8 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
         "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
         "inv_files_meta": _get_inv_files_meta_for_freshness(),
-        "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
+        "b2b_cache_dict": None,
+        "load_b2b_cache_fn": _load_b2b_cache_for_stock_chat,
         "is_mobile_view": is_mobile_view,
         "max_date": max_date,
         "render_universal_table": render_universal_table,

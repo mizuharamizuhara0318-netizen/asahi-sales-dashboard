@@ -454,7 +454,20 @@ def render_quotation_view(ctx):
     yayoi_kakuho_map = ctx.get("yayoi_kakuho_map") or {}
     hacchu_master_map = ctx.get("hacchu_master_map") or {}
     inv_files_meta = ctx.get("inv_files_meta") or {}
-    b2b_cache_dict = ctx.get("b2b_cache_dict") or {}
+    _b2b_cache_raw = ctx.get("b2b_cache_dict")
+    _load_b2b_cache_fn = ctx.get("load_b2b_cache_fn")
+    _b2b_cache_state = {"loaded": isinstance(_b2b_cache_raw, dict), "data": _b2b_cache_raw if isinstance(_b2b_cache_raw, dict) else {}}
+
+    def _get_b2b_cache_lazy():
+        if not _b2b_cache_state["loaded"]:
+            _b2b_cache_state["loaded"] = True
+            if callable(_load_b2b_cache_fn):
+                try:
+                    _b2b_cache_state["data"] = _load_b2b_cache_fn() or {}
+                except Exception:
+                    _b2b_cache_state["data"] = {}
+        return _b2b_cache_state["data"]
+
     max_date = ctx.get("max_date")
     render_universal_table = ctx.get("render_universal_table")
 
@@ -1472,9 +1485,6 @@ def render_quotation_view(ctx):
             """
 
             next_smaregi_id = get_next_smaregi_order_id()
-            csv_bytes_ready = create_smaregi_order_csv_bytes(
-                current_estimate_obj, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=next_smaregi_id
-            )
 
             st.caption(f"🔢 **スマレジ注文番号（AR列）自動採番中**：今回の出力番号 **`{next_smaregi_id}`**（ルール：`西暦下1桁`＋`月日`＋`800番台連番`／CSV出力のたびに 800 ➔ 801 ➔ 802… と自動で＋1カウントアップし、翌日は 800 からリセットされます）")
 
@@ -1495,7 +1505,7 @@ def render_quotation_view(ctx):
             with btn_c2:
                 st.download_button(
                     label="📥 御見積書（Excel・角印付き）",
-                    data=generate_quote_excel_exact_style(calc_df),
+                    data=lambda _cdf=calc_df: generate_quote_excel_exact_style(_cdf),
                     file_name=f"御見積書_{file_prefix}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True, key=f"dl_excel_{s_key}"
@@ -1503,7 +1513,9 @@ def render_quotation_view(ctx):
             with btn_c3:
                 st.download_button(
                     label=f"🛒 注文確定：スマレジCSV出力 (注文番号:{next_smaregi_id})",
-                    data=csv_bytes_ready,
+                    data=lambda _obj=current_estimate_obj, _oid=next_smaregi_id: create_smaregi_order_csv_bytes(
+                        _obj, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=_oid
+                    ),
                     file_name=f"order_{next_smaregi_id}_{_now_jst_safe().strftime('%Y%m%d_%H%M')}.csv",
                     mime="text/csv", type="primary", use_container_width=True,
                     key=f"dl_csv_{s_key}_{next_smaregi_id}",
@@ -1522,7 +1534,7 @@ def render_quotation_view(ctx):
                 hacchu_master_map=hacchu_master_map,
                 jan_title_dict=jan_title_dict,
                 inv_files_meta=inv_files_meta,
-                b2b_cache_dict=b2b_cache_dict,
+                b2b_cache_dict=_get_b2b_cache_lazy(),
                 render_universal_table_fn=render_universal_table,
             )
         else:
@@ -1545,7 +1557,7 @@ def render_quotation_view(ctx):
                 hacchu_master_map=hacchu_master_map,
                 jan_title_dict=jan_title_dict,
                 inv_files_meta=inv_files_meta,
-                b2b_cache_dict=b2b_cache_dict,
+                b2b_cache_dict=_get_b2b_cache_lazy(),
                 render_universal_table_fn=render_universal_table,
             )
 
@@ -1604,8 +1616,8 @@ def render_quotation_view(ctx):
                 with b_col1:
                     st.download_button(
                         label=f"🛒 注文確定：スマレジCSV出力 ({saved_next_smaregi_id})",
-                        data=create_smaregi_order_csv_bytes(
-                            est, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=saved_next_smaregi_id
+                        data=lambda _est=est, _oid=saved_next_smaregi_id: create_smaregi_order_csv_bytes(
+                            _est, raw_prod_title_map, jan_std_price_dict, override_ec_order_id=_oid
                         ),
                         file_name=f"order_{saved_next_smaregi_id}_{_now_jst_safe().strftime('%Y%m%d_%H%M')}.csv",
                         mime="text/csv", use_container_width=True,
@@ -1625,7 +1637,9 @@ def render_quotation_view(ctx):
                     ctrl_code = "n" if "n" in sel_est_ctrl else "u"
                     st.download_button(
                         label="🏷️ 価格登録CSV出力 (lotmember)",
-                        data=create_lotmember_csv_bytes(est.get("items", []), g_no_est, m_cd_est, lotmember_sku_meta_dict, default_ctrl=ctrl_code),
+                        data=lambda _items=est.get("items", []), _gn=g_no_est, _mc=m_cd_est, _cc=ctrl_code: create_lotmember_csv_bytes(
+                            _items, _gn, _mc, lotmember_sku_meta_dict, default_ctrl=_cc
+                        ),
                         file_name="item_class_lotmember.csv",
                         mime="text/csv",
                         type="primary",
