@@ -930,16 +930,18 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
         is_biz_hours = (now_jst.weekday() < 5) and (9 <= now_jst.hour < 19)
         if diff_min <= 35:
             pills.append(f'<span class="h-pill h-ok">⚡ B2B同期: 正常 ({diff_min}分前)</span>')
-        elif diff_min < 180:
-            cls = "h-warn" if (is_biz_hours and diff_min >= 60) else "h-ok"
+        elif diff_min < 60:
+            cls = "h-warn" if is_biz_hours else "h-ok"
             icon = "⚠️" if cls == "h-warn" else "⚡"
-            lbl = f"{diff_min}分前" if diff_min < 60 else f"{diff_min // 60}時間{diff_min % 60}分前"
-            pills.append(f'<span class="h-pill {cls}">{icon} B2B同期: {lbl}</span>')
+            pills.append(f'<span class="h-pill {cls}">{icon} B2B同期: {diff_min}分前</span>')
         elif diff_min < 1440:
             hrs = diff_min // 60
-            cls = "h-warn" if is_biz_hours else "h-info"
-            icon = "⚠️" if cls == "h-warn" else "⚡"
-            pills.append(f'<span class="h-pill {cls}">{icon} B2B同期: {hrs}時間前 ({b2b_dt.strftime("%H:%M")})</span>')
+            mins = diff_min % 60
+            lbl = f"{hrs}時間{mins}分前" if (hrs < 3 and mins > 0) else f"{hrs}時間前"
+            if is_biz_hours:
+                pills.append(f'<span class="h-pill h-err">🚨 B2B同期停止注意: {lbl} ({b2b_dt.strftime("%H:%M")})</span>')
+            else:
+                pills.append(f'<span class="h-pill h-info">⚡ B2B同期: {lbl} ({b2b_dt.strftime("%H:%M")})</span>')
         else:
             days = diff_min // 1440
             pills.append(f'<span class="h-pill h-err">🚨 B2B同期停止注意: {days}日前 ({b2b_dt.strftime("%m/%d %H:%M")})</span>')
@@ -958,15 +960,24 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
     else:
         pills.append('<span class="h-pill h-warn">🔑 トークン: 未設定</span>')
 
-    # 3. ロジザード在庫更新日
+    # 3. ロジザード在庫更新日（平日10時以降に前日以前のままなら即警告）
     inv_mt = max(float(ao_mtime or 0), float(ng_mtime or 0))
     if inv_mt > 0:
         inv_dt = datetime.utcfromtimestamp(inv_mt) + timedelta(hours=9)
         inv_days = (now_jst.date() - inv_dt.date()).days
+        is_weekday_after_10 = (now_jst.weekday() < 5) and (now_jst.hour >= 10)
         if inv_days <= 0:
             pills.append(f'<span class="h-pill h-ok">📦 ロジザード在庫: 今日 {inv_dt.strftime("%H:%M")}更新</span>')
+        elif inv_days == 1:
+            if is_weekday_after_10:
+                pills.append(f'<span class="h-pill h-warn">⚠️ ロジザード在庫: {inv_dt.strftime("%m/%d")} (前日のまま・要更新)</span>')
+            else:
+                pills.append(f'<span class="h-pill h-info">📦 ロジザード在庫: {inv_dt.strftime("%m/%d")} (1日前)</span>')
         elif inv_days <= 3:
-            pills.append(f'<span class="h-pill h-info">📦 ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前)</span>')
+            if is_weekday_after_10:
+                pills.append(f'<span class="h-pill h-err">🚨 ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前・要更新)</span>')
+            else:
+                pills.append(f'<span class="h-pill h-info">📦 ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前)</span>')
         elif inv_days <= 7:
             pills.append(f'<span class="h-pill h-warn">⚠️ ロジザード在庫: {inv_dt.strftime("%m/%d")} ({inv_days}日前)</span>')
         else:

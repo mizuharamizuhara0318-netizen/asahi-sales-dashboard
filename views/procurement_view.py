@@ -424,7 +424,7 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
             "在庫数_ロジザード": stock, "入荷予定数_ロジザード": incoming, "入荷予定日_ロジザード": ndate,
             "確保数_ロジザード": sec, "在庫確保_弥生": y_sec,
             "確保数のズレ": sec - y_sec, "入荷後のフリー在庫": (stock + incoming) - y_sec,
-            "発注検討フラグ": (stock + incoming) - y_sec - p1,
+            "発注検討フラグ": (stock + incoming) - y_sec - (p1 + p2),
             "在庫回転率": rate_val,
             "リンベル確保数": clean_str(r[c_rin]) if c_rin < len(r) else "",
             "前回決定事項": clean_str(r[c_prev]) if c_prev < len(r) else "",
@@ -653,8 +653,8 @@ def apply_inventory(df_main: pd.DataFrame, agg: Optional[pd.DataFrame]) -> Tuple
 def recompute_stock_flags(df: pd.DataFrame) -> pd.DataFrame:
     """確保ズレ・入荷後フリー在庫・発注検討フラグを再計算する。
 
-    入荷後のフリー在庫 = 在庫数 + 入荷予定数 + 確保数(ロジ在庫確保分) - 在庫確保(弥生)
-    発注検討フラグ     = 入荷後のフリー在庫 - 1種発注点（マイナスなら要発注）
+    入荷後のフリー在庫 = 在庫数 + 入荷予定数 - 在庫確保(弥生＋スマレジ)
+    発注検討フラグ     = 入荷後のフリー在庫 - (1課発注点 + 2課発注点)（マイナスなら要発注）
     """
     out = df.copy()
     out["確保数のズレ"] = out["確保数_ロジザード"] - out["在庫確保_弥生"]

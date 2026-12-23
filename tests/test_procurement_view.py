@@ -71,30 +71,30 @@ class TestInventory(unittest.TestCase):
 
 class TestStockFormulas(unittest.TestCase):
     def test_free_stock_after_arrival(self):
-        # 入荷後のフリー在庫 = 在庫数 + 入荷予定数 + 確保数(ロジ) - 在庫確保(弥生)
+        # 入荷後のフリー在庫 = 在庫数 + 入荷予定数 - 在庫確保(弥生＋スマレジ)（※ロジザード確保数は二重加算しない）
         out = pv.recompute_stock_flags(_main_df())
-        self.assertEqual(list(out["入荷後のフリー在庫"]), [30 + 0 + 5 - 20, 100, 0 + 20 + 0 - 0])
+        self.assertEqual(list(out["入荷後のフリー在庫"]), [30 + 0 - 20, 100, 0 + 20 - 0])
 
-    def test_order_flag_is_free_minus_point1_only(self):
-        # 発注検討フラグ = 入荷後のフリー在庫 - 1種発注点（2課発注点は使わない）
-        df = _main_df(**{"2課発注点": [999, 999, 999]})
+    def test_order_flag_uses_point1_plus_point2(self):
+        # 発注検討フラグ = 入荷後のフリー在庫 - (1課発注点 + 2課発注点)
+        df = _main_df(**{"2課発注点": [5, 10, 0]})
         out = pv.recompute_stock_flags(df)
-        self.assertEqual(list(out["発注検討フラグ"]), [15 - 50, 100 - 10, 20 - 0])
+        self.assertEqual(list(out["発注検討フラグ"]), [10 - 55, 100 - 20, 20 - 0])
 
     def test_negative_flag_means_need_order(self):
         df = _main_df(**{"在庫数_ロジザード": [30, 100, 0], "1課発注点": [50, 100, 21]})
         out = pv.recompute_stock_flags(df)
-        # A-1: 15-50=-35(要発注) / B-2: 100-100=0(対象外) / C-3: 20-21=-1(要発注)
-        self.assertEqual(list(out["発注検討フラグ"]), [-35, 0, -1])
+        # A-1: 10-50=-40(要発注) / B-2: 100-100=0(対象外) / C-3: 20-21=-1(要発注)
+        self.assertEqual(list(out["発注検討フラグ"]), [-40, 0, -1])
         self.assertEqual(list(pv.filter_procurement_rows(out, "need_order")["品番"]), ["A-1", "C-3"])
         self.assertEqual(list(pv.filter_procurement_rows(out, "need_order_a")["品番"]), ["A-1"])
         self.assertEqual(pv.summarize_procurement(out.assign(cost_missing=False, 売上高=0))["need_order"], 2)
 
     def test_parse_initial_flag_matches_formula(self):
-        # 発注検討表Excel読込時の初期値も同じ式（p1 のみ）であること（式の文字列で簡易確認）
+        # 発注検討表Excel読込時の初期値も同じ式（p1 + p2）であること
         with open(pv.__file__, encoding="utf-8") as f:
             src = f.read()
-        self.assertIn("(stock + sec + incoming) - y_sec - p1,", src)
+        self.assertIn("(stock + incoming) - y_sec - (p1 + p2),", src)
 
     def test_zure_is_logizard_minus_yayoi(self):
         out = pv.recompute_stock_flags(_main_df())
@@ -102,13 +102,78 @@ class TestStockFormulas(unittest.TestCase):
 
 
 class TestTemplateFormula(unittest.TestCase):
-    def test_js_recalc_uses_point1_only(self):
+    def test_js_recalc_uses_point1_plus_point2(self):
         path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
         with open(path, encoding="utf-8") as f:
             html = f.read()
-        self.assertNotIn('+ Number(r["2課発注点"]', html)
-        self.assertIn('const pSum = Number(r["1課発注点"] || 0);', html)
+        self.assertIn('const pSum = Number(r["1課発注点"] || 0) + Number(r["2課発注点"] || 0);', html)
         self.assertEqual(html.count('r["発注検討フラグ"] = Number(r["入荷後のフリー在庫"] || 0) - pSum;'), 2)
+
+
+class TestSyncHealthBarAlerts(unittest.TestCase):
+    def test_weekday_b2b_stall_and_stale_logizard_trigger_alerts(self):
+        """平日日中にB2B同期が60分超停止で赤バッジ、平日10時以降の前日ロジザードで警告、夜間・休日は過剰警告しないことを検証"""
+        import ast, glob as _glob
+        from datetime import datetime, timedelta
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "app.py"), encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+
+        class _DummySt:
+            @staticmethod
+            def cache_data(**kwargs):
+                return lambda fn: fn
+
+        def _run_bar(now_jst, b2b_up_str, inv_dt_jst):
+            inv_utc_ts = (inv_dt_jst - timedelta(hours=9)).timestamp()
+            ns = {
+                "st": _DummySt,
+                "os": os,
+                "glob": _glob,
+                "pd": pd,
+                "datetime": datetime,
+                "timedelta": timedelta,
+                "BASE_SHARE": "/nonexistent",
+                "AMZ_SHIP_CACHE_DIR": "/nonexistent",
+                "_now_jst_safe": lambda: now_jst,
+                "_read_b2b_cache_updated_at_fast": lambda: (b2b_up_str, 0.0),
+                "_read_b2b_token_remaining_days": lambda: (60, "file"),
+            }
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name == "build_sync_health_bar_html":
+                    exec(ast.get_source_segment(src, node), ns)
+                    break
+            return ns["build_sync_health_bar_html"](now_jst, inv_utc_ts, inv_utc_ts, "")
+
+        # 1) 平日11:30にB2Bが09:50止まり(100分前)＆ロジザードが前日 → B2B赤・ロジザード黄警告
+        html_warn = _run_bar(
+            datetime(2026, 12, 23, 11, 30, 0),  # 水曜
+            "2026/12/23 09:50:00",
+            datetime(2026, 12, 22, 9, 0, 0),
+        )
+        self.assertIn('h-pill h-err">🚨 B2B同期停止注意:', html_warn)
+        self.assertIn('h-pill h-warn">⚠️ ロジザード在庫:', html_warn)
+        self.assertIn("前日のまま・要更新", html_warn)
+
+        # 2) 平日11:30に2日前ロジザード → 赤警告
+        html_err2 = _run_bar(
+            datetime(2026, 12, 23, 11, 30, 0),
+            "2026/12/23 11:20:00",
+            datetime(2026, 12, 21, 9, 0, 0),
+        )
+        self.assertIn('h-pill h-ok">⚡ B2B同期: 正常', html_err2)
+        self.assertIn('h-pill h-err">🚨 ロジザード在庫:', html_err2)
+
+        # 3) 日曜11:30はB2Bが3時間前・ロジザードが前日でも過剰な赤/黄警告にしない
+        html_sun = _run_bar(
+            datetime(2026, 12, 20, 11, 30, 0),  # 日曜
+            "2026/12/20 08:30:00",
+            datetime(2026, 12, 19, 9, 0, 0),
+        )
+        self.assertNotIn("h-err", html_sun)
+        self.assertIn('h-pill h-info">📦 ロジザード在庫:', html_sun)
 
 
 class TestCostMissing(unittest.TestCase):
