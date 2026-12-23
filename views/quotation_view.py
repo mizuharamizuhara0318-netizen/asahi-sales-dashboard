@@ -22,6 +22,7 @@ from core.normalizers import STAFF_MAP, _now_jst_safe, clean_num
 from views.chat_datagen_panels import (
     _apply_customer_info_to_quote_state,
     render_clearance_and_proposal_studio,
+    render_lotmember_excel_import_panel,
     render_lotmember_natural_input_bar,
     render_parent_sku_color_replace_panel,
     render_quote_copilot_assistant_panel,
@@ -710,6 +711,28 @@ def render_quotation_view(ctx):
             render_universal_table_fn=render_universal_table,
             lot_items_key=lot_items_key,
             lot_ver_key=lot_ver_key,
+        )
+
+        render_lotmember_excel_import_panel(
+            s_key=s_key,
+            sel_lot_comp=sel_lot_comp,
+            grp_comp_list=grp_comp_list,
+            all_calc_codes=all_calc_codes,
+            jan_master_dict=jan_master_dict,
+            jan_title_dict=jan_title_dict,
+            member_cust_sku_map=member_cust_sku_map,
+            cost_master_dict=cost_master_dict,
+            member_default_min_map=member_default_min_map,
+            excluded_skus=EST_EXCLUDED_SKUS,
+            norm_comp_fn=_norm_comp_key_strict,
+            resolve_lot_price_fn=get_lot_price_for_comp_sku,
+            resolve_sku_details_fn=get_sku_details,
+            render_universal_table_fn=render_universal_table,
+            lot_items_key=lot_items_key,
+            lot_ver_key=lot_ver_key,
+            load_presets_fn=load_quote_excel_presets,
+            save_preset_fn=save_quote_excel_preset,
+            delete_preset_fn=delete_quote_excel_preset,
         )
 
         REG_TYPE_OPTIONS = ["新規 (n)", "更新 (u)"]

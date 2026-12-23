@@ -7,6 +7,7 @@ import unittest
 
 import openpyxl
 
+from core.chat_datagen import build_price_change_preview_rows
 from core.quote_excel_import import (
     build_column_select_options,
     col_index_to_excel_letter,
@@ -177,6 +178,144 @@ class TestQuoteExcelImport(unittest.TestCase):
             jan_title_dict=self.title_map,
         )
         self.assertEqual({it["sku"]: it["qty"] for it in ex["items"]}, {"TST-01YE": 12, "TST-02BK": 24})
+
+    def test_lotmember_price_sheet_priority_and_skip_empty_price(self):
+        wb = openpyxl.Workbook()
+        ws_cov = wb.active
+        ws_cov.title = "表紙"
+        ws_cov["A1"] = "価格改定のご案内"
+
+        ws = wb.create_sheet("新下代一覧")
+        ws["A1"] = "株式会社テスト商事 御中"
+        ws.append([])
+        ws.append(["JAN", "品番", "商品名", "参考上代", "旧単価", "新単価"])
+        ws.append([4900000111111, "TST-01YE", "テスト光るバンド黄", 1000, 300, 330])
+        ws.append([4900000222222, "TST-02BK", "テストライト黒", 1200, 400, None])
+        ws.append([4900000333333, "TST-03A", "テストスイッチカバー", 1500, 500, 0])
+        ws.append(["", "TST-08", "テストカラー品", 900, 280, 310])
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        sheets = read_uploaded_spreadsheet_sheets(buf.getvalue(), filename="価格改定_テスト商事.xlsx")
+        det = detect_sheet_and_columns(
+            sheets,
+            filename="価格改定_テスト商事.xlsx",
+            all_skus=self.all_skus,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+            company_candidates=self.companies,
+            prefer_price_over_qty=True,
+        )
+        self.assertEqual(det["best_sheet"], "新下代一覧")
+        self.assertEqual(det["company"], "株式会社テスト商事")
+        meta = det["sheets_meta"]["新下代一覧"]
+        self.assertEqual(meta["header_row"], 2)
+        self.assertEqual(meta["jan_col"], 0)
+        self.assertEqual(meta["sku_col"], 1)
+        # 参考上代(3)・旧単価(4)ではなく「新単価(5)」が最優先で選ばれること
+        self.assertEqual(meta["price_col"], 5)
+
+        ex = extract_quote_items_from_sheet(
+            sheets["新下代一覧"],
+            header_row=meta["header_row"],
+            jan_col=meta["jan_col"],
+            sku_col=meta["sku_col"],
+            name_col=meta["name_col"],
+            qty_col=None,
+            price_col=meta["price_col"],
+            skip_zero_qty=False,
+            use_excel_price=True,
+            skip_empty_price=True,
+            all_skus=self.all_skus,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+        )
+        # 空欄(TST-02BK)・0(TST-03A)の2行がスキップされ、TST-01YE=330とTST-08カラー候補が抽出される
+        self.assertEqual(ex["skipped_zero_price_count"], 2)
+        self.assertEqual({it["sku"]: it["price"] for it in ex["items"]}, {"TST-01YE": 330})
+        self.assertEqual(len(ex["variant_choices"]), 1)
+        self.assertEqual(ex["variant_choices"][0]["price"], 310)
+
+        # build_price_change_preview_rows 連携（更新u判定・安全チェック）
+        prev_df, lot_recs, warn_cnt = build_price_change_preview_rows(
+            "株式会社テスト商事",
+            ex["items"],
+            member_cust_sku_map={("株式会社テスト商事", "TST-01YE"): 300},
+            cost_master_dict={"TST-01YE": 200},
+            member_default_min_map={"TST-01YE": 300},
+            jan_title_dict=self.title_map,
+            jan_master_dict=self.jan_map,
+        )
+        self.assertEqual(warn_cnt, 0)
+        self.assertEqual(lot_recs[0]["登録区分"], "更新 (u)")
+        self.assertEqual(lot_recs[0]["登録単価"], 330)
+        self.assertEqual(prev_df.iloc[0]["現行単価"], 300)
+
+    def test_lotmember_headerless_csv_detects_price_col(self):
+        csv_text = "4900000111111,350\n4900000222222,480\n"
+        sheets = read_uploaded_spreadsheet_sheets(csv_text.encode("utf-8"), filename="lot_prices.csv")
+        det = detect_sheet_and_columns(
+            sheets,
+            filename="lot_prices.csv",
+            all_skus=self.all_skus,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+            prefer_price_over_qty=True,
+        )
+        meta = det["sheets_meta"]["CSV"]
+        self.assertEqual(meta["header_row"], -1)
+        self.assertEqual(meta["jan_col"], 0)
+        self.assertEqual(meta["price_col"], 1)
+
+        ex = extract_quote_items_from_sheet(
+            sheets["CSV"],
+            header_row=meta["header_row"],
+            jan_col=meta["jan_col"],
+            sku_col=meta["sku_col"],
+            name_col=meta["name_col"],
+            qty_col=None,
+            price_col=meta["price_col"],
+            skip_zero_qty=False,
+            use_excel_price=True,
+            skip_empty_price=True,
+            all_skus=self.all_skus,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+        )
+        self.assertEqual({it["sku"]: it["price"] for it in ex["items"]}, {"TST-01YE": 350, "TST-02BK": 480})
+
+    def test_lotmember_price_text_variants_and_large_row_limit(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "改定単価"
+        ws.append(["JAN", "品番", "登録単価"])
+        ws.append([4900000111111, "TST-01YE", "450円（税抜）"])
+        ws.append([4900000222222, "TST-02BK", "@520"])
+        ws.append([4900000333333, "TST-03A", "¥1,280(税別)"])
+        # 500行超でも切れないことを確認するためダミー空行を挟んで600行目に1件配置
+        for _ in range(550):
+            ws.append(["", "", ""])
+        ws.append([4900000888881, "TST-08PK", "310円"])
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        sheets = read_uploaded_spreadsheet_sheets(buf.getvalue(), filename="large_lot.xlsx", max_rows=3000)
+        ex = extract_quote_items_from_sheet(
+            sheets["改定単価"],
+            header_row=0,
+            jan_col=0,
+            sku_col=1,
+            qty_col=None,
+            price_col=2,
+            skip_zero_qty=False,
+            use_excel_price=True,
+            skip_empty_price=True,
+            all_skus=self.all_skus,
+            jan_master_dict=self.jan_map,
+            jan_title_dict=self.title_map,
+        )
+        p_map = {it["sku"]: it["price"] for it in ex["items"]}
+        self.assertEqual(p_map, {"TST-01YE": 450, "TST-02BK": 520, "TST-03A": 1280, "TST-08PK": 310})
 
 
 if __name__ == "__main__":

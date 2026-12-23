@@ -28,7 +28,18 @@ _JAN_HEADER_KWS = ("jan", "ｊａｎ", "バーコード", "カタログid", "gti
 _SKU_HEADER_KWS = ("品番", "商品番号", "商品コード", "型番", "型式", "sku", "メーカー品番", "メーカ品番", "製品番号", "管理番号", "コード")
 _NAME_HEADER_KWS = ("商品名", "品名", "製品名", "アイテム", "品目", "名称", "仕様", "規格")
 _QTY_HEADER_KWS = ("数量", "個数", "発注数", "注文数", "希望数", "予定数", "見積数", "必要数", "発注予定", "qty", "数量計", "ケース数")
-_PRICE_HEADER_KWS = ("希望単価", "見積単価", "卸単価", "仕切", "下代", "納入単価", "単価", "価格", "原価", "売価")
+_PRICE_HEADER_KWS = (
+    "登録単価", "新単価", "変更後単価", "改定単価", "改定後単価", "新下代", "改定下代",
+    "新仕切", "新価格", "決定単価", "ロット単価", "加盟店価格", "提供単価", "ご提供単価",
+    "希望単価", "見積単価", "卸単価", "卸価格", "仕切", "下代", "納入単価", "特価",
+    "単価", "価格", "原価", "売価",
+)
+_PRICE_PRIORITY_KWS = (
+    "登録単価", "新単価", "変更後単価", "改定単価", "改定後単価", "新下代", "改定下代",
+    "新仕切", "新価格", "決定単価", "ロット単価", "加盟店価格", "提供単価", "ご提供単価",
+    "希望単価", "見積単価", "卸単価", "卸価格", "納入単価", "特価",
+)
+_PRICE_DEMOTE_KWS = ("旧単価", "現行単価", "現単価", "変更前", "改定前", "旧下代", "参考上代", "上代", "定価", "原価", "仕入原価")
 
 
 def col_index_to_excel_letter(idx):
@@ -89,7 +100,7 @@ def _parse_int_qty(val):
 
 
 def _parse_int_price(val):
-    """単価セルから正の整数金額を抽出"""
+    """単価セルから正の整数金額を抽出（¥450 / 450円(税抜) / @450 等にも対応・日付や8桁以上JANは除外）"""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
@@ -98,11 +109,12 @@ def _parse_int_price(val):
         iv = int(round(val))
         return iv if 1 <= iv <= 10_000_000 else None
     s = unicodedata.normalize("NFKC", str(val)).strip()
-    if not s or s.lower() in ("nan", "none", "-", "ー"):
+    if not s or s.lower() in ("nan", "none", "-", "ー", "―", "—"):
         return None
-    if re.fullmatch(r'\d{8,}', re.sub(r'\D+', '', s)):
+    if re.search(r'20\d{2}[/\-年]', s) or re.fullmatch(r'\d{8,}', re.sub(r'\D+', '', s)):
         return None
-    cleaned = re.sub(r'[¥￥円,、\s]', '', s)
+    cleaned = re.sub(r'(?:\(|（)?(?:税抜|税別|税込|送料別|送料込み?)(?:\)|）)?', '', s)
+    cleaned = re.sub(r'[¥￥円,、@＠\s]', '', cleaned)
     try:
         fv = float(cleaned)
         iv = int(round(fv))
@@ -122,7 +134,7 @@ def _extract_jan_digits(val):
     return m.group(1) if m else ""
 
 
-def read_uploaded_spreadsheet_sheets(file_bytes, filename="", *, max_rows=500, max_cols=40):
+def read_uploaded_spreadsheet_sheets(file_bytes, filename="", *, max_rows=2000, max_cols=40):
     """
     アップロードされた Excel(.xlsx/.xlsm/.xls) または CSV のバイト列から
     {sheet_name: list[list[Any]]} を返す純粋関数。
@@ -229,7 +241,7 @@ def _score_header_text(text, keywords):
     return 0
 
 
-def _detect_columns_for_rows(rows, exact_up, nodash_up, jan_to_sku):
+def _detect_columns_for_rows(rows, exact_up, nodash_up, jan_to_sku, *, prefer_price_over_qty=False):
     """1シートの行リストからヘッダー行と各列（JAN/品番/商品名/数量/単価）を自動推定する"""
     if not rows:
         return {"header_row": 0, "jan_col": None, "sku_col": None, "name_col": None, "qty_col": None, "price_col": None, "score": 0}
@@ -338,7 +350,15 @@ def _detect_columns_for_rows(rows, exact_up, nodash_up, jan_to_sku):
             pure_qty_bonus = 5 if (non_empty >= 1 and qty_num_hits == non_empty and jan_shape_hits == 0 and sku_master_hits == 0) else 0
             qty_scores[ci] = q_h * 5 + (qty_num_hits * 2 if q_h > 0 else qty_num_hits * 2 + pure_qty_bonus)
         if p_h > 0:
-            price_scores[ci] = p_h * 5 + price_num_hits * 2
+            p_prio = _score_header_text(h_txt, _PRICE_PRIORITY_KWS)
+            p_demote = _score_header_text(h_txt, _PRICE_DEMOTE_KWS)
+            p_sc = p_h * 5 + price_num_hits * 2 + (p_prio * 3 if p_prio > 0 else 0) - (p_demote * 3 if p_demote > 0 else 0)
+            price_scores[ci] = max(10, p_sc)
+        elif prefer_price_over_qty and q_h == 0 and jan_shape_hits == 0 and sku_master_hits == 0 and (
+            (price_num_hits >= 1 and non_empty > 0 and price_num_hits == non_empty) or price_num_hits >= 2
+        ):
+            pure_price_bonus = 8 if (non_empty >= 1 and price_num_hits == non_empty) else 0
+            price_scores[ci] = 10 + price_num_hits * 2 + pure_price_bonus
 
     def _pick_best(sc_dict, exclude=set(), min_sc=6):
         cands = [(sc, ci) for ci, sc in sc_dict.items() if ci not in exclude and sc >= min_sc]
@@ -354,17 +374,26 @@ def _detect_columns_for_rows(rows, exact_up, nodash_up, jan_to_sku):
     sku_col = _pick_best(sku_scores, used, min_sc=8)
     if sku_col is not None:
         used.add(sku_col)
-    qty_col = _pick_best(qty_scores, used, min_sc=6)
-    if qty_col is not None:
-        used.add(qty_col)
-    price_col = _pick_best(price_scores, used, min_sc=10)
-    if price_col is not None:
-        used.add(price_col)
+    if prefer_price_over_qty:
+        price_col = _pick_best(price_scores, used, min_sc=10)
+        if price_col is not None:
+            used.add(price_col)
+        qty_col = _pick_best(qty_scores, used, min_sc=6)
+        if qty_col is not None:
+            used.add(qty_col)
+    else:
+        qty_col = _pick_best(qty_scores, used, min_sc=6)
+        if qty_col is not None:
+            used.add(qty_col)
+        price_col = _pick_best(price_scores, used, min_sc=10)
+        if price_col is not None:
+            used.add(price_col)
     name_col = _pick_best(name_scores, used, min_sc=6)
 
     sheet_score = (
         (jan_scores.get(jan_col, 0) if jan_col is not None else 0)
         + (sku_scores.get(sku_col, 0) if sku_col is not None else 0)
+        + (price_scores.get(price_col, 0) // 2 if (prefer_price_over_qty and price_col is not None) else 0)
         + (qty_scores.get(qty_col, 0) if qty_col is not None else 0) // 2
         + best_hdr_score
     )
@@ -390,6 +419,7 @@ def detect_sheet_and_columns(
     company_candidates=None,
     cust_lookup=None,
     norm_comp_fn=None,
+    prefer_price_over_qty=False,
 ):
     """
     複数シートから最も見積明細らしいシートと列構成を自動判定し、
@@ -410,7 +440,9 @@ def detect_sheet_and_columns(
     best_sn = ""
     best_sc = -1
     for sn, rows in sheets_dict.items():
-        meta = _detect_columns_for_rows(rows, exact_up, nodash_up, jan_to_sku)
+        meta = _detect_columns_for_rows(
+            rows, exact_up, nodash_up, jan_to_sku, prefer_price_over_qty=prefer_price_over_qty
+        )
         sheets_meta[sn] = meta
         if meta["score"] > best_sc:
             best_sc = meta["score"]
@@ -476,13 +508,14 @@ def extract_quote_items_from_sheet(
     price_col=None,
     skip_zero_qty=True,
     use_excel_price=False,
+    skip_empty_price=False,
     all_skus=None,
     jan_master_dict=None,
     jan_title_dict=None,
     excluded_skus=None,
 ):
     """
-    指定したシート行と列割り当てから見積明細（items / variant_choices / skipped_zero_count / unresolved_rows）を抽出する純粋関数。
+    指定したシート行と列割り当てから見積明細（items / variant_choices / skipped_zero_count / skipped_zero_price_count / unresolved_rows）を抽出する純粋関数。
     解決優先順：① JAN列 → ② 品番列 → ③ 商品名列（あいまい検索救済）
     """
     exact_up, nodash_up, sku_list, jan_to_sku, _ = _build_sku_lookup_index(
@@ -496,6 +529,7 @@ def extract_quote_items_from_sheet(
     variant_choices = []
     unresolved_rows = []
     skipped_zero_count = 0
+    skipped_zero_price_count = 0
 
     for ri in range(start_idx, len(rows or [])):
         r = rows[ri]
@@ -530,7 +564,11 @@ def extract_quote_items_from_sheet(
         else:
             qty_val = 1
 
-        price_val = _parse_int_price(raw_price) if (use_excel_price and price_col is not None) else None
+        parsed_price = _parse_int_price(raw_price) if price_col is not None else None
+        if skip_empty_price and price_col is not None and (parsed_price is None or parsed_price <= 0):
+            skipped_zero_price_count += 1
+            continue
+        price_val = parsed_price if (use_excel_price and price_col is not None) else None
 
         # 商品解決：① JAN列 → ② 品番列 → ③ 商品名列
         resolved_sku = ""
@@ -613,5 +651,6 @@ def extract_quote_items_from_sheet(
         "items": merged_items,
         "variant_choices": variant_choices,
         "skipped_zero_count": skipped_zero_count,
+        "skipped_zero_price_count": skipped_zero_price_count,
         "unresolved_rows": unresolved_rows,
     }
