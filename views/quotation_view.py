@@ -529,7 +529,7 @@ def render_quotation_view(ctx):
         st.session_state[k_s_addr] = loaded_est.get("ship_addr", "")
         st.session_state[k_s_tel] = loaded_est.get("ship_tel", "")
         st.session_state[k_sel_c] = loaded_est.get("cust_comp", "（手動入力）") if loaded_est.get("cust_comp") else "（手動入力）"
-        st.session_state[f"q_no_{s_key}"] = loaded_est.get("q_no", f"{datetime.now().strftime('%Y%m%d')}-01")
+        st.session_state[f"q_no_{s_key}"] = loaded_est.get("q_no", f"{_now_jst_safe().strftime('%Y%m%d')}-01")
         st.session_state[f"q_memo_{s_key}"] = loaded_est.get("memo", "")
         st.session_state[f"q_smemo_{s_key}"] = loaded_est.get("hitokoto", f"営業担当：{est_staff}")
         st.session_state[f"q_ship_{s_key}"] = int(clean_num(loaded_est.get("shipping_fee", 0)))
@@ -1096,9 +1096,9 @@ def render_quotation_view(ctx):
                 ship_cust_tel = st.text_input("お届け先 TEL", key=k_s_tel)
 
         hq1, hq2, hq3, hq4 = st.columns(4)
-        with hq1: q_no = st.text_input("見積番号", value=f"{datetime.now().strftime('%Y%m%d')}-01", key=f"q_no_{s_key}")
-        with hq2: q_date = st.date_input("お見積日", value=datetime.now().date(), key=f"q_date_{s_key}")
-        with hq3: q_exp_date = st.date_input("見積有効期限", value=(datetime.now() + timedelta(days=30)).date(), key=f"q_exp_{s_key}")
+        with hq1: q_no = st.text_input("見積番号", value=f"{_now_jst_safe().strftime('%Y%m%d')}-01", key=f"q_no_{s_key}")
+        with hq2: q_date = st.date_input("お見積日", value=_now_jst_safe().date(), key=f"q_date_{s_key}")
+        with hq3: q_exp_date = st.date_input("見積有効期限", value=(_now_jst_safe() + timedelta(days=30)).date(), key=f"q_exp_{s_key}")
         with hq4: q_payment = st.selectbox("お支払い方法", ["銀行振込", "代金引換", "現行通り", "掛け払い（月末締め翌月末払い）"], index=0, key=f"q_pay_{s_key}")
 
         hq5, hq6, hq7 = st.columns([2, 2, 1])
@@ -1384,7 +1384,7 @@ def render_quotation_view(ctx):
 
             current_estimate_obj = {
                 "id": len(st.session_state.saved_estimates) + 840, "q_no": q_no, "staff": est_staff,
-                "created_at": datetime.now().strftime("%Y/%m/%d %H:%M"), "q_date": q_date.strftime("%Y/%m/%d"),
+                "created_at": _now_jst_safe().strftime("%Y/%m/%d %H:%M"), "q_date": q_date.strftime("%Y/%m/%d"),
                 "q_exp_date": q_exp_date.strftime("%Y/%m/%d"), "payment": q_payment, "cust_id": cust_id_val,
                 "cust_comp": q_cust_comp, "cust_person": q_cust_person, "cust_sei": cust_sei_val, "cust_mei": cust_mei_val,
                 "cust_kana_sei": cust_k_sei, "cust_kana_mei": cust_k_mei, "cust_post": q_cust_post, "cust_pref": cust_pref_val,
