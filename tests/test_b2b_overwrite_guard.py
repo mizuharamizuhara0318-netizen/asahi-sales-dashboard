@@ -97,6 +97,52 @@ class TestB2BOverwriteGuard(unittest.TestCase):
         deleted = delete_overwrite_alert(all_res, added[0]["alert_id"])
         self.assertEqual(deleted, [])
 
+    def test_slim_cache_product_price_notax_and_subtotal_are_captured(self):
+        prev_map = {
+            "9001": {
+                "serial_order_id": "9001",
+                "ec_order_id": "60990001",
+                "order_company_name": "ダミー旧株式会社",
+                "plg_raku2_order_date": "2026-09-11 09:51:26",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "subtotal": "3058",
+                "details": [
+                    {
+                        "product_code": "DMY-32903",
+                        "product_name": "ダミー旧商品",
+                        "product_quantity": "1",
+                        "product_price_notax": "2780",
+                    }
+                ],
+            }
+        }
+        new_map = {
+            "9001": {
+                "serial_order_id": "9001",
+                "ec_order_id": "60990001",
+                "order_company_name": "ダミー新株式会社",
+                "plg_raku2_order_date": "2026-12-23 13:45:00",
+                "order_status_name": "在庫確保",
+                "group_order_type": "0",
+                "subtotal": "234",
+                "details": [
+                    {
+                        "product_code": "DMY-03",
+                        "product_name": "ダミー新商品",
+                        "product_quantity": "1",
+                        "product_price_notax": "234",
+                    }
+                ],
+            }
+        }
+        _, added = detect_b2b_company_overwrites(prev_map, new_map, detected_at="2026/12/23 14:00:00")
+        self.assertEqual(len(added), 1)
+        self.assertEqual(added[0]["old_order"]["total_amount"], 2780)
+        self.assertEqual(added[0]["old_order"]["items"][0]["price"], 2780)
+        self.assertEqual(added[0]["new_order"]["total_amount"], 234)
+        self.assertEqual(added[0]["new_order"]["items"][0]["price"], 234)
+
 
 if __name__ == "__main__":
     unittest.main()

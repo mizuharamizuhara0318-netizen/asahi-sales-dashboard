@@ -71,7 +71,12 @@ def summarize_b2b_order_snapshot(od):
         code = clean_code_str(dt.get("product_code") or dt.get("order_product_code") or "")
         pname = str(dt.get("product_name") or "").strip()
         qty = int(clean_num(dt.get("product_quantity", 0)))
-        price = int(round(clean_num(dt.get("product_price", 0))))
+        raw_price = (
+            dt.get("product_price_notax")
+            if dt.get("product_price_notax") not in (None, "")
+            else dt.get("product_price", 0)
+        )
+        price = int(round(clean_num(raw_price)))
         amt = qty * price
         tot_qty += qty
         tot_amt += amt
@@ -82,7 +87,7 @@ def summarize_b2b_order_snapshot(od):
             "price": price,
             "amount": amt,
         })
-    hdr_total = int(round(clean_num(od.get("total", 0))))
+    hdr_total = int(round(clean_num(od.get("total") or od.get("subtotal") or 0)))
     if tot_amt <= 0 and hdr_total > 0:
         tot_amt = hdr_total
 
