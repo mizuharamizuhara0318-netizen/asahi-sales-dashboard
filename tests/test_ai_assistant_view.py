@@ -1014,6 +1014,36 @@ class TestAIAssistantView(unittest.TestCase):
         self.assertIn("要因診断", md_out)
         self.assertTrue(len(chips_out) >= 1)
 
+    def test_stock_and_realtime_order_queries_route_to_inventory_card(self):
+        """品番の在庫数・注文数・確保数照会が4箱在庫カード(inventory)へ直行し、期間指定注文数や確保一覧は従来通り維持されることを検証"""
+        common = dict(
+            all_customers=["株式会社テスト商事"],
+            all_skus=["AHM-107", "ADS-001BK"],
+            all_staffs=["水原"],
+            valid_ym=["2026年11月", "2026年12月"],
+            latest_ym="2026年12月",
+            fiscal_year=2026,
+        )
+        for q in (
+            "AHM-107の在庫数",
+            "AHM-107の注文数",
+            "AHM-107のスマレジ注文数",
+            "AHM-107の確保数",
+            "AHM-107の在庫確保数",
+        ):
+            p = parse_sales_query(q, **common)
+            self.assertEqual(p["intent"], "inventory", msg=f"query={q}")
+            self.assertEqual(p["exact_skus"], ["AHM-107"], msg=f"query={q}")
+
+        # 期間明示ありの注文数は売上集計(product_sales)を維持
+        p_past = parse_sales_query("先月のAHM-107の注文数", **common)
+        self.assertEqual(p_past["intent"], "product_sales")
+
+        # 一覧・明細・誰が確保は kakuho_list を維持
+        for q_k in ("在庫確保一覧", "誰が確保してる？", "AHM-107の確保明細"):
+            pk = parse_sales_query(q_k, **common)
+            self.assertEqual(pk["intent"], "kakuho_list", msg=f"query={q_k}")
+
 
 if __name__ == "__main__":
     unittest.main()

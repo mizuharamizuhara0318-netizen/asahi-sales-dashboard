@@ -234,7 +234,8 @@ def render_ai_assistant_view(ctx):
                 st.rerun()
 
     # ==========================================================
-    # 表示モード切替（💬 チャットモード（LINE/ChatGPT風・β） ⇔ 🖥️ 分析コックピット（従来））
+    # 表示モード切替（🖥️ 分析コックピット（標準） ⇔ 💬 チャットモード（LINE/ChatGPT風・β））
+    # ※既定は従来の分析コックピット（上部検索バー＋質問例＋4箱在庫即答カード）を維持
     # ==========================================================
     _UI_MODE_CHAT = "💬 チャットモード（LINE/ChatGPT風・β）"
     _UI_MODE_COCKPIT = "🖥️ 分析コックピット（従来）"
@@ -242,13 +243,13 @@ def render_ai_assistant_view(ctx):
     if _pend_ui_m in (_UI_MODE_CHAT, _UI_MODE_COCKPIT):
         st.session_state["ai_view_ui_mode_v1"] = _pend_ui_m
     if st.session_state.get("ai_view_ui_mode_v1") not in (_UI_MODE_CHAT, _UI_MODE_COCKPIT):
-        st.session_state["ai_view_ui_mode_v1"] = _UI_MODE_CHAT if not is_stock_quick_mode else _UI_MODE_COCKPIT
+        st.session_state["ai_view_ui_mode_v1"] = _UI_MODE_COCKPIT
 
     _mcol1, _mcol2 = st.columns([3.8, 1.4])
     with _mcol1:
         _cur_ui_mode = st.radio(
             "表示スタイル切替",
-            [_UI_MODE_CHAT, _UI_MODE_COCKPIT],
+            [_UI_MODE_COCKPIT, _UI_MODE_CHAT],
             horizontal=True,
             key="ai_view_ui_mode_v1",
             label_visibility="collapsed",
@@ -377,7 +378,7 @@ def render_ai_assistant_view(ctx):
                 parsed["resolution_notes"] = list(parsed.get("resolution_notes") or []) + [
                     f"💡 商品名のあいまい検索で「{' / '.join(_unres_terms)}」から {len(_fz_hits)}品番を自動抽出しました"
                 ]
-                _has_inv_hint = any(k in active_prompt for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "ある？", "ある?", "いける", "行ける", "足りる", "出せる"))
+                _has_inv_hint = any(k in active_prompt for k in ("在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "ある？", "ある?", "いける", "行ける", "足りる", "出せる", "スマレジ注文", "未出荷", "当日注文", "注文数", "受注数"))
                 intent = "inventory" if (intent == "inventory" or _has_inv_hint or is_stock_quick_mode) else "product_sales"
                 parsed["intent"] = intent
 
@@ -1082,10 +1083,10 @@ def render_ai_assistant_view(ctx):
                     )
                 except Exception:
                     pass
-            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！（弥生確保数クリックでPOP表示対応）
+            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！（確保数クリックでPOP表示対応）
             if isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty:
                 with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=True):
-                    st.caption("💡 「弥生確保数」の赤字リンクをクリックすると、誰の確保か（弥生・在庫確保明細）をポップアップ表示します。")
+                    st.caption("💡 「弥生確保数（在庫確保）」の赤字リンクをクリックすると、誰の確保か（弥生・スマレジ在庫確保明細）をポップアップ表示します。")
                     render_clickable_inventory_table_with_kakuho_popup(
                         res["df"].head(200),
                         yayoi_kakuho_df=yayoi_kakuho_df,

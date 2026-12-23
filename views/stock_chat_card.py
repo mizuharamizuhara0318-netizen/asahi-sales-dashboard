@@ -759,12 +759,12 @@ def render_clickable_inventory_table_with_kakuho_popup(
             num_int = int(round(float(val))) if _is_fin_num else 0
             if _is_fin_num and c not in center_cols:
                 val_str = f"{num_int:+,}" if c in signed_cols else f"{num_int:,}"
-            if c == "弥生確保数" and row_sku and _is_fin_num and num_int > 0:
+            if c in ("弥生確保数", "在庫確保数") and row_sku and _is_fin_num and num_int > 0:
                 safe_sk = _esc_1line(row_sku).replace('"', '&quot;')
                 cells.append(
                     f"<td style='text-align:right; {w_style}'>"
                     f"<span class='kakuho-cell-link' data-sku=\"{safe_sk}\" data-qty=\"{num_int}\" "
-                    f"title='クリックして誰の確保か（弥生確保明細）をポップアップ表示'>{val_str}</span>"
+                    f"title='クリックして誰の確保か（弥生・スマレジ在庫確保明細）をポップアップ表示'>{val_str}</span>"
                     f"</td>"
                 )
             else:
