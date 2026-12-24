@@ -7704,6 +7704,7 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "get_proc_save_err_fn": get_last_gdrive_upload_error,
         "auth_role": st.session_state.get("auth_role", ""),
     })
+    st.stop()
 
 # ========================================================
 # ★ 📦 商品コードクリック対応テーブル ＆ 在庫・確保詳細ポップアップ（POP）
@@ -8491,7 +8492,7 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     pname_norm_pairs = [(pn, _norm_search_text(pn)) for pn in uniq_pnames if pn]
     return first_seen, c2n, p_list, u_custs, cust_norm_pairs, sku_norm_pairs, pname_norm_pairs
 
-_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME]
+_is_sales_analysis_view = view_type not in ['🏛️ 営業会議ダッシュボード（統合版）', '📑 営業会議用：上位客先別売上実績', '📊 営業会議用：上位社 売上比較シート', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '💡 商品提案・進捗管理', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', MANUAL_VIEW_NAME, PROCUREMENT_VIEW_NAME]
 exclude_smilekids_ana = False
 if _is_sales_analysis_view:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs, _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = _build_sales_lookup_cache(

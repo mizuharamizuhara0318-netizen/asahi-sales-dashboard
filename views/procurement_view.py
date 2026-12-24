@@ -1479,41 +1479,231 @@ def _src_sig(src, label: str):
     return (label, getattr(src, "name", ""), len(_to_bytes(src) or b""))
 
 
+def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> None:
+    """iPhone 12 mini (375px) 向けの超軽量・発注検討カードビュー（WebSocket 負荷を数MB→数KBへ削減）"""
+    import html as _html
+
+    m_df = data.get("m_df")
+    if m_df is None or m_df.empty:
+        st.info("表示できる発注検討データがありません。")
+        return
+
+    s = data.get("summary") or {}
+    need_cnt = int(s.get("need_order", 0))
+    total_cnt = int(len(m_df))
+
+    st.markdown(
+        f"<div style='display:grid; grid-template-columns:1fr 1fr; gap:6px; margin:4px 0 8px 0;'>"
+        f"<div style='background:#fef2f2; border:1.5px solid #fca5a5; border-radius:9px; padding:8px 10px;'>"
+        f"<div style='font-size:11px; font-weight:700; color:#991b1b;'>🚨 要発注品番</div>"
+        f"<div style='font-size:22px; font-weight:900; color:#dc2626;'>{need_cnt:,} 件</div>"
+        f"</div>"
+        f"<div style='background:#eff6ff; border:1.5px solid #bfdbfe; border-radius:9px; padding:8px 10px;'>"
+        f"<div style='font-size:11px; font-weight:700; color:#1e3a8a;'>📦 対象全品番</div>"
+        f"<div style='font-size:22px; font-weight:900; color:#1d4ed8;'>{total_cnt:,} 件</div>"
+        f"</div></div>",
+        unsafe_allow_html=True,
+    )
+
+    if jump_sku_q:
+        st.session_state["mob_proc_kw_v1"] = jump_sku_q
+        st.session_state["mob_proc_mode_v1"] = "all"
+    if "mob_proc_mode_v1" not in st.session_state:
+        st.session_state["mob_proc_mode_v1"] = "need"
+    if st.session_state.pop("_mob_proc_clear_kw", False):
+        st.session_state["mob_proc_kw_v1"] = ""
+    if "mob_proc_kw_v1" not in st.session_state:
+        st.session_state["mob_proc_kw_v1"] = ""
+    if "mob_proc_limit_v1" not in st.session_state:
+        st.session_state["mob_proc_limit_v1"] = 30
+
+    cur_mode = st.session_state["mob_proc_mode_v1"]
+    mf1, mf2 = st.columns(2)
+    with mf1:
+        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button(
+            f"🚨 要発注のみ ({need_cnt})",
+            key="mob_proc_btn_need",
+            type="primary" if cur_mode == "need" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["mob_proc_mode_v1"] = "need"
+            st.session_state["mob_proc_limit_v1"] = 30
+            st.rerun()
+    with mf2:
+        if st.button(
+            f"📦 全品番 ({total_cnt})",
+            key="mob_proc_btn_all",
+            type="primary" if cur_mode == "all" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["mob_proc_mode_v1"] = "all"
+            st.session_state["mob_proc_limit_v1"] = 30
+            st.rerun()
+
+    ks1, ks2 = st.columns([4.6, 0.9])
+    with ks1:
+        st.markdown("<span class='mob-ratio-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        kw = st.text_input(
+            "品番・商品名で絞り込み",
+            key="mob_proc_kw_v1",
+            placeholder="🔍 品番・商品名・決定事項で絞り込み",
+            label_visibility="collapsed",
+        )
+    with ks2:
+        st.markdown("<span class='mob-ratio-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button("✕", key="mob_proc_kw_clr", use_container_width=True):
+            st.session_state["_mob_proc_clear_kw"] = True
+            st.rerun()
+
+    sub = m_df.copy()
+    if cur_mode == "need" and "発注検討フラグ" in sub.columns:
+        sub = sub[pd.to_numeric(sub["発注検討フラグ"], errors="coerce").fillna(0) < 0]
+
+    kw_s = str(kw or "").strip()
+    if kw_s:
+        tokens = [t.lower() for t in re.split(r"[\s\u3000]+", kw_s) if t]
+        if tokens:
+            blob = (
+                sub.get("品番", pd.Series("", index=sub.index)).astype(str)
+                + " " + sub.get("品番_正規化", pd.Series("", index=sub.index)).astype(str)
+                + " " + sub.get("商品区分", pd.Series("", index=sub.index)).astype(str)
+                + " " + sub.get("決定事項", pd.Series("", index=sub.index)).astype(str)
+                + " " + sub.get("関連会社検索用", pd.Series("", index=sub.index)).astype(str)
+            ).str.lower()
+            mask = pd.Series(True, index=sub.index)
+            for tok in tokens:
+                mask &= blob.str.contains(tok, regex=False, na=False)
+            sub = sub[mask]
+
+    if "発注検討フラグ" in sub.columns:
+        sub = sub.sort_values(by=["発注検討フラグ", "品番"], ascending=[True, True], kind="mergesort")
+
+    hit_cnt = len(sub)
+    if hit_cnt == 0:
+        st.info("条件に一致する品番がありません。")
+        return
+
+    lim = int(st.session_state.get("mob_proc_limit_v1", 30))
+    show_df = sub.head(lim)
+    st.caption(f"📋 表示中：**{len(show_df):,} / {hit_cnt:,} 件**（発注検討差が小さい順・スマホ軽量版）")
+
+    # 気になる品番を1タップで在庫チャット（4箱カード）へ送るショートカット
+    top_sku_opts = ["（品番を選んで4箱在庫チャットへ）"] + [
+        f"{str(r.get('品番', '')).strip()} ｜ {str(r.get('商品区分', '')).strip()[:16]}"
+        for _, r in show_df.head(30).iterrows()
+    ]
+    sel_jump = st.selectbox("💬 詳細を見たい品番を在庫チャットで開く", top_sku_opts, key="mob_proc_jump_chat_sel", label_visibility="collapsed")
+    if sel_jump and sel_jump != top_sku_opts[0]:
+        _jump_sk = sel_jump.split("｜")[0].strip()
+        st.session_state["_ai_pending_prompt"] = f"{_jump_sk} の在庫数"
+        st.session_state["_ai_pending_fresh"] = True
+        st.session_state["_ai_stock_quick_mode"] = True
+        st.session_state["active_view_mode"] = "🤖 AI営業アシスタント（チャット抽出）"
+        st.session_state["mobile_view_mode_sel"] = "🤖 AI営業アシスタント（チャット抽出）"
+        st.session_state["_last_synced_mob_view"] = "🤖 AI営業アシスタント（チャット抽出）"
+        st.rerun()
+
+    cards = []
+    for _, r in show_df.iterrows():
+        sku = _html.escape(str(r.get("品番", "") or "").strip())
+        name = _html.escape(str(r.get("商品区分", "") or "").strip())
+        center = _html.escape(str(r.get("商品センター", "") or "").strip())
+        stock_v = to_int(r.get("在庫数_ロジザード", 0))
+        inc_v = to_int(r.get("入荷予定数_ロジザード", 0))
+        ndate_v = _html.escape(str(r.get("入荷予定日_ロジザード", "") or "").strip() or "-")
+        kk_v = to_int(r.get("在庫確保_弥生", 0))
+        p1_v = to_int(r.get("1課発注点", 0))
+        p2_v = to_int(r.get("2課発注点", 0))
+        pt_tot = p1_v + p2_v
+        free_v = to_int(r.get("入荷後のフリー在庫", 0))
+        flag_v = to_int(r.get("発注検討フラグ", 0))
+        dec_v = _html.escape(str(r.get("決定事項", "") or "").strip())
+        pdec_v = _html.escape(str(r.get("前回決定事項", "") or "").strip())
+        odate_v = _html.escape(str(r.get("発注日", "") or "").strip())
+
+        is_need = flag_v < 0
+        bd_col = "#fca5a5" if is_need else "#cbd5e1"
+        flag_bg = "#dc2626" if is_need else "#16a34a"
+        flag_txt = f"🚨 要発注 {flag_v:+,}" if is_need else f"✅ 余裕 {flag_v:+,}"
+        memo_parts = []
+        if odate_v:
+            memo_parts.append(f"📅 発注日: <b>{odate_v}</b>")
+        if dec_v:
+            memo_parts.append(f"📝 決定: <b>{dec_v}</b>")
+        elif pdec_v:
+            memo_parts.append(f"📝 前回: {pdec_v}")
+        memo_html = (
+            f"<div style='margin-top:6px; padding-top:5px; border-top:1px dashed #e2e8f0; font-size:12px; color:#334155;'>{' ｜ '.join(memo_parts)}</div>"
+            if memo_parts else ""
+        )
+
+        cards.append(
+            f"<div style='background:#ffffff; border:1.5px solid {bd_col}; border-radius:10px; padding:9px 11px; margin-bottom:7px; box-shadow:0 1px 2px rgba(15,23,42,0.05);'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:flex-start; gap:6px;'>"
+            f"<div style='min-width:0;'>"
+            f"<div style='font-size:15px; font-weight:900; color:#0f172a;'>{sku} <span style='font-size:11px; font-weight:600; color:#64748b;'>{center}</span></div>"
+            f"<div style='font-size:12px; color:#334155; margin-top:1px;'>{name}</div>"
+            f"</div>"
+            f"<span style='background:{flag_bg}; color:#ffffff; font-size:11.5px; font-weight:800; padding:3px 8px; border-radius:999px; white-space:nowrap;'>{flag_txt}</span>"
+            f"</div>"
+            f"<div style='display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:7px; font-size:12px;'>"
+            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px;'>🏭 在庫: <b>{stock_v:,}</b> ／ 🔒 確保: <b style='color:#dc2626;'>{kk_v:,}</b></div>"
+            f"<div style='background:#eff6ff; border-radius:6px; padding:4px 7px;'>🚢 入荷: <b>{inc_v:,}</b>（{ndate_v}）</div>"
+            f"<div style='background:#f0fdf4; border-radius:6px; padding:4px 7px;'>✅ 入荷後フリー: <b>{free_v:,}</b></div>"
+            f"<div style='background:#fff7ed; border-radius:6px; padding:4px 7px;'>🎯 発注点: <b>{pt_tot:,}</b>（1:{p1_v}/2:{p2_v}）</div>"
+            f"</div>"
+            f"{memo_html}"
+            f"</div>"
+        )
+
+    st.markdown("".join(cards), unsafe_allow_html=True)
+
+    if hit_cnt > lim:
+        if st.button(f"👇 さらに30件表示（残り {hit_cnt - lim:,} 件）", key="mob_proc_more_btn", use_container_width=True):
+            st.session_state["mob_proc_limit_v1"] = lim + 30
+            st.rerun()
+
+    st.caption("💡 決定事項・発注点の直接編集は PC 画面（🖥️ PC表示へ戻す）から行えます。")
+
+
 def render_procurement_view(ctx: dict) -> None:
     """ctx: df（売上DF）, cost_master_dict, inv_files（get_inventory_files_info() の戻り値）,
     sync_fn（sync_all_from_gdrive：既存のGoogleドライブ同期）, is_mobile_view"""
     import streamlit as st
     import streamlit.components.v1 as components
 
+    is_mobile_view = bool(ctx.get("is_mobile_view", False))
     builder = _get_cached_builder(st)
     inv_files = ctx.get("inv_files") or ((None, 0),) * 4
     (p_ao, _), (p_ng, _), (p_kk, _), (p_hc, _) = inv_files
 
-    head1, head2 = st.columns([1.3, 2.2])
-    with head1:
-        if st.button("🔄 Googleドライブから最新データを同期", type="primary", key="proc_sync_btn"):
-            try:
-                if ctx.get("sync_fn"):
-                    ctx["sync_fn"](force=True, ignore_interval=True)  # 既存の認証・同期処理を再利用
-            except Exception as e:
-                st.warning(f"同期に失敗しました: {e}")
-            _get_gdrive_fetcher(st).clear()
-            _get_proc_edits_loader(st).clear()
-            _HTML_RENDER_CACHE.clear()
-            st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
-            builder.clear()
-            st.rerun()
-    _is_admin_p = (str(ctx.get("auth_role") or "") == "admin")
     up_main = up_kk = up_ao = up_ng = None
-    with head2:
-        if _is_admin_p:
-            with st.expander("📂 手動アップロード（未指定なら Googleドライブ同期済みファイルを使用）", expanded=False):
-                u1, u2 = st.columns(2)
-                up_main = u1.file_uploader("📋 発注検討表.xlsx", type=["xlsx"], key="proc_up_main")
-                up_kk = u2.file_uploader("📑 在庫確保.xlsx", type=["xlsx"], key="proc_up_kk")
-                u3, u4 = st.columns(2)
-                up_ao = u3.file_uploader("🏭 ロジザード在庫CSV（青山）", type=["csv"], key="proc_up_ao")
-                up_ng = u4.file_uploader("🏭 ロジザード在庫CSV（名古屋）", type=["csv"], key="proc_up_ng")
+    _is_admin_p = (str(ctx.get("auth_role") or "") == "admin")
+    if not is_mobile_view:
+        head1, head2 = st.columns([1.3, 2.2])
+        with head1:
+            if st.button("🔄 Googleドライブから最新データを同期", type="primary", key="proc_sync_btn"):
+                try:
+                    if ctx.get("sync_fn"):
+                        ctx["sync_fn"](force=True, ignore_interval=True)  # 既存の認証・同期処理を再利用
+                except Exception as e:
+                    st.warning(f"同期に失敗しました: {e}")
+                _get_gdrive_fetcher(st).clear()
+                _get_proc_edits_loader(st).clear()
+                _HTML_RENDER_CACHE.clear()
+                st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
+                builder.clear()
+                st.rerun()
+        with head2:
+            if _is_admin_p:
+                with st.expander("📂 手動アップロード（未指定なら Googleドライブ同期済みファイルを使用）", expanded=False):
+                    u1, u2 = st.columns(2)
+                    up_main = u1.file_uploader("📋 発注検討表.xlsx", type=["xlsx"], key="proc_up_main")
+                    up_kk = u2.file_uploader("📑 在庫確保.xlsx", type=["xlsx"], key="proc_up_kk")
+                    u3, u4 = st.columns(2)
+                    up_ao = u3.file_uploader("🏭 ロジザード在庫CSV（青山）", type=["csv"], key="proc_up_ao")
+                    up_ng = u4.file_uploader("🏭 ロジザード在庫CSV（名古屋）", type=["csv"], key="proc_up_ng")
 
     _gd_fetch = _get_gdrive_fetcher(st)
     _is_fresh_synced = lambda p: bool(
@@ -1571,6 +1761,12 @@ def render_procurement_view(ctx: dict) -> None:
             pass
         st.code(f"src={main_src!r}\nsize={_sz}\nhead={_hd!r}\nerr={_det or '(empty df or raw=None)'}")
         builder.clear()
+        return
+
+    # ★ スマホ表示時は数MBのPC用巨大HTMLを送らず、超軽量カードビューを描画して WebSocket エラーを根絶
+    if is_mobile_view:
+        _jump_sku_mob = str(st.session_state.pop("_jump_proc_sku", "") or "").strip()
+        _render_mobile_procurement_cards(st, data, jump_sku_q=_jump_sku_mob)
         return
 
     s = data["summary"]
