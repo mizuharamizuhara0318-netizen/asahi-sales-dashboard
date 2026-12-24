@@ -693,27 +693,28 @@ def render_meeting_dashboard_view(ctx):
 
     _c_ach = "#15803d" if (kpi_tgt > 0 and kpi_sales >= kpi_tgt) else "#2563eb"
     _c_yoy = "#15803d" if kpi_yoy_diff >= 0 else "#dc2626"
+    _c_tgt_diff = "#15803d" if (kpi_sales - kpi_tgt) >= 0 else "#dc2626"
     st.markdown(f"""
     <div class="mtg-kpi-grid">
         <div class="mtg-kpi-card" style="border-top-color:#1e3a8a;">
             <div class="mtg-kpi-lbl">💰 確定売上（{cur_staff_disp}）</div>
             <div class="mtg-kpi-val" style="color:#1e3a8a;">¥{kpi_sales:,}</div>
-            <div class="mtg-kpi-sub">目標 ¥{kpi_tgt:,}（差 {kpi_sales - kpi_tgt:+,}）</div>
+            <div class="mtg-kpi-sub">目標 <b>¥{kpi_tgt:,}</b>（差 <span style="color:{_c_tgt_diff}; font-weight:800;">{kpi_sales - kpi_tgt:+,}</span>）</div>
         </div>
         <div class="mtg-kpi-card" style="border-top-color:{_c_ach};">
             <div class="mtg-kpi-lbl">🎯 期間目標達成率</div>
             <div class="mtg-kpi-val" style="color:{_c_ach};">{kpi_ach_s}</div>
-            <div class="mtg-kpi-sub">今期通期進捗：{kpi_ytd_ach_s}（¥{_ytd_sales:,}）</div>
+            <div class="mtg-kpi-sub">今期通期進捗：<b>{kpi_ytd_ach_s}</b>（¥{_ytd_sales:,}）</div>
         </div>
         <div class="mtg-kpi-card" style="border-top-color:#ea580c;">
             <div class="mtg-kpi-lbl">🚀 着地見込（未出荷残含）</div>
             <div class="mtg-kpi-val" style="color:#c2410c;">¥{kpi_fc:,}</div>
-            <div class="mtg-kpi-sub">未出荷残 +¥{kpi_bl:,} ／ 見込達成率 <b>{kpi_fc_ach_s}</b></div>
+            <div class="mtg-kpi-sub">未出荷残 <b style="color:#c2410c;">+¥{kpi_bl:,}</b> ／ 見込達成率 <b>{kpi_fc_ach_s}</b></div>
         </div>
         <div class="mtg-kpi-card" style="border-top-color:{_c_yoy};">
             <div class="mtg-kpi-lbl">📈 前年同期比</div>
             <div class="mtg-kpi-val" style="color:{_c_yoy};">{kpi_yoy_s}</div>
-            <div class="mtg-kpi-sub">前年差 <b>{kpi_yoy_diff:+,}円</b>（前年 ¥{kpi_ly:,}）</div>
+            <div class="mtg-kpi-sub">前年差 <span style="color:{_c_yoy}; font-weight:800;">{kpi_yoy_diff:+,}円</span>（前年 ¥{kpi_ly:,}）</div>
         </div>
         <div class="mtg-kpi-card" style="border-top-color:#16a34a;">
             <div class="mtg-kpi-lbl">📊 粗利額 ＆ 粗利率</div>
