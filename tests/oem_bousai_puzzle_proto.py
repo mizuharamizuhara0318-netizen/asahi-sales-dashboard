@@ -320,7 +320,9 @@ def calc_set_metrics(set_obj, company_obj, catalog_map, target_margin=30, order_
 
     pack_cost = int(set_obj.get("pack_cost", 0) or 0)
     labor_cost = int(set_obj.get("labor_cost", 0) or 0)
-    ship_cost = int(set_obj.get("ship_cost", 0) or 0)
+    raw_ship_cost = int(set_obj.get("ship_cost", 0) or 0)
+    shipping_included = bool(set_obj.get("shipping_included", True))
+    ship_cost = raw_ship_cost if shipping_included else 0
     overhead_cost = pack_cost + labor_cost + ship_cost
     total_cost = goods_cost + overhead_cost
 
@@ -378,6 +380,8 @@ def calc_set_metrics(set_obj, company_obj, catalog_map, target_margin=30, order_
         "pack_cost": pack_cost,
         "labor_cost": labor_cost,
         "ship_cost": ship_cost,
+        "raw_ship_cost": raw_ship_cost,
+        "shipping_included": shipping_included,
         "overhead_cost": overhead_cost,
         "overhead_sell": overhead_sell,
         "overhead_markup": overhead_markup,
@@ -392,6 +396,7 @@ def calc_set_metrics(set_obj, company_obj, catalog_map, target_margin=30, order_
         "order_profit_total": order_profit_total,
         "shortages": shortages,
         "temp_item_names": temp_item_names,
+        "has_stock_managed_items": (max_buildable is not None),
         "covered_cats": covered_cats,
         "min_shelf_txt": min_shelf_txt,
         "min_shelf_short": min_shelf_short,
@@ -555,6 +560,25 @@ def _add_sku_to_set(set_obj, sku, add_qty=1):
     set_obj["items"].append({"sku": sku, "qty": add_qty})
 
 
+def _apply_packaging_preset(set_id, pack_name, pack_cost):
+    """包材プリセットボタン用コールバック（ウィジェット描画前に安全更新）"""
+    for s in st.session_state["oem_sets"]:
+        if s["id"] == set_id:
+            s["pack_name"] = pack_name
+            s["pack_cost"] = int(pack_cost)
+            break
+    st.session_state[f"ed_pack_{set_id}"] = int(pack_cost)
+
+
+def _apply_company_stack_to_budget(set_id, stacked_price):
+    """会社単価合計を予算欄へ反映するコールバック"""
+    for s in st.session_state["oem_sets"]:
+        if s["id"] == set_id:
+            s["price"] = int(stacked_price)
+            break
+    st.session_state[f"ed_price_{set_id}"] = int(stacked_price)
+
+
 # ==========================================================
 # 4. 上部コントロール帯（会社選択・用途・モード切替・スマホ幅）
 # ==========================================================
@@ -567,14 +591,14 @@ st.markdown(
     <style>
         .block-container { padding-top: 0.9rem !important; }
         input, select, textarea { font-size: 16px !important; }
-        /* スマホ幅（640px以下）でも「－1 / 個数 / ＋1 / 削除」を横1行に維持 */
-        [data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) {
+        /* 最内側の「－1 / 個数 / ＋1 / 削除」ブロックのみ横1行固定（外側の2列には当てない） */
+        [data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker):not(:has([data-testid="stHorizontalBlock"])) {
             flex-direction: row !important;
             flex-wrap: nowrap !important;
             align-items: center !important;
             gap: 6px !important;
         }
-        [data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > [data-testid="stColumn"] {
+        [data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"] {
             min-width: 0 !important;
             flex: 1 1 0% !important;
         }
@@ -732,22 +756,15 @@ with wrap:
             ]
             st.dataframe(pd.DataFrame(disp_rows), use_container_width=True, hide_index=True)
 
-            # 1クリック社外提案書Excel ＆ 既存見積画面への疎結合コピー
-            ac1, ac2 = st.columns([1.4, 1.4])
-            with ac1:
-                st.download_button(
-                    "📥 1枚企画提案書Excelを保存（原価カット済）",
-                    data=build_client_proposal_excel_bytes(active_set, m, active_company),
-                    file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
-                    use_container_width=True,
-                )
-            with ac2:
-                with st.expander("📋 既存見積画面へ渡す用（1行テキストコピー）", expanded=False):
-                    comp_txt = f"【{active_company['name']}】 " if active_company["id"] != "STD" else ""
-                    est_line = f"{comp_txt}{active_set['name']}（全{m['item_kinds']}種・{active_set.get('pack_name', '')}） {m['order_qty']}セット @¥{m['price']:,}（{ship_badge}）"
-                    st.code(est_line, language="text")
+            # 1クリック社外提案書Excel（お客様画面は社内用語を一切出さない）
+            st.download_button(
+                "📥 企画提案書Excelを保存",
+                data=build_client_proposal_excel_bytes(active_set, m, active_company),
+                file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
 
         with t_comp:
             st.caption("保存済みセットを2〜3案並べて、価格と中身の差分を一目で比較できます（同じ価格帯のA案・B案比較にも対応）。")
@@ -848,14 +865,13 @@ with wrap:
                     st.rerun()
             else:
                 st.write("")
-                if st.button(
+                st.button(
                     f"🔄 会社単価合計（¥{m['company_stacked_price']:,}）を予算へ反映",
                     key=f"apply_comp_stack_btn_{active_set['id']}",
+                    on_click=_apply_company_stack_to_budget,
+                    args=(active_set["id"], int(m["company_stacked_price"])),
                     use_container_width=True,
-                ):
-                    active_set["price"] = int(m["company_stacked_price"])
-                    st.session_state[f"ed_price_{active_set['id']}"] = int(m["company_stacked_price"])
-                    st.rerun()
+                )
         with pm_c3:
             new_oqty = st.number_input(
                 "📦 希望セット数",
@@ -909,7 +925,17 @@ with wrap:
             new_labor = st.number_input("🔧 組込工賃(円)", min_value=0, max_value=3000, value=int(active_set["labor_cost"]), step=10, key=f"ed_labor_{active_set['id']}")
             active_set["labor_cost"] = int(new_labor)
         with ed5:
-            new_ship = st.number_input("🚚 送料(円)", min_value=0, max_value=3000, value=int(active_set["ship_cost"]), step=50, key=f"ed_ship_{active_set['id']}")
+            is_ship_inc_now = bool(st.session_state.get(f"ed_ship_inc_{active_set['id']}", active_set.get("shipping_included", True)))
+            new_ship = st.number_input(
+                "🚚 送料(円)" if is_ship_inc_now else "🚚 送料(除外中)",
+                min_value=0,
+                max_value=3000,
+                value=int(active_set["ship_cost"]),
+                step=50,
+                disabled=not is_ship_inc_now,
+                key=f"ed_ship_{active_set['id']}",
+                help="「送料込で提案」をOFFにすると、送料は原価・販売金額の計算から除外されます。",
+            )
             active_set["ship_cost"] = int(new_ship)
         with ed6:
             st.write("")
@@ -917,19 +943,21 @@ with wrap:
                 "送料込で提案",
                 value=bool(active_set.get("shipping_included", True)),
                 key=f"ed_ship_inc_{active_set['id']}",
-                help="OFFにするとお客様画面・提案書Excelに「送料別」と表記されます。",
+                help="OFFにするとお客様画面・提案書Excelが「送料別」になり、送料を金額計算から除外します。",
             )
             active_set["shipping_included"] = bool(ship_inc)
 
-        # 包材ワンクリック切替
+        # 包材ワンクリック切替（on_clickコールバックで安全更新・例外防止）
         pk_cols = st.columns(len(PACKAGING_PRESETS))
         for p_idx, (pk_nm, pk_c) in enumerate(PACKAGING_PRESETS):
             with pk_cols[p_idx]:
-                if st.button(f"📦 {pk_nm[:8]} (¥{pk_c})", key=f"pk_btn_{active_set['id']}_{p_idx}", use_container_width=True):
-                    active_set["pack_name"] = pk_nm
-                    active_set["pack_cost"] = pk_c
-                    st.session_state[f"ed_pack_{active_set['id']}"] = pk_c
-                    st.rerun()
+                st.button(
+                    f"📦 {pk_nm[:8]} (¥{pk_c})",
+                    key=f"pk_btn_{active_set['id']}_{p_idx}",
+                    on_click=_apply_packaging_preset,
+                    args=(active_set["id"], pk_nm, pk_c),
+                    use_container_width=True,
+                )
 
         # 再計算して採算KPI 4カード ＋ 希望セット数・在庫過不足バーを表示
         m = calc_set_metrics(
@@ -969,7 +997,7 @@ with wrap:
             '<div style="flex:1; min-width:160px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:9px 11px;">',
             '<div style="font-size:11px; color:#475569; font-weight:700;">💰 1セット総原価（内訳）</div>',
             f'<div style="font-size:20px; font-weight:900; color:#0f172a;">¥{m["total_cost"]:,}</div>',
-            f'<div style="font-size:11px; color:#64748b;">商品¥{m["goods_cost"]:,}＋包材¥{m["pack_cost"]:,}＋工賃¥{m["labor_cost"]:,}＋送料¥{m["ship_cost"]:,}</div>',
+            f'<div style="font-size:11px; color:#64748b;">商品¥{m["goods_cost"]:,}＋包材¥{m["pack_cost"]:,}＋工賃¥{m["labor_cost"]:,}＋{"送料¥" + format(m["ship_cost"], ",") if m["shipping_included"] else "送料¥0(送料別)"}</div>',
             '</div>',
             '<div style="flex:1; min-width:160px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:9px 11px;">',
             '<div style="font-size:11px; color:#92400e; font-weight:700;">⏳ 保存目安 ＆ 軽減税率目安</div>',
@@ -981,17 +1009,25 @@ with wrap:
         st.markdown(kpi_html, unsafe_allow_html=True)
 
         # 希望セット数での「受注合計売上・総粗利・在庫過不足」1行サマリーバー
-        if m["shortages"]:
+        if not m["items_detail"]:
+            st_bg, st_bd, st_col = "#f8fafc", "#cbd5e1", "#475569"
+            inv_msg = "ℹ️ セットに商品がまだ入っていません（下のカタログから追加してください）"
+        elif not m["has_stock_managed_items"]:
+            st_bg, st_bd, st_col = "#f5f3ff", "#c4b5fd", "#6d28d9"
+            inv_msg = f"📝 仮アイテムのみで構成中（{len(m['temp_item_names'])}品すべて別途手配）"
+        elif m["shortages"]:
             st_bg, st_bd, st_col = "#fef2f2", "#fca5a5", "#b91c1c"
             short_txt = " ／ ".join(f"{x['name'][:10]}(不足{x['short']:,}個)" for x in m["shortages"][:3])
             if len(m["shortages"]) > 3:
                 short_txt += f" ほか{len(m['shortages']) - 3}品"
             inv_msg = f"🚨 {m['order_qty']:,}セットに対し在庫不足（最大即納 {m['max_buildable']:,}セット）→ 要手配：{short_txt}"
+            if m["temp_item_names"]:
+                inv_msg += f" ※仮アイテム{len(m['temp_item_names'])}品は別途手配"
         else:
             st_bg, st_bd, st_col = "#eff6ff", "#93c5fd", "#1e40af"
             inv_msg = f"✅ {m['order_qty']:,}セット即納OK！（現在庫で最大 {m['max_buildable']:,}セット対応可／ネック：{m['bottleneck_item']}）"
-        if m["temp_item_names"]:
-            inv_msg += f" ※仮アイテム{len(m['temp_item_names'])}品は別途手配"
+            if m["temp_item_names"]:
+                inv_msg += f" ※仮アイテム{len(m['temp_item_names'])}品は別途手配"
 
         st.markdown(
             f'<div style="background:{st_bg}; border:1.5px solid {st_bd}; border-radius:8px; padding:8px 12px; margin-bottom:8px; '
@@ -1179,12 +1215,19 @@ with wrap:
                             _add_sku_to_set(active_set, it["sku"], 1)
                             st.rerun()
 
-        # 新しい定番セットとして保存（価格モード・値引調整・諸掛設定・送料込設定もそのまま保存）
+        # 既存見積画面へ渡す用（社内専用なので裏採算側へ配置）
         st.markdown("---")
+        with st.expander("📋 既存見積画面へ渡す用（1行テキストコピー・社内用）", expanded=False):
+            ship_badge_in = "送料込" if active_set.get("shipping_included", True) else "送料別"
+            comp_txt = f"【{active_company['name']}】 " if active_company["id"] != "STD" else ""
+            est_line = f"{comp_txt}{active_set['name']}（全{m['item_kinds']}種・{active_set.get('pack_name', '')}） {m['order_qty']}セット @¥{m['price']:,}（{ship_badge_in}）"
+            st.code(est_line, language="text")
+
+        # 新しい定番セットとして保存（価格モード・値引調整・諸掛設定・送料込設定もそのまま保存）
         with st.expander("💾 この構成を新しい定番セットとして保存（例：4,000円B案）", expanded=False):
             sc1, sc2, sc3 = st.columns([2.0, 1.5, 1.0])
             with sc1:
-                save_nm = st.text_input("新しいセット名", value=f"防災 {m['price']:,}円 カスタム案", key="oem_new_save_name")
+                save_nm = st.text_input("新しいセット名", value=f"防災 {m['price']:,}円 カスタム案", key=f"oem_new_save_name_{active_set['id']}_{m['price']}")
             with sc2:
                 save_tags = st.multiselect("用途タグ", USAGE_TAGS_ALL, default=active_set.get("tags", ["在宅用"]), key="oem_new_save_tags")
             with sc3:
