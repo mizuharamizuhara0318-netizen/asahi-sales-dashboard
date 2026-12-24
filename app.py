@@ -7279,6 +7279,12 @@ if is_mobile_view and (not _is_mtg_proj_clean):
         ):
             st.session_state["_ai_stock_quick_mode"] = True
             st.session_state["active_view_mode"] = AI_ASSISTANT_VIEW_NAME
+            st.session_state["mobile_view_mode_sel"] = AI_ASSISTANT_VIEW_NAME
+            st.session_state["_last_synced_mob_view"] = AI_ASSISTANT_VIEW_NAME
+            try:
+                st.query_params["view"] = AI_ASSISTANT_VIEW_NAME
+            except Exception:
+                pass
             st.rerun()
     with _mn2:
         if st.button(
@@ -7288,6 +7294,12 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             use_container_width=True,
         ):
             st.session_state["active_view_mode"] = '👤 担当者別 売上＆目標達成分析'
+            st.session_state["mobile_view_mode_sel"] = '👤 担当者別 売上＆目標達成分析'
+            st.session_state["_last_synced_mob_view"] = '👤 担当者別 売上＆目標達成分析'
+            try:
+                st.query_params["view"] = '👤 担当者別 売上＆目標達成分析'
+            except Exception:
+                pass
             st.rerun()
     with _mn3:
         if st.button(
@@ -7297,6 +7309,12 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             use_container_width=True,
         ):
             st.session_state["active_view_mode"] = PROCUREMENT_VIEW_NAME
+            st.session_state["mobile_view_mode_sel"] = PROCUREMENT_VIEW_NAME
+            st.session_state["_last_synced_mob_view"] = PROCUREMENT_VIEW_NAME
+            try:
+                st.query_params["view"] = PROCUREMENT_VIEW_NAME
+            except Exception:
+                pass
             st.rerun()
 
     _mu1, _mu2 = st.columns(2)
@@ -7473,10 +7491,15 @@ else:
     col_top1, col_top2 = st.columns([1.6, 2])
     with col_top1:
         if is_mobile_view:
+            # 上部3ボタン・サイドバー・画面内ジャンプで active_view_mode が変わった場合は、プルダウン側を同期して引き戻しを防止
+            if st.session_state.get("_last_synced_mob_view") != view_type:
+                st.session_state["mobile_view_mode_sel"] = view_type
+                st.session_state["_last_synced_mob_view"] = view_type
             _mob_idx = VIEW_MODES.index(view_type) if view_type in VIEW_MODES else 0
             _mob_view = st.selectbox("📂 表示モード切替", VIEW_MODES, index=_mob_idx, key="mobile_view_mode_sel")
             if _mob_view != view_type:
                 st.session_state["active_view_mode"] = _mob_view
+                st.session_state["_last_synced_mob_view"] = _mob_view
                 try:
                     st.query_params["view"] = _mob_view
                 except Exception:
