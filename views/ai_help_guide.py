@@ -5,6 +5,7 @@
 - 図解カード＆ワンクリック直通 UI 描画（render_help_guide_panel）
 """
 import html as _html
+import re
 import unicodedata
 
 import pandas as pd
@@ -619,11 +620,32 @@ def build_help_guide_result(topic_id, raw_query=""):
     }
 
 
+def _format_mockup_html_readable(raw_html):
+    """
+    mockup_html 内の <code> タグが Streamlit 標準CSSで極小表示されるのを防ぐため、
+    インラインスタイル直接指定の大きめ太字 <span>（17px）へ変換し、行頭インデントも除去する。
+    """
+    s = str(raw_html or "").strip()
+    if not s:
+        return ""
+    s = re.sub(
+        r"<code>(.*?)</code>",
+        r"<span style='display:inline-block; font-size:17px; font-weight:800; color:#0f172a; "
+        r"background:#e2e8f0; padding:3px 9px; border-radius:6px; margin:2px 2px; line-height:1.45;'>\1</span>",
+        s,
+        flags=re.DOTALL,
+    )
+    # 複数行インデントによるCommonMark誤解釈を防止
+    s = re.sub(r"\r?\n\s*", "", s)
+    return f"<div class='ai-hg-wrap' style='font-size:17px; line-height:1.85; color:#0f172a;'>{s}</div>"
+
+
 def render_help_guide_panel(res, act_idx=0):
     """📖 図解付き操作ヘルプ＆検索ガイドを1画面で見やすく描画する"""
     tid = str(res.get("help_topic_id") or "chat_search_guide")
-    spec = res.get("help_spec") or _get_topic_spec(tid)
-    flow_html = res.get("help_flow_html") or _build_flow_html(spec.get("steps") or [])
+    # 常に最新のデザイン定義を使用（古いセッション履歴キャッシュの縮小HTMLを再利用しない）
+    spec = _get_topic_spec(tid)
+    flow_html = _build_flow_html(spec.get("steps") or [])
 
     # 1) 上部：全7テーマの1クリック切替バー（知りたい操作へすぐ移動）
     st.caption("📚 知りたい操作ガイドを1クリックで切替：")
@@ -698,9 +720,9 @@ def render_help_guide_panel(res, act_idx=0):
     # 3) 色分けステップ図解（STEP 1 ➜ STEP 2 ➜ ...）
     st.markdown(flow_html, unsafe_allow_html=True)
 
-    # 4) 画面イメージ＆仕組みのミニ図解HTML
+    # 4) 画面イメージ＆仕組みのミニ図解HTML（<code>を17px太字spanへ変換＋インデント除去）
     if spec.get("mockup_html"):
-        st.markdown(f"<div class='ai-hg-wrap'>{spec['mockup_html']}</div>", unsafe_allow_html=True)
+        st.markdown(_format_mockup_html_readable(spec["mockup_html"]), unsafe_allow_html=True)
 
     # 5) 詳しい手順 ＆ コピペ入力例
     for sec in (spec.get("sections") or []):
