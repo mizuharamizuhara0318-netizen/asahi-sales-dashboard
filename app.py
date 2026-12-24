@@ -533,6 +533,7 @@ from core.sales_calc import (
     _should_replace_amazon_monthly_cache,
     build_customer_all_products_df,
     build_product_customers_df,
+    build_staff_customers_sales_df,
     _extract_top5_and_other,
     _build_meeting_inventory_alert_summary,
 )
@@ -7247,6 +7248,13 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             font-size: 12px;
             font-weight: 700;
         }
+        /* iOS Safari で selectbox プルダウンが上方向にスクロールできなくなる現象を防止 */
+        div[data-baseweb="popover"] ul[role="listbox"] {
+            max-height: 44vh !important;
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch !important;
+            overscroll-behavior: contain !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -7293,11 +7301,13 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             type="primary" if _is_mob_sales else "secondary",
             use_container_width=True,
         ):
-            st.session_state["active_view_mode"] = '👤 担当者別 売上＆目標達成分析'
-            st.session_state["mobile_view_mode_sel"] = '👤 担当者別 売上＆目標達成分析'
-            st.session_state["_last_synced_mob_view"] = '👤 担当者別 売上＆目標達成分析'
+            st.session_state["active_view_mode"] = '📦 商品別売上ランキング'
+            st.session_state["mobile_view_mode_sel"] = '📦 商品別売上ランキング'
+            st.session_state["_last_synced_mob_view"] = '📦 商品別売上ランキング'
+            st.session_state["prod_rank_agg_mode_radio"] = "📦 商品コード別（全取引先合算）"
+            st.session_state["prod_rank_sort_radio"] = "数量"
             try:
-                st.query_params["view"] = '👤 担当者別 売上＆目標達成分析'
+                st.query_params["view"] = '📦 商品別売上ランキング'
             except Exception:
                 pass
             st.rerun()
@@ -7485,27 +7495,34 @@ try:
 except Exception:
     pass
 
+if is_mobile_view and (not _is_mtg_proj_clean):
+    # iOS Safari のプルダウン上方向スクロールロック・仮想キーボード起動を回避し、全画面へ上下自在に1タップ移動できる切替パネル
+    if st.session_state.get("_last_synced_mob_view") != view_type:
+        st.session_state["mobile_view_mode_sel"] = view_type
+        st.session_state["_last_synced_mob_view"] = view_type
+    with st.expander(f"📂 表示モード切替（現在：{view_type}）", expanded=False):
+        for _mv_idx, _mv_name in enumerate(VIEW_MODES):
+            if st.button(
+                _mv_name,
+                key=f"mob_view_switch_btn_{_mv_idx}",
+                type="primary" if _mv_name == view_type else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["active_view_mode"] = _mv_name
+                st.session_state["mobile_view_mode_sel"] = _mv_name
+                st.session_state["_last_synced_mob_view"] = _mv_name
+                try:
+                    st.query_params["view"] = _mv_name
+                except Exception:
+                    pass
+                st.rerun()
+
 if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     quick_choice = '当月'
 else:
     col_top1, col_top2 = st.columns([1.6, 2])
     with col_top1:
-        if is_mobile_view:
-            # 上部3ボタン・サイドバー・画面内ジャンプで active_view_mode が変わった場合は、プルダウン側を同期して引き戻しを防止
-            if st.session_state.get("_last_synced_mob_view") != view_type:
-                st.session_state["mobile_view_mode_sel"] = view_type
-                st.session_state["_last_synced_mob_view"] = view_type
-            _mob_idx = VIEW_MODES.index(view_type) if view_type in VIEW_MODES else 0
-            _mob_view = st.selectbox("📂 表示モード切替", VIEW_MODES, index=_mob_idx, key="mobile_view_mode_sel")
-            if _mob_view != view_type:
-                st.session_state["active_view_mode"] = _mob_view
-                st.session_state["_last_synced_mob_view"] = _mob_view
-                try:
-                    st.query_params["view"] = _mob_view
-                except Exception:
-                    pass
-                st.rerun()
-        else:
+        if not is_mobile_view:
             st.markdown(
                 f"<div class='active-mode-banner'>{_active_cat_name} &nbsp;›&nbsp; {view_type}</div>",
                 unsafe_allow_html=True
@@ -8080,6 +8097,8 @@ _STAFF_COMP_CONTENT = """<!DOCTYPE html>
   tr:hover { background: #eff6ff !important; }
   .backlog-link { color: #c2410c; font-weight: 800; text-decoration: underline; cursor: pointer; background: #fff7ed; padding: 2px 7px; border-radius: 4px; border: 1px solid #fed7aa; display: inline-block; }
   .backlog-link:hover { background: #ffedd5; color: #9a3412; }
+  .sales-amt-link { color: #1d4ed8; font-weight: 800; text-decoration: underline; cursor: pointer; background: #eff6ff; padding: 2px 7px; border-radius: 4px; border: 1px solid #bfdbfe; display: inline-block; }
+  .sales-amt-link:hover { background: #dbeafe; color: #1e40af; }
 </style>
 </head>
 <body>
@@ -8102,7 +8121,14 @@ window.addEventListener("message", function(event) {
   links.forEach(function(el) {
     el.addEventListener("click", function() {
       var st_name = this.getAttribute("data-staff");
-      sendValue({staff: st_name, ts: Date.now()});
+      sendValue({staff: st_name, action: "backlog", ts: Date.now()});
+    });
+  });
+  var salesLinks = root.querySelectorAll(".sales-amt-link");
+  salesLinks.forEach(function(el) {
+    el.addEventListener("click", function() {
+      var st_name = this.getAttribute("data-staff");
+      sendValue({staff: st_name, action: "sales", ts: Date.now()});
     });
   });
   setFrameHeight(args.height || 460);
@@ -8115,7 +8141,7 @@ _ensure_component_html_once(_CLICKABLE_STAFF_HTML, _STAFF_COMP_CONTENT)
 _clickable_staff_table_func = components.declare_component("clickable_staff_table_v1", path=_CLICKABLE_STAFF_DIR)
 
 
-def render_clickable_staff_backlog_table(df_data, comp_key="staff_backlog_tbl_v1", max_h=540):
+def render_clickable_staff_backlog_table(df_data, comp_key="staff_backlog_tbl_v1", max_h=540, clickable_sales_amount=False):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return None
@@ -8140,6 +8166,12 @@ def render_clickable_staff_backlog_table(df_data, comp_key="staff_backlog_tbl_v1
             align = "center" if c in center_cols else ("left" if c in left_cols else "right")
             w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c == "順位" else ""
             _is_fin_num = isinstance(val, numbers.Real) and (not isinstance(val, bool)) and pd.notna(val) and math.isfinite(float(val))
+            if clickable_sales_amount and c == "販売金額" and _is_fin_num and int(round(val)) > 0:
+                cells.append(
+                    f"<td style='text-align:right;' title='クリックして {safe_st} の会社別売れ数・売上内訳を表示'>"
+                    f"<span class='sales-amt-link' data-staff=\"{safe_st}\">💰 {int(round(val)):,}</span></td>"
+                )
+                continue
             if c == "未出荷注文残" and _is_fin_num and int(round(val)) > 0:
                 cells.append(
                     f"<td style='text-align:right;' title='クリックして {safe_st} の未出荷注文一覧を表示'>"
@@ -8156,6 +8188,53 @@ def render_clickable_staff_backlog_table(df_data, comp_key="staff_backlog_tbl_v1
     full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
     calc_h = min(max_h + 20, 80 + len(df_data) * 38)
     return _clickable_staff_table_func(table_html=full_html, height=calc_h, key=comp_key)
+
+
+@st.dialog("🏢 担当者別 会社ごとの売れ数・売上内訳", width="large")
+def show_staff_customers_sales_dialog(staff_name, sub_df, period_str):
+    st.markdown(f"#### 👤 担当：**{staff_name}** の会社別 売れ数・売上内訳")
+    if period_str:
+        st.caption(f"指定期間: {period_str}")
+    safe_st_fn = re.sub(r'[\\/:*?"<>|\[\]\s]+', '_', str(staff_name))[:24]
+    sort_choice = st.radio(
+        "🔃 並び替え",
+        ["販売数（売れ数）順", "販売金額順"],
+        horizontal=True,
+        key=f"dlg_staff_cust_sort_{safe_st_fn}",
+    )
+    sort_col = "販売数" if sort_choice.startswith("販売数") else "販売金額"
+    show_c_df = build_staff_customers_sales_df(sub_df, sort_by=sort_col)
+    if show_c_df.empty:
+        st.info("該当期間の取引先売上データはありません。")
+        return
+
+    tot_cnt = len(show_c_df)
+    tot_q = int(pd.to_numeric(show_c_df["販売数"], errors="coerce").fillna(0).sum())
+    tot_s = int(pd.to_numeric(show_c_df["販売金額"], errors="coerce").fillna(0).sum())
+    tot_p = int(pd.to_numeric(show_c_df["粗利額"], errors="coerce").fillna(0).sum())
+
+    c_d1, c_d2 = st.columns([3.4, 1.4])
+    with c_d1:
+        st.markdown(
+            f"<div class='total-card' style='margin-bottom:0;'>"
+            f"<b>取引社数:</b> <span style='color:#0f766e; font-weight:bold;'>{tot_cnt:,} 社</span> &nbsp;|&nbsp; "
+            f"<b>売れ数合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{tot_q:,} 個</span> &nbsp;|&nbsp; "
+            f"<b>販売金額合計:</b> <span style='color:#d93025; font-weight:bold;'>¥{tot_s:,}</span> &nbsp;|&nbsp; "
+            f"<b>粗利合計:</b> <span style='color:#188038; font-weight:bold;'>¥{tot_p:,}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    with c_d2:
+        st.download_button(
+            label="📥 会社別売れ数をExcel保存",
+            data=generate_excel_bytes(show_c_df, f"{safe_st_fn}_会社別売れ数"),
+            file_name=f"担当者別会社売れ数_{safe_st_fn}_{_now_jst_safe().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key=f"dl_modal_staff_custs_{safe_st_fn}",
+        )
+    st.write("")
+    render_universal_table(show_c_df, max_h=480)
 
 
 @st.dialog("⏳ 担当者別 未出荷注文残の注文内容・内訳", width="large")
@@ -8930,6 +9009,7 @@ if view_type in SALES_ANALYSIS_VIEW_TYPES:
         "show_product_customers_dialog": show_product_customers_dialog,
         "show_product_inventory_dialog": show_product_inventory_dialog,
         "show_staff_backlog_dialog": show_staff_backlog_dialog,
+        "show_staff_customers_sales_dialog": show_staff_customers_sales_dialog,
     })
 
 # ========================================================

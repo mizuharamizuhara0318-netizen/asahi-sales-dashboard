@@ -521,6 +521,7 @@ def render_sales_analysis_views(ctx):
     show_product_customers_dialog = ctx["show_product_customers_dialog"]
     show_product_inventory_dialog = ctx["show_product_inventory_dialog"]
     show_staff_backlog_dialog = ctx["show_staff_backlog_dialog"]
+    show_staff_customers_sales_dialog = ctx.get("show_staff_customers_sales_dialog")
 
     # ========================================================
     # ★ 🏢 得意先別ランキング
@@ -622,6 +623,8 @@ def render_sales_analysis_views(ctx):
                 key="prod_rank_agg_mode_radio",
             )
         with pr_c2:
+            if is_mobile_view and "prod_rank_sort_radio" not in st.session_state:
+                st.session_state["prod_rank_sort_radio"] = "数量"
             prod_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="prod_rank_sort_radio")
 
         if prod_agg_mode.startswith("📅"):
@@ -688,7 +691,7 @@ def render_sales_analysis_views(ctx):
                 if limit_val != "全件": agg = agg.head(int(limit_val))
                 full_cols = ["順位", "商品コード", "商品名", "導入社数", "数量", "平均単価", "販売価格帯", "単価原価", "販売金額", "原価合計", "粗利額", "粗利率", "構成比", "販売期間"]
                 full_prod_df = agg[[c for c in full_cols if c in agg.columns]].copy()
-                mob_cols = ["順位", "商品コード", "商品名", "導入社数", "数量", "販売金額", "粗利率"]
+                mob_cols = ["順位", "商品コード", "数量", "販売金額", "導入社数", "商品名", "粗利率"]
                 show_df = agg[[c for c in mob_cols if c in agg.columns]].copy() if is_mobile_view else full_prod_df
             else:
                 group_cols = [c for c in ["得意先名", "担当者", "商品コード", "商品名"] if c in filtered.columns]
@@ -927,21 +930,36 @@ def render_sales_analysis_views(ctx):
             with c_sum2:
                 st.download_button(label="📥 Excelで保存", data=lambda _d=show_st_df: generate_excel_bytes(_d, "担当者別分析"), file_name=f"担当者別売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
             st.write("")
-            st.caption("💡 表内の **「🔍 未出荷注文残」** の金額をクリックすると、その担当者の未出荷注文一覧・商品明細POPが開きます（下の内訳パネルでも全員分を横断検索・Excel保存できます）。")
-            clicked_st_bl = render_clickable_staff_backlog_table(show_st_df, comp_key="staff_backlog_clickable_tbl_v1", max_h=480)
+            st.caption("💡 表内の **「💰 販売金額」** をクリックするとその担当者の **会社別売れ数・売上内訳POP**、**「🔍 未出荷注文残」** をクリックすると **未出荷注文一覧・商品明細POP** が開きます（下の内訳パネルでも全員分を横断検索・Excel保存できます）。")
+            clicked_st_bl = render_clickable_staff_backlog_table(
+                show_st_df,
+                comp_key="staff_backlog_clickable_tbl_v1",
+                max_h=480,
+                clickable_sales_amount=True,
+            )
             if clicked_st_bl and isinstance(clicked_st_bl, dict) and clicked_st_bl.get("staff"):
                 last_st_bl_ts = st.session_state.get("_last_staff_bl_click_ts", 0)
                 cur_st_bl_ts = clicked_st_bl.get("ts", 0)
                 if cur_st_bl_ts != last_st_bl_ts:
                     st.session_state["_last_staff_bl_click_ts"] = cur_st_bl_ts
-                    show_staff_backlog_dialog(
-                        clicked_st_bl["staff"],
-                        b2b_unship_orders_df,
-                        b2b_unship_details_df,
-                        kakuho_items_df=yayoi_kakuho_items_df,
-                        inc_kakuho=inc_kakuho,
-                        period_note=bl_period_note,
-                    )
+                    _clk_action = str(clicked_st_bl.get("action") or "backlog")
+                    _clk_staff = clicked_st_bl["staff"]
+                    if _clk_action == "sales" and show_staff_customers_sales_dialog is not None:
+                        _st_sub_df = (
+                            filtered[filtered["担当者"] == _clk_staff]
+                            if (not filtered.empty and "担当者" in filtered.columns)
+                            else pd.DataFrame()
+                        )
+                        show_staff_customers_sales_dialog(_clk_staff, _st_sub_df, period_text)
+                    else:
+                        show_staff_backlog_dialog(
+                            _clk_staff,
+                            b2b_unship_orders_df,
+                            b2b_unship_details_df,
+                            kakuho_items_df=yayoi_kakuho_items_df,
+                            inc_kakuho=inc_kakuho,
+                            period_note=bl_period_note,
+                        )
 
             # ★ 未出荷注文残の中身・注文明細パネル（常設：対象期間内＋参考・期間外除外分も確認可）
             if not b2b_unship_orders_df.empty or not b2b_excluded_orders_df.empty or (inc_kakuho and not yayoi_kakuho_items_df.empty):

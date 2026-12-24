@@ -498,3 +498,47 @@ def _build_meeting_inventory_alert_summary(logi_map, kakuho_map, hacchu_map, nam
     if not alert_df.empty:
         alert_df = alert_df.sort_values(by=["有効フリー在庫", "発注検討差"], ascending=[True, True]).reset_index(drop=True)
     return alert_df, shortage_cnt, reorder_cnt
+
+
+def build_staff_customers_sales_df(sub_df, sort_by="販売数"):
+    """担当者別の会社（得意先）ごとの売れ数・販売金額・粗利内訳を集計する純粋関数"""
+    cols = ["順位", "得意先名", "販売数", "販売金額", "粗利額", "粗利率", "取扱品目数", "構成比"]
+    if sub_df is None or sub_df.empty or "得意先名" not in sub_df.columns:
+        return pd.DataFrame(columns=cols)
+    work = sub_df.copy()
+    work["得意先名"] = work["得意先名"].fillna("").astype(str).str.strip()
+    work = work[work["得意先名"] != ""]
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+    work["数量"] = pd.to_numeric(work["数量"], errors="coerce").fillna(0) if "数量" in work.columns else 0
+    work["金額"] = pd.to_numeric(work["金額"], errors="coerce").fillna(0) if "金額" in work.columns else 0
+    work["粗利額"] = pd.to_numeric(work["粗利額"], errors="coerce").fillna(0) if "粗利額" in work.columns else 0
+    if "商品コード" not in work.columns:
+        work["商品コード"] = ""
+
+    agg = work.groupby("得意先名", as_index=False).agg(
+        販売数=("数量", "sum"),
+        販売金額=("金額", "sum"),
+        粗利額=("粗利額", "sum"),
+        取扱品目数=("商品コード", "nunique"),
+    )
+    agg["販売数"] = agg["販売数"].round().astype(int)
+    agg["販売金額"] = agg["販売金額"].round().astype(int)
+    agg["粗利額"] = agg["粗利額"].round().astype(int)
+    agg["取扱品目数"] = agg["取扱品目数"].astype(int)
+    tot_amt = int(agg["販売金額"].sum())
+    agg["粗利率"] = agg.apply(
+        lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r["販売金額"] > 0 else "-",
+        axis=1,
+    )
+    agg["構成比"] = (
+        (agg["販売金額"] / tot_amt * 100).round(1).map(lambda x: f"{x:.1f}%")
+        if tot_amt > 0
+        else "0.0%"
+    )
+    primary_sort = "販売数" if sort_by == "販売数" else "販売金額"
+    secondary_sort = "販売金額" if primary_sort == "販売数" else "販売数"
+    agg = agg.sort_values(by=[primary_sort, secondary_sort, "得意先名"], ascending=[False, False, True]).reset_index(drop=True)
+    agg.insert(0, "順位", range(1, len(agg) + 1))
+    return agg[cols]
+

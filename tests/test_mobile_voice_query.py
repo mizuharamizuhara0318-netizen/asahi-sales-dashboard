@@ -225,6 +225,52 @@ class TestMobileVoiceQuery(unittest.TestCase):
         self.assertIn("50 個", mob_html)
         self.assertIn("スマレジ(1課)", mob_html)
 
+    def test_staff_customers_sales_df_aggregation_and_sorting(self):
+        from core.sales_calc import build_staff_customers_sales_df
+
+        dummy_df = pd.DataFrame([
+            {"得意先名": "A商事", "商品コード": "SKU-1", "数量": 100, "金額": 50000, "粗利額": 15000},
+            {"得意先名": "A商事", "商品コード": "SKU-2", "数量": 50, "金額": 30000, "粗利額": 9000},
+            {"得意先名": "B産業", "商品コード": "SKU-1", "数量": 40, "金額": 120000, "粗利額": 48000},
+        ])
+        by_qty = build_staff_customers_sales_df(dummy_df, sort_by="販売数")
+        self.assertEqual(list(by_qty.columns), ["順位", "得意先名", "販売数", "販売金額", "粗利額", "粗利率", "取扱品目数", "構成比"])
+        self.assertEqual(by_qty.iloc[0]["得意先名"], "A商事")
+        self.assertEqual(int(by_qty.iloc[0]["販売数"]), 150)
+        self.assertEqual(int(by_qty.iloc[0]["販売金額"]), 80000)
+        self.assertEqual(int(by_qty.iloc[0]["取扱品目数"]), 2)
+        self.assertEqual(by_qty.iloc[0]["構成比"], "40.0%")
+
+        by_amt = build_staff_customers_sales_df(dummy_df, sort_by="販売金額")
+        self.assertEqual(by_amt.iloc[0]["得意先名"], "B産業")
+        self.assertEqual(int(by_amt.iloc[0]["販売数"]), 40)
+        self.assertEqual(by_amt.iloc[0]["構成比"], "60.0%")
+
+        empty_df = build_staff_customers_sales_df(pd.DataFrame())
+        self.assertTrue(empty_df.empty)
+
+    def test_mobile_procurement_kakuho_summary_formatting(self):
+        from views.procurement_view import _format_mobile_kakuho_summary
+
+        rank_rows = [
+            {"得意先名": "丸金株式会社", "数量": 120},
+            {"得意先名": "和気産業", "数量": 80},
+            {"得意先名": "テスト商事", "数量": 40},
+            {"得意先名": "サンプル株式会社", "数量": 20},
+            {"得意先名": "ダミー社", "数量": 10},
+        ]
+        summary_rank = _format_mobile_kakuho_summary(yayoi_rank_rows=rank_rows, max_items=3)
+        self.assertEqual(summary_rank, "丸金株式会社(120) ／ 和気産業(80) ／ テスト商事(40) 他2社")
+
+        det_rows = [
+            {"得意先名": "A社", "数量": 15},
+            {"得意先名": "B社", "数量": 50},
+            {"得意先名": "A社", "数量": 25},
+        ]
+        summary_det = _format_mobile_kakuho_summary(yayoi_detail_rows=det_rows, max_items=4)
+        self.assertEqual(summary_det, "B社(50) ／ A社(40)")
+        self.assertEqual(_format_mobile_kakuho_summary([], []), "")
+
 
 if __name__ == "__main__":
     unittest.main()

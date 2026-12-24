@@ -1479,6 +1479,33 @@ def _src_sig(src, label: str):
     return (label, getattr(src, "name", ""), len(_to_bytes(src) or b""))
 
 
+def _format_mobile_kakuho_summary(yayoi_rank_rows=None, yayoi_detail_rows=None, max_items: int = 4) -> str:
+    """スマホ発注カード用の弥生・スマレジ在庫確保の得意先内訳テキストを生成する（最大max_items社＋他○社）"""
+    pairs = []
+    if yayoi_rank_rows:
+        for rec in yayoi_rank_rows:
+            cname = str(rec.get("得意先名", "") or "").strip() or "得意先未設定"
+            qty = to_int(rec.get("数量", 0))
+            if qty > 0:
+                pairs.append((cname, qty))
+    elif yayoi_detail_rows:
+        agg: Dict[str, int] = {}
+        for rec in yayoi_detail_rows:
+            cname = str(rec.get("得意先名", "") or "").strip() or "得意先未設定"
+            qty = to_int(rec.get("数量", 0))
+            if qty > 0:
+                agg[cname] = agg.get(cname, 0) + qty
+        pairs = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))
+    if not pairs:
+        return ""
+    head = [f"{c}({q:,})" for c, q in pairs[:max_items]]
+    rest = len(pairs) - len(head)
+    text = " ／ ".join(head)
+    if rest > 0:
+        text += f" 他{rest}社"
+    return text
+
+
 def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> None:
     """iPhone 12 mini (375px) 向けの超軽量・発注検討カードビュー（WebSocket 負荷を数MB→数KBへ削減）"""
     import html as _html
@@ -1605,27 +1632,40 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
         st.rerun()
 
     cards = []
+    y_rank_map = data.get("yayoi_rank") or {}
+    y_det_map = data.get("yayoi_detail") or {}
     for _, r in show_df.iterrows():
-        sku = _html.escape(str(r.get("品番", "") or "").strip())
+        sku_raw = str(r.get("品番", "") or "").strip()
+        norm_sku = str(r.get("品番_正規化") or normalize_code(sku_raw)).strip()
+        sku = _html.escape(sku_raw)
         name = _html.escape(str(r.get("商品区分", "") or "").strip())
         center = _html.escape(str(r.get("商品センター", "") or "").strip())
         stock_v = to_int(r.get("在庫数_ロジザード", 0))
         inc_v = to_int(r.get("入荷予定数_ロジザード", 0))
         ndate_v = _html.escape(str(r.get("入荷予定日_ロジザード", "") or "").strip() or "-")
         kk_v = to_int(r.get("在庫確保_弥生", 0))
-        p1_v = to_int(r.get("1課発注点", 0))
-        p2_v = to_int(r.get("2課発注点", 0))
-        pt_tot = p1_v + p2_v
         free_v = to_int(r.get("入荷後のフリー在庫", 0))
         flag_v = to_int(r.get("発注検討フラグ", 0))
         dec_v = _html.escape(str(r.get("決定事項", "") or "").strip())
         pdec_v = _html.escape(str(r.get("前回決定事項", "") or "").strip())
         odate_v = _html.escape(str(r.get("発注日", "") or "").strip())
+        kk_summary_txt = _format_mobile_kakuho_summary(
+            y_rank_map.get(norm_sku),
+            y_det_map.get(norm_sku),
+            max_items=4,
+        )
 
         is_need = flag_v < 0
         bd_col = "#fca5a5" if is_need else "#cbd5e1"
         flag_bg = "#dc2626" if is_need else "#16a34a"
         flag_txt = f"🚨 要発注 {flag_v:+,}" if is_need else f"✅ 余裕 {flag_v:+,}"
+        kk_val_col = "#dc2626" if kk_v > 0 else "#475569"
+        kk_box_bg = "#fef2f2" if kk_v > 0 else "#f8fafc"
+        kk_detail_html = (
+            f"<div style='margin-top:5px; background:#fff1f2; border:1px solid #fecdd3; border-radius:6px; padding:4px 7px; font-size:11.5px; color:#9f1239; line-height:1.4;'>"
+            f"🔒 <b>確保内訳:</b> {_html.escape(kk_summary_txt)}</div>"
+            if kk_summary_txt else ""
+        )
         memo_parts = []
         if odate_v:
             memo_parts.append(f"📅 発注日: <b>{odate_v}</b>")
@@ -1648,11 +1688,12 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
             f"<span style='background:{flag_bg}; color:#ffffff; font-size:11.5px; font-weight:800; padding:3px 8px; border-radius:999px; white-space:nowrap;'>{flag_txt}</span>"
             f"</div>"
             f"<div style='display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:7px; font-size:12px;'>"
-            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px;'>🏭 在庫: <b>{stock_v:,}</b> ／ 🔒 確保: <b style='color:#dc2626;'>{kk_v:,}</b></div>"
+            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px;'>🏭 ロジ在庫: <b>{stock_v:,}</b></div>"
             f"<div style='background:#eff6ff; border-radius:6px; padding:4px 7px;'>🚢 入荷: <b>{inc_v:,}</b>（{ndate_v}）</div>"
             f"<div style='background:#f0fdf4; border-radius:6px; padding:4px 7px;'>✅ 入荷後フリー: <b>{free_v:,}</b></div>"
-            f"<div style='background:#fff7ed; border-radius:6px; padding:4px 7px;'>🎯 発注点: <b>{pt_tot:,}</b>（1:{p1_v}/2:{p2_v}）</div>"
+            f"<div style='background:{kk_box_bg}; border-radius:6px; padding:4px 7px;'>🔒 弥生在庫確保: <b style='color:{kk_val_col};'>{kk_v:,}</b></div>"
             f"</div>"
+            f"{kk_detail_html}"
             f"{memo_html}"
             f"</div>"
         )
