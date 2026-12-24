@@ -69,6 +69,7 @@ from views.ai_query_parser import (
     _shift_ym_months,
     _shift_ym_years,
     _strip_corp_suffix,
+    build_customer_kana_alias_map,
     parse_sales_query,
 )
 from views.ai_query_engines import (
@@ -150,6 +151,8 @@ def render_ai_assistant_view(ctx):
     member_default_min_map = ctx["member_default_min_map"]
     rank_price_master_map = ctx["rank_price_master_map"]
     est_cust_rank_map = ctx["est_cust_rank_map"]
+    customer_master_df = ctx.get("customer_master_df")
+    cust_kana_alias_map = build_customer_kana_alias_map(customer_master_df)
     logi_inv_map = ctx["logi_inv_map"]
     yayoi_kakuho_map = ctx["yayoi_kakuho_map"]
     yayoi_kakuho_df = ctx.get("yayoi_kakuho_df")
@@ -482,6 +485,7 @@ def render_ai_assistant_view(ctx):
             override_sku=ov_sku,
             prev_context=use_prev_ctx,
             jan_master_dict=jan_master_dict,
+            cust_kana_alias_map=cust_kana_alias_map,
         )
         if pending_help_topic:
             parsed["intent"] = "help_guide"
@@ -1235,6 +1239,7 @@ def render_ai_assistant_view(ctx):
                         render_universal_table_fn=render_universal_table,
                         max_h=340,
                         comp_key=f"ai_inv_tbl_kakuho_{act_idx}",
+                        is_mobile_view=is_mobile_view,
                     )
                 if is_mobile_view and _stk_targets:
                     if st.button(f"📋 発注検討表で {_stk_targets[0]} を見る", key=f"ai_mob_jump_proc_{act_idx}", use_container_width=True):

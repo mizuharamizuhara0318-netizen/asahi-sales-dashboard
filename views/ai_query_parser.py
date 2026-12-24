@@ -94,11 +94,132 @@ _VOICE_HIRAGANA_TERM_MAP = (
     ("あんぜんざいこ", "安全在庫"),
 )
 
+# 一般英単語＋数字（「TOP 10」「JAN 496...」「STEP 1」等）を誤って品番化しないための除外セット
+_NON_SKU_ALPHA_WORDS = frozenset({
+    "TOP", "BEST", "VOL", "NO", "NUM", "JAN", "SKU", "PAGE", "STEP",
+    "RANK", "VER", "TEST", "TAB", "DAY", "MONTH", "YEAR", "CSV", "PDF",
+    "PPT", "PPTX", "XLS", "XLSX", "HTTP", "HTTPS", "URL", "API", "APP",
+})
+
+# 主要得意先の読み別名辞書（ひらがな統一キー -> 正式社名に含まれるキーワード候補）
+# ※order_r（マスター）.xlsx のカナ列と併用して正式社名へ解決する
+_DEFAULT_CUSTOMER_KANA_ALIASES = {
+    "まるきん": ("丸金",),
+    "わきさんぎょう": ("和気産業",),
+    "わき": ("和気産業",),
+    "まるふじ": ("丸藤",),
+    "まるとう": ("丸藤",),
+    "ものたろう": ("モノタロウ", "MonotaRO"),
+    "あまぞんべんだー": ("アマゾンベンダー",),
+    "あまぞんせらー": ("アマゾンセラー",),
+    "あまぞん": ("アマゾンベンダー", "アマゾン"),
+    "あすくる": ("アスクル",),
+    "りんべる": ("リンベル",),
+    "こうなん": ("コーナン",),
+    "かいんず": ("カインズ",),
+    "こめり": ("コメリ",),
+    "でぃーしーえむ": ("DCM",),
+    "よどばし": ("ヨドバシ",),
+    "びっくかめら": ("ビックカメラ",),
+    "どんきほーて": ("ドン・キホーテ", "ドンキ"),
+    "どんき": ("ドン・キホーテ", "ドンキ"),
+    "にとり": ("ニトリ",),
+    "ろふと": ("ロフト",),
+    "とうきゅうはんず": ("ハンズ", "東急ハンズ"),
+    "はんず": ("ハンズ",),
+    "いおん": ("イオン",),
+    "やまぜん": ("山善",),
+    "ふじえい": ("藤栄",),
+    "なかやま": ("中山",),
+    "あらた": ("あらた", "アラタ"),
+    "だいそう": ("大創", "ダイソー"),
+    "せりあ": ("セリア",),
+    "きゃんどぅ": ("キャンドゥ",),
+    "しまむら": ("しまむら",),
+    "つるは": ("ツルハ",),
+    "まつもときよし": ("マツモトキヨシ",),
+    "うえるしあ": ("ウエルシア",),
+    "あさひでんき": ("旭電機",),
+    "すまいるきっず": ("スマイルキッズ",),
+}
+
+
+def _to_hiragana_norm(text):
+    """カタカナ・半角カナをすべてひらがなへ統一し、空白・記号を除去する純粋関数"""
+    if text is None:
+        return ""
+    s = unicodedata.normalize("NFKC", str(text)).strip().lower()
+    s = re.sub(r'[\s\u3000\xa0・･\-‐ー（）()「」『』【】,.、，]+', '', s)
+    chars = []
+    for ch in s:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            chars.append(chr(code - 0x60))
+        else:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def _strip_kana_corp_suffix(hira_s):
+    s = str(hira_s or "")
+    for w in ("かぶしきがいしゃ", "ゆうげんがいしゃ", "ごうどうがいしゃ", "ごうしがいしゃ", "ごうめいがいしゃ", "かぶ", "ゆう"):
+        s = s.replace(w, "")
+    return s
+
+
+def build_customer_kana_alias_map(customer_master_df):
+    """
+    order_r（マスター）.xlsx の顧客シート（customer_master_df）に会社名カナ列があれば
+    {ひらがな統一読み: [正式社名, ...]} の辞書を自動構築する純粋関数。
+    """
+    out = {}
+    if customer_master_df is None or not isinstance(customer_master_df, pd.DataFrame) or customer_master_df.empty:
+        return out
+    cols = [str(c).strip() for c in customer_master_df.columns]
+    name_col = next(
+        (orig for orig, cs in zip(customer_master_df.columns, cols)
+         if cs in ("加盟店名", "注文者会社名", "会社名", "得意先名", "取引先名")),
+        customer_master_df.columns[0],
+    )
+    # 会社名カナ列を自動検出（担当者・責任者・姓・名・お届け先カナは除外）
+    kana_cols = []
+    for orig, cs in zip(customer_master_df.columns, cols):
+        if any(k in cs for k in ("カナ", "フリガナ", "ふりがな", "かな", "ヨミ", "よみ", "読み")):
+            if not any(ng in cs for ng in ("責任者", "担当", "姓", "名(", "名（", "お名前", "お届け", "送付", "宛先")):
+                kana_cols.append(orig)
+    if not kana_cols:
+        return out
+
+    def _add_alias(k_hira, comp_name):
+        if not k_hira or len(k_hira) < 2 or not comp_name:
+            return
+        bucket = out.setdefault(k_hira, [])
+        if comp_name not in bucket:
+            bucket.append(comp_name)
+
+    for _, row in customer_master_df.iterrows():
+        comp = str(row.get(name_col, "") or "").strip()
+        if not comp or comp.lower() in ("nan", "none"):
+            continue
+        for kc in kana_cols:
+            kv = row.get(kc)
+            if kv is None or (isinstance(kv, float) and pd.isna(kv)):
+                continue
+            k_raw = str(kv).strip()
+            if not k_raw or k_raw.lower() in ("nan", "none"):
+                continue
+            k_hira = _to_hiragana_norm(k_raw)
+            _add_alias(k_hira, comp)
+            k_core = _strip_kana_corp_suffix(k_hira)
+            if k_core and k_core != k_hira:
+                _add_alias(k_core, comp)
+    return out
+
 
 def normalize_voice_sales_query(query):
     """
     iPhone標準キーボード音声入力（🎤）特有の話し言葉・句読点・自社品番カタカナ読み・
-    漢数字数量・品番内スペース分断・英字O/数字0混同・ひらがなゆれを安全に補正する純粋関数。
+    漢数字数量・品番内スペース/区切り文字誤認・英字O/数字0混同・ひらがなゆれを安全に補正する純粋関数。
     ※通常のPCテキスト入力や商品名・得意先名・ヘルプ質問は破壊しない。
     """
     s = unicodedata.normalize("NFKC", str(query or "")).strip()
@@ -114,55 +235,61 @@ def normalize_voice_sales_query(query):
     for h_term, k_term in _VOICE_HIRAGANA_TERM_MAP:
         s = s.replace(h_term, k_term)
 
-    # 2) 自社品番プレフィックスのカタカナ・ひらがな読みは「直後に数字・ハイフン・ダッシュ・の・オー+数字が続く場合のみ」変換（一般語への誤爆防止）
+    # 2) 自社品番プレフィックスのカタカナ・ひらがな読みは「直後に数字・区切り・ハイフン・ダッシュ・の・オー+数字が続く場合のみ」変換（一般語への誤爆防止）
     for k_read, code_up in _VOICE_SKU_PREFIX_MAP:
         s = re.sub(
-            rf'{re.escape(k_read)}(?=\s*(?:(?:ハイフン|はいふん|ダッシュ|だっしゅ|ー|-|の)\s*)?(?:[0-9]|オー[0-9]|O[0-9]))',
+            rf'{re.escape(k_read)}(?=[\s,、，・.\u3000]*(?:(?:ハイフン|はいふん|ダッシュ|だっしゅ|ー|-|の)[\s,、，・.\u3000]*)?(?:[0-9]|オー[0-9]|O[0-9]))',
             code_up,
             s,
             flags=re.IGNORECASE,
         )
 
-    # 3) 品番読みの「ハイフン」「ダッシュ」「の」を結合（例：「ABO ハイフン 2830」「ABO ダッシュ 08」）
+    # 3) 品番読みの「ハイフン」「ダッシュ」「の」および音声入力区切り誤認（, 、 ， ・ . 空白 の）をハイフンへ正規化
+    #    例：「ABO,08」「ABO、08」「ABO・08」「ABO.08」「ABOの08」「ABO 08」→「ABO-08」
+    def _repl_alpha_sep_num(m):
+        pfx = m.group(1).upper()
+        sep_part = m.group(2)
+        num_part = m.group(3)
+        if pfx in _NON_SKU_ALPHA_WORDS:
+            return m.group(0)
+        if re.fullmatch(r'20\d{2}', num_part):
+            return m.group(0)
+        lead_zero = "0" if re.search(r'(?:オー|O)$', sep_part, re.IGNORECASE) else ""
+        return f"{pfx}-{lead_zero}{num_part}"
+
     s = re.sub(
-        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)\s*(?:ハイフン|はいふん|ダッシュ|だっしゅ|ー|-|の)\s*(?:オー|O)?([0-9]{1,5})',
-        lambda m: f"{m.group(1).upper()}-{'0' if (re.search(r'(?:オー|O)$', m.group(0)[:m.group(0).rfind(m.group(2))], re.IGNORECASE)) else ''}{m.group(2)}",
+        r'(?<![A-Za-z0-9])([A-Za-z]{2,5})([\s\u3000,、，・.ー\-]+(?:(?:ハイフン|はいふん|ダッシュ|だっしゅ|の)[\s\u3000,、，・.ー\-]*)?(?:オー|O)?|(?:ハイフン|はいふん|ダッシュ|だっしゅ|の)[\s\u3000,、，・.ー\-]*(?:オー|O)?)([0-9]{1,5})(?![0-9])(?!\s*(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース|円|社|件|年|月|日|%))',
+        _repl_alpha_sep_num,
         s,
         flags=re.IGNORECASE,
     )
 
     # 3.5) 品番内の英字「オー/O」と数字「0」の混同を安全補正（例：「ABO-O8」→「ABO-08」「ABO-283O」→「ABO-2830」）
     s = re.sub(
-        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)-(?:オー|O)([0-9]{1,4})',
-        lambda m: f"{m.group(1).upper()}-0{m.group(2)}",
+        r'(?<![A-Za-z0-9])([A-Za-z]{2,5})-(?:オー|O)([0-9]{1,4})',
+        lambda m: m.group(0) if m.group(1).upper() in _NON_SKU_ALPHA_WORDS else f"{m.group(1).upper()}-0{m.group(2)}",
         s,
         flags=re.IGNORECASE,
     )
     s = re.sub(
-        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)-([0-9]{2,4})O(?![A-Za-z0-9])',
-        lambda m: f"{m.group(1).upper()}-{m.group(2)}0",
+        r'(?<![A-Za-z0-9])([A-Za-z]{2,5})-([0-9]{2,4})O(?![A-Za-z0-9])',
+        lambda m: m.group(0) if m.group(1).upper() in _NON_SKU_ALPHA_WORDS else f"{m.group(1).upper()}-{m.group(2)}0",
         s,
     )
 
     # 4) 品番直後に続くカラー英字のカタカナ読みを変換（例：「ABO-08 ピーケー」→「ABO-08PK」）
     for k_suf, suf_up in _VOICE_SKU_SUFFIX_MAP:
         s = re.sub(
-            rf'(?<![A-Za-z0-9])([A-Za-z]{{2,5}}[-_]?[0-9]{{1,5}})\s*{re.escape(k_suf)}',
+            rf'(?<![A-Za-z0-9])([A-Za-z]{{2,5}}[-_]?[0-9]{{1,5}})[\s\u3000,、，・.]*{re.escape(k_suf)}',
             rf'\1{suf_up}',
             s,
             flags=re.IGNORECASE,
         )
 
-    # 5) 音声入力でスペース分断された品番を結合（例：「ABO 08 PK」→「ABO-08PK」「ABO 2830 A」→「ABO-2830A」）
+    # 5) 音声入力で品番数字とカラー英字の間がスペース・読点分断されたケースを結合（例：「ABO-08 PK」→「ABO-08PK」「ABO-2830 A」→「ABO-2830A」）
     s = re.sub(
-        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)\s+([0-9]{2,5})\s*([A-Za-z]{1,4})(?![A-Za-z0-9])',
-        lambda m: f"{m.group(1).upper()}-{m.group(2)}{m.group(3).upper()}",
-        s,
-        flags=re.IGNORECASE,
-    )
-    s = re.sub(
-        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)\s+([0-9]{2,5})(?![A-Za-z0-9])',
-        lambda m: f"{m.group(1).upper()}-{m.group(2)}",
+        r'(?<![A-Za-z0-9])([A-Za-z]{2,5}-[0-9]{1,5})[\s\u3000,、，・.]+([A-Za-z]{1,4})(?![A-Za-z0-9])',
+        lambda m: m.group(0) if m.group(2).upper() in _NON_SKU_ALPHA_WORDS else f"{m.group(1).upper()}{m.group(2).upper()}",
         s,
         flags=re.IGNORECASE,
     )
@@ -454,20 +581,47 @@ def _clean_query_for_fuzzy(raw_query):
     return " ".join(out).strip()
 
 
-def _extract_customers_from_query(query, all_customers, product_name_norms=None):
-    """クエリ文から取引先名候補を長さ優先・完全一致・括弧除去ベース名一致で抽出する純粋関数"""
+def _extract_customers_with_matched_tokens(query, all_customers, product_name_norms=None, cust_kana_alias_map=None):
+    """
+    クエリ文から取引先名候補を抽出する純粋関数（カタカナ・ひらがな統一＋order_rカナ列＋読み別名辞書対応）。
+    戻り値: (matched_customers_list, matched_alias_tokens_list)
+    """
     q_nfkc_orig = unicodedata.normalize("NFKC", str(query or ""))
     q_norm = _norm_text_for_match(query)
+    q_hira = _to_hiragana_norm(query)
     if not q_norm:
-        return []
+        return [], []
     base_stop_words = {
         "商品", "全体", "全社", "今年度", "昨年度", "今月", "先月", "当月", "前月", "現状", "価格", "登録",
         "値上げ", "売上", "販売", "金額", "在庫", "確保", "担当", "自分", "会社", "得意先", "取引先",
         "前年", "直近", "売れ数", "数量", "商品別", "会社別", "得意先別", "月別", "防災", "緊急", "新商品", "提案",
         "ダンボール", "段ボール", "ストッカー", "アラーム", "ライト", "トイレ", "ブザー", "チェッカー",
     }
+    base_stop_hira = {_to_hiragana_norm(w) for w in base_stop_words}
     scored = []
     seen_orig = set()
+    matched_alias_tokens = []
+
+    def _record_alias_token(hira_key):
+        if not hira_key:
+            return
+        if hira_key not in matched_alias_tokens:
+            matched_alias_tokens.append(hira_key)
+        # クエリ中のカタカナ表記も同時に剥がせるようカタカナ版も記録
+        kata_key = "".join(chr(ord(ch) + 0x60) if 0x3041 <= ord(ch) <= 0x3096 else ch for ch in hira_key)
+        if kata_key and kata_key not in matched_alias_tokens:
+            matched_alias_tokens.append(kata_key)
+
+    def _is_bounded_hira(hira_token):
+        if not hira_token:
+            return False
+        if len(hira_token) >= 5:
+            return True
+        if _is_bounded_customer_match(q_nfkc_orig, hira_token):
+            return True
+        kata_t = "".join(chr(ord(ch) + 0x60) if 0x3041 <= ord(ch) <= 0x3096 else ch for ch in hira_token)
+        return _is_bounded_customer_match(q_nfkc_orig, kata_t)
+
     for orig in (all_customers or []):
         o_str = str(orig or "").strip()
         if not o_str or o_str in seen_orig:
@@ -486,6 +640,51 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
             scored.append((600 + len(c_core), o_str))
         elif c_base and len(c_base) >= 3 and c_base not in base_stop_words and c_base in q_norm and _is_bounded_customer_match(q_nfkc_orig, c_base):
             scored.append((550 + len(c_base), o_str))
+        else:
+            # カタカナ⇔ひらがな統一照合（例：「あまぞんべんだー」⇔「アマゾンベンダー」）
+            c_hira = _to_hiragana_norm(c_core)
+            if len(c_hira) >= 3 and c_hira not in base_stop_hira and c_hira in q_hira and _is_bounded_hira(c_hira):
+                scored.append((520 + len(c_hira), o_str))
+                _record_alias_token(c_hira)
+
+    # order_r（マスター）.xlsx のカナ列辞書からの解決
+    if isinstance(cust_kana_alias_map, dict) and cust_kana_alias_map:
+        for k_hira, target_names in cust_kana_alias_map.items():
+            kh = _to_hiragana_norm(k_hira)
+            if len(kh) < 2 or kh in base_stop_hira or kh not in q_hira:
+                continue
+            if not _is_bounded_hira(kh):
+                continue
+            for t_nm in (target_names or []):
+                t_s = str(t_nm or "").strip()
+                if not t_s:
+                    continue
+                if t_s in seen_orig:
+                    scored.append((580 + len(kh), t_s))
+                    _record_alias_token(kh)
+                else:
+                    t_core = _strip_corp_suffix(_norm_text_for_match(t_s))
+                    if len(t_core) >= 2:
+                        for orig in seen_orig:
+                            if t_core in _strip_corp_suffix(_norm_text_for_match(orig)):
+                                scored.append((540 + len(kh), orig))
+                                _record_alias_token(kh)
+
+    # 主要得意先の読み別名辞書（例：「マルキン」→「丸金」→「丸金株式会社」）からの解決
+    for alias_hira, kanji_hints in _DEFAULT_CUSTOMER_KANA_ALIASES.items():
+        if len(alias_hira) < 2 or alias_hira in base_stop_hira or alias_hira not in q_hira:
+            continue
+        if not _is_bounded_hira(alias_hira):
+            continue
+        for khint in kanji_hints:
+            hc = _strip_corp_suffix(_norm_text_for_match(khint))
+            if len(hc) < 2:
+                continue
+            for orig in seen_orig:
+                c_core = _strip_corp_suffix(_norm_text_for_match(orig))
+                if hc in c_core:
+                    scored.append((560 + len(alias_hira) - abs(len(c_core) - len(hc)) * 0.05, orig))
+                    _record_alias_token(alias_hira)
 
     if not scored:
         q_nfkc = unicodedata.normalize("NFKC", str(query or ""))
@@ -529,7 +728,18 @@ def _extract_customers_from_query(query, all_customers, product_name_norms=None)
             seen_out.add(name)
         if len(out) >= 10:
             break
-    return out
+    return out, matched_alias_tokens
+
+
+def _extract_customers_from_query(query, all_customers, product_name_norms=None, cust_kana_alias_map=None):
+    """クエリ文から取引先名候補を長さ優先・完全一致・括弧除去・カナ統一照合で抽出する純粋関数"""
+    custs, _ = _extract_customers_with_matched_tokens(
+        query,
+        all_customers,
+        product_name_norms=product_name_norms,
+        cust_kana_alias_map=cust_kana_alias_map,
+    )
+    return custs
 
 
 _QUERY_STOP_PHRASES = sorted([
@@ -1064,6 +1274,7 @@ def parse_sales_query(
     override_sku="",
     prev_context=None,
     jan_master_dict=None,
+    cust_kana_alias_map=None,
 ):
     """営業スタッフの日本語指示を構造化コマンドへ変換する純粋関数（マルチターン深掘り引き継ぎ＆JAN直接検索対応）"""
     q_orig = unicodedata.normalize("NFKC", str(query or "")).strip()
@@ -1117,11 +1328,15 @@ def parse_sales_query(
             exact_skus.append(_jsk)
     if override_sku:
         exact_skus = [override_sku] + [s for s in exact_skus if s != override_sku]
-    matched_customers = (
-        [override_customer]
-        if override_customer
-        else _extract_customers_from_query(q, all_customers, product_name_norms=product_name_norms)
-    )
+    if override_customer:
+        matched_customers, _cust_alias_strip_tokens = [override_customer], []
+    else:
+        matched_customers, _cust_alias_strip_tokens = _extract_customers_with_matched_tokens(
+            q,
+            all_customers,
+            product_name_norms=product_name_norms,
+            cust_kana_alias_map=cust_kana_alias_map,
+        )
     staff = _extract_staff_from_query(q, all_staffs, active_bookmark_staff=active_bookmark_staff)
     raise_pct = _extract_raise_pct(q)
     metric_filters = _extract_metric_filters(q)
@@ -1192,7 +1407,7 @@ def parse_sales_query(
         prefix_skus=prefix_skus,
         matched_customers=matched_customers,
         staff=staff,
-        extra_strip_tokens=list(_partial_strip_tokens) + list(jan_tokens) + ["JAN", "jan", "JANコード", "janコード"],
+        extra_strip_tokens=list(_partial_strip_tokens) + list(jan_tokens) + list(_cust_alias_strip_tokens) + ["JAN", "jan", "JANコード", "janコード"],
     )
     if jan_notes:
         resolution_notes = list(jan_notes) + list(resolution_notes or [])

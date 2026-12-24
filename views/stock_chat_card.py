@@ -331,14 +331,88 @@ def _format_kakuho_warehouse_short(val):
     return s
 
 
+def format_kakuho_kubun_label(val):
+    """確保明細の倉庫名から区分（弥生／スマレジ）ラベルを生成する純粋関数"""
+    s = str(val or "").strip()
+    if "スマレジ" in s:
+        if "1課" in s or "１課" in s:
+            return "スマレジ(1課)"
+        if "2課" in s or "２課" in s:
+            return "スマレジ(2課)"
+        return "スマレジ"
+    return "弥生"
+
+
+def build_single_sku_kakuho_display_df(active_kakuho_df):
+    """
+    単一品番の確保明細モーダル用：商品コード・商品名を省き、
+    『得意先名・確保残数・担当者・区分・受注日』の5列順へ整形する純粋関数。
+    """
+    out_cols = ["得意先名", "確保残数", "担当者", "区分", "受注日"]
+    if active_kakuho_df is None or active_kakuho_df.empty:
+        return pd.DataFrame(columns=out_cols)
+    rows = []
+    for _, r in active_kakuho_df.iterrows():
+        wh_raw = r.get("倉庫", r.get("倉庫名", ""))
+        qty_v = int(clean_num(r.get("確保残数", r.get("数量", 0))))
+        rows.append({
+            "得意先名": str(r.get("得意先名", "") or "").strip(),
+            "確保残数": qty_v,
+            "担当者": str(r.get("担当者", r.get("担当者名", "")) or "").strip(),
+            "区分": format_kakuho_kubun_label(wh_raw),
+            "受注日": str(r.get("受注日", "") or "").strip(),
+        })
+    return pd.DataFrame(rows, columns=out_cols)
+
+
+def _build_mobile_kakuho_cards_html(disp_df, raw_df=None):
+    """幅375pxのiPhone向け：横スクロールなしで1件2行で見やすく表示する確保明細カードHTML"""
+    if disp_df is None or disp_df.empty:
+        return ""
+    notes_list = []
+    if raw_df is not None and not raw_df.empty and "備考" in raw_df.columns:
+        notes_list = [str(v or "").strip() for v in raw_df["備考"].tolist()]
+    cards = []
+    for idx, (_, r) in enumerate(disp_df.iterrows()):
+        cust = _esc_1line(r.get("得意先名", "") or "-")
+        qty_v = int(clean_num(r.get("確保残数", 0)))
+        staff = _esc_1line(r.get("担当者", "") or "-")
+        kubun = str(r.get("区分", "") or "弥生")
+        ord_dt = _esc_1line(r.get("受注日", "") or "-")
+        is_sm = "スマレジ" in kubun
+        kb_bg = "#fff7ed" if is_sm else "#eff6ff"
+        kb_bd = "#fdba74" if is_sm else "#93c5fd"
+        kb_tx = "#c2410c" if is_sm else "#1d4ed8"
+        note_s = _esc_1line(notes_list[idx]) if idx < len(notes_list) else ""
+        note_html = (
+            f"<div style='font-size:11px; color:#64748b; margin-top:3px; word-break:break-word;'>📝 {note_s[:60]}</div>"
+            if note_s else ""
+        )
+        cards.append(
+            f"<div style='background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:8px 10px; margin-bottom:6px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; gap:8px;'>"
+            f"<div style='font-size:13.5px; font-weight:800; color:#0f172a; min-width:0; word-break:break-word;'>{cust}</div>"
+            f"<div style='font-size:15px; font-weight:900; color:#dc2626; white-space:nowrap;'>{qty_v:,} 個</div>"
+            f"</div>"
+            f"<div style='display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:4px; font-size:11.5px; color:#334155;'>"
+            f"<span style='background:{kb_bg}; border:1px solid {kb_bd}; color:{kb_tx}; font-weight:800; padding:1px 7px; border-radius:999px; font-size:11px;'>{_esc_1line(kubun)}</span>"
+            f"<span>👤 {staff}</span>"
+            f"<span>📅 {ord_dt}</span>"
+            f"</div>"
+            f"{note_html}"
+            f"</div>"
+        )
+    return f"<div style='max-height:420px; overflow-y:auto; padding-right:2px;'>{''.join(cards)}</div>"
+
+
 def _build_compact_kakuho_table_html(df_k, max_h=440):
     """在庫確保明細POP用：横スクロールなしで1ページに全項目が収まる見やすいHTMLテーブルを生成する"""
     if df_k is None or df_k.empty:
         return ""
     cols = list(df_k.columns)
-    nowrap_cols = {"商品コード", "受注日", "受注番号", "担当者", "倉庫", "確保残数", "納入期日"}
+    nowrap_cols = {"商品コード", "受注日", "受注番号", "担当者", "倉庫", "区分", "確保残数", "納入期日"}
     right_cols = {"確保残数"}
-    center_cols = {"受注日", "受注番号", "担当者", "倉庫", "納入期日"}
+    center_cols = {"受注日", "受注番号", "担当者", "倉庫", "区分", "納入期日"}
 
     th_cells = []
     for c in cols:
@@ -425,27 +499,31 @@ def _extract_yayoi_kakuho_df(yayoi_kakuho_df, target_skus, jan_title_dict=None):
     return sub_k_df[[c for c in kakuho_cols_with_sku if c in sub_k_df.columns]]
 
 
-@st.dialog("🔒 在庫確保明細（弥生・スマレジ｜誰の確保か）", width="large")
-def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho_qty, all_kakuho_df=None, all_skus=None, render_universal_table_fn=None):
+@st.dialog("🔒 在庫確保明細", width="large")
+def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho_qty, all_kakuho_df=None, all_skus=None, render_universal_table_fn=None, is_mobile_view=False):
     st.markdown(
         "<style>"
-        "div[data-testid='stDialog'] div[role='dialog'] { width: min(1180px, 95vw) !important; max-width: min(1180px, 95vw) !important; }"
+        "div[data-testid='stDialog'] div[role='dialog'] { width: min(1180px, 96vw) !important; max-width: min(1180px, 96vw) !important; }"
         "</style>",
         unsafe_allow_html=True,
     )
     _brk_p = split_kakuho_breakdown_for_sku(active_kakuho_df, sku_code, total_kakuho_qty=total_kakuho_qty)
-    _dept_p = format_smaregi_dept_breakdown_text(_brk_p, compact=False)
+    _dept_p = format_smaregi_dept_breakdown_text(_brk_p, compact=is_mobile_view)
     _dept_p_sfx = f"［{_dept_p}］" if _dept_p else ""
     _brk_txt = (
-        f"（弥生：<b>{_brk_p['yayoi_only_qty']:,} 個</b> ／ スマレジ在庫確保：<b>{_brk_p['smaregi_qty']:,} 個</b>{_dept_p_sfx}）"
+        f"（弥生:{_brk_p['yayoi_only_qty']:,} ／ スマレジ:{_brk_p['smaregi_qty']:,}{_dept_p_sfx}）"
         if _brk_p["smaregi_qty"] > 0
         else ""
     )
     short_hdr_name = _shorten_kakuho_prod_name(prod_name, sku_code=sku_code)
+    _hdr_pad = "9px 11px" if is_mobile_view else "12px 16px"
+    _hdr_f1 = "14px" if is_mobile_view else "16.5px"
+    _hdr_f2 = "13.5px" if is_mobile_view else "16px"
+    _hdr_num = "15px" if is_mobile_view else "17px"
     st.markdown(
-        f"<div style='background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:12px 16px; margin-bottom:10px;'>"
-        f"<div style='font-size:16.5px; font-weight:900; color:#991b1b; line-height:1.4;'>📦 {_esc_1line(sku_code)}　{_esc_1line(short_hdr_name)}</div>"
-        f"<div style='font-size:16px; font-weight:700; color:#7f1d1d; margin-top:6px; line-height:1.5;'>在庫確保数合計：<b style='font-size:17px; color:#b91c1c;'>{int(total_kakuho_qty):,} 個</b>{_brk_txt} ｜ 該当明細：<b>{len(active_kakuho_df):,} 件</b></div>"
+        f"<div style='background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:{_hdr_pad}; margin-bottom:8px;'>"
+        f"<div style='font-size:{_hdr_f1}; font-weight:900; color:#991b1b; line-height:1.35; word-break:break-word;'>📦 {_esc_1line(sku_code)}　{_esc_1line(short_hdr_name)}</div>"
+        f"<div style='font-size:{_hdr_f2}; font-weight:700; color:#7f1d1d; margin-top:4px; line-height:1.45;'>確保計：<b style='font-size:{_hdr_num}; color:#b91c1c;'>{int(total_kakuho_qty):,} 個</b>{_brk_txt} ｜ <b>{len(active_kakuho_df):,} 件</b></div>"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -453,7 +531,11 @@ def _show_yayoi_kakuho_popup(sku_code, prod_name, active_kakuho_df, total_kakuho
         _st_txt = " ／ ".join(f"{x['得意先名']}({x['数量']:,}個・{x['理由']})" for x in _brk_p["stale_items"][:5])
         st.warning(f"⏰ **長期確保・期日超過注意（スマレジ在庫確保）**：{_st_txt}。出荷済みやキャンセルの戻し忘れがないかご確認ください。")
     if active_kakuho_df is not None and not active_kakuho_df.empty:
-        st.markdown(_build_compact_kakuho_table_html(active_kakuho_df, max_h=420), unsafe_allow_html=True)
+        single_disp_df = build_single_sku_kakuho_display_df(active_kakuho_df)
+        if is_mobile_view:
+            st.markdown(_build_mobile_kakuho_cards_html(single_disp_df, raw_df=active_kakuho_df), unsafe_allow_html=True)
+        else:
+            st.markdown(_build_compact_kakuho_table_html(single_disp_df, max_h=420), unsafe_allow_html=True)
     else:
         st.info(f"現在 **{sku_code}** の在庫確保明細（弥生・スマレジ）はありません。")
 
@@ -759,6 +841,7 @@ def render_instant_stock_chat_card(
                 all_kakuho_df=sub_k_df,
                 all_skus=skus,
                 render_universal_table_fn=render_universal_table_fn,
+                is_mobile_view=is_mobile_view,
             )
 
     # 対策①：弥生確保 ⇄ スマレジ発送待ち かぶり注意警告（安全側表示）
@@ -912,6 +995,7 @@ def render_clickable_inventory_table_with_kakuho_popup(
     render_universal_table_fn=None,
     max_h=340,
     comp_key="ai_inv_tbl_kakuho",
+    is_mobile_view=False,
 ):
     """
     ヒット品番の在庫・発注検討一覧表を描画し、「弥生確保数」列の数値（>0）をクリックすると
@@ -996,4 +1080,5 @@ def render_clickable_inventory_table_with_kakuho_popup(
                 all_kakuho_df=None,
                 all_skus=[clicked_sku],
                 render_universal_table_fn=render_universal_table_fn,
+                is_mobile_view=is_mobile_view,
             )

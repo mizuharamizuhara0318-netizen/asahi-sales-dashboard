@@ -7801,6 +7801,7 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "member_default_min_map": member_default_min_map,
         "rank_price_master_map": rank_price_master_map,
         "est_cust_rank_map": est_cust_rank_map,
+        "customer_master_df": customer_master_df,
         "est_cust_options": est_cust_options,
         "member_group_master_dict": member_group_master_dict,
         "lotmember_sku_meta_dict": lotmember_sku_meta_dict,
