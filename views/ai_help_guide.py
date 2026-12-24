@@ -118,21 +118,21 @@ def _build_flow_html(steps):
         title = _html.escape(str(stp.get("title", "")))
         desc = _html.escape(str(stp.get("desc", "")))
         parts.append(
-            f"<div style='flex:1; min-width:190px; background:{bg}; border:1.5px solid {bd}; "
-            f"border-radius:11px; padding:14px 16px; box-sizing:border-box;'>"
-            f"<div style='display:inline-block; background:{bd}; color:#ffffff; font-size:13px; "
-            f"font-weight:800; padding:3px 10px; border-radius:999px; margin-bottom:7px;'>{badge}</div>"
-            f"<div style='font-size:16.5px; font-weight:800; color:{tc}; margin-bottom:6px; line-height:1.4;'>{title}</div>"
-            f"<div style='font-size:14.5px; color:#1e293b; line-height:1.6;'>{desc}</div>"
+            f"<div style='flex:1; min-width:220px; background:{bg}; border:2px solid {bd}; "
+            f"border-radius:12px; padding:16px 18px; box-sizing:border-box;'>"
+            f"<div style='display:inline-block; background:{bd}; color:#ffffff; font-size:14.5px; "
+            f"font-weight:800; padding:4px 12px; border-radius:999px; margin-bottom:8px;'>{badge}</div>"
+            f"<div style='font-size:18.5px; font-weight:800; color:{tc}; margin-bottom:7px; line-height:1.4;'>{title}</div>"
+            f"<div style='font-size:16px; color:#0f172a; line-height:1.65; font-weight:500;'>{desc}</div>"
             f"</div>"
         )
         if i < len(steps) - 1:
             parts.append(
                 "<div style='display:flex; align-items:center; justify-content:center; "
-                "font-size:22px; font-weight:900; color:#64748b; padding:0 3px;'>➜</div>"
+                "font-size:24px; font-weight:900; color:#64748b; padding:0 4px;'>➜</div>"
             )
     return (
-        "<div style='display:flex; flex-wrap:wrap; align-items:stretch; gap:8px; margin:10px 0 14px 0;'>"
+        "<div style='display:flex; flex-wrap:wrap; align-items:stretch; gap:10px; margin:12px 0 16px 0;'>"
         + "".join(parts)
         + "</div>"
     )
@@ -153,14 +153,14 @@ def _get_topic_spec(topic_id):
             ],
             "mockup_html": """
             <div style="background:#f8fafc; border:1.5px solid #cbd5e1; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-              <div style="font-size:16px; font-weight:800; color:#0f172a; margin-bottom:8px;">🖥️ 画面構成ミニ図解（🧮 簡易見積＆利益シミュレーター）</div>
+              <div style="font-size:18.5px; font-weight:800; color:#0f172a; margin-bottom:8px;">🖥️ 画面構成ミニ図解（🧮 簡易見積＆利益シミュレーター）</div>
               <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
                 <span style="background:#1e3a8a; color:#fff; padding:6px 13px; border-radius:7px; font-size:14px; font-weight:700;">① 新規見積作成・シミュレーター</span>
                 <span style="background:#15803d; color:#fff; padding:6px 13px; border-radius:7px; font-size:14px; font-weight:700;">② 加盟店価格登録用CSV作成</span>
                 <span style="background:#c2410c; color:#fff; padding:6px 13px; border-radius:7px; font-size:14px; font-weight:700;">③ 保存済み見積一覧・スマレジ注文CSV出力</span>
                 <span style="background:#7e22ce; color:#fff; padding:6px 13px; border-radius:7px; font-size:14px; font-weight:700;">④ 特価＆バイヤー提案スタジオ</span>
               </div>
-              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(265px, 1fr)); gap:10px; font-size:14.5px; line-height:1.75;">
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); gap:10px; font-size:16.5px; line-height:1.85;">
                 <div style="background:#fff; border:1px solid #bfdbfe; border-radius:9px; padding:12px 14px;">
                   <b style="color:#1d4ed8;">📌 まず迷ったらココ</b><br>
                   ・お客様に見積書を出す → <b>タブ①</b><br>
@@ -217,21 +217,21 @@ def _get_topic_spec(topic_id):
             ],
             "mockup_html": """
             <div style="background:#f8fafc; border:1.5px solid #93c5fd; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-              <div style="font-size:16px; font-weight:800; color:#1e3a8a; margin-bottom:8px;">🖥️ 新規見積タブの画面レイアウト図解（上から順に操作するだけ）</div>
-              <div style="background:#eff6ff; border:1px dashed #3b82f6; border-radius:8px; padding:12px 15px; margin-bottom:9px; font-size:14.5px; line-height:1.7;">
+              <div style="font-size:18.5px; font-weight:800; color:#1e3a8a; margin-bottom:8px;">🖥️ 新規見積タブの画面レイアウト図解（上から順に操作するだけ）</div>
+              <div style="background:#eff6ff; border:1px dashed #3b82f6; border-radius:8px; padding:12px 15px; margin-bottom:9px; font-size:16.5px; line-height:1.8;">
                 <b>① 💬 言葉入力 ＆ メール/LINE丸ごとコピペバー</b>（最上部）<br>
                 <span style="color:#475569;">取引先からのメール本文をそのまま貼り付け → <b>「📝 見積にセット」</b> または <b>「📦 一括在庫チェック」</b></span>
               </div>
-              <div style="background:#ecfeff; border:1px dashed #06b6d4; border-radius:8px; padding:12px 15px; margin-bottom:9px; font-size:14.5px; line-height:1.7;">
+              <div style="background:#ecfeff; border:1px dashed #06b6d4; border-radius:8px; padding:12px 15px; margin-bottom:9px; font-size:16.5px; line-height:1.8;">
                 <b>② 📥 万能Excel / CSV 自動取込</b>（折り畳みバー）<br>
                 <span style="color:#475569;">先方フォーマットの注文書/見積依頼Excelをドロップ → 列を自動判定（ズレていれば1クリック補正＆会社別プリセット保存）</span>
               </div>
-              <div style="background:#fffbeb; border:1px solid #f59e0b; border-radius:8px; padding:12px 15px; margin-bottom:9px; font-size:14.5px; line-height:1.7;">
+              <div style="background:#fffbeb; border:1px solid #f59e0b; border-radius:8px; padding:12px 15px; margin-bottom:9px; font-size:16.5px; line-height:1.8;">
                 <b>③ 🎨 カラー選択POP ＆ ⚠️ ¥99,999 過去単価ガイド</b>（該当行がある時だけ自動表示）<br>
                 <span style="color:#92400e;">・<code>ABO-08</code> 等の親品番 → ポップアップで色と数量をチェック<br>
                 ・ロット/ランク未登録の <code>¥99,999</code> → 過去見積・過去売上単価を1クリック採用</span>
               </div>
-              <div style="background:#f0fdf4; border:1px solid #22c55e; border-radius:8px; padding:12px 15px; font-size:14.5px; line-height:1.7;">
+              <div style="background:#f0fdf4; border:1px solid #22c55e; border-radius:8px; padding:12px 15px; font-size:16.5px; line-height:1.8;">
                 <b>④ 📊 見積明細エディタ ＆ 粗利サマリー → 💾 保存 ／ 📥 見積書Excel（角印付）</b><br>
                 <span style="color:#166534;">単価・数量・掛率を微調整して粗利率を確認 → 保存しておくと「タブ③」からいつでも再編集＆スマレジ注文CSV出力可能！</span>
               </div>
@@ -277,15 +277,15 @@ def _get_topic_spec(topic_id):
             ],
             "mockup_html": """
             <div style="background:#f8fafc; border:1.5px solid #86efac; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-              <div style="font-size:16px; font-weight:800; color:#166534; margin-bottom:8px;">🖥️ 現行単価の自動判定ルール ＆ 安全チェック図解</div>
-              <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:10px; font-size:14.5px; line-height:1.7;">
+              <div style="font-size:18.5px; font-weight:800; color:#166534; margin-bottom:8px;">🖥️ 現行単価の自動判定ルール ＆ 安全チェック図解</div>
+              <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:10px; font-size:16.5px; line-height:1.8;">
                 <span style="background:#dbeafe; border:1px solid #3b82f6; color:#1e3a8a; padding:4px 9px; border-radius:6px; font-weight:700;">① ロット単価（最優先）→ <b>u（更新）</b></span>
                 <span style="font-weight:800; color:#64748b;">＞</span>
                 <span style="background:#fef3c7; border:1px solid #f59e0b; color:#92400e; padding:4px 9px; border-radius:6px; font-weight:700;">② ランク価格（ロット未登録）→ <b>n（新規）</b></span>
                 <span style="font-weight:800; color:#64748b;">＞</span>
                 <span style="background:#fee2e2; border:1px solid #ef4444; color:#991b1b; padding:4px 9px; border-radius:6px; font-weight:700;">③ 99999（どこにも登録無し）→ <b>n（新規）</b></span>
               </div>
-              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(255px, 1fr)); gap:10px; font-size:14.5px; line-height:1.75;">
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(340px, 1fr)); gap:10px; font-size:16.5px; line-height:1.85;">
                 <div style="background:#fef2f2; border:1px solid #fca5a5; border-radius:8px; padding:7px 9px; color:#991b1b;">
                   <b>🚨 原価割れアラート</b><br>新単価 ＜ 仕入原価 の行を赤く警告（赤字登録を防止）
                 </div>
@@ -337,8 +337,8 @@ def _get_topic_spec(topic_id):
             ],
             "mockup_html": """
             <div style="background:#f8fafc; border:1.5px solid #60a5fa; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-              <div style="font-size:16px; font-weight:800; color:#1e3a8a; margin-bottom:8px;">🖥️ 変換イメージ図解（貼り付けた文章 → 自動でCSV行へ変換）</div>
-              <div style="display:grid; grid-template-columns:1fr auto 1.35fr; gap:8px; align-items:center; font-size:14.5px; line-height:1.75;">
+              <div style="font-size:18.5px; font-weight:800; color:#1e3a8a; margin-bottom:8px;">🖥️ 変換イメージ図解（貼り付けた文章 → 自動でCSV行へ変換）</div>
+              <div style="display:grid; grid-template-columns:1fr auto 1.35fr; gap:8px; align-items:center; font-size:16.5px; line-height:1.85;">
                 <div style="background:#fff; border:1px solid #cbd5e1; border-radius:9px; padding:12px 14px; font-family:monospace; color:#334155;">
                   和気産業<br>
                   ABO-2830A 320円<br>
@@ -393,8 +393,8 @@ def _get_topic_spec(topic_id):
             ],
             "mockup_html": """
             <div style="background:#f8fafc; border:1.5px solid #fdba74; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-              <div style="font-size:16px; font-weight:800; color:#9a3412; margin-bottom:8px;">🖥️ タブ③「保存済み見積一覧・スマレジ注文CSV出力」でできること</div>
-              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(265px, 1fr)); gap:10px; font-size:14.5px; line-height:1.75;">
+              <div style="font-size:18.5px; font-weight:800; color:#9a3412; margin-bottom:8px;">🖥️ タブ③「保存済み見積一覧・スマレジ注文CSV出力」でできること</div>
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); gap:10px; font-size:16.5px; line-height:1.85;">
                 <div style="background:#fff; border:1px solid #bfdbfe; border-radius:9px; padding:12px 14px;">
                   <b style="color:#1d4ed8;">📂 保存済み見積の管理</b><br>
                   ・<b>呼び出して再編集</b>：タブ①へ明細を丸ごと復元<br>
@@ -454,8 +454,8 @@ def _get_topic_spec(topic_id):
             ],
             "mockup_html": """
             <div style="background:#f8fafc; border:1.5px solid #6ee7b7; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-              <div style="font-size:16px; font-weight:800; color:#065f46; margin-bottom:8px;">🖥️ 在庫即答カード「上段4箱 ＋ 下段2箱」の見方図解</div>
-              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:6px; margin-bottom:10px; font-size:14.5px; line-height:1.65;">
+              <div style="font-size:18.5px; font-weight:800; color:#065f46; margin-bottom:8px;">🖥️ 在庫即答カード「上段4箱 ＋ 下段2箱」の見方図解</div>
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:6px; margin-bottom:10px; font-size:16px; line-height:1.7;">
                 <div style="background:#eff6ff; border:1px solid #93c5fd; border-radius:9px; padding:11px 13px;">
                   <b style="color:#1e3a8a;">① 🏭 ロジザード在庫</b><br>朝基準の出荷可能数（青山／名古屋別）
                 </div>
@@ -469,7 +469,7 @@ def _get_topic_spec(topic_id):
                   <b style="color:#7e22ce;">④ 🔍 未検品在庫</b><br>入庫済だが検品待ちの在庫数
                 </div>
               </div>
-              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px; font-size:14.5px; line-height:1.75;">
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:10px; font-size:16.5px; line-height:1.85;">
                 <div style="background:#f0fdf4; border:1.5px solid #22c55e; border-radius:9px; padding:12px 14px;">
                   <b style="color:#15803d;">✅ フリー在庫数（今すぐ出荷できる目安）</b><br>
                   計算式：<code>ロジ在庫 − スマレジ差引 − 弥生確保</code><br>
@@ -521,8 +521,8 @@ def _get_topic_spec(topic_id):
         ],
         "mockup_html": """
         <div style="background:#f8fafc; border:1.5px solid #93c5fd; border-radius:12px; padding:16px 18px; margin:8px 0 14px 0;">
-          <div style="font-size:16px; font-weight:800; color:#0f172a; margin-bottom:8px;">🖥️ このチャットで聞ける早見マップ（全4カテゴリ）</div>
-          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px; font-size:14.5px; line-height:1.75;">
+          <div style="font-size:18.5px; font-weight:800; color:#0f172a; margin-bottom:8px;">🖥️ このチャットで聞ける早見マップ（全4カテゴリ）</div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:10px; font-size:16.5px; line-height:1.85;">
             <div style="background:#fff; border:1px solid #a7f3d0; border-radius:9px; padding:12px 14px;">
               <b style="color:#047857;">🏭 ① 在庫・確保・入荷・JAN</b><br>
               ・<code>2830 500個いける？</code>（うろ覚えOK）<br>
@@ -659,10 +659,12 @@ def render_help_guide_panel(res, act_idx=0):
                         st.session_state["_ai_pending_fresh"] = True
                         st.rerun()
 
-    # 図解カード内のコード文字をクッキリ読みやすくする軽量スタイル
+    # 図解カード・早見マップ・コード文字を大きくクッキリ見やすくする専用スタイル（Streamlit標準のcode縮小を完全上書き）
     st.markdown(
         "<style>"
-        "div[data-testid='stMarkdownContainer'] code { font-size: 13.5px; }"
+        ".ai-hg-wrap { font-size: 16.5px !important; color: #0f172a !important; }"
+        ".ai-hg-wrap b { font-size: 17.5px !important; }"
+        ".ai-hg-wrap code { font-size: 16px !important; background: #e2e8f0 !important; color: #0f172a !important; padding: 3px 8px !important; border-radius: 5px !important; font-weight: 700 !important; display: inline-block !important; margin: 2px 0 !important; }"
         "</style>",
         unsafe_allow_html=True,
     )
@@ -672,10 +674,10 @@ def render_help_guide_panel(res, act_idx=0):
     with h_c1:
         st.markdown(
             f"<div style='background:linear-gradient(90deg,#1e3a8a,#0369a1); color:#fff; "
-            f"border-radius:11px; padding:16px 20px; margin:6px 0 10px 0;'>"
-            f"<div style='font-size:13.5px; font-weight:700; color:#bae6fd;'>{_html.escape(spec.get('badge', '📖 操作ガイド'))}</div>"
-            f"<div style='font-size:21px; font-weight:800; margin-top:4px; line-height:1.35;'>{_html.escape(spec.get('title', ''))}</div>"
-            f"<div style='font-size:15px; color:#e0f2fe; margin-top:6px; line-height:1.55;'>{_html.escape(spec.get('lead', ''))}</div>"
+            f"border-radius:12px; padding:18px 22px; margin:6px 0 12px 0;'>"
+            f"<div style='font-size:14.5px; font-weight:700; color:#bae6fd;'>{_html.escape(spec.get('badge', '📖 操作ガイド'))}</div>"
+            f"<div style='font-size:23px; font-weight:800; margin-top:4px; line-height:1.35;'>{_html.escape(spec.get('title', ''))}</div>"
+            f"<div style='font-size:16.5px; color:#e0f2fe; margin-top:6px; line-height:1.6;'>{_html.escape(spec.get('lead', ''))}</div>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -698,7 +700,7 @@ def render_help_guide_panel(res, act_idx=0):
 
     # 4) 画面イメージ＆仕組みのミニ図解HTML
     if spec.get("mockup_html"):
-        st.markdown(spec["mockup_html"], unsafe_allow_html=True)
+        st.markdown(f"<div class='ai-hg-wrap'>{spec['mockup_html']}</div>", unsafe_allow_html=True)
 
     # 5) 詳しい手順 ＆ コピペ入力例
     for sec in (spec.get("sections") or []):
@@ -715,10 +717,10 @@ def render_help_guide_panel(res, act_idx=0):
         with st.expander(f"❓ よくある質問・つまずき対策（{len(qa_list)}件）", expanded=True):
             for q_txt, a_txt in qa_list:
                 st.markdown(
-                    f"<div style='background:#fffbeb; border-left:4px solid #f59e0b; border-radius:7px; "
-                    f"padding:11px 15px; margin-bottom:8px; font-size:15px; line-height:1.65;'>"
+                    f"<div style='background:#fffbeb; border-left:4px solid #f59e0b; border-radius:8px; "
+                    f"padding:13px 16px; margin-bottom:9px; font-size:16.5px; line-height:1.7;'>"
                     f"<div style='font-weight:800; color:#92400e;'>{_html.escape(q_txt)}</div>"
-                    f"<div style='color:#1e293b; margin-top:4px;'>A. {_html.escape(a_txt)}</div>"
+                    f"<div style='color:#0f172a; margin-top:5px;'>A. {_html.escape(a_txt)}</div>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )

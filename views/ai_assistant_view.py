@@ -206,22 +206,23 @@ def render_ai_assistant_view(ctx):
                 _prop_cache_box["items"] = []
         return _prop_cache_box["items"]
 
-    st.markdown(
-        """
-        <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a,#0369a1); color:#fff; padding:14px 18px; border-radius:12px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <div>
-                <div style="font-size:19px; font-weight:800;">🤖 AI営業アシスタント（在庫・売上・提案サポート）</div>
-                <div style="font-size:12px; color:#e0f2fe; margin-top:3px;">
-                    売上・在庫・登録単価から即座に検索・確認・資料作成（社外送信ゼロ）
+    if not is_mobile_view:
+        st.markdown(
+            """
+            <div style="background:linear-gradient(90deg,#0f172a,#1e3a8a,#0369a1); color:#fff; padding:14px 18px; border-radius:12px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>
+                    <div style="font-size:19px; font-weight:800;">🤖 AI営業アシスタント（在庫・売上・提案サポート）</div>
+                    <div style="font-size:12px; color:#e0f2fe; margin-top:3px;">
+                        売上・在庫・登録単価から即座に検索・確認・資料作成（社外送信ゼロ）
+                    </div>
+                </div>
+                <div style="background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.35); border-radius:999px; padding:4px 12px; font-size:11.5px; font-weight:700; color:#f0f9ff;">
+                    🔒 社内専用・確定データ集計
                 </div>
             </div>
-            <div style="background:rgba(255,255,255,0.18); border:1px solid rgba(255,255,255,0.35); border-radius:999px; padding:4px 12px; font-size:11.5px; font-weight:700; color:#f0f9ff;">
-                🔒 社内専用・確定データ集計
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
 
     sku_norm_pairs, pname_norm_pairs, all_prod_norms = _build_ai_search_index_cached(
         len(df), len(jan_title_dict or {}), len(logi_inv_map or {}), df, jan_title_dict, logi_inv_map
@@ -262,7 +263,15 @@ def render_ai_assistant_view(ctx):
 
     # スマホ直通 `?view=stock&mobile=1` またはクイック在庫チャットモード表示
     is_stock_quick_mode = bool(st.session_state.get("_ai_stock_quick_mode")) or is_mobile_view
-    if is_stock_quick_mode:
+    if is_mobile_view:
+        st.markdown(
+            f"<div style='background:#ecfdf5; border:1px solid #6ee7b7; border-radius:9px; padding:7px 10px; font-size:12px; color:#065f46; margin-bottom:6px; line-height:1.45;'>"
+            f"🎤 <b>音声入力OK</b>：キーボード右下🎤で「<code>ABO 2830 500個いける？</code>」「<code>要発注の商品ある？</code>」と話すだけ<br>"
+            f"<span style='font-size:10.5px;'>📡 {freshness_info.get('summary_line', '')}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    elif is_stock_quick_mode:
         sq1, sq2 = st.columns([3.5, 1.1])
         with sq1:
             st.markdown(
@@ -289,27 +298,29 @@ def render_ai_assistant_view(ctx):
     if st.session_state.get("ai_view_ui_mode_v1") not in (_UI_MODE_CHAT, _UI_MODE_COCKPIT):
         st.session_state["ai_view_ui_mode_v1"] = _UI_MODE_COCKPIT
 
-    _mcol1, _mcol2, _mcol3 = st.columns([3.2, 1.35, 1.15])
-    with _mcol1:
-        _cur_ui_mode = st.radio(
-            "表示スタイル切替",
-            [_UI_MODE_COCKPIT, _UI_MODE_CHAT],
-            horizontal=True,
-            key="ai_view_ui_mode_v1",
-            label_visibility="collapsed",
-        )
-    with _mcol2:
-        if st.button("📖 使い方・見積ガイド", key="ai_open_help_guide_top_btn", use_container_width=True, help="簡易見積・価格変更CSV・スマレジCSVの図解操作手順と、このチャットで検索できること一覧を開きます"):
-            st.session_state["_ai_pending_prompt"] = "このチャットで何が検索できるかと見積もりの操作方法を教えて"
-            st.session_state["_ai_pending_help_topic"] = "chat_search_guide"
-            st.session_state["_ai_pending_fresh"] = True
-            st.rerun()
-    with _mcol3:
-        if _cur_ui_mode == _UI_MODE_CHAT and hist:
-            if st.button("🧹 会話をリセット", key="ai_chat_reset_top_btn", use_container_width=True):
-                st.session_state["ai_ast_history"] = []
-                st.session_state["ai_ast_active_idx"] = -1
+    _cur_ui_mode = st.session_state.get("ai_view_ui_mode_v1", _UI_MODE_COCKPIT)
+    if not is_mobile_view:
+        _mcol1, _mcol2, _mcol3 = st.columns([3.2, 1.35, 1.15])
+        with _mcol1:
+            _cur_ui_mode = st.radio(
+                "表示スタイル切替",
+                [_UI_MODE_COCKPIT, _UI_MODE_CHAT],
+                horizontal=True,
+                key="ai_view_ui_mode_v1",
+                label_visibility="collapsed",
+            )
+        with _mcol2:
+            if st.button("📖 使い方・見積ガイド", key="ai_open_help_guide_top_btn", use_container_width=True, help="簡易見積・価格変更CSV・スマレジCSVの図解操作手順と、このチャットで検索できること一覧を開きます"):
+                st.session_state["_ai_pending_prompt"] = "このチャットで何が検索できるかと見積もりの操作方法を教えて"
+                st.session_state["_ai_pending_help_topic"] = "chat_search_guide"
+                st.session_state["_ai_pending_fresh"] = True
                 st.rerun()
+        with _mcol3:
+            if _cur_ui_mode == _UI_MODE_CHAT and hist:
+                if st.button("🧹 会話をリセット", key="ai_chat_reset_top_btn", use_container_width=True):
+                    st.session_state["ai_ast_history"] = []
+                    st.session_state["ai_ast_active_idx"] = -1
+                    st.rerun()
     is_chat_ui_mode = (_cur_ui_mode == _UI_MODE_CHAT) and (not is_stock_quick_mode)
 
     # ==========================================================
@@ -336,6 +347,8 @@ def render_ai_assistant_view(ctx):
         "【提案】先月の防災トイレの売れ数と提案資料",
         "【季節】来月・再来月の季節先取り予告",
     ]
+    if st.session_state.pop("_ai_clear_cmd_input", False):
+        st.session_state["ai_cmd_query_input"] = ""
     if "ai_cmd_query_input" not in st.session_state:
         st.session_state["ai_cmd_query_input"] = ""
     if st.session_state.get("ai_sample_q_sel") not in _AI_SAMPLE_PROMPTS:
@@ -349,7 +362,65 @@ def render_ai_assistant_view(ctx):
 
     quick_trigger = None
     force_fresh_query = False
-    if not is_chat_ui_mode:
+    if is_mobile_view:
+        # iPhone 12 mini (375px) 向け：音声入力後すぐ1タップ送信＋1タップで次検索へ空にできるクリア導線
+        m_form_col, m_clr_col = st.columns([4.8, 0.85])
+        with m_form_col:
+            with st.form("ai_cmd_search_form", clear_on_submit=False, border=False):
+                mfc1, mfc2 = st.columns([3.1, 1.15])
+                with mfc1:
+                    st.markdown("<span class='mob-ratio-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+                    typed_q = st.text_input(
+                        "質問・品番・商品名",
+                        key="ai_cmd_query_input",
+                        placeholder="🎤 品番・商品名・売上を話す/入力",
+                        label_visibility="collapsed",
+                    )
+                with mfc2:
+                    submitted_q = st.form_submit_button("🔍 検索", type="primary", use_container_width=True)
+        with m_clr_col:
+            st.markdown("<span class='mob-ratio-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+            if st.button("✕", key="ai_mob_clear_q_btn", use_container_width=True, help="入力欄を1タップで空にして次の検索へ"):
+                st.session_state["_ai_clear_cmd_input"] = True
+                st.rerun()
+        if submitted_q and typed_q and typed_q.strip():
+            quick_trigger = typed_q.strip()
+            force_fresh_query = True
+
+        # 直近検索履歴3件（未検索時は定番クイックチップ3件）を横並び表示
+        _recent_qs = []
+        for _rh in reversed(hist):
+            _rq_txt = str(_rh.get("query") or "").strip()
+            if _rq_txt and _rq_txt not in _recent_qs:
+                _recent_qs.append(_rq_txt)
+            if len(_recent_qs) >= 3:
+                break
+        if _recent_qs:
+            _rc_cols = st.columns(len(_recent_qs))
+            for _ri, _rq in enumerate(_recent_qs):
+                with _rc_cols[_ri]:
+                    if _ri == 0:
+                        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+                    if st.button(f"🕘 {_rq[:8]}", key=f"ai_mob_hist_chip_{_ri}", use_container_width=True, help=_rq):
+                        st.session_state["_ai_pending_prompt"] = _rq
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+        else:
+            _mob_def_chips = [
+                ("🚨 要発注", "要発注・確保割れしている商品"),
+                ("🔒 確保一覧", "確保一覧を出して"),
+                ("📖 検索例", "このチャットで何が検索できるか教えて"),
+            ]
+            _dc_cols = st.columns(3)
+            for _di, (_dlbl, _dq) in enumerate(_mob_def_chips):
+                with _dc_cols[_di]:
+                    if _di == 0:
+                        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+                    if st.button(_dlbl, key=f"ai_mob_def_chip_{_di}", use_container_width=True):
+                        st.session_state["_ai_pending_prompt"] = _dq
+                        st.session_state["_ai_pending_fresh"] = True
+                        st.rerun()
+    elif not is_chat_ui_mode:
         col_cmd_form, col_cmd_ex = st.columns([5.15, 2.0])
         with col_cmd_form:
             with st.form("ai_cmd_search_form", clear_on_submit=False, border=False):
@@ -816,7 +887,9 @@ def render_ai_assistant_view(ctx):
         elif intent == "inventory":
             _q_for_fz = _clean_query_for_fuzzy(active_prompt)
             _is_alert_query = (
-                any(k in str(active_prompt or "") for k in ("アラート", "確保割れ", "要発注", "一覧", "全部", "全て", "在庫状況"))
+                any(k in str(active_prompt or "") for k in (
+                    "アラート", "確保割れ", "要発注", "発注検討", "発注必要", "欠品一覧", "欠品してる", "一覧", "全部", "全て", "在庫状況", "発注状況",
+                ))
                 or (not _q_for_fz and not parsed.get("exact_skus") and not parsed.get("prefix_skus") and not parsed.get("product_keywords"))
             )
             _df_name_map = {}
@@ -1022,54 +1095,55 @@ def render_ai_assistant_view(ctx):
         st.stop()
 
     # ==========================================================
-    # 🧭 パンくず履歴バー（横に並んで1クリック切替・下に溜まらない！）
+    # 🧭 パンくず履歴バー（PC表示のみ：スマホ時は上部直近履歴3件チップを使用）
     # ==========================================================
     act_idx = st.session_state["ai_ast_active_idx"]
-    bc_cols = st.columns([1.0] * len(hist) + [0.75])
-    for hi, h_it in enumerate(hist):
-        h_title = str((h_it.get("result") or {}).get("title") or h_it["query"])
-        short_t = h_title.split("_")[0][:11]
-        is_cur = (hi == act_idx)
-        with bc_cols[hi]:
-            if st.button(
-                f"{'▶ ' if is_cur else ''}{hi + 1}. {short_t}",
-                key=f"ai_bc_{hi}",
-                type="primary" if is_cur else "secondary",
-                use_container_width=True,
-                help=f"質問: {h_it['query']} ({h_it['ts']})",
-            ):
-                st.session_state["ai_ast_active_idx"] = hi
+    if not is_mobile_view:
+        bc_cols = st.columns([1.0] * len(hist) + [0.75])
+        for hi, h_it in enumerate(hist):
+            h_title = str((h_it.get("result") or {}).get("title") or h_it["query"])
+            short_t = h_title.split("_")[0][:11]
+            is_cur = (hi == act_idx)
+            with bc_cols[hi]:
+                if st.button(
+                    f"{'▶ ' if is_cur else ''}{hi + 1}. {short_t}",
+                    key=f"ai_bc_{hi}",
+                    type="primary" if is_cur else "secondary",
+                    use_container_width=True,
+                    help=f"質問: {h_it['query']} ({h_it['ts']})",
+                ):
+                    st.session_state["ai_ast_active_idx"] = hi
+                    st.rerun()
+        with bc_cols[-1]:
+            if st.button("🧹 クリア", key="ai_bc_clear", use_container_width=True):
+                st.session_state["ai_ast_history"] = []
+                st.session_state["ai_ast_active_idx"] = -1
                 st.rerun()
-    with bc_cols[-1]:
-        if st.button("🧹 クリア", key="ai_bc_clear", use_container_width=True):
-            st.session_state["ai_ast_history"] = []
-            st.session_state["ai_ast_active_idx"] = -1
-            st.rerun()
 
-    # 💬 会話タイムライン（直近のやり取りをチャット形式で一覧表示・1クリック切替）
-    if len(hist) >= 2:
-        with st.expander(f"💬 チャット会話ログ（全 {len(hist)} 件のやり取りを振り返る）", expanded=False):
-            for _ci, _ch in enumerate(hist):
-                _c_res = _ch.get("result") or {}
-                _c_title = str(_c_res.get("title") or "分析結果")
-                _c_kpis = _c_res.get("kpis") or []
-                _kpi_brief = " ｜ ".join(f"{k.get('label', '')}: {k.get('value', '')}" for k in _c_kpis[:3] if isinstance(k, dict) and k.get("value"))
-                _bg_cur = "#eff6ff" if _ci == act_idx else "#f8fafc"
-                _bd_cur = "#3b82f6" if _ci == act_idx else "#e2e8f0"
-                _tc1, _tc2 = st.columns([5.2, 1.0])
-                with _tc1:
-                    st.markdown(
-                        f"<div style='background:{_bg_cur}; border:1px solid {_bd_cur}; border-radius:8px; padding:7px 11px; margin-bottom:5px; font-size:12.5px;'>"
-                        f"<div><b>👤 [{_ch.get('ts', '')}]</b> {str(_ch.get('query', '')).replace('<', '&lt;')}</div>"
-                        f"<div style='color:#334155; margin-top:3px;'>🤖 <b>{_c_title}</b>"
-                        + (f" — {_kpi_brief}" if _kpi_brief else "")
-                        + "</div></div>",
-                        unsafe_allow_html=True,
-                    )
-                with _tc2:
-                    if st.button("開く" if _ci != act_idx else "表示中", key=f"ai_chatlog_open_{_ci}", disabled=(_ci == act_idx), use_container_width=True):
-                        st.session_state["ai_ast_active_idx"] = _ci
-                        st.rerun()
+        # 💬 会話タイムライン（直近のやり取りをチャット形式で一覧表示・1クリック切替）
+        if len(hist) >= 2:
+            with st.expander(f"💬 チャット会話ログ（全 {len(hist)} 件のやり取りを振り返る）", expanded=False):
+                for _ci, _ch in enumerate(hist):
+                    _c_res = _ch.get("result") or {}
+                    _c_title = str(_c_res.get("title") or "分析結果")
+                    _c_kpis = _c_res.get("kpis") or []
+                    _kpi_brief = " ｜ ".join(f"{k.get('label', '')}: {k.get('value', '')}" for k in _c_kpis[:3] if isinstance(k, dict) and k.get("value"))
+                    _bg_cur = "#eff6ff" if _ci == act_idx else "#f8fafc"
+                    _bd_cur = "#3b82f6" if _ci == act_idx else "#e2e8f0"
+                    _tc1, _tc2 = st.columns([5.2, 1.0])
+                    with _tc1:
+                        st.markdown(
+                            f"<div style='background:{_bg_cur}; border:1px solid {_bd_cur}; border-radius:8px; padding:7px 11px; margin-bottom:5px; font-size:12.5px;'>"
+                            f"<div><b>👤 [{_ch.get('ts', '')}]</b> {str(_ch.get('query', '')).replace('<', '&lt;')}</div>"
+                            f"<div style='color:#334155; margin-top:3px;'>🤖 <b>{_c_title}</b>"
+                            + (f" — {_kpi_brief}" if _kpi_brief else "")
+                            + "</div></div>",
+                            unsafe_allow_html=True,
+                        )
+                    with _tc2:
+                        if st.button("開く" if _ci != act_idx else "表示中", key=f"ai_chatlog_open_{_ci}", disabled=(_ci == act_idx), use_container_width=True):
+                            st.session_state["ai_ast_active_idx"] = _ci
+                            st.rerun()
 
     # ==========================================================
     # メインステージ（選択中の1件のみを集中表示！）
@@ -1150,9 +1224,9 @@ def render_ai_assistant_view(ctx):
                     )
                 except Exception:
                     pass
-            # ヒット品番の在庫・発注検討一覧表は初期状態で開いて表示！（確保数クリックでPOP表示対応）
+            # ヒット品番の在庫・発注検討一覧表（PCは初期展開、スマホはヒーローカード優先で折りたたみ）
             if isinstance(res.get("df"), pd.DataFrame) and not res["df"].empty:
-                with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=True):
+                with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=(not is_mobile_view)):
                     st.caption("💡 「弥生確保数（在庫確保）」の赤字リンクをクリックすると、誰の確保か（弥生・スマレジ在庫確保明細）をポップアップ表示します。")
                     render_clickable_inventory_table_with_kakuho_popup(
                         res["df"].head(200),
@@ -1162,6 +1236,11 @@ def render_ai_assistant_view(ctx):
                         max_h=340,
                         comp_key=f"ai_inv_tbl_kakuho_{act_idx}",
                     )
+                if is_mobile_view and _stk_targets:
+                    if st.button(f"📋 発注検討表で {_stk_targets[0]} を見る", key=f"ai_mob_jump_proc_{act_idx}", use_container_width=True):
+                        st.session_state["_jump_proc_sku"] = str(_stk_targets[0])
+                        st.session_state["active_view_mode"] = "📦 発注検討表"
+                        st.rerun()
             _finish_stage_and_stop()
 
     # ★ 在庫照会で1件もヒットしなかった場合：原因診断を必ず表示（無言で何も出ない状態をなくす）

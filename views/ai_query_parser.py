@@ -12,6 +12,172 @@ from core.normalizers import _now_jst_safe
 from views.ai_help_guide import detect_help_guide_topic
 
 
+_VOICE_SKU_PREFIX_MAP = (
+    ("エービーオー", "ABO"),
+    ("えーびーおー", "ABO"),
+    ("えいびーおー", "ABO"),
+    ("エーディーエス", "ADS"),
+    ("えーでぃーえす", "ADS"),
+    ("えいでぃーえす", "ADS"),
+    ("エーケーエス", "AKS"),
+    ("えーけーえす", "AKS"),
+    ("エーエイチエル", "AHL"),
+    ("えーえいちえる", "AHL"),
+    ("エービーエー", "ABA"),
+    ("えーびーえー", "ABA"),
+    ("エーアイシー", "AIC"),
+    ("えーあいしー", "AIC"),
+)
+
+_VOICE_SKU_SUFFIX_MAP = (
+    ("ピーケー", "PK"),
+    ("ぴーけー", "PK"),
+    ("ビーケー", "BK"),
+    ("びーけー", "BK"),
+    ("ダブリューエイチ", "WH"),
+    ("だぶりゅーえいち", "WH"),
+    ("ビーイー", "BE"),
+    ("びーいー", "BE"),
+    ("ビーエル", "BL"),
+    ("びーえる", "BL"),
+    ("ジーワイ", "GY"),
+    ("じーわい", "GY"),
+    ("エヌビー", "NB"),
+    ("えぬびー", "NB"),
+)
+
+_KANJI_DIGIT_VAL = {
+    "〇": 0, "零": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_KANJI_UNIT_VAL = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+
+
+def _kanji_num_to_int(text):
+    """「三百」「二百五十」「千二百」などの漢数字を整数へ変換する純粋ヘルパー"""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    if all(ch in _KANJI_DIGIT_VAL for ch in s):
+        return int("".join(str(_KANJI_DIGIT_VAL[ch]) for ch in s))
+    total = 0
+    sec = 0
+    cur = 0
+    for ch in s:
+        if ch in _KANJI_DIGIT_VAL:
+            cur = _KANJI_DIGIT_VAL[ch]
+        elif ch == "万":
+            sec = (sec + (cur if cur > 0 else 1)) * 10000
+            total += sec
+            sec = 0
+            cur = 0
+        elif ch in _KANJI_UNIT_VAL:
+            unit = _KANJI_UNIT_VAL[ch]
+            sec += (cur if cur > 0 else 1) * unit
+            cur = 0
+        else:
+            return None
+    return total + sec + cur
+
+
+_VOICE_HIRAGANA_TERM_MAP = (
+    ("かくほざいこ", "確保在庫"),
+    ("ざいこかくほ", "在庫確保"),
+    ("かくほいちらん", "確保一覧"),
+    ("かくほめいさい", "確保明細"),
+    ("かくほわれ", "確保割れ"),
+    ("ざいこすう", "在庫数"),
+    ("ようはっちゅう", "要発注"),
+    ("はっちゅうじょうきょう", "発注状況"),
+    ("はっちゅうけんとう", "発注検討"),
+    ("みけんぴん", "未検品"),
+    ("あんぜんざいこ", "安全在庫"),
+)
+
+
+def normalize_voice_sales_query(query):
+    """
+    iPhone標準キーボード音声入力（🎤）特有の話し言葉・句読点・自社品番カタカナ読み・
+    漢数字数量・品番内スペース分断・英字O/数字0混同・ひらがなゆれを安全に補正する純粋関数。
+    ※通常のPCテキスト入力や商品名・得意先名・ヘルプ質問は破壊しない。
+    """
+    s = unicodedata.normalize("NFKC", str(query or "")).strip()
+    if not s:
+        return ""
+
+    # 1) 音声入力で入りやすい文頭フィラー・末尾句点を軽く整理
+    s = re.sub(r'^(?:えーと|えっと|あのー|あの|すみません|ちょっと)[、,\s]*', '', s)
+    s = re.sub(r'[。．]+$', '', s).strip()
+    s = re.sub(r'(?:を)?(?:確認したい(?:です)?|調べたい(?:です)?|見てほしい(?:です)?|教えてください|お願いします)$', '', s).strip()
+
+    # 1.5) ひらがなゆれの業務語を安全に漢字化（例：「かくほざいこ」→「確保在庫」）
+    for h_term, k_term in _VOICE_HIRAGANA_TERM_MAP:
+        s = s.replace(h_term, k_term)
+
+    # 2) 自社品番プレフィックスのカタカナ・ひらがな読みは「直後に数字・ハイフン・ダッシュ・の・オー+数字が続く場合のみ」変換（一般語への誤爆防止）
+    for k_read, code_up in _VOICE_SKU_PREFIX_MAP:
+        s = re.sub(
+            rf'{re.escape(k_read)}(?=\s*(?:(?:ハイフン|はいふん|ダッシュ|だっしゅ|ー|-|の)\s*)?(?:[0-9]|オー[0-9]|O[0-9]))',
+            code_up,
+            s,
+            flags=re.IGNORECASE,
+        )
+
+    # 3) 品番読みの「ハイフン」「ダッシュ」「の」を結合（例：「ABO ハイフン 2830」「ABO ダッシュ 08」）
+    s = re.sub(
+        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)\s*(?:ハイフン|はいふん|ダッシュ|だっしゅ|ー|-|の)\s*(?:オー|O)?([0-9]{1,5})',
+        lambda m: f"{m.group(1).upper()}-{'0' if (re.search(r'(?:オー|O)$', m.group(0)[:m.group(0).rfind(m.group(2))], re.IGNORECASE)) else ''}{m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+
+    # 3.5) 品番内の英字「オー/O」と数字「0」の混同を安全補正（例：「ABO-O8」→「ABO-08」「ABO-283O」→「ABO-2830」）
+    s = re.sub(
+        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)-(?:オー|O)([0-9]{1,4})',
+        lambda m: f"{m.group(1).upper()}-0{m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)-([0-9]{2,4})O(?![A-Za-z0-9])',
+        lambda m: f"{m.group(1).upper()}-{m.group(2)}0",
+        s,
+    )
+
+    # 4) 品番直後に続くカラー英字のカタカナ読みを変換（例：「ABO-08 ピーケー」→「ABO-08PK」）
+    for k_suf, suf_up in _VOICE_SKU_SUFFIX_MAP:
+        s = re.sub(
+            rf'(?<![A-Za-z0-9])([A-Za-z]{{2,5}}[-_]?[0-9]{{1,5}})\s*{re.escape(k_suf)}',
+            rf'\1{suf_up}',
+            s,
+            flags=re.IGNORECASE,
+        )
+
+    # 5) 音声入力でスペース分断された品番を結合（例：「ABO 08 PK」→「ABO-08PK」「ABO 2830 A」→「ABO-2830A」）
+    s = re.sub(
+        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)\s+([0-9]{2,5})\s*([A-Za-z]{1,4})(?![A-Za-z0-9])',
+        lambda m: f"{m.group(1).upper()}-{m.group(2)}{m.group(3).upper()}",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r'(?<![A-Za-z0-9])(ABO|ADS|AKS|AHL|ABA|AIC)\s+([0-9]{2,5})(?![A-Za-z0-9])',
+        lambda m: f"{m.group(1).upper()}-{m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+
+    # 6) 数量の漢数字を半角数字へ変換（例：「三百個」→「300個」「二百五十個」→「250個」）
+    _qty_units = r'(?:個|ヶ|ケ|コ|点|本|枚|組|セット|台|箱|ケース|社|件|品番|品目)'
+    def _repl_kanji_qty(m):
+        val = _kanji_num_to_int(m.group(1))
+        return f"{val}{m.group(2)}" if (val is not None and val > 0) else m.group(0)
+
+    s = re.sub(rf'([〇零一二三四五六七八九十百千万]{{1,7}})({_qty_units})', _repl_kanji_qty, s)
+
+    return re.sub(r'\s{2,}', ' ', s).strip()
+
+
 def _norm_search_text(val):
     """app.py の売上分析検索と完全同一の正規化ルール（全角半角・大小文字・法人格・空白統一）"""
     if val is None or (isinstance(val, float) and pd.isna(val)):
@@ -900,17 +1066,17 @@ def parse_sales_query(
     jan_master_dict=None,
 ):
     """営業スタッフの日本語指示を構造化コマンドへ変換する純粋関数（マルチターン深掘り引き継ぎ＆JAN直接検索対応）"""
-    q = unicodedata.normalize("NFKC", str(query or "")).strip()
+    q_orig = unicodedata.normalize("NFKC", str(query or "")).strip()
 
     # 操作方法・使い方・検索ガイド系の質問は最優先で図解ヘルプへルーティング（通常データ検索へ誤爆させない）
     if (not override_customer) and (not override_sku):
-        _help_topic = detect_help_guide_topic(q)
+        _help_topic = detect_help_guide_topic(q_orig)
         if _help_topic:
             s_ym_h, e_ym_h, ly_s_ym_h, ly_e_ym_h, p_lbl_h = _parse_period_from_query(
-                q, valid_ym, latest_ym, fiscal_year, default_mode="month"
+                q_orig, valid_ym, latest_ym, fiscal_year, default_mode="month"
             )
             return {
-                "raw_query": q,
+                "raw_query": q_orig,
                 "intent": "help_guide",
                 "help_topic": _help_topic,
                 "is_followup": False,
@@ -943,6 +1109,7 @@ def parse_sales_query(
                 "req_qty": 1,
             }
 
+    q = normalize_voice_sales_query(q_orig)
     exact_skus, prefix_skus = _extract_skus_from_query(q, all_skus)
     jan_skus, jan_tokens, jan_notes = _extract_skus_from_jan_in_query(q, jan_master_dict)
     for _jsk in jan_skus:
@@ -967,9 +1134,10 @@ def parse_sales_query(
 
     has_price_kw = any(k in q for k in ("値上げ", "価格", "単価", "下代", "ランク", "ロット", "登録データ", "価格表", "いくら", "何円", "売価", "仕切"))
     has_inv_kw = any(k in q for k in (
-        "在庫", "確保", "発注", "欠品", "入荷", "フリー", "即納", "未検品", "納期", "いつ入る",
+        "在庫", "確保", "発注", "要発注", "発注状況", "発注検討", "発注点", "安全在庫",
+        "欠品", "入荷", "フリー", "即納", "未検品", "納期", "いつ入る", "いつ入",
         "ある？", "ある?", "いける？", "いける?", "行ける？", "行ける?", "足りる？", "足りる?",
-        "出せる？", "出せる?", "何個ある", "いくつある", "残ってる", "残数", "在庫いくつ",
+        "出せる？", "出せる?", "何個ある", "いくつある", "いくつ", "残ってる", "残数", "在庫いくつ",
     ))
     _has_sales_agg_early = any(k in q for k in (
         "売上", "販売金額", "販売数", "売れ数", "前年", "推移", "ランキング",

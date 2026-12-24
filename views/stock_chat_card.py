@@ -122,6 +122,86 @@ _STOCK_HERO_COMP_HTML = """<!DOCTYPE html>
     text-decoration: underline;
     text-underline-offset: 3px;
   }
+  .stk-grid-4 {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 11px;
+  }
+  .stk-grid-4 > .stk-box {
+    flex: 1;
+    min-width: 130px;
+  }
+  .stk-grid-2 {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .stk-mob .stk-card-outer {
+    padding: 10px 11px !important;
+    border-radius: 10px !important;
+  }
+  .stk-mob .stk-sku-title {
+    font-size: 16px !important;
+  }
+  .stk-mob .stk-prod-name {
+    font-size: 12.5px !important;
+    margin-left: 4px !important;
+  }
+  .stk-mob .stk-status-pill {
+    font-size: 13px !important;
+    padding: 4px 10px !important;
+  }
+  .stk-mob .stk-grid-4 {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 6px !important;
+    margin-top: 8px !important;
+  }
+  .stk-mob .stk-grid-4 > .stk-box {
+    min-width: 0 !important;
+    padding: 7px 8px !important;
+  }
+  .stk-mob .stk-box-num {
+    font-size: 18px !important;
+  }
+  .stk-mob .stk-box-lbl,
+  .stk-mob .stk-box-sub {
+    font-size: 10.5px !important;
+    line-height: 1.3 !important;
+  }
+  .stk-mob .stk-grid-2 {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    gap: 6px !important;
+    margin-top: 6px !important;
+  }
+  .stk-mob .stk-free-box,
+  .stk-mob .stk-inc-box {
+    min-width: 0 !important;
+    padding: 8px 10px !important;
+  }
+  .stk-mob .stk-free-num {
+    font-size: 21px !important;
+  }
+  .stk-mob .stk-inc-num {
+    font-size: 19px !important;
+  }
+  @media (max-width: 480px) {
+    .stk-card-outer { padding: 10px 11px !important; border-radius: 10px !important; }
+    .stk-sku-title { font-size: 16px !important; }
+    .stk-prod-name { font-size: 12.5px !important; }
+    .stk-status-pill { font-size: 13px !important; padding: 4px 10px !important; }
+    .stk-grid-4 { display: grid !important; grid-template-columns: 1fr 1fr !important; gap: 6px !important; margin-top: 8px !important; }
+    .stk-grid-4 > .stk-box { min-width: 0 !important; padding: 7px 8px !important; }
+    .stk-box-num { font-size: 18px !important; }
+    .stk-box-lbl, .stk-box-sub { font-size: 10.5px !important; line-height: 1.3 !important; }
+    .stk-grid-2 { display: grid !important; grid-template-columns: 1fr !important; gap: 6px !important; margin-top: 6px !important; }
+    .stk-free-box, .stk-inc-box { min-width: 0 !important; padding: 8px 10px !important; }
+    .stk-free-num { font-size: 21px !important; }
+    .stk-inc-num { font-size: 19px !important; }
+  }
 </style>
 </head>
 <body>
@@ -608,55 +688,58 @@ def render_instant_stock_chat_card(
     kakuho_num_cls = "kakuho-click-num" if (tot_kakuho_disp > 0 or not active_k_df.empty) else ""
     safe_attr_sku = _esc_1line(active_sk).replace('"', '&quot;')
 
+    _mob_wrap_cls = "stk-mob" if is_mobile_view else ""
     hero_html = "".join([
-        f'<div style="background:#ffffff; border:2px solid {info["status_color"]}; border-radius:12px; padding:14px 16px; margin-bottom:2px; box-shadow:0 2px 6px rgba(15,23,42,0.08);">',
-        '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">',
+        f'<div class="{_mob_wrap_cls}">',
+        f'<div class="stk-card-outer" style="background:#ffffff; border:2px solid {info["status_color"]}; border-radius:12px; padding:14px 16px; margin-bottom:2px; box-shadow:0 2px 6px rgba(15,23,42,0.08);">',
+        '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px;">',
         '<div>',
-        f'<span style="font-size:18px; font-weight:900; color:#0f172a;">📦 {_esc_1line(info["sku"])}</span>',
-        f'<span style="font-size:14px; font-weight:700; color:#334155; margin-left:6px;">{_esc_1line(info["name"])}</span>',
+        f'<span class="stk-sku-title" style="font-size:18px; font-weight:900; color:#0f172a;">📦 {_esc_1line(info["sku"])}</span>',
+        f'<span class="stk-prod-name" style="font-size:14px; font-weight:700; color:#334155; margin-left:6px;">{_esc_1line(info["name"])}</span>',
         disc_badge,
         f'<div style="font-size:11.5px; color:#64748b; margin-top:2px;">JAN: {_esc_1line(jan_cd or "-")} ｜ 倉庫: {_esc_1line(info["wh_str"])}{memo_suffix}</div>',
         '</div>',
-        f'<div style="background:{info["status_color"]}; color:#ffffff; font-size:15px; font-weight:900; padding:6px 14px; border-radius:999px; max-width:100%; word-break:break-word;">{_esc_1line(req_txt + info["status_label"])}</div>',
+        f'<div class="stk-status-pill" style="background:{info["status_color"]}; color:#ffffff; font-size:15px; font-weight:900; padding:6px 14px; border-radius:999px; max-width:100%; word-break:break-word;">{_esc_1line(req_txt + info["status_label"])}</div>',
         '</div>',
-        '<div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:11px;">',
-        '<div style="flex:1; min-width:130px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:8px 10px;">',
-        '<div style="font-size:11px; color:#334155; font-weight:700;">① 🏭 ロジザード在庫</div>',
-        f'<div style="font-size:20px; font-weight:900; color:#0f172a;">{info["avail_qty"]:,} 個</div>',
-        f'<div style="font-size:11px; color:#475569;">青山 {info["aoyama_avail"]:,} / 名古屋 {info["nagoya_avail"]:,}</div>',
+        '<div class="stk-grid-4">',
+        '<div class="stk-box" style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:8px 10px;">',
+        '<div class="stk-box-lbl" style="font-size:11px; color:#334155; font-weight:700;">① 🏭 ロジザード在庫</div>',
+        f'<div class="stk-box-num" style="font-size:20px; font-weight:900; color:#0f172a;">{info["avail_qty"]:,} 個</div>',
+        f'<div class="stk-box-sub" style="font-size:11px; color:#475569;">青山 {info["aoyama_avail"]:,} / 名古屋 {info["nagoya_avail"]:,}</div>',
         '</div>',
-        '<div style="flex:1; min-width:130px; background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:8px 10px;">',
-        '<div style="font-size:11px; color:#9a3412; font-weight:700;">② 🛒 スマレジ注文数</div>',
-        f'<div style="font-size:20px; font-weight:900; color:#ea580c;">{info["b2b_net_deduct"]:,} 個</div>',
-        f'<div style="font-size:11px; color:#9a3412;">当日 {info.get("b2b_today_ordered", info["b2b_shipped_today"]):,} ・ 未出荷 {info.get("b2b_past_unshipped", info["b2b_unshipped"]):,}</div>',
+        '<div class="stk-box" style="background:#fff7ed; border:1px solid #fed7aa; border-radius:8px; padding:8px 10px;">',
+        '<div class="stk-box-lbl" style="font-size:11px; color:#9a3412; font-weight:700;">② 🛒 スマレジ注文数</div>',
+        f'<div class="stk-box-num" style="font-size:20px; font-weight:900; color:#ea580c;">{info["b2b_net_deduct"]:,} 個</div>',
+        f'<div class="stk-box-sub" style="font-size:11px; color:#9a3412;">当日 {info.get("b2b_today_ordered", info["b2b_shipped_today"]):,} ・ 未出荷 {info.get("b2b_past_unshipped", info["b2b_unshipped"]):,}</div>',
         '</div>',
-        f'<div class="kakuho-click-box" data-sku="{safe_attr_sku}" title="クリックして在庫確保明細（弥生・スマレジ｜誰の確保か）をポップアップ表示" style="flex:1; min-width:120px; background:#fef2f2; border:1.5px solid #fca5a5; border-radius:8px; padding:8px 10px;">',
-        f'<div style="font-size:11px; color:#991b1b; font-weight:700;">{kakuho_box_title}</div>',
-        f'<div class="{kakuho_num_cls}" style="font-size:20px; font-weight:900; color:#dc2626;">{tot_kakuho_disp:,} 個</div>',
-        f'<div style="font-size:11px; color:#991b1b; font-weight:700;">{kakuho_sub_hint}</div>',
+        f'<div class="stk-box kakuho-click-box" data-sku="{safe_attr_sku}" title="クリックして在庫確保明細（弥生・スマレジ｜誰の確保か）をポップアップ表示" style="background:#fef2f2; border:1.5px solid #fca5a5; border-radius:8px; padding:8px 10px;">',
+        f'<div class="stk-box-lbl" style="font-size:11px; color:#991b1b; font-weight:700;">{kakuho_box_title}</div>',
+        f'<div class="stk-box-num {kakuho_num_cls}" style="font-size:20px; font-weight:900; color:#dc2626;">{tot_kakuho_disp:,} 個</div>',
+        f'<div class="stk-box-sub" style="font-size:11px; color:#991b1b; font-weight:700;">{kakuho_sub_hint}</div>',
         '</div>',
-        '<div style="flex:1; min-width:120px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:8px 10px;">',
-        '<div style="font-size:11px; color:#92400e; font-weight:700;">④ 🔍 未検品在庫</div>',
-        f'<div style="font-size:20px; font-weight:900; color:#b45309;">{info["uninspected_qty"]:,} 個</div>',
-        '<div style="font-size:11px; color:#92400e;">検品完了で出荷可能へ</div>',
+        '<div class="stk-box" style="background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:8px 10px;">',
+        '<div class="stk-box-lbl" style="font-size:11px; color:#92400e; font-weight:700;">④ 🔍 未検品在庫</div>',
+        f'<div class="stk-box-num" style="font-size:20px; font-weight:900; color:#b45309;">{info["uninspected_qty"]:,} 個</div>',
+        '<div class="stk-box-sub" style="font-size:11px; color:#92400e;">検品完了で出荷可能へ</div>',
         '</div>',
         '</div>',
-        '<div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">',
-        '<div style="flex:1.5; min-width:240px; background:#f0fdf4; border:2px solid #86efac; border-radius:8px; padding:9px 12px;">',
+        '<div class="stk-grid-2">',
+        '<div class="stk-free-box" style="flex:1.5; min-width:240px; background:#f0fdf4; border:2px solid #86efac; border-radius:8px; padding:9px 12px;">',
         '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px;">',
         '<span style="font-size:11.5px; color:#166534; font-weight:800;">✅ フリー在庫数（今すぐ出荷できる目安）</span>',
         safe_badge_html,
         '</div>',
-        '<div style="display:flex; flex-wrap:wrap; align-items:baseline; gap:12px; margin-top:3px;">',
-        f'<span style="font-size:24px; font-weight:900; color:{free_num_color};">{disp_free:,} 個</span>',
+        '<div style="display:flex; flex-wrap:wrap; align-items:baseline; gap:10px; margin-top:3px;">',
+        f'<span class="stk-free-num" style="font-size:24px; font-weight:900; color:{free_num_color};">{disp_free:,} 個</span>',
         f'<span style="font-size:12px; color:{free_sub_color}; font-weight:700;">（未検品込みフリー：{free_with_uninsp:,} 個）</span>',
         '</div>',
         f'<div style="font-size:11px; color:#15803d; margin-top:3px; word-break:break-word;">📐 ロジザード {info["avail_qty"]:,} − スマレジ注文 {info["b2b_net_deduct"]:,}（＝実動残 {logi_after_smaregi:,}） − {kakuho_formula_lbl} ＝ <b>{disp_free:,}個</b>{logi_res_note}</div>',
         '</div>',
-        '<div style="flex:1; min-width:180px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:9px 12px;">',
+        '<div class="stk-inc-box" style="flex:1; min-width:180px; background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:9px 12px;">',
         '<div style="font-size:11.5px; color:#1e40af; font-weight:800;">🚢 次回入荷予定</div>',
-        f'<div style="font-size:22px; font-weight:900; color:#1d4ed8; margin-top:2px;">{info["incoming_qty"]:,} 個</div>',
+        f'<div class="stk-inc-num" style="font-size:22px; font-weight:900; color:#1d4ed8; margin-top:2px;">{info["incoming_qty"]:,} 個</div>',
         f'<div style="font-size:11px; color:#1e40af; margin-top:3px;">予定日：<b>{_esc_1line(info["incoming_date"] or "未定")}</b> ｜ 入荷込み計：{info["after_inc"]:,}個</div>',
+        '</div>',
         '</div>',
         '</div>',
         '</div>',
@@ -800,14 +883,25 @@ def render_instant_stock_chat_card(
     cust_reply, int_memo = build_stock_quick_reply_and_internal_memo(
         info, customer_name=customer_name, unit_price=unit_price, staff_name=staff_name
     )
-    ex1, ex2 = st.tabs([
-        "✉️ お客様返信文（社外秘マスク済）",
-        "📌 社内確保依頼メモ",
-    ])
-    with ex1:
-        st.code(cust_reply, language="text")
-    with ex2:
-        st.code(int_memo, language="text")
+    if is_mobile_view:
+        with st.expander("✉️ お客様返信文 ＆ 社内確保依頼メモを開く", expanded=False):
+            ex1, ex2 = st.tabs([
+                "✉️ お客様返信文（社外秘マスク済）",
+                "📌 社内確保依頼メモ",
+            ])
+            with ex1:
+                st.code(cust_reply, language="text")
+            with ex2:
+                st.code(int_memo, language="text")
+    else:
+        ex1, ex2 = st.tabs([
+            "✉️ お客様返信文（社外秘マスク済）",
+            "📌 社内確保依頼メモ",
+        ])
+        with ex1:
+            st.code(cust_reply, language="text")
+        with ex2:
+            st.code(int_memo, language="text")
 
 
 def render_clickable_inventory_table_with_kakuho_popup(
