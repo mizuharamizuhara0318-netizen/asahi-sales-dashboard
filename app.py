@@ -25,7 +25,30 @@ from openpyxl.drawing.image import Image as OpenpyxlImage
 from openpyxl.utils import get_column_letter
 
 warnings.filterwarnings("ignore")
-st.set_page_config(page_title="売上管理＆営業分析表", layout="wide", initial_sidebar_state="expanded")
+_init_mob_qp = False
+_init_view_qp = ""
+try:
+    _raw_m_init = st.query_params.get("mobile", "")
+    _raw_m_str = _raw_m_init[0] if isinstance(_raw_m_init, list) else str(_raw_m_init or "")
+    _init_mob_qp = _raw_m_str.strip().lower() in ("1", "true", "yes", "on")
+    _raw_v_init = st.query_params.get("view", "")
+    _init_view_qp = (_raw_v_init[0] if isinstance(_raw_v_init, list) else str(_raw_v_init or "")).strip().lower()
+except Exception:
+    _init_mob_qp = False
+    _init_view_qp = ""
+if _init_mob_qp:
+    st.session_state["_mobile_mode_locked"] = True
+    if "mobile_opt_toggle" not in st.session_state:
+        st.session_state["mobile_opt_toggle"] = True
+if _init_view_qp in ("stock", "在庫", "在庫チャット"):
+    st.session_state["_mobile_init_stock_view"] = True
+_sidebar_collapsed_init = _init_mob_qp or bool(st.session_state.get("_mobile_mode_locked", False))
+st.set_page_config(
+    page_title="売上管理＆営業分析表",
+    page_icon="📦",
+    layout="wide",
+    initial_sidebar_state="collapsed" if _sidebar_collapsed_init else "expanded",
+)
 
 st.markdown("""
 <style>
@@ -6732,12 +6755,17 @@ if "_bookmark_staff_sel" not in st.session_state:
 
 _qp_mobile_raw = st.query_params.get("mobile", "")
 _qp_mobile_str = _qp_mobile_raw[0] if isinstance(_qp_mobile_raw, list) else str(_qp_mobile_raw)
-if "mobile_opt_toggle" not in st.session_state and _qp_mobile_str.strip().lower() in ("1", "true", "yes", "on"):
+if "mobile_opt_toggle" not in st.session_state and (
+    _qp_mobile_str.strip().lower() in ("1", "true", "yes", "on")
+    or bool(st.session_state.get("_mobile_mode_locked", False))
+):
+    st.session_state["mobile_opt_toggle"] = True
+elif bool(st.session_state.get("_mobile_mode_locked", False)) and not st.session_state.get("mobile_opt_toggle", False):
     st.session_state["mobile_opt_toggle"] = True
 
 _cur_bm_staff_preview = "" if st.session_state.get("_bookmark_staff_sel", "（指定なし）") == "（指定なし）" else st.session_state.get("_bookmark_staff_sel", "")
 is_mobile_view = bool(st.session_state.get("mobile_opt_toggle", False))
-if not _is_mtg_proj_clean:
+if (not _is_mtg_proj_clean) and (not is_mobile_view):
     st.markdown(
         build_sync_health_bar_html(_max_yayoi_dt, ao_info[1], ng_info[1], active_staff=_cur_bm_staff_preview),
         unsafe_allow_html=True
@@ -7038,7 +7066,10 @@ VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
 _qp_view_raw = st.query_params.get("view", "")
 _qp_view = _qp_view_raw[0] if isinstance(_qp_view_raw, list) else str(_qp_view_raw)
-if _qp_view.strip().lower() in ("stock", "在庫", "在庫チャット"):
+if (
+    _qp_view.strip().lower() in ("stock", "在庫", "在庫チャット")
+    or st.session_state.pop("_mobile_init_stock_view", False)
+):
     _qp_view = AI_ASSISTANT_VIEW_NAME
     if not st.session_state.get("_qp_stock_applied"):
         st.session_state["_qp_stock_applied"] = True
@@ -7148,6 +7179,148 @@ with st.sidebar:
         help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「≫」からいつでも再表示できます）。"
     )
     st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
+
+# ★ iPhone 12 mini（幅375px）向け アプリ風スマホUI（?mobile=1 または スマホ最適化ON時のみ表示・PC表示は完全不変）
+if is_mobile_view and (not _is_mtg_proj_clean):
+    st.markdown(
+        """
+        <style>
+        /* iPhone 12 mini (375px) 向け：余白圧縮・ノッチ/ホームバー配慮・自動ズーム防止・横並びアプリナビ固定 */
+        .block-container {
+            padding-top: max(0.45rem, env(safe-area-inset-top)) !important;
+            padding-left: 0.65rem !important;
+            padding-right: 0.65rem !important;
+            padding-bottom: calc(2.0rem + env(safe-area-inset-bottom)) !important;
+        }
+        input, textarea, select,
+        [data-baseweb="input"] input,
+        [data-baseweb="textarea"] textarea,
+        [data-baseweb="select"] input,
+        [data-baseweb="select"] div[role="combobox"] {
+            font-size: 16px !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) {
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            gap: 6px !important;
+            align-items: center !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > div[data-testid="column"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > div[data-testid="stColumn"] {
+            flex: 1 1 0 !important;
+            min-width: 0 !important;
+            width: auto !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) button {
+            padding: 0.45rem 0.35rem !important;
+            min-height: 42px !important;
+            font-size: 13.5px !important;
+            font-weight: 800 !important;
+            white-space: nowrap !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) {
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            gap: 5px !important;
+            align-items: center !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) > div[data-testid="column"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) > div[data-testid="stColumn"] {
+            min-width: 0 !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) button {
+            padding: 0.4rem 0.45rem !important;
+            min-height: 42px !important;
+            font-size: 13.5px !important;
+            font-weight: 800 !important;
+            white-space: nowrap !important;
+        }
+        .mob-app-meta-strip {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: linear-gradient(90deg, #0f172a, #1e3a8a);
+            color: #ffffff;
+            border-radius: 10px;
+            padding: 7px 11px;
+            margin-bottom: 6px;
+            font-size: 12px;
+            font-weight: 700;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    _mob_staff_badge = f" 👤{_cur_bm_staff_preview}" if _cur_bm_staff_preview else ""
+    st.markdown(
+        f"<div class='mob-app-meta-strip'>"
+        f"<span>📦 営業アプリモード{_mob_staff_badge}</span>"
+        f"<span style='font-size:11px; color:#bae6fd;'>更新: {_max_dt_str}</span>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    _cur_vm_mob = st.session_state.get("active_view_mode", AI_ASSISTANT_VIEW_NAME)
+    _is_mob_chat = (_cur_vm_mob == AI_ASSISTANT_VIEW_NAME)
+    _is_mob_sales = _cur_vm_mob in (
+        '👤 担当者別 売上＆目標達成分析',
+        '🏢 得意先別ランキング',
+        '📦 商品別売上ランキング',
+        '🏛️ 営業会議ダッシュボード（統合版）',
+    )
+    _is_mob_proc = _cur_vm_mob in (PROCUREMENT_VIEW_NAME, '🏭 在庫・確保数＆発注検討アラート')
+    _mn1, _mn2, _mn3 = st.columns(3)
+    with _mn1:
+        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button(
+            "💬 チャット",
+            key="mob_top_nav_chat",
+            type="primary" if _is_mob_chat else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["_ai_stock_quick_mode"] = True
+            st.session_state["active_view_mode"] = AI_ASSISTANT_VIEW_NAME
+            st.rerun()
+    with _mn2:
+        if st.button(
+            "📊 売上",
+            key="mob_top_nav_sales",
+            type="primary" if _is_mob_sales else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["active_view_mode"] = '👤 担当者別 売上＆目標達成分析'
+            st.rerun()
+    with _mn3:
+        if st.button(
+            "📋 発注",
+            key="mob_top_nav_proc",
+            type="primary" if _is_mob_proc else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["active_view_mode"] = PROCUREMENT_VIEW_NAME
+            st.rerun()
+
+    _mu1, _mu2 = st.columns(2)
+    with _mu1:
+        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button("🔄 最新データ更新", key="mob_top_sync_btn", use_container_width=True):
+            if LOCAL_MEETING_MODE:
+                clear_all_app_caches()
+            else:
+                with st.spinner("最新データを同期中..."):
+                    sync_all_from_gdrive(force=False, ignore_interval=True)
+                    st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
+            st.rerun()
+    with _mu2:
+        if st.button("🖥️ PC表示へ戻す", key="mob_top_exit_btn", use_container_width=True):
+            st.session_state["mobile_opt_toggle"] = False
+            st.session_state["_mobile_mode_locked"] = False
+            st.session_state["_ai_stock_quick_mode"] = False
+            try:
+                if "mobile" in st.query_params:
+                    del st.query_params["mobile"]
+            except Exception:
+                pass
+            st.rerun()
 
 # サイドバー10秒自動収納コントローラ（操作中・ホバー移動中はカウントリセット、10秒無操作で自然に閉じる）
 components.html(f"""<script>
