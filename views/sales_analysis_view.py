@@ -523,11 +523,25 @@ def render_sales_analysis_views(ctx):
     show_staff_backlog_dialog = ctx["show_staff_backlog_dialog"]
     show_staff_customers_sales_dialog = ctx.get("show_staff_customers_sales_dialog")
 
+    def _render_empty_result_with_escape(key_prefix):
+        st.info(f"該当期間（{period_text}）のデータがありません。期間を広げるか、絞り込み条件を解除してご確認ください。")
+        ec1, ec2, _ = st.columns([1.3, 1.4, 2.3])
+        with ec1:
+            if st.button("📅 直近12ヶ月に広げる", type="primary", use_container_width=True, key=f"{key_prefix}_esc_12m"):
+                st.session_state["_ana_expand_12m_req"] = True
+                st.rerun()
+        with ec2:
+            if st.button("🔄 得意先・商品フィルタを外す", use_container_width=True, key=f"{key_prefix}_esc_clr"):
+                st.session_state["_ana_reset_filters_req"] = True
+                st.rerun()
+
     # ========================================================
     # ★ 🏢 得意先別ランキング
     # ========================================================
     if view_type == '🏢 得意先別ランキング':
-        _cust_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="cust_rank_sort_radio")
+        _cust_hdr1, _cust_hdr2 = st.columns([3.7, 1.5])
+        with _cust_hdr1:
+            _cust_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="cust_rank_sort_radio")
         group_cols = [c for c in ["得意先名", "担当者"] if c in filtered.columns]
         agg = filtered.groupby(group_cols).agg(販売金額=("金額", "sum"), 数量=("数量", "sum"), 原価合計=("原価合計", "sum"), 粗利額=("粗利額", "sum"), 取扱品目数=("商品コード", "nunique")).reset_index() if not filtered.empty else pd.DataFrame()
         if not agg.empty:
@@ -541,14 +555,10 @@ def render_sales_analysis_views(ctx):
         else:
             full_cust_df, show_df = pd.DataFrame(), pd.DataFrame()
 
-        c_sum1, c_sum2 = st.columns([4, 1.2])
-        with c_sum1:
-            st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>抽出期間:</b> <span style='color:#1a73e8; font-weight:bold;'>{period_text}</span> &nbsp;|&nbsp; <b>売上合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>{int(total_sales):,} 円</span></div>", unsafe_allow_html=True)
-        with c_sum2:
+        with _cust_hdr2:
             if not full_cust_df.empty:
                 st.download_button(label="📥 ランキングをExcel保存", data=lambda _d=full_cust_df: generate_excel_bytes(_d, "得意先別ランキング"), file_name=f"得意先別ランキング_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
 
-        st.write("")
         if not show_df.empty:
             default_cust = show_df.iloc[0]["得意先名"]
             if "selected_side_cust" not in st.session_state or st.session_state["selected_side_cust"] not in show_df["得意先名"].values:
@@ -603,14 +613,14 @@ def render_sales_analysis_views(ctx):
                     else:
                         st.info("該当期間の商品売上データはありません。")
         else:
-            st.info("該当期間のデータがありません。")
+            _render_empty_result_with_escape("cust_rank")
         st.stop()
 
     # ========================================================
     # ★ 📦 商品別売上ランキング
     # ========================================================
     elif view_type == '📦 商品別売上ランキング':
-        pr_c1, pr_c2 = st.columns([2.7, 1.5])
+        pr_c1, pr_c2, pr_c3 = st.columns([2.5, 1.4, 1.1])
         with pr_c1:
             prod_agg_mode = st.radio(
                 "📊 集計単位",
@@ -640,11 +650,8 @@ def render_sales_analysis_views(ctx):
                 m_agg["粗利率"] = m_agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
                 m_agg["構成比"] = (m_agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
 
-                c_sum1, c_sum2 = st.columns([4, 1.2])
-                with c_sum1:
-                    st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>月別推移:</b> {len(m_agg):,} ヶ月 &nbsp;|&nbsp; <b>数量合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{int(m_agg['数量'].sum()):,} 個</span> &nbsp;|&nbsp; <b>販売金額合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(total_sales):,}</span></div>", unsafe_allow_html=True)
-                with c_sum2:
-                    st.download_button(label="📥 月別推移をExcel保存", data=lambda _d=m_agg: generate_excel_bytes(_d, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
+                with pr_c3:
+                    st.download_button(label="📥 月別推移Excel", data=lambda _d=m_agg: generate_excel_bytes(_d, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
 
                 st.bar_chart(m_agg.set_index("年月")[["販売金額"]], height=240, use_container_width=True)
                 m_tot_row = pd.DataFrame([{
@@ -713,16 +720,11 @@ def render_sales_analysis_views(ctx):
         else:
             full_prod_df, show_df, tot_sku_cnt = pd.DataFrame(), pd.DataFrame(), 0
 
-        c_sum1, c_sum2 = st.columns([4, 1.2])
-        with c_sum1:
-            _tot_q_p = int(filtered["数量"].sum()) if not filtered.empty else 0
-            st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>抽出期間:</b> <span style='color:#1a73e8; font-weight:bold;'>{period_text}</span> &nbsp;|&nbsp; <b>該当:</b> {tot_sku_cnt:,} 件 &nbsp;|&nbsp; <b>数量合計:</b> <span style='color:#1a73e8; font-weight:bold;'>{_tot_q_p:,} 個</span> &nbsp;|&nbsp; <b>販売金額合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(total_sales):,}</span></div>", unsafe_allow_html=True)
-        with c_sum2:
+        with pr_c3:
             if not full_prod_df.empty:
                 _xl_title = "商品別売上ランキング_SKU合算" if is_sku_total_mode else "商品別売上ランキング_得意先別"
                 st.download_button(label="📥 Excelで保存", data=lambda _d=full_prod_df, _t=_xl_title: generate_excel_bytes(_d, _t), file_name=f"{_xl_title}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
 
-        st.write("")
         if not show_df.empty:
             if is_sku_total_mode:
                 st.caption("💡 **「🔍 商品コード」** クリックで **在庫・確保数詳細**、**「🏢 導入社数」** クリックで **導入会社一覧（販売数・売上合計金額）** がポップアップ表示されます。")
@@ -746,7 +748,7 @@ def render_sales_analysis_views(ctx):
                     else:
                         show_product_inventory_dialog(c_sku, c_pname)
         else:
-            st.info("該当期間のデータがありません。")
+            _render_empty_result_with_escape("prod_rank")
         st.stop()
 
     # ========================================================
@@ -1145,7 +1147,7 @@ def render_sales_analysis_views(ctx):
                             time.sleep(0.5)
                             st.rerun()
         else:
-            st.info("該当期間のデータがありません。")
+            _render_empty_result_with_escape("staff_rank")
         st.stop()
 
     # ========================================================
@@ -1155,7 +1157,7 @@ def render_sales_analysis_views(ctx):
         st.markdown(f"#### ✨ 新商品売上分析（{period_text}）")
         st.caption("※全データ履歴の中で「初回売上日」が直近1年以内の新商品のみを自動抽出しています。")
         if not filtered.empty:
-            c_sort1, c_sort2, _ = st.columns([1.8, 1.8, 2.0])
+            c_sort1, c_sort2, c_sort3 = st.columns([1.8, 1.8, 1.4])
             with c_sort1: np_sort_col = st.radio("📊 並び替え項目", ["販売金額", "数量", "導入社数"], horizontal=True, key="np_sort_col_radio")
             with c_sort2: np_sort_order = st.radio("🔃 並び順", ["⬇️ 降順（高い順）", "⬆️ 昇順（低い順）"], horizontal=True, key="np_sort_order_radio")
             is_asc = np_sort_order.startswith("⬆️")
@@ -1172,15 +1174,11 @@ def render_sales_analysis_views(ctx):
             cols_np = ["順位", "商品コード", "商品名", "初回売上日", "最終売上日", "導入社数", "数量", "単価原価", "販売金額", "粗利額", "粗利率"]
             show_np_df = np_agg[[c for c in cols_np if c in np_agg.columns]].copy()
 
-            c_sum1, c_sum2 = st.columns([4, 1.2])
-            with c_sum1:
-                st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>新商品 該当品目数:</b> <span style='color:#1a73e8; font-weight:bold;'>{len(show_np_df):,} 品目</span> &nbsp;|&nbsp; <b>新商品 売上合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{int(show_np_df['販売金額'].sum()):,}</span> &nbsp;|&nbsp; <b>現在の並び順:</b> <span style='color:#188038; font-weight:bold;'>{np_sort_col}（{'昇順' if is_asc else '降順'}）</span></div>", unsafe_allow_html=True)
-            with c_sum2:
+            with c_sort3:
                 st.download_button(label="📥 Excelで保存", data=lambda _d=show_np_df: generate_excel_bytes(_d, "新商品売上分析"), file_name=f"新商品売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-            st.write("")
             render_universal_table(show_np_df)
         else:
-            st.info("直近1年間に初登場した新商品の売上データはありません。")
+            _render_empty_result_with_escape("new_prod")
         st.stop()
 
     # ========================================================
@@ -1358,8 +1356,9 @@ def render_sales_analysis_views(ctx):
     # ★ 📈 商品別 前年実績比較
     # ========================================================
     elif view_type == '📈 商品別 前年実績比較':
-        st.markdown(f"#### 📈 商品別 前年実績比較（対象期間: {period_text}）")
-        _cp_sort = st.radio("🔃 並び替え", ["当年売上（高い順）", "📈 増減額（アップ順）", "📉 増減額（ダウン順）", "前年売上（高い順）", "当年数量（多い順）"], horizontal=True, key="yoy_prod_sort_radio")
+        yp_r1, yp_r2 = st.columns([3.9, 1.2])
+        with yp_r1:
+            _cp_sort = st.radio("🔃 並び替え", ["当年売上（高い順）", "📈 増減額（アップ順）", "📉 増減額（ダウン順）", "前年売上（高い順）", "当年数量（多い順）"], horizontal=True, key="yoy_prod_sort_radio")
         full_cp, show_cp, _yp_sum = build_yoy_product_comparison_df(
             filtered, ly_filtered, code_to_name, sort_mode=_cp_sort, limit_val=limit_val
         )
@@ -1371,23 +1370,21 @@ def render_sales_analysis_views(ctx):
             tot_diff_p = _yp_sum["tot_diff"]
             tot_yoy_p = _yp_sum["tot_yoy"]
 
-            yc1, yc2 = st.columns([4.0, 1.2])
-            with yc1:
-                st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>全 {len(full_cp):,} 品番計:</b> 当年 <b>¥{tot_cy_p:,}</b> ({tot_cy_qp:,}個) &nbsp;|&nbsp; 前年 <b>¥{tot_ly_p:,}</b> ({tot_ly_qp:,}個) &nbsp;|&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_p < 0 else '#15803d'}; font-weight:bold;'>{tot_diff_p:+,}円</span>（前年比 <b>{tot_yoy_p}</b>）</div>", unsafe_allow_html=True)
-            with yc2:
+            with yp_r2:
                 st.download_button("📥 Excelで保存", data=lambda _d=full_cp: generate_excel_bytes(_d, "商品別前年比較"), file_name=f"商品別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_prod_xlsx")
-            st.write("")
+            st.markdown(f"<div class='total-card' style='margin-bottom:6px; font-size:15px;'><b>全 {len(full_cp):,} 品番計:</b> 当年 <b style='font-size:17px;'>¥{tot_cy_p:,}</b>（{tot_cy_qp:,}個） &nbsp;｜&nbsp; 前年 <b style='font-size:16px;'>¥{tot_ly_p:,}</b>（{tot_ly_qp:,}個） &nbsp;｜&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_p < 0 else '#15803d'}; font-weight:900; font-size:17px;'>{tot_diff_p:+,}円</span>（前年比 <b style='font-size:16px;'>{tot_yoy_p}</b>）</div>", unsafe_allow_html=True)
             render_universal_table(show_cp)
         else:
-            st.info("該当する商品データがありません。")
+            _render_empty_result_with_escape("yoy_prod")
         st.stop()
 
     # ========================================================
     # ★ 📊 得意先別 前年実績比較
     # ========================================================
     elif view_type == '📊 得意先別 前年実績比較':
-        st.markdown(f"#### 📊 得意先別 前年実績比較（対象期間: {period_text}）")
-        _cc_sort = st.radio("🔃 並び替え", ["当年売上（高い順）", "📈 増減額（アップ順）", "📉 増減額（ダウン順）", "前年売上（高い順）", "当年数量（多い順）"], horizontal=True, key="yoy_cust_sort_radio")
+        yc_r1, yc_r2 = st.columns([3.9, 1.2])
+        with yc_r1:
+            _cc_sort = st.radio("🔃 並び替え", ["当年売上（高い順）", "📈 増減額（アップ順）", "📉 増減額（ダウン順）", "前年売上（高い順）", "当年数量（多い順）"], horizontal=True, key="yoy_cust_sort_radio")
         full_cc, show_cc, _yc_sum = build_yoy_customer_comparison_df(
             filtered, ly_filtered, sort_mode=_cc_sort, limit_val=limit_val
         )
@@ -1399,13 +1396,10 @@ def render_sales_analysis_views(ctx):
             tot_diff_c = _yc_sum["tot_diff"]
             tot_yoy_c = _yc_sum["tot_yoy"]
 
-            yc1, yc2 = st.columns([4.0, 1.2])
-            with yc1:
-                st.markdown(f"<div class='total-card' style='margin-bottom:0;'><b>全 {len(full_cc):,} 社計:</b> 当年 <b>¥{tot_cy_c:,}</b> ({tot_cy_qc:,}個) &nbsp;|&nbsp; 前年 <b>¥{tot_ly_c:,}</b> ({tot_ly_qc:,}個) &nbsp;|&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_c < 0 else '#15803d'}; font-weight:bold;'>{tot_diff_c:+,}円</span>（前年比 <b>{tot_yoy_c}</b>）</div>", unsafe_allow_html=True)
-            with yc2:
+            with yc_r2:
                 st.download_button("📥 Excelで保存", data=lambda _d=full_cc: generate_excel_bytes(_d, "得意先別前年比較"), file_name=f"得意先別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_cust_xlsx")
-            st.write("")
+            st.markdown(f"<div class='total-card' style='margin-bottom:6px; font-size:15px;'><b>全 {len(full_cc):,} 社計:</b> 当年 <b style='font-size:17px;'>¥{tot_cy_c:,}</b>（{tot_cy_qc:,}個） &nbsp;｜&nbsp; 前年 <b style='font-size:16px;'>¥{tot_ly_c:,}</b>（{tot_ly_qc:,}個） &nbsp;｜&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_c < 0 else '#15803d'}; font-weight:900; font-size:17px;'>{tot_diff_c:+,}円</span>（前年比 <b style='font-size:16px;'>{tot_yoy_c}</b>）</div>", unsafe_allow_html=True)
             render_universal_table(show_cc)
         else:
-            st.info("該当する得意先データがありません。")
+            _render_empty_result_with_escape("yoy_cust")
         st.stop()

@@ -271,6 +271,48 @@ class TestMobileVoiceQuery(unittest.TestCase):
         self.assertEqual(summary_det, "B社(50) ／ A社(40)")
         self.assertEqual(_format_mobile_kakuho_summary([], []), "")
 
+    def test_sidebar_navigation_covers_all_view_modes(self):
+        import ast
+        from pathlib import Path
+
+        app_src = Path(__file__).resolve().parents[1].joinpath("app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src)
+        consts = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in ("AI_ASSISTANT_VIEW_NAME", "PROCUREMENT_VIEW_NAME", "MANUAL_VIEW_NAME",
+                            "VIEW_CATEGORIES", "PC_QUICK_NAV_ITEMS", "SIDEBAR_OTHER_GROUPS"):
+                    consts[name] = node.value
+
+        env = {}
+        for k in ("AI_ASSISTANT_VIEW_NAME", "PROCUREMENT_VIEW_NAME", "MANUAL_VIEW_NAME"):
+            if k in consts:
+                env[k] = ast.literal_eval(consts[k])
+        # 定数名参照を安全に解決（import定数はシンボル名で一致検証）
+        def _eval_node(nd):
+            if isinstance(nd, ast.Constant):
+                return nd.value
+            if isinstance(nd, ast.Name):
+                return env.get(nd.id, f"__NAME__:{nd.id}")
+            if isinstance(nd, ast.Tuple):
+                return tuple(_eval_node(e) for e in nd.elts)
+            if isinstance(nd, ast.List):
+                return [_eval_node(e) for e in nd.elts]
+            if isinstance(nd, ast.Dict):
+                return {_eval_node(k): _eval_node(v) for k, v in zip(nd.keys, nd.values)}
+            raise ValueError(f"Unsupported node: {type(nd)}")
+
+        view_cats = _eval_node(consts["VIEW_CATEGORIES"])
+        all_modes = {m for ms in view_cats.values() for m in ms}
+        quick_items = _eval_node(consts["PC_QUICK_NAV_ITEMS"])
+        other_groups = _eval_node(consts["SIDEBAR_OTHER_GROUPS"])
+        manual_sym = env.get("MANUAL_VIEW_NAME", "__NAME__:MANUAL_VIEW_NAME")
+        sidebar_modes = {m for _, m in quick_items} | {m for _, items in other_groups for _, m in items} | {manual_sym}
+        self.assertEqual(sidebar_modes, all_modes)
+        self.assertEqual(len(quick_items), 5)
+        self.assertIn("🏢 得意先別ランキング", [m for _, m in quick_items])
+
 
 if __name__ == "__main__":
     unittest.main()

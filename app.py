@@ -53,7 +53,7 @@ st.set_page_config(
 st.markdown("""
 <style>
     .main-header { background-color: #2a75d3; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
-    .total-card { background-color: #f0f4f8; padding: 10px 14px; border-radius: 6px; border-left: 5px solid #2a75d3; margin-bottom: 8px; }
+    .total-card { background-color: #f0f4f8; padding: 10px 14px; border-radius: 7px; border-left: 5px solid #2a75d3; margin-bottom: 8px; font-size: 14.5px; line-height: 1.5; color: #0f172a; }
     .side-panel-header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: white; padding: 8px 14px; border-radius: 6px; font-size: 15px; font-weight: bold; margin-bottom: 8px; }
     .est-card { border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff; margin-bottom: 16px; overflow: hidden; }
     .est-header { background-color: #f8fafc; padding: 10px 14px; border-bottom: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
@@ -67,8 +67,104 @@ st.markdown("""
     .h-err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; font-weight: 700; }
     /* Phase 2: サイドバーのカテゴリメニュー調整 */
     .sb-cat-title { font-size: 12px; font-weight: 800; color: #475569; margin: 10px 0 4px 2px; padding-bottom: 2px; border-bottom: 1px solid #e2e8f0; letter-spacing: 0.3px; }
-    section[data-testid="stSidebar"] div.stButton > button { justify-content: flex-start; text-align: left; padding: 5px 10px; font-size: 13px; min-height: 32px; margin-bottom: 2px; }
+    .sb-quick-title { font-size: 12.5px; font-weight: 900; color: #1d4ed8; margin: 6px 0 6px 2px; letter-spacing: 0.2px; }
+    section[data-testid="stSidebar"] div.stButton > button { justify-content: flex-start; text-align: left; padding: 6px 10px; font-size: 13px; min-height: 34px; margin-bottom: 3px; font-weight: 600; }
+    section[data-testid="stSidebar"] div[data-testid="stExpander"] { border: 1px solid #cbd5e1; border-radius: 8px; margin-bottom: 6px; background: #ffffff; }
+    section[data-testid="stSidebar"] div[data-testid="stExpander"] summary { padding: 6px 10px !important; font-size: 12.5px !important; font-weight: 800 !important; color: #1e293b !important; }
     .active-mode-banner { background: #eff6ff; border: 1px solid #bfdbfe; border-left: 5px solid #2563eb; border-radius: 6px; padding: 7px 12px; font-size: 14px; font-weight: 700; color: #1e3a8a; }
+    /* サイドバー収納中：左上の展開ボタンを青い「☰ 全メニュー」ピルへ強化（見失い防止） */
+    [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="collapsedControl"] button,
+    button[data-testid="stExpandSidebarButton"],
+    [data-testid="stExpandSidebarButton"] button {
+        background: #2563eb !important;
+        color: #ffffff !important;
+        border: 1.5px solid #1d4ed8 !important;
+        border-radius: 999px !important;
+        padding: 4px 12px 4px 10px !important;
+        width: auto !important;
+        min-height: 34px !important;
+        box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35) !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 4px !important;
+    }
+    [data-testid="stSidebarCollapsedControl"] button svg,
+    [data-testid="collapsedControl"] button svg,
+    button[data-testid="stExpandSidebarButton"] svg,
+    [data-testid="stExpandSidebarButton"] button svg {
+        color: #ffffff !important;
+        fill: #ffffff !important;
+    }
+    [data-testid="stSidebarCollapsedControl"] button::after,
+    [data-testid="collapsedControl"] button::after,
+    button[data-testid="stExpandSidebarButton"]::after,
+    [data-testid="stExpandSidebarButton"] button::after {
+        content: "☰ 全メニュー";
+        font-size: 12.5px;
+        font-weight: 800;
+        color: #ffffff;
+        white-space: nowrap;
+        margin-left: 2px;
+    }
+    /* PC常設トップクイックバー ＆ メニュー開閉ボタン */
+    @keyframes asahiMenuPulse {
+        0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.45); }
+        70% { box-shadow: 0 0 0 8px rgba(37, 99, 235, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+    }
+    .asahi-pc-menu-btn {
+        width: 100%;
+        min-height: 38px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1.5px solid #1d4ed8;
+        background: #2563eb;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 800;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        white-space: nowrap;
+        transition: background 0.15s ease, transform 0.1s ease;
+    }
+    .asahi-pc-menu-btn:hover { background: #1d4ed8; }
+    .asahi-pc-menu-btn.is-closed { animation: asahiMenuPulse 2.4s infinite; }
+    .asahi-pc-menu-btn.is-open {
+        background: #f1f5f9;
+        color: #1e293b;
+        border-color: #cbd5e1;
+        animation: none;
+    }
+    .asahi-pc-menu-btn.is-open:hover { background: #e2e8f0; }
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) {
+        background: #f8fafc;
+        border: 1px solid #cbd5e1;
+        border-radius: 10px;
+        padding: 5px 8px 3px 8px;
+        margin-bottom: 6px;
+        align-items: center !important;
+        gap: 6px !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker).asahi-qn-hidden {
+        display: none !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.ana-align-bottom-row) {
+        align-items: flex-end !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.ana-align-bottom-row) div[data-testid="stCheckbox"] {
+        padding-bottom: 6px;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) div.stButton > button {
+        min-height: 38px !important;
+        padding: 4px 8px !important;
+        font-size: 12.5px !important;
+        font-weight: 800 !important;
+        white-space: nowrap !important;
+    }
     /* Amazon広告 ROAS変動NEWSパネル */
     .ad-news-wrap { border: 1px solid #cbd5e1; border-radius: 8px; background: #ffffff; margin: 8px 0 12px 0; overflow: hidden; box-shadow: 0 1px 3px rgba(15,23,42,0.06); }
     .ad-news-hdr { background: linear-gradient(90deg, #0f172a, #1e3a8a); color: #ffffff; padding: 8px 14px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; }
@@ -92,10 +188,10 @@ st.markdown("""
     @media (max-width: 768px) { .ad-advice-grid { grid-template-columns: 1fr; } }
     /* 🏛️ 営業会議統合ダッシュボード専用スタイル */
     .mtg-kpi-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 9px; margin: 6px 0 10px 0; }
-    .mtg-kpi-card { background: #ffffff; border: 1px solid #cbd5e1; border-top: 4px solid #2563eb; border-radius: 7px; padding: 8px 11px; box-shadow: 0 1px 2px rgba(15,23,42,0.05); }
-    .mtg-kpi-lbl { font-size: 11px; font-weight: 700; color: #475569; margin-bottom: 2px; }
-    .mtg-kpi-val { font-size: 19px; font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; line-height: 1.25; }
-    .mtg-kpi-sub { font-size: 11px; color: #64748b; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .mtg-kpi-card { background: #ffffff; border: 1px solid #cbd5e1; border-top: 4px solid #2563eb; border-radius: 8px; padding: 10px 13px; box-shadow: 0 1px 3px rgba(15,23,42,0.06); }
+    .mtg-kpi-lbl { font-size: 13px; font-weight: 800; color: #334155; margin-bottom: 3px; }
+    .mtg-kpi-val { font-size: 22px; font-weight: 900; color: #0f172a; font-variant-numeric: tabular-nums; line-height: 1.2; }
+    .mtg-kpi-sub { font-size: 13.5px; font-weight: 700; color: #1e293b; margin-top: 5px; line-height: 1.4; font-variant-numeric: tabular-nums; }
     .mtg-proj-hdr { background: linear-gradient(90deg, #0f172a, #1e3a8a); color: #ffffff; padding: 7px 14px; border-radius: 6px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
     .mtg-topic-hdr-bad { background: #fef2f2; border: 1px solid #fecaca; border-left: 5px solid #dc2626; border-radius: 6px; padding: 6px 11px; font-weight: 800; color: #991b1b; margin-bottom: 6px; font-size: 13.5px; }
     .mtg-topic-hdr-good { background: #f0fdf4; border: 1px solid #bbf7d0; border-left: 5px solid #16a34a; border-radius: 6px; padding: 6px 11px; font-weight: 800; color: #166534; margin-bottom: 6px; font-size: 13.5px; }
@@ -6772,10 +6868,10 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
         unsafe_allow_html=True
     )
 
-    col_status, col_mob_toggle, col_upload = st.columns([2.4, 1.0, 1.8])
+    col_status, col_mob_toggle, col_upload = st.columns([2.6, 0.95, 1.65])
     with col_status:
         _diag_msg = st.session_state.get("_gdrive_diag", "同期ステータス未実行")
-        st.caption(f"📊 **反映済データ最新日: {_max_dt_str}** （全 {len(df):,} 行）\n\n🔍 {_diag_msg}")
+        st.caption(f"📊 **最新日: {_max_dt_str}**（{len(df):,}行）｜ 🔍 {_diag_msg}")
     with col_mob_toggle:
         is_mobile_view = st.toggle("📱 スマホ最適化表示", value=False, key="mobile_opt_toggle")
     with col_upload:
@@ -7065,6 +7161,55 @@ VIEW_CATEGORIES = {
 }
 VIEW_MODES = [m for modes in VIEW_CATEGORIES.values() for m in modes]
 
+# PC上部クイックバー ＆ サイドバー最上段「⭐ まずここ（よく使う5画面）」
+PC_QUICK_NAV_ITEMS = [
+    ("💬 在庫・売上チャット", AI_ASSISTANT_VIEW_NAME),
+    ("🧮 見積・価格CSV", '🧮 簡易見積＆利益シミュレーター'),
+    ("📦 商品別の売れ数", '📦 商品別売上ランキング'),
+    ("🏢 得意先別ランキング", '🏢 得意先別ランキング'),
+    ("📋 発注検討・在庫", PROCUREMENT_VIEW_NAME),
+]
+
+# サイドバー「📂 その他の画面」（カテゴリ別折りたたみ・現在画面のグループのみ自動展開）
+SIDEBAR_OTHER_GROUPS = [
+    (
+        "📊 売上・担当者を詳しく見る",
+        [
+            ("👤 担当者別 売上＆目標達成分析", '👤 担当者別 売上＆目標達成分析'),
+            ("✨ 新商品売上分析（直近1年）", '✨ 新商品売上分析（直近1年）'),
+            ("📈 商品別 前年実績比較", '📈 商品別 前年実績比較'),
+            ("📊 得意先別 前年実績比較", '📊 得意先別 前年実績比較'),
+        ],
+    ),
+    (
+        "⚡ 受注速報・在庫・価格",
+        [
+            ("⚡ 楽楽B2B リアルタイム受注速報", '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)'),
+            ("🏭 在庫・確保数アラート", '🏭 在庫・確保数＆発注検討アラート'),
+            ("🏷️ ランク価格マスタ一覧", '🏷️ ランク価格マスタ一覧'),
+        ],
+    ),
+    (
+        "🏛️ 営業会議・商品提案",
+        [
+            ("🏛️ 営業会議ダッシュボード（統合版）", '🏛️ 営業会議ダッシュボード（統合版）'),
+            ("📊 上位社 売上比較シート", '📊 営業会議用：上位社 売上比較シート'),
+            ("📑 上位客先別売上実績", '📑 営業会議用：上位客先別売上実績'),
+            ("💡 商品提案・進捗管理", '💡 商品提案・進捗管理'),
+        ],
+    ),
+    (
+        "🛒 Amazon・楽天分析",
+        [
+            ("🛒 Amazon日別注文・利益計算", '🛒 アマゾン日別注文数＆利益計算出力'),
+            ("📦 Amazon注文・FBA出荷実績", '📦 Amazon注文・FBA出荷実績（SP-API）'),
+            ("📢 Amazon広告ROAS分析", '📢 Amazon広告ROAS・損益分岐分析'),
+            ("🔍 Amazon売れ筋リサーチ", '🔍 Amazon売れ筋リサーチ'),
+            ("🛍️ 楽天：商品分析", '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)'),
+        ],
+    ),
+]
+
 _qp_view_raw = st.query_params.get("view", "")
 _qp_view = _qp_view_raw[0] if isinstance(_qp_view_raw, list) else str(_qp_view_raw)
 if (
@@ -7090,7 +7235,7 @@ if "active_view_mode" not in st.session_state or st.session_state["active_view_m
     _default_home_view = '🏛️ 営業会議ダッシュボード（統合版）' if LOCAL_MEETING_MODE else '🏢 得意先別ランキング'
     st.session_state["active_view_mode"] = _qp_view if _qp_view in VIEW_MODES else _default_home_view
 
-# ★ Phase 2: サイドバー（マイ担当者URLブックマーク ＋ 4カテゴリメニュー）
+# ★ Phase 2: サイドバー（⭐ よく使う5画面 ＋ 4カテゴリ折りたたみ ＋ 下段の設定）
 with st.sidebar:
     if not LOCAL_MEETING_MODE:
         _sb_rc1, _sb_rc2 = st.columns([1.65, 1.0])
@@ -7107,79 +7252,116 @@ with st.sidebar:
                 st.session_state["_logged_out_explicitly"] = True
                 st.session_state["_pending_clear_auth_cookie"] = True
                 st.rerun()
-    st.markdown("### 🧭 ナビゲーション")
+
+    _cur_active_view = st.session_state["active_view_mode"]
+    st.markdown("<div class='sb-quick-title'>⭐ まずここ（よく使う5画面）</div>", unsafe_allow_html=True)
+    for _q_idx, (_q_lbl, _q_mode) in enumerate(PC_QUICK_NAV_ITEMS):
+        _is_cur = (_q_mode == _cur_active_view)
+        if st.button(
+            _q_lbl,
+            key=f"sb_quick_nav_btn_{_q_idx}",
+            type="primary" if _is_cur else "secondary",
+            use_container_width=True,
+        ):
+            if not _is_cur:
+                st.session_state["active_view_mode"] = _q_mode
+                st.session_state["main_view_mode_sel"] = _q_mode
+                try:
+                    st.query_params["view"] = _q_mode
+                except Exception:
+                    pass
+                st.rerun()
+
+    st.markdown("<div class='sb-cat-title'>📂 その他の画面（押すと展開）</div>", unsafe_allow_html=True)
+    for _g_idx, (_g_title, _g_items) in enumerate(SIDEBAR_OTHER_GROUPS):
+        _g_has_cur = any(_m == _cur_active_view for _, _m in _g_items)
+        with st.expander(_g_title, expanded=_g_has_cur):
+            for _m_idx, (_m_lbl, _m_mode) in enumerate(_g_items):
+                _is_cur = (_m_mode == _cur_active_view)
+                if st.button(
+                    _m_lbl,
+                    key=f"sb_nav_btn_{_g_idx}_{_m_idx}",
+                    type="primary" if _is_cur else "secondary",
+                    use_container_width=True,
+                ):
+                    if not _is_cur:
+                        st.session_state["active_view_mode"] = _m_mode
+                        st.session_state["main_view_mode_sel"] = _m_mode
+                        try:
+                            st.query_params["view"] = _m_mode
+                        except Exception:
+                            pass
+                        st.rerun()
+
+    st.markdown("---")
+    _is_manual_cur = (_cur_active_view == MANUAL_VIEW_NAME)
+    if st.button(
+        "📖 使い方・操作マニュアル",
+        key="sb_nav_manual_btn",
+        type="primary" if _is_manual_cur else "secondary",
+        use_container_width=True,
+    ):
+        if not _is_manual_cur:
+            st.session_state["active_view_mode"] = MANUAL_VIEW_NAME
+            st.session_state["main_view_mode_sel"] = MANUAL_VIEW_NAME
+            try:
+                st.query_params["view"] = MANUAL_VIEW_NAME
+            except Exception:
+                pass
+            st.rerun()
+
     _bm_opts = ["（指定なし）"] + _valid_staff_names
     if st.session_state.get("_bookmark_staff_sel") not in _bm_opts:
         st.session_state["_bookmark_staff_sel"] = "（指定なし）"
-    _sel_bm_staff = st.selectbox(
-        "👤 マイ担当者（URLブックマーク）",
-        _bm_opts,
-        key="_bookmark_staff_sel",
-        help="担当者を選ぶとURLに ?staff=担当者名 が自動付与され、各画面の担当者が初期選択されます。そのままブックマークすれば毎回ワンクリックで自分専用画面が開きます。"
-    )
-    active_bookmark_staff = "" if _sel_bm_staff == "（指定なし）" else _sel_bm_staff
+    _has_bm_pre = st.session_state.get("_bookmark_staff_sel", "（指定なし）") != "（指定なし）"
+    with st.expander("⚙️ 自分用設定（マイ担当者・自動収納）", expanded=_has_bm_pre):
+        _sel_bm_staff = st.selectbox(
+            "👤 マイ担当者（URLブックマーク）",
+            _bm_opts,
+            key="_bookmark_staff_sel",
+            help="担当者を選ぶとURLに ?staff=担当者名 が自動付与され、各画面の担当者が初期選択されます。そのままブックマークすれば毎回ワンクリックで自分専用画面が開きます。"
+        )
+        active_bookmark_staff = "" if _sel_bm_staff == "（指定なし）" else _sel_bm_staff
 
-    try:
-        _cur_qp_st = st.query_params.get("staff", "")
-        _cur_qp_st = _cur_qp_st[0] if isinstance(_cur_qp_st, list) else str(_cur_qp_st or "")
+        try:
+            _cur_qp_st = st.query_params.get("staff", "")
+            _cur_qp_st = _cur_qp_st[0] if isinstance(_cur_qp_st, list) else str(_cur_qp_st or "")
+            if active_bookmark_staff:
+                if _cur_qp_st != active_bookmark_staff:
+                    st.query_params["staff"] = active_bookmark_staff
+            elif "staff" in st.query_params:
+                del st.query_params["staff"]
+        except Exception:
+            pass
+
         if active_bookmark_staff:
-            if _cur_qp_st != active_bookmark_staff:
-                st.query_params["staff"] = active_bookmark_staff
-        elif "staff" in st.query_params:
-            del st.query_params["staff"]
-    except Exception:
-        pass
-
-    if active_bookmark_staff:
-        st.caption(f"🔖 **?staff={active_bookmark_staff}** 適用中（このままブックマークOK）")
-    else:
-        st.caption("💡 担当者を選ぶと専用URLでブックマークできます")
-
-    # マイ担当者が変更された（または初回URL指定時）に各画面の担当者フィルタへ一括反映
-    if st.session_state.get("_last_applied_bookmark_staff") != active_bookmark_staff:
-        st.session_state["_last_applied_bookmark_staff"] = active_bookmark_staff
-        if active_bookmark_staff:
-            st.session_state["est_staff_selector_box_v3"] = active_bookmark_staff
-            st.session_state["prop_current_operator"] = active_bookmark_staff
-            st.session_state["analysis_staff_sel_v2"] = active_bookmark_staff
-            st.session_state["meeting_staff_sel_v3"] = active_bookmark_staff
-            st.session_state["topcust_staff_sel_v3"] = active_bookmark_staff
-            st.session_state["b2b_drill_staff"] = active_bookmark_staff
+            st.caption(f"🔖 **?staff={active_bookmark_staff}** 適用中（このままブックマークOK）")
         else:
-            st.session_state["analysis_staff_sel_v2"] = "（すべて）"
-            st.session_state["meeting_staff_sel_v3"] = "（すべて）"
-            st.session_state["topcust_staff_sel_v3"] = "（すべて）"
-            st.session_state["b2b_drill_staff"] = "（すべて）"
+            st.caption("💡 担当者を選ぶと専用URLでブックマークできます")
 
-    st.markdown("---")
-    _cur_active_view = st.session_state["active_view_mode"]
-    for _cat_idx, (_cat_name, _cat_modes) in enumerate(VIEW_CATEGORIES.items()):
-        st.markdown(f"<div class='sb-cat-title'>{_cat_name}</div>", unsafe_allow_html=True)
-        for _m_idx, _m_name in enumerate(_cat_modes):
-            _is_cur = (_m_name == _cur_active_view)
-            if st.button(
-                _m_name,
-                key=f"sb_nav_btn_{_cat_idx}_{_m_idx}",
-                type="primary" if _is_cur else "secondary",
-                use_container_width=True
-            ):
-                if not _is_cur:
-                    st.session_state["active_view_mode"] = _m_name
-                    st.session_state["main_view_mode_sel"] = _m_name
-                    try:
-                        st.query_params["view"] = _m_name
-                    except Exception:
-                        pass
-                    st.rerun()
+        # マイ担当者が変更された（または初回URL指定時）に各画面の担当者フィルタへ一括反映
+        if st.session_state.get("_last_applied_bookmark_staff") != active_bookmark_staff:
+            st.session_state["_last_applied_bookmark_staff"] = active_bookmark_staff
+            if active_bookmark_staff:
+                st.session_state["est_staff_selector_box_v3"] = active_bookmark_staff
+                st.session_state["prop_current_operator"] = active_bookmark_staff
+                st.session_state["analysis_staff_sel_v2"] = active_bookmark_staff
+                st.session_state["meeting_staff_sel_v3"] = active_bookmark_staff
+                st.session_state["topcust_staff_sel_v3"] = active_bookmark_staff
+                st.session_state["b2b_drill_staff"] = active_bookmark_staff
+            else:
+                st.session_state["analysis_staff_sel_v2"] = "（すべて）"
+                st.session_state["meeting_staff_sel_v3"] = "（すべて）"
+                st.session_state["topcust_staff_sel_v3"] = "（すべて）"
+                st.session_state["b2b_drill_staff"] = "（すべて）"
 
-    st.markdown("---")
-    _sb_auto_close_on = st.toggle(
-        "⏱️ 10秒でサイドバーを自動収納",
-        value=True,
-        key="sb_auto_close_10s_toggle",
-        help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「≫」からいつでも再表示できます）。"
-    )
-    st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
+        _sb_auto_close_on = st.toggle(
+            "⏱️ 10秒でサイドバーを自動収納",
+            value=True,
+            key="sb_auto_close_10s_toggle",
+            help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「☰ 全メニュー」からいつでも再表示できます）。"
+        )
+        st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
 
 # ★ iPhone 12 mini（幅375px）向け アプリ風スマホUI（?mobile=1 または スマホ最適化ON時のみ表示・PC表示は完全不変）
 if is_mobile_view and (not _is_mtg_proj_clean):
@@ -7350,7 +7532,35 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                 pass
             st.rerun()
 
-# サイドバー10秒自動収納コントローラ（操作中・ホバー移動中はカウントリセット、10秒無操作で自然に閉じる）
+# PC向け常設トップクイックナビバー（サイドバーを閉じても定番5画面へ1クリック＋左端の青い「☰ 全メニュー」で即展開）
+if (not is_mobile_view) and (not _is_mtg_proj_clean):
+    _cur_vm_pc = st.session_state.get("active_view_mode", "")
+    _qn_cols = st.columns([1.28, 1.28, 1.12, 1.18, 1.24, 1.15])
+    with _qn_cols[0]:
+        st.markdown(
+            "<span class='pc-quick-nav-marker' style='display:none;'></span>"
+            "<div id='asahi-pc-menu-toggle-slot'></div>",
+            unsafe_allow_html=True,
+        )
+    for _qi, (_q_lbl, _q_mode) in enumerate(PC_QUICK_NAV_ITEMS):
+        with _qn_cols[_qi + 1]:
+            _is_q_cur = (_cur_vm_pc == _q_mode)
+            if st.button(
+                _q_lbl,
+                key=f"pc_top_quick_btn_{_qi}",
+                type="primary" if _is_q_cur else "secondary",
+                use_container_width=True,
+            ):
+                if not _is_q_cur:
+                    st.session_state["active_view_mode"] = _q_mode
+                    st.session_state["main_view_mode_sel"] = _q_mode
+                    try:
+                        st.query_params["view"] = _q_mode
+                    except Exception:
+                        pass
+                    st.rerun()
+
+# サイドバー10秒自動収納コントローラ ＆ PC「☰ 全メニューを開く」ボタン連携（10秒無操作で自然に閉じる動作は現行維持）
 components.html(f"""<script>
 (function() {{
   try {{
@@ -7405,6 +7615,71 @@ components.html(f"""<script>
       return null;
     }}
 
+    function findExpandBtn() {{
+      var sels = [
+        'button[data-testid="stExpandSidebarButton"]',
+        '[data-testid="stExpandSidebarButton"] button',
+        '[data-testid="stSidebarCollapsedControl"] button',
+        '[data-testid="collapsedControl"] button',
+        'button[aria-label*="Expand"]',
+        'button[aria-label*="Open sidebar"]',
+        'button[title*="Expand"]'
+      ];
+      for (var i = 0; i < sels.length; i++) {{
+        var btn = pDoc.querySelector(sels[i]);
+        if (btn && btn.offsetParent !== null) return btn;
+      }}
+      return null;
+    }}
+
+    function syncMenuSlotButton(expNow) {{
+      var slot = pDoc.getElementById('asahi-pc-menu-toggle-slot');
+      if (!slot) return;
+      // サイドバーが開いている時は上部クイックバー（サイドバーと重複）を隠して縦幅を節約し、閉じたら即表示する
+      var qnRow = slot.closest ? slot.closest('div[data-testid="stHorizontalBlock"]') : null;
+      if (qnRow) {{
+        qnRow.classList.toggle('asahi-qn-hidden', !!expNow);
+      }}
+      var btn = slot.querySelector('button.asahi-pc-menu-btn');
+      if (!btn) {{
+        btn = pDoc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'asahi-pc-menu-btn';
+        btn.addEventListener('click', function() {{
+          var sbNow = findSidebar();
+          if (isExpanded(sbNow)) {{
+            var cBtn = findCollapseBtn(sbNow);
+            if (cBtn) {{
+              state.wasExpanded = false;
+              cBtn.click();
+              setTimeout(function() {{ syncMenuSlotButton(false); }}, 80);
+            }}
+          }} else {{
+            var eBtn = findExpandBtn();
+            if (eBtn) {{
+              state.lastActive = Date.now();
+              state.wasExpanded = true;
+              eBtn.click();
+              setTimeout(function() {{ syncMenuSlotButton(true); }}, 80);
+            }}
+          }}
+        }});
+        slot.innerHTML = '';
+        slot.appendChild(btn);
+      }}
+      if (expNow) {{
+        btn.textContent = '✕ メニューを閉じる';
+        btn.classList.remove('is-closed');
+        btn.classList.add('is-open');
+        btn.title = '左のサイドバーを閉じます';
+      }} else {{
+        btn.textContent = '☰ 全メニューを開く';
+        btn.classList.remove('is-open');
+        btn.classList.add('is-closed');
+        btn.title = '左のサイドバーを開いて全画面・設定を表示します';
+      }}
+    }}
+
     function bindEvents(sb) {{
       if (!sb || state.boundSidebar === sb) return;
       state.boundSidebar = sb;
@@ -7414,14 +7689,90 @@ components.html(f"""<script>
       }});
     }}
 
+    syncMenuSlotButton(isExpanded(findSidebar()));
+
+    // 単一選択プルダウン（Streamlit 1.65 stSelectbox ＆ 旧BaseWeb両対応）で Backspace / Delete により空にした瞬間・空のまま押した瞬間に選択解除する
+    if (!pWin.__asahiSelectBackspaceV2) {{
+      pWin.__asahiSelectBackspaceV2 = true;
+      var findSelectClearBtn = function(selWrap) {{
+        if (!selWrap) return null;
+        var btn = selWrap.querySelector(
+          'button[aria-label="Clear value"], button[aria-label*="Clear" i], [role="button"][aria-label*="Clear" i], svg[title*="Clear" i], svg[aria-label*="Clear" i]'
+        );
+        if (btn) return btn;
+        var svgs = Array.prototype.slice.call(selWrap.querySelectorAll('svg'));
+        if (svgs.length >= 2) {{
+          for (var si = 0; si < svgs.length; si++) {{
+            var sTitle = (svgs[si].getAttribute('title') || svgs[si].getAttribute('aria-label') || '').toLowerCase();
+            if (sTitle.indexOf('open') === -1 && sTitle.indexOf('chevron') === -1) {{
+              return (svgs[si].closest && svgs[si].closest('button, [role="button"]')) || svgs[si];
+            }}
+          }}
+        }}
+        return null;
+      }};
+      var triggerSelectClear = function(clearEl) {{
+        if (!clearEl) return;
+        try {{
+          if (typeof pWin.PointerEvent === 'function') {{
+            clearEl.dispatchEvent(new pWin.PointerEvent('pointerdown', {{ bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, buttons: 1 }}));
+            clearEl.dispatchEvent(new pWin.PointerEvent('pointerup', {{ bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, button: 0, buttons: 0 }}));
+          }}
+        }} catch (pe) {{}}
+        clearEl.dispatchEvent(new MouseEvent('mousedown', {{ bubbles: true, cancelable: true, button: 0 }}));
+        clearEl.dispatchEvent(new MouseEvent('mouseup', {{ bubbles: true, cancelable: true, button: 0 }}));
+        if (typeof clearEl.click === 'function') {{
+          clearEl.click();
+        }} else {{
+          clearEl.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, button: 0 }}));
+        }}
+      }};
+      pDoc.addEventListener('keydown', function(e) {{
+        if (e.key !== 'Backspace' && e.key !== 'Delete') return;
+        var t = e.target;
+        if (!t || !t.closest) return;
+        var selWrap = t.closest('[data-testid="stSelectbox"], [data-baseweb="select"]');
+        if (!selWrap) return;
+        if (selWrap.querySelector('[data-baseweb="tag"]') || selWrap.closest('[data-testid="stMultiSelect"]')) return;
+        var clearEl = findSelectClearBtn(selWrap);
+        if (!clearEl) return;
+        var curVal = (t.tagName === 'INPUT') ? String(t.value || '') : '';
+        if (curVal.length === 0) {{
+          e.preventDefault();
+          e.stopPropagation();
+          triggerSelectClear(clearEl);
+          return;
+        }}
+        // 最後の1文字削除や全選択(Ctrl+A)+Backspace で直後に空になるケースを検知して即クリア
+        var selStart = (typeof t.selectionStart === 'number') ? t.selectionStart : -1;
+        var selEnd = (typeof t.selectionEnd === 'number') ? t.selectionEnd : -1;
+        var willBeEmpty = (
+          (selStart === 0 && selEnd >= curVal.length) ||
+          (curVal.length === 1 && (
+            (e.key === 'Backspace' && selStart >= 1) ||
+            (e.key === 'Delete' && selStart === 0)
+          ))
+        );
+        if (willBeEmpty) {{
+          setTimeout(function() {{
+            if (String(t.value || '').length === 0) {{
+              var cNow = findSelectClearBtn(selWrap);
+              if (cNow) triggerSelectClear(cNow);
+            }}
+          }}, 0);
+        }}
+      }}, true);
+    }}
+
     if (state.timerId) {{
       pWin.clearInterval(state.timerId);
     }}
     state.timerId = pWin.setInterval(function() {{
       var sb = findSidebar();
+      var expNow = isExpanded(sb);
+      syncMenuSlotButton(expNow);
       if (!sb) return;
       bindEvents(sb);
-      var expNow = isExpanded(sb);
       if (expNow && !state.wasExpanded) {{
         state.lastActive = Date.now();
       }}
@@ -7432,6 +7783,7 @@ components.html(f"""<script>
         if (btn) {{
           state.wasExpanded = false;
           btn.click();
+          setTimeout(function() {{ syncMenuSlotButton(false); }}, 80);
         }}
       }}
     }}, 500);
@@ -7592,6 +7944,9 @@ else:
             st.write("")
             quick_choice = '当月'
         else:
+            if st.session_state.pop("_ana_expand_12m_req", False):
+                st.session_state["period_shortcut_radio_top"] = "直近12ヶ月"
+                st.session_state["date_mode_radio_analysis"] = "年月で指定"
             quick_choice = st.radio("期間ショートカット", ['当月', '前月', '当期累計', '前期累計', '昨年(1〜12月)', '直近12ヶ月', '全データ累計', '手動指定'], horizontal=True, key="period_shortcut_radio_top")
 
 # ========================================================
@@ -8580,9 +8935,9 @@ if _is_sales_analysis_view:
     )
     # 検索条件クリア予約があればウィジェット描画前に安全リセット
     if st.session_state.pop("_ana_reset_filters_req", False):
-        st.session_state["ana_sel_cust_box"] = "（すべて）"
+        st.session_state["ana_sel_cust_box"] = None
         st.session_state["ana_search_cust_box"] = ""
-        st.session_state["ana_sel_prod_box"] = "（すべて）"
+        st.session_state["ana_sel_prod_box"] = None
         st.session_state["ana_search_prod_box"] = ""
         st.session_state["analysis_staff_sel_v2"] = "（すべて）"
 
@@ -8625,16 +8980,32 @@ if _is_sales_analysis_view:
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        _cust_opts_ana = ["（すべて）"] + all_unique_custs
-        if st.session_state.get("ana_sel_cust_box") not in _cust_opts_ana:
-            st.session_state["ana_sel_cust_box"] = "（すべて）"
-        sel_cust = st.selectbox("得意先名", _cust_opts_ana, key="ana_sel_cust_box")
+        _cur_c_box = st.session_state.get("ana_sel_cust_box")
+        if _cur_c_box in (None, "", "（すべて）") or _cur_c_box not in all_unique_custs:
+            st.session_state["ana_sel_cust_box"] = None
+        _raw_sel_cust = st.selectbox(
+            "得意先名",
+            all_unique_custs,
+            index=None,
+            placeholder="（すべて）",
+            key="ana_sel_cust_box",
+        )
+        sel_cust = _raw_sel_cust or "（すべて）"
     with c2:
         search_cust = st.text_input("🔍 得意先検索（AND・大文字小文字無視）", placeholder="例: 丸藤 / アマゾン セラー...", key="ana_search_cust_box")
     with c3:
-        if st.session_state.get("ana_sel_prod_box") not in prod_list:
-            st.session_state["ana_sel_prod_box"] = "（すべて）"
-        sel_prod = st.selectbox("商品選択", prod_list, key="ana_sel_prod_box")
+        _prod_opts_ana = [p for p in prod_list if p != "（すべて）"]
+        _cur_p_box = st.session_state.get("ana_sel_prod_box")
+        if _cur_p_box in (None, "", "（すべて）") or _cur_p_box not in _prod_opts_ana:
+            st.session_state["ana_sel_prod_box"] = None
+        _raw_sel_prod = st.selectbox(
+            "商品選択",
+            _prod_opts_ana,
+            index=None,
+            placeholder="（すべて）",
+            key="ana_sel_prod_box",
+        )
+        sel_prod = _raw_sel_prod or "（すべて）"
     with c4:
         search_prod = st.text_input("🔍 商品検索（AND・品番/品名横断）", placeholder="例: 防災 トイレ / abo-08...", key="ana_search_prod_box")
 
@@ -8647,11 +9018,11 @@ if _is_sales_analysis_view:
         st.info(f"💡 「{search_cust.strip()}」で **{len(matched_custs)} 件** の得意先が見つかりました：")
         chosen_sub_branch = st.selectbox("🎯 対象の取引先を選択", [f"（該当する全{len(matched_custs)}件を合算表示）"] + matched_custs, key="ana_chosen_sub_branch_box")
 
-    limit_col, sk_col, clr_col, _ = st.columns([1.0, 1.8, 1.0, 1.2])
+    limit_col, sk_col, clr_col, nb_btn_col = st.columns([0.85, 1.75, 1.15, 1.45])
     with limit_col:
+        st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
         limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0, key="ana_limit_val_box")
     with sk_col:
-        st.write("")
         exclude_smilekids_ana = st.checkbox(
             "🏢 自社拠点（スマイルキッズ）を除外",
             value=False,
@@ -8659,10 +9030,10 @@ if _is_sales_analysis_view:
             help="ONにすると営業会議ダッシュボードと同じくスマイルキッズ株式会社（自社拠点）の売上を除外して集計します。",
         )
     with clr_col:
-        st.write("")
         if st.button("🔄 検索条件クリア", use_container_width=True, key="ana_reset_filters_btn"):
             st.session_state["_ana_reset_filters_req"] = True
             st.rerun()
+    _ana_nb_btn_slot = nb_btn_col.empty()
 else:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = {}, {}, ["（すべて）"], []
     _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = [], [], []
@@ -8849,32 +9220,33 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
             st.session_state["_ana_nb_md_sig"] = _ana_md_sig
             st.session_state.pop("_ana_nb_md_text", None)
 
-        _nb_c1, _nb_c2 = st.columns([3.7, 1.5])
-        with _nb_c1:
-            _tag_parts = [f"📅 <b>{period_text}</b>"]
-            if sel_staff != "（すべて）":
-                _tag_parts.append(f"👤 担当: <b>{sel_staff}</b>")
-            if _cond_cust_lbl != "（すべて）":
-                _tag_parts.append(f"🏢 得意先: <b>{_cond_cust_lbl}</b>")
-            if _cond_prod_lbl != "（すべて）":
-                _tag_parts.append(f"📦 商品: <b>{_cond_prod_lbl}</b>")
-            if exclude_smilekids_ana:
-                _tag_parts.append("🚫 自社拠点除外")
-            st.markdown(
-                f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #2563eb; border-radius:6px; padding:6px 11px; font-size:12.5px; line-height:1.55;'>"
-                f"🎯 {' ｜ '.join(_tag_parts)}<br>"
-                f"📊 <b>確定合計:</b> <span style='color:#d93025; font-weight:800;'>¥{total_sales:,}</span>"
-                f"（数量 <b>{_ana_tot_qty:,}個</b> ／ 粗利 <b>¥{_ana_tot_prof:,}</b> [{_ana_tot_mgn}] ／ 前年比 <b>{_ana_yoy_str}</b> ／ {_ana_cust_cnt:,}社・{_ana_sku_cnt:,}品番）"
-                f"</div>",
-                unsafe_allow_html=True,
-            )
-        with _nb_c2:
+        _tag_parts = [f"📅 <b>{period_text}</b>"]
+        if sel_staff != "（すべて）":
+            _tag_parts.append(f"👤 担当: <b>{sel_staff}</b>")
+        if _cond_cust_lbl != "（すべて）":
+            _tag_parts.append(f"🏢 得意先: <b>{_cond_cust_lbl}</b>")
+        if _cond_prod_lbl != "（すべて）":
+            _tag_parts.append(f"📦 商品: <b>{_cond_prod_lbl}</b>")
+        if exclude_smilekids_ana:
+            _tag_parts.append("🚫 自社拠点除外")
+        st.markdown(
+            f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid #2563eb; border-radius:8px; padding:10px 14px; font-size:15px; line-height:1.5; color:#0f172a; display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin-bottom:6px;'>"
+            f"<span style='font-size:14.5px;'>🎯 {' ｜ '.join(_tag_parts)}</span>"
+            f"<span>📊 <b>確定合計:</b> <span style='color:#d93025; font-size:20px; font-weight:900; font-variant-numeric:tabular-nums;'>¥{total_sales:,}</span></span>"
+            f"<span>数量 <b style='color:#1d4ed8; font-size:16.5px; font-variant-numeric:tabular-nums;'>{_ana_tot_qty:,}個</b></span>"
+            f"<span>粗利 <b style='color:#158038; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
+            f"<span>前年比 <b style='font-size:16px; font-variant-numeric:tabular-nums;'>{_ana_yoy_str}</b></span>"
+            f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_cust_cnt:,}社</b>・<b>{_ana_sku_cnt:,}品番</b></span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        with _ana_nb_btn_slot.container():
             if not filtered.empty:
                 _safe_fn_tag = re.sub(r'[\\/:*?"<>|\s]+', '_', f"{search_prod.strip() or (sel_prod.split(' : ')[0] if sel_prod != '（すべて）' else '')}_{search_cust.strip() or (sel_cust if sel_cust != '（すべて）' else '')}".strip("_"))[:28]
                 _md_fname = f"売上分析AI資料用_{_safe_fn_tag + '_' if _safe_fn_tag else ''}{_now_jst_safe().strftime('%Y%m%d')}.md"
                 if st.session_state.get("_ana_nb_md_text"):
                     st.download_button(
-                        "💾 AI資料用(.md)をダウンロード",
+                        "💾 AI資料用(.md)を保存",
                         data=st.session_state["_ana_nb_md_text"].encode("utf-8"),
                         file_name=_md_fname,
                         mime="text/markdown",

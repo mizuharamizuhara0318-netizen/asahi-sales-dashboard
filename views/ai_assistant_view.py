@@ -1015,9 +1015,47 @@ def render_ai_assistant_view(ctx):
         _finish_stage_and_stop()
 
     # ==========================================================
-    # 初期ウェルカム画面（履歴が空のとき：一発スタートは初期閉じexpanderに格納）
+    # 初期ウェルカム画面（履歴が空のとき：開いたことが一目で分かるライブ状況＋定番ワンクリック導線）
     # ==========================================================
     if not hist:
+        _kakuho_cnt_init = sum(1 for v in (yayoi_kakuho_map or {}).values() if int(v or 0) > 0)
+        _logi_cnt_init = len(logi_inv_map or {})
+        _cust_cnt_init = len(all_customers or [])
+        _fresh_txt_init = str(freshness_info.get("summary_line") or "最新データ接続済")
+        if not is_mobile_view:
+            st.markdown(
+                f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid #2563eb; border-radius:10px; padding:11px 14px; margin:6px 0 10px 0;'>"
+                f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:7px;'>"
+                f"<span style='font-size:14.5px; font-weight:900; color:#0f172a;'>✅ チャット準備OK — 上の検索欄に入力するか、下の定番ボタンを1クリックしてください</span>"
+                f"<span style='font-size:11.5px; font-weight:700; color:#0369a1; background:#e0f2fe; border:1px solid #bae6fd; border-radius:999px; padding:2px 9px;'>📡 {_fresh_txt_init}</span>"
+                f"</div>"
+                f"<div style='display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; font-size:12.5px;'>"
+                f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:7px; padding:6px 10px;'>📦 <b>在庫登録：</b><span style='color:#1d4ed8; font-weight:800;'>{_logi_cnt_init:,} 品番</span></div>"
+                f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:7px; padding:6px 10px;'>🔒 <b>在庫確保中：</b><span style='color:#dc2626; font-weight:800;'>{_kakuho_cnt_init:,} 品番</span></div>"
+                f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:7px; padding:6px 10px;'>🏢 <b>売上データ：</b><span style='color:#0f766e; font-weight:800;'>{_cust_cnt_init:,} 社（最新 {latest_ym}）</span></div>"
+                f"</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            _cockpit_quick_btns = [
+                ("🚨 要発注・確保割れ一覧を見る", "在庫・確保割れしている商品", None),
+                ("🔒 弥生・スマレジ在庫確保一覧", "確保一覧を出して", None),
+                ("🧭 今月なにを売ればいい？", "今月なにを売ればいい？", None),
+                ("📈 ここ1年で上がった・下がった商品", "ここ1年で上がった・下がった商品比較", None),
+                ("📖 このチャットで検索できること全集", "このチャットで何が検索できるか教えて", "chat_search_guide"),
+                ("📝 見積・価格CSVの操作ガイド（図解）", "新規見積作成の詳しい操作方法を教えて", "new_estimate"),
+            ]
+            _cq_r1 = st.columns(3)
+            _cq_r2 = st.columns(3)
+            for _qi, (_qlbl, _qprompt, _qtopic) in enumerate(_cockpit_quick_btns):
+                _target_col = _cq_r1[_qi] if _qi < 3 else _cq_r2[_qi - 3]
+                with _target_col:
+                    if st.button(_qlbl, key=f"ai_cockpit_welcome_btn_{_qi}", use_container_width=True):
+                        st.session_state["_ai_pending_prompt"] = _qprompt
+                        st.session_state["_ai_pending_fresh"] = True
+                        if _qtopic:
+                            st.session_state["_ai_pending_help_topic"] = _qtopic
+                        st.rerun()
         with st.expander("🎯 会社名・品番を選んで一発スタート（複数品番の見比べもここからOK）", expanded=False):
             sc1, sc2, sc3, sc4 = st.columns([2.2, 1.5, 1.4, 1.0])
             with sc1:
