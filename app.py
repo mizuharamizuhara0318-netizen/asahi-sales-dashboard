@@ -115,8 +115,11 @@ st.markdown("""
     }
     .asahi-pc-menu-btn {
         width: 100%;
-        min-height: 38px;
-        padding: 6px 10px;
+        height: 38px !important;
+        min-height: 38px !important;
+        margin: 0 !important;
+        padding: 0 10px;
+        box-sizing: border-box !important;
         border-radius: 8px;
         border: 1.5px solid #1d4ed8;
         background: #2563eb;
@@ -124,11 +127,12 @@ st.markdown("""
         font-size: 13px;
         font-weight: 800;
         cursor: pointer;
-        display: inline-flex;
+        display: flex;
         align-items: center;
         justify-content: center;
         gap: 5px;
         white-space: nowrap;
+        line-height: 1 !important;
         transition: background 0.15s ease, transform 0.1s ease;
     }
     .asahi-pc-menu-btn:hover { background: #1d4ed8; }
@@ -144,10 +148,26 @@ st.markdown("""
         background: #f8fafc;
         border: 1px solid #cbd5e1;
         border-radius: 10px;
-        padding: 5px 8px 3px 8px;
+        padding: 6px 8px;
         margin-bottom: 6px;
         align-items: center !important;
         gap: 6px !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) [data-testid="stVerticalBlock"],
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) [data-testid="stElementContainer"],
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) [data-testid="stMarkdownContainer"],
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) [data-testid="stMarkdownContainer"] p,
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) div.stButton {
+        margin: 0 !important;
+        padding: 0 !important;
+        gap: 0 !important;
+        line-height: 1 !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker) div.stButton > button {
+        height: 38px !important;
+        min-height: 38px !important;
+        margin: 0 !important;
+        box-sizing: border-box !important;
     }
     div[data-testid="stHorizontalBlock"]:has(.pc-quick-nav-marker).asahi-qn-hidden {
         display: none !important;
@@ -7538,8 +7558,7 @@ if (not is_mobile_view) and (not _is_mtg_proj_clean):
     _qn_cols = st.columns([1.28, 1.28, 1.12, 1.18, 1.24, 1.15])
     with _qn_cols[0]:
         st.markdown(
-            "<span class='pc-quick-nav-marker' style='display:none;'></span>"
-            "<div id='asahi-pc-menu-toggle-slot'></div>",
+            "<div id='asahi-pc-menu-toggle-slot' class='pc-quick-nav-marker' style='margin:0; padding:0; line-height:1;'></div>",
             unsafe_allow_html=True,
         )
     for _qi, (_q_lbl, _q_mode) in enumerate(PC_QUICK_NAV_ITEMS):
