@@ -728,6 +728,16 @@ from core.phase1_helpers import (
     should_record_zero_hit_query,
     toggle_feedback_status,
 )
+from core.csv_inspector import inspect_csv_or_excel
+from core.health_monitor import (
+    ALERT_NOTIFICATION_LOG_FILENAME,
+    ALERT_STATE_FILENAME,
+    HEALTH_BASELINE_FILENAME,
+    compute_sales_health_snapshot,
+    evaluate_health_checks,
+    reconcile_alert_state,
+)
+from core.alert_notifier import LogFileNotificationAdapter, dispatch_alerts
 from exports.excel_export import (
     generate_excel_bytes,
     build_meeting_comparison_card_data,
@@ -7292,11 +7302,12 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                             time.sleep(0.5)
                             st.rerun()
 
-                up_tab1, up_tab2, up_tab3, up_tab4 = st.tabs([
+                up_tab1, up_tab2, up_tab3, up_tab4, up_tab5 = st.tabs([
                     "📄 売上CSV追加",
                     "📦 在庫・確保更新",
                     "💾 バックアップ",
-                    "📊 利用ログ・要望"
+                    "📊 利用ログ・要望",
+                    "🛡️ 検品・障害監視"
                 ])
 
                 with up_tab1:
@@ -7347,23 +7358,39 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                                 st.error(f"保存エラー: {e}")
 
                 with up_tab2:
-                    st.caption("ロジザード在庫csv（青山・名古屋）、在庫確保.xlsx、発注検討表.xlsx、order_r（マスター）.xlsxを最新に上書きします。")
+                    st.caption("ロジザード在庫csv（青山・名古屋）、在庫確保.xlsx、発注検討表.xlsx、order_r（マスター）.xlsxを自動検品してから最新に上書きします。")
                     inv_up_files = st.file_uploader("在庫・確保・マスターファイルを選択", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="inv_uploader_widget")
-                    if inv_up_files and st.button("📁 データを最新に更新", type="primary", use_container_width=True):
+                    _inv_insp_results = []
+                    _inv_has_ng = False
+                    if inv_up_files:
                         for iuf in inv_up_files:
+                            _ires = inspect_csv_or_excel(iuf.getvalue(), filename=iuf.name)
+                            _inv_insp_results.append((iuf, _ires))
+                            if not _ires["ok"]:
+                                _inv_has_ng = True
+                                st.error(f"🔴 `{iuf.name}`：{_ires['summary']}")
+                                for _ie in _ires["errors"][:3]:
+                                    st.caption(f"・{_ie}")
+                            elif _ires["warnings"]:
+                                st.warning(f"🟡 `{iuf.name}`：{_ires['summary']}")
+                            else:
+                                st.success(f"✅ `{iuf.name}` → `{_ires.get('target_filename') or iuf.name}`（{_ires['detected_label']} / {_ires['row_count']:,}行）")
+                    if inv_up_files and st.button("📁 検品済データを最新に更新", type="primary", use_container_width=True, disabled=_inv_has_ng):
+                        for iuf, _ires in _inv_insp_results:
                             fn = iuf.name
-                            save_name = fn
-                            if "青山" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (青山).csv"
-                            elif "名古屋" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (名古屋).csv"
-                            elif "在庫確保" in fn: save_name = "在庫確保.xlsx"
-                            elif "発注検討" in fn: save_name = "発注検討表.xlsx"
-                            elif "order_r" in fn.lower() or "マスター" in fn: save_name = "order_r（マスター）.xlsx"
+                            save_name = _ires.get("target_filename") or fn
+                            if save_name == fn:
+                                if "青山" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (青山).csv"
+                                elif "名古屋" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (名古屋).csv"
+                                elif "在庫確保" in fn: save_name = "在庫確保.xlsx"
+                                elif "発注検討" in fn: save_name = "発注検討表.xlsx"
+                                elif "order_r" in fn.lower() or "マスター" in fn: save_name = "order_r（マスター）.xlsx"
                             for target_d in [GDRIVE_SYNC_DIR, BASE_DIR]:
                                 with open(os.path.join(target_d, save_name), "wb") as f_out:
                                     f_out.write(iuf.getbuffer())
                             upload_file_to_gdrive(os.path.join(BASE_DIR, save_name), save_name)
                         clear_all_app_caches()
-                        st.success("✅ データを更新しました！")
+                        st.success("✅ 検品済みデータを更新しました！")
                         time.sleep(0.4)
                         st.rerun()
 
@@ -7482,6 +7509,152 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                         st.dataframe(pd.DataFrame(_zh_rows), use_container_width=True, hide_index=True, height=180)
                     else:
                         st.caption("0件検索語はまだありません。")
+
+                with up_tab5:
+                    st.markdown("**🔍 アップロード前 総合CSV検品チェッカー（投入箱バッチと同一エンジン）**")
+                    st.caption("スマレジ注文CSV・価格変更CSV・ロジザード在庫CSV・弥生/Amazon CSVをドロップすると、別会社上書き・原価割れ・99999・未登録品番・±25%ズレ等を即診断します。")
+                    _chk_files = st.file_uploader(
+                        "検品したいCSV / Excelを選択（複数可・反映は行いません）",
+                        type=["csv", "xlsx", "xls"],
+                        accept_multiple_files=True,
+                        key="admin_precheck_csv_uploader",
+                    )
+                    if _chk_files:
+                        ensure_cost_master()
+                        ensure_jan_master()
+                        ensure_member_price_master()
+                        _known_skus_chk = set(clean_code_str(k) for k in (jan_title_dict or {}).keys()) | set(clean_code_str(k) for k in (cost_master_dict or {}).keys())
+                        if not df.empty and "商品コード" in df.columns:
+                            _known_skus_chk |= set(clean_code_str(s) for s in df["商品コード"].dropna().unique())
+                        _b2b_chk_dict = _load_b2b_cache_for_stock_chat()
+                        for _cf in _chk_files:
+                            _cres = inspect_csv_or_excel(
+                                _cf.getvalue(),
+                                filename=_cf.name,
+                                known_skus=_known_skus_chk if _known_skus_chk else None,
+                                cost_master_dict=cost_master_dict,
+                                registered_price_map=member_default_min_map,
+                                b2b_orders_map=(_b2b_chk_dict or {}).get("orders_map") if isinstance(_b2b_chk_dict, dict) else None,
+                            )
+                            if _cres["ok"] and not _cres["warnings"]:
+                                st.success(f"✅ `{_cf.name}` — {_cres['summary']}")
+                            elif _cres["ok"]:
+                                st.warning(f"🟡 `{_cf.name}` — {_cres['summary']}")
+                            else:
+                                st.error(f"🔴 `{_cf.name}` — {_cres['summary']}")
+                            for _em in _cres["errors"]:
+                                st.markdown(f"- 🔴 **エラー**：{_em}")
+                            for _wm in _cres["warnings"]:
+                                st.markdown(f"- 🟡 **注意**：{_wm}")
+
+                    st.markdown("---")
+                    st.markdown("**🛡️ サイレント障害ヘルスチェック ＆ 2段階通知ログ**")
+                    _hc_b1, _hc_b2 = st.columns(2)
+                    with _hc_b1:
+                        _run_hc_now = st.button("🔍 今すぐヘルスチェック実行", type="primary", use_container_width=True, key="admin_run_health_check_btn")
+                    with _hc_b2:
+                        _save_bl_now = st.button("📌 現在の状態をベースライン保存", use_container_width=True, key="admin_save_health_baseline_btn")
+
+                    if _save_bl_now or _run_hc_now:
+                        ensure_cost_master()
+                        ensure_jan_master()
+                        ensure_member_price_master()
+                        _cur_snap = compute_sales_health_snapshot(
+                            df,
+                            cost_master_dict=cost_master_dict,
+                            jan_master_dict=jan_master_dict,
+                            member_default_min_map=member_default_min_map,
+                            now_jst=_now_jst_safe(),
+                        )
+                        if _save_bl_now:
+                            _bl_path = _get_lightweight_log_primary_path(HEALTH_BASELINE_FILENAME)
+                            _atomic_write_json(_bl_path, _cur_snap, keep_backups=2)
+                            _mirror_json_to_sync_cache(_cur_snap, HEALTH_BASELINE_FILENAME)
+                            try:
+                                upload_file_to_gdrive(_bl_path, HEALTH_BASELINE_FILENAME)
+                            except Exception:
+                                pass
+                            st.success(f"✅ ベースラインを保存しました（対象月数: {len(_cur_snap.get('monthly_sales') or {})}ヶ月 / 原価0円: {_cur_snap.get('zero_cost_count', 0)}件）。")
+
+                        if _run_hc_now:
+                            _prev_bl = _load_newest_json_from_paths(_get_lightweight_log_paths(HEALTH_BASELINE_FILENAME), dict) or {}
+                            _prev_as = _load_newest_json_from_paths(_get_lightweight_log_paths(ALERT_STATE_FILENAME), dict) or {}
+                            _ov_alerts_list = _load_newest_json_from_paths(_get_lightweight_log_paths("b2b_overwrite_alerts.json"), list) or []
+                            _ov_open_cnt = sum(1 for x in _ov_alerts_list if isinstance(x, dict) and str(x.get("status", "open")) != "resolved")
+                            _ng_dir_chk = os.path.join(BASE_SHARE, "投入箱", "要修正")
+                            _ng_files_now = [
+                                f for f in os.listdir(_ng_dir_chk)
+                                if os.path.isfile(os.path.join(_ng_dir_chk, f)) and not f.endswith("_エラー理由.txt")
+                            ] if os.path.isdir(_ng_dir_chk) else []
+                            _b2b_up_s, _b2b_mt_v = _read_b2b_cache_updated_at_fast()
+                            _b2b_dt_v = None
+                            if _b2b_up_s:
+                                for _fmt_h in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+                                    try:
+                                        _b2b_dt_v = datetime.strptime(_b2b_up_s, _fmt_h)
+                                        break
+                                    except Exception:
+                                        continue
+                            if _b2b_dt_v is None and _b2b_mt_v > 0:
+                                _b2b_dt_v = datetime.utcfromtimestamp(_b2b_mt_v) + timedelta(hours=9)
+
+                            _act_alerts = evaluate_health_checks(
+                                current_snapshot=_cur_snap,
+                                baseline_snapshot=_prev_bl,
+                                b2b_overwrite_open_count=_ov_open_cnt,
+                                inbox_ng_files=_ng_files_now,
+                                aoyama_mtime=float(ao_info[1] or 0),
+                                nagoya_mtime=float(ng_info[1] or 0),
+                                b2b_updated_at=_b2b_dt_v,
+                                now_jst=_now_jst_safe(),
+                            )
+                            _next_as, _to_notify, _recovered = reconcile_alert_state(_prev_as, _act_alerts, now_jst=_now_jst_safe())
+                            _as_path = _get_lightweight_log_primary_path(ALERT_STATE_FILENAME)
+                            _atomic_write_json(_as_path, _next_as, keep_backups=2)
+                            _mirror_json_to_sync_cache(_next_as, ALERT_STATE_FILENAME)
+                            try:
+                                upload_file_to_gdrive(_as_path, ALERT_STATE_FILENAME)
+                            except Exception:
+                                pass
+                            _nlog_path = _get_lightweight_log_primary_path(ALERT_NOTIFICATION_LOG_FILENAME)
+                            dispatch_alerts([LogFileNotificationAdapter(_nlog_path)], _to_notify, _recovered)
+                            if not _act_alerts:
+                                st.success("✅ 異常は検知されませんでした（オールグリーン）。")
+                            else:
+                                st.info(f"検知完了：発生中 {len(_act_alerts)}件（新規/再通知 {len(_to_notify)}件・復旧 {len(_recovered)}件）")
+
+                    _disp_as = _load_newest_json_from_paths(_get_lightweight_log_paths(ALERT_STATE_FILENAME), dict) or {}
+                    _disp_active = (_disp_as.get("active") or {}).values()
+                    if _disp_active:
+                        st.markdown("**現在発生中のアラート**")
+                        for _da in _disp_active:
+                            if not isinstance(_da, dict):
+                                continue
+                            if str(_da.get("severity")) == "critical":
+                                st.error(f"**{_da.get('title', '')}**\n\n{_da.get('detail', '')}")
+                            else:
+                                st.warning(f"**{_da.get('title', '')}**\n\n{_da.get('detail', '')}")
+                    else:
+                        st.caption("現在アクティブな障害アラートはありません。")
+
+                    _disp_hist = _disp_as.get("history") or []
+                    if _disp_hist:
+                        with st.expander(f"📜 通知・復旧履歴（直近 {min(len(_disp_hist), 20)} 件）", expanded=False):
+                            st.dataframe(
+                                pd.DataFrame([
+                                    {
+                                        "日時": h.get("ts", ""),
+                                        "種別": "✅復旧" if h.get("event") == "recovered" else ("🔴即通知" if h.get("severity") == "critical" else "🟡ログ"),
+                                        "タイトル": h.get("title", ""),
+                                        "詳細": h.get("detail", ""),
+                                    }
+                                    for h in _disp_hist[:20]
+                                    if isinstance(h, dict)
+                                ]),
+                                use_container_width=True,
+                                hide_index=True,
+                                height=180,
+                            )
 
 if df.empty:
     st.error("売上データが見つかりませんでした。右上の「📥 データ追加・在庫更新・バックアップ」から「☁️ Googleドライブの最新ファイルを今すぐ同期」を押すか、GitHubの `sales_cache.parquet` を確認してください。")
