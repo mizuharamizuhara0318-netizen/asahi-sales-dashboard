@@ -11,11 +11,13 @@ from __future__ import annotations
 
 from datetime import datetime
 import glob
+import hmac
 import io
 import json
 import math
 import os
 import re
+import threading
 import unicodedata
 import zipfile
 
@@ -811,17 +813,29 @@ def build_dummy_oem_dataset(reason: str = "ダミーモード選択中") -> dict
     }
 
 
-def build_real_oem_dataset(search_dirs=None, custom_tags=None, force_dummy: bool = False) -> dict:
+def build_real_oem_dataset(
+    search_dirs=None,
+    custom_tags=None,
+    force_dummy: bool = False,
+    source_origin: str = "local",
+    extra_diag: dict | None = None,
+) -> dict:
     """
     実マスターがあれば読み取り専用でOEMデータセットを構築し、無ければ自動でダミーデータセットを返す。
     """
     if force_dummy:
-        return build_dummy_oem_dataset("ユーザー切替（ダミーモード）")
+        ds_d = build_dummy_oem_dataset("ユーザー切替（ダミーモード）")
+        if extra_diag:
+            ds_d["diagnostics"].update(extra_diag)
+        return ds_d
 
     files = find_local_master_files(search_dirs=search_dirs)
     order_r_path = files.get("order_r")
     if not order_r_path or not os.path.exists(order_r_path):
-        return build_dummy_oem_dataset("order_r（マスター）.xlsx が見つからないためダミーデータで起動")
+        ds_d = build_dummy_oem_dataset("order_r（マスター）.xlsx が見つからないためダミーデータで起動")
+        if extra_diag:
+            ds_d["diagnostics"].update(extra_diag)
+        return ds_d
 
     parsed = load_order_r_for_oem(order_r_path)
     stock_map, stock_diag = load_free_stock_map(
@@ -925,25 +939,34 @@ def build_real_oem_dataset(search_dirs=None, custom_tags=None, force_dummy: bool
         })
 
     core_cnt = sum(1 for x in catalog if x["is_core_oem"])
+    origin_reason = (
+        "Googleドライブから実マスターを読み込みました（読み取り専用・認証済）"
+        if source_origin == "gdrive"
+        else "会社PCローカルの実マスターを読み込みました（読み取り専用）"
+    )
+    diag_out = {
+        "source": "real",
+        "source_origin": source_origin,
+        "reason": origin_reason,
+        "order_r_path": order_r_path,
+        "order_r_engine": parsed.get("engine", ""),
+        "stock_loaded": stock_loaded,
+        "stock_sources": stock_diag.get("sources", []),
+        "sku_total": len(catalog),
+        "core_oem_count": core_cnt,
+        "company_count": len(companies),
+        "rank_price_count": len(parsed["rank_price_map"]),
+        "loaded_at": datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
+    }
+    if extra_diag:
+        diag_out.update(extra_diag)
     return {
         "source": "real",
         "catalog": catalog,
         "companies": companies,
         "rank_price_map": parsed["rank_price_map"],
         "default_sets": _build_initial_sets_for_real_catalog(catalog),
-        "diagnostics": {
-            "source": "real",
-            "reason": "会社PCローカルの実マスターを読み込みました（読み取り専用）",
-            "order_r_path": order_r_path,
-            "order_r_engine": parsed.get("engine", ""),
-            "stock_loaded": stock_loaded,
-            "stock_sources": stock_diag.get("sources", []),
-            "sku_total": len(catalog),
-            "core_oem_count": core_cnt,
-            "company_count": len(companies),
-            "rank_price_count": len(parsed["rank_price_map"]),
-            "loaded_at": datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
-        },
+        "diagnostics": diag_out,
     }
 
 
@@ -1187,3 +1210,325 @@ def save_json_safe(path: str, data) -> bool:
         return True
     except Exception:
         return False
+
+
+# ==========================================================
+# 9. Google Drive 読み取り専用取得 ＆ クラウド必須パスワード安全ポリシー（案B）
+# ==========================================================
+OEM_DRIVE_READONLY_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
+OEM_B2B_CACHE_MAX_BYTES = 35 * 1024 * 1024  # 35MB超の巨大JSONはメモリ保護のためスキップ
+
+
+def get_oem_gdrive_cache_dir() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(root, "_oem_gdrive_cache")
+
+
+def extract_drive_creds_from_mapping(secrets_like) -> tuple[dict | None, str]:
+    """
+    メインアプリ（app.py）と100%同一形式の Secrets から Google Drive 認証情報と folder_id を抽出する。
+    対応キー：folder_id ＋ (gcp_service_account_json または gcp_service_account)
+    """
+    if secrets_like is None:
+        return None, ""
+    try:
+        folder_id = str(secrets_like.get("folder_id", "") or "").strip()
+        if not folder_id:
+            return None, ""
+        raw_json = secrets_like.get("gcp_service_account_json", "")
+        if raw_json:
+            if isinstance(raw_json, dict):
+                return dict(raw_json), folder_id
+            parsed = json.loads(str(raw_json), strict=False)
+            if isinstance(parsed, dict):
+                return parsed, folder_id
+        if "gcp_service_account" in secrets_like:
+            sa_obj = secrets_like["gcp_service_account"]
+            if sa_obj:
+                return dict(sa_obj), folder_id
+    except Exception:
+        return None, ""
+    return None, ""
+
+
+def extract_oem_password_from_mapping(secrets_like=None, env_like=None) -> str:
+    """OEMパズル専用パスワード（OEM_APP_PASSWORD / oem_app_password）を抽出する"""
+    env_map = env_like if env_like is not None else os.environ
+    for k in ("OEM_APP_PASSWORD", "oem_app_password"):
+        v = str(env_map.get(k, "") or "").strip()
+        if v:
+            return v
+    if secrets_like is not None:
+        for k in ("OEM_APP_PASSWORD", "oem_app_password"):
+            try:
+                v = str(secrets_like.get(k, "") or "").strip()
+                if v:
+                    return v
+            except Exception:
+                pass
+    return ""
+
+
+def verify_oem_password(input_pw: str, expected_pw: str) -> bool:
+    if not expected_pw:
+        return False
+    return hmac.compare_digest(str(input_pw or "").strip(), str(expected_pw).strip())
+
+
+def check_cloud_real_data_policy(
+    has_local_order_r: bool,
+    has_drive_creds: bool,
+    configured_password: str,
+) -> str:
+    """
+    実データ取得の安全ポリシーを判定する純粋関数。
+    - "local_real": 会社PCローカルに order_r がある（ローカル直結）
+    - "cloud_require_password": クラウドに Drive 認証＋OEM_APP_PASSWORD 両方あり → ログイン後に Drive 読取専用取得
+    - "cloud_blocked_no_password": クラウドに Drive 認証はあるが OEM_APP_PASSWORD 未設定 → 情報漏洩防止のため実データ読込を完全ブロックしダミー起動
+    - "dummy_only": ローカルも Drive 認証も無い → ダミーモード起動
+    """
+    if has_local_order_r:
+        return "local_real"
+    if not has_drive_creds:
+        return "dummy_only"
+    if not str(configured_password or "").strip():
+        return "cloud_blocked_no_password"
+    return "cloud_require_password"
+
+
+def select_oem_drive_targets(drive_items: list[dict]) -> dict:
+    """
+    Google Drive フォルダ直下のファイル一覧から、OEMパズルに必要な最小5種のみを選定する純粋関数。
+    ※sales_cache.parquet・売上CSV・価格改定原紙等の無関係・巨大ファイルは一切対象外。
+    戻り値: {"order_r": item|None, "logi_aoyama": item|None, "logi_nagoya": item|None, "kakuho": item|None, "b2b_cache": item|None}
+    """
+    targets = {
+        "order_r": None,
+        "logi_aoyama": None,
+        "logi_nagoya": None,
+        "kakuho": None,
+        "b2b_cache": None,
+    }
+    order_r_score = -1
+
+    def _is_newer(cand: dict, cur: dict | None) -> bool:
+        if cur is None:
+            return True
+        return str(cand.get("modifiedTime", "") or "") > str(cur.get("modifiedTime", "") or "")
+
+    for it in (drive_items or []):
+        if not isinstance(it, dict):
+            continue
+        mtype = str(it.get("mimeType", "") or "")
+        if mtype == "application/vnd.google-apps.folder":
+            continue
+        fname = str(it.get("name", "") or "").strip()
+        if not fname or fname.startswith("~$") or fname.startswith("."):
+            continue
+        fl = fname.lower()
+
+        # 無関係・巨大ファイルは即除外
+        if fl == "sales_cache.parquet" or fl.endswith(".parquet"):
+            continue
+        if "自動見積書原紙" in fname or fl.startswith("yayoi_"):
+            continue
+
+        is_gsheet = (mtype == "application/vnd.google-apps.spreadsheet")
+        is_shortcut = (mtype == "application/vnd.google-apps.shortcut")
+        sc_mime = str((it.get("shortcutDetails") or {}).get("targetMimeType", "") or "") if is_shortcut else ""
+        eff_is_gsheet = is_gsheet or (sc_mime == "application/vnd.google-apps.spreadsheet")
+
+        # 1) order_r（マスター）.xlsx（order_r + マスター を最優先、次点 order_r）
+        if ("order_r" in fl) and (fl.endswith((".xlsx", ".xls", ".xlsm")) or eff_is_gsheet):
+            sc = 2 if "マスター" in fname else 1
+            if sc > order_r_score or (sc == order_r_score and _is_newer(it, targets["order_r"])):
+                order_r_score = sc
+                targets["order_r"] = it
+            continue
+
+        # 2) ロジザード在庫CSV（青山・名古屋）
+        if "ロジザード在庫" in fname and fl.endswith(".csv"):
+            if "青山" in fname and _is_newer(it, targets["logi_aoyama"]):
+                targets["logi_aoyama"] = it
+            elif "名古屋" in fname and _is_newer(it, targets["logi_nagoya"]):
+                targets["logi_nagoya"] = it
+            continue
+
+        # 3) 在庫確保.xlsx
+        if "在庫確保" in fname and (fl.endswith((".xlsx", ".xls")) or eff_is_gsheet):
+            if _is_newer(it, targets["kakuho"]):
+                targets["kakuho"] = it
+            continue
+
+        # 4) b2b_orders_cache.json
+        if fl == "b2b_orders_cache.json":
+            if _is_newer(it, targets["b2b_cache"]):
+                targets["b2b_cache"] = it
+            continue
+
+    return targets
+
+
+def sync_oem_files_from_gdrive(
+    creds_info: dict,
+    folder_id: str,
+    cache_dir: str | None = None,
+    force: bool = False,
+    timeout_sec: int = 45,
+) -> tuple[bool, str, dict]:
+    """
+    Google Drive API（drive.readonly スコープ限定）で、OEMパズルに必要な最大5ファイルのみを
+    ローカル一時キャッシュへ安全同期する。既存のDriveファイルへは一切書き込まない。
+    """
+    target_dir = cache_dir or get_oem_gdrive_cache_dir()
+    os.makedirs(target_dir, exist_ok=True)
+    meta_path = os.path.join(target_dir, "_sync_meta.json")
+    local_meta = load_json_safe(meta_path, {})
+    if not isinstance(local_meta, dict):
+        local_meta = {}
+
+    diag = {
+        "gdrive_synced": False,
+        "gdrive_downloaded": [],
+        "gdrive_reused": [],
+        "gdrive_skipped": [],
+        "gdrive_error": "",
+    }
+    try:
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaIoBaseDownload
+
+        creds = service_account.Credentials.from_service_account_info(
+            creds_info, scopes=OEM_DRIVE_READONLY_SCOPES
+        )
+        try:
+            import httplib2
+            import google_auth_httplib2
+            authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=timeout_sec))
+            service = build("drive", "v3", http=authed_http, cache_discovery=False)
+        except Exception:
+            service = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+        q = f"'{folder_id}' in parents and trashed = false"
+        items = []
+        page_tok = None
+        while True:
+            kwargs_q = dict(
+                q=q,
+                fields="nextPageToken, files(id, name, mimeType, modifiedTime, size, shortcutDetails)",
+                pageSize=300,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            if page_tok:
+                kwargs_q["pageToken"] = page_tok
+            resp = service.files().list(**kwargs_q).execute()
+            items.extend(resp.get("files", []))
+            page_tok = resp.get("nextPageToken")
+            if not page_tok:
+                break
+
+        targets = select_oem_drive_targets(items)
+
+        for role_key, it in targets.items():
+            if not it:
+                continue
+            fid = it["id"]
+            fname = str(it.get("name", "") or "").strip()
+            mtype = str(it.get("mimeType", "") or "")
+            mtime = str(it.get("modifiedTime", "") or "")
+            fsize = int(it.get("size") or 0) if str(it.get("size") or "").isdigit() else 0
+
+            # ショートカット解決
+            if mtype == "application/vnd.google-apps.shortcut":
+                sc = it.get("shortcutDetails") or {}
+                tid = sc.get("targetId")
+                if tid:
+                    fid = tid
+                    mtype = str(sc.get("targetMimeType", "") or mtype)
+                    try:
+                        t_meta = service.files().get(
+                            fileId=fid,
+                            fields="name, mimeType, modifiedTime, size",
+                            supportsAllDrives=True,
+                        ).execute()
+                        mtime = str(t_meta.get("modifiedTime", mtime) or mtime)
+                        mtype = str(t_meta.get("mimeType", mtype) or mtype)
+                        if str(t_meta.get("size") or "").isdigit():
+                            fsize = int(t_meta["size"])
+                    except Exception:
+                        pass
+
+            if role_key == "b2b_cache" and fsize > OEM_B2B_CACHE_MAX_BYTES:
+                diag["gdrive_skipped"].append(f"{fname}(サイズ上限超過:{fsize // (1024*1024)}MB)")
+                continue
+
+            is_gsheet = (mtype == "application/vnd.google-apps.spreadsheet")
+            if is_gsheet and not fname.lower().endswith(".xlsx"):
+                fname = f"{fname}.xlsx"
+            if role_key == "order_r" and not fname.lower().endswith((".xlsx", ".xls", ".xlsm")):
+                fname = f"{fname}.xlsx"
+
+            # 同役割の古いキャッシュファイルがあれば掃除（最新日付CSVのみ保持）
+            dst_path = os.path.join(target_dir, fname)
+            prev_info = local_meta.get(role_key)
+            if isinstance(prev_info, dict) and prev_info.get("name") and prev_info["name"] != fname:
+                old_p = os.path.join(target_dir, prev_info["name"])
+                if os.path.exists(old_p):
+                    try:
+                        os.remove(old_p)
+                    except Exception:
+                        pass
+
+            if (
+                (not force)
+                and os.path.exists(dst_path)
+                and isinstance(prev_info, dict)
+                and prev_info.get("id") == fid
+                and prev_info.get("mtime") == mtime
+            ):
+                diag["gdrive_reused"].append(fname)
+                continue
+
+            if is_gsheet:
+                req = service.files().export_media(
+                    fileId=fid,
+                    mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            else:
+                req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+
+            tmp_p = f"{dst_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_p, "wb") as out_f:
+                    downloader = MediaIoBaseDownload(out_f, req, chunksize=5 * 1024 * 1024)
+                    done = False
+                    while not done:
+                        _, done = downloader.next_chunk()
+                os.replace(tmp_p, dst_path)
+            except Exception:
+                if os.path.exists(tmp_p):
+                    try:
+                        os.remove(tmp_p)
+                    except Exception:
+                        pass
+                raise
+
+            if mtime:
+                try:
+                    s_iso = mtime[:-1] + "+00:00" if mtime.endswith("Z") else mtime
+                    ts_m = datetime.fromisoformat(s_iso).timestamp()
+                    os.utime(dst_path, (ts_m, ts_m))
+                except Exception:
+                    pass
+
+            local_meta[role_key] = {"id": fid, "name": fname, "mtime": mtime}
+            diag["gdrive_downloaded"].append(fname)
+
+        save_json_safe(meta_path, local_meta)
+        diag["gdrive_synced"] = True
+        return True, target_dir, diag
+    except Exception as ex:
+        diag["gdrive_error"] = f"{type(ex).__name__}: {ex}"
+        return False, target_dir, diag

@@ -30,12 +30,19 @@ from core.oem_data_loader import (
     DISASTER_CATEGORIES,
     PACKAGING_PRESETS,
     USAGE_TAGS_ALL,
+    build_dummy_oem_dataset,
     build_real_oem_dataset,
     calc_set_metrics,
+    check_cloud_real_data_policy,
+    extract_drive_creds_from_mapping,
+    extract_oem_password_from_mapping,
+    find_local_master_files,
     get_company_unit_price,
     get_oem_local_data_dir,
     load_json_safe,
     save_json_safe,
+    sync_oem_files_from_gdrive,
+    verify_oem_password,
 )
 from core.oem_parts_logic import (
     DEFAULT_BOM_PLANS,
@@ -62,38 +69,81 @@ def _safe_selectbox(label, options, **kwargs):
     return st.selectbox(label, options, **kwargs)
 
 
-def _check_optional_password_gate(data_source: str):
-    """実データ利用時、OEM_APP_PASSWORD が設定されている環境（クラウド公開等）では認証を必須化"""
-    if data_source != "real":
-        return
-    req_pw = os.environ.get("OEM_APP_PASSWORD", "").strip()
-    if not req_pw:
-        try:
-            req_pw = str(st.secrets.get("OEM_APP_PASSWORD", "")).strip()
-        except Exception:
-            req_pw = ""
-    if not req_pw:
-        return
+def _render_cloud_password_gate(expected_pw: str):
+    """クラウド実データモードの必須ログイン画面（認証成功前はDrive同期も実データ読込も一切走らせない）"""
     if st.session_state.get("_oem_pw_ok"):
-        return
-    st.markdown("### 🔒 社内専用 OEMパズル（パスワード確認）")
-    st.caption("実データモードのため、社内パスワードを入力してください。")
-    inp = st.text_input("パスワード", type="password", key="_oem_pw_input")
-    if st.button("ログイン", type="primary", key="_oem_pw_btn"):
-        if inp == req_pw:
-            st.session_state["_oem_pw_ok"] = True
+        return True
+    _, mid, _ = st.columns([1, 1.4, 1])
+    with mid:
+        st.markdown(
+            '<div style="background:linear-gradient(90deg,#0f766e,#1e3a8a); color:#fff; '
+            'padding:14px 18px; border-radius:12px; margin:20px 0 14px 0;">'
+            '<div style="font-size:18px; font-weight:900;">🔒 社内専用 OEM防災パズル</div>'
+            '<div style="font-size:12px; opacity:0.9; margin-top:3px;">'
+            '自社商品・得意先単価・実在庫を安全に利用するため、社内パスワードを入力してください。'
+            '</div></div>',
+            unsafe_allow_html=True,
+        )
+        with st.form("_oem_login_form", clear_on_submit=False):
+            inp = st.text_input("社内パスワード", type="password", key="_oem_pw_input")
+            submitted = st.form_submit_button("🔓 ログインして自社商品データで開く", type="primary", use_container_width=True)
+            if submitted:
+                if verify_oem_password(inp, expected_pw):
+                    st.session_state["_oem_pw_ok"] = True
+                    st.session_state["oem_force_dummy"] = False
+                    st.rerun()
+                else:
+                    st.error("パスワードが一致しません。Secrets の `OEM_APP_PASSWORD` を確認してください。")
+        st.markdown("")
+        if st.button("🧪 パスワードなしでダミー試作だけ確認する", use_container_width=True, key="_oem_guest_dummy_btn"):
+            st.session_state["oem_force_dummy"] = True
             st.rerun()
-        else:
-            st.error("パスワードが一致しません。")
     st.stop()
+    return False
 
 
 @st.cache_resource(show_spinner=False, max_entries=2)
-def _load_oem_dataset_cached(force_dummy: bool, reload_nonce: int):
-    _ = reload_nonce
+def _load_oem_dataset_cached(
+    load_mode: str,
+    reload_nonce: int,
+    _creds_info=None,
+    folder_id: str = "",
+):
     local_dir = get_oem_local_data_dir()
     custom_tags = load_json_safe(os.path.join(local_dir, "oem_item_tags.json"), {})
-    return build_real_oem_dataset(custom_tags=custom_tags, force_dummy=force_dummy)
+
+    if load_mode == "dummy":
+        return build_dummy_oem_dataset("ユーザー切替（ダミーモード）")
+    if load_mode == "cloud_blocked_no_password":
+        ds_b = build_dummy_oem_dataset(
+            "🔒 安全ガード：Secrets に OEM_APP_PASSWORD が未設定のため、実データ読込をブロックしダミー起動しました"
+        )
+        ds_b["diagnostics"]["blocked_no_password"] = True
+        return ds_b
+    if load_mode == "cloud_gdrive" and _creds_info and folder_id:
+        ok_sync, gdir, gdiag = sync_oem_files_from_gdrive(
+            _creds_info,
+            folder_id,
+            force=(reload_nonce > 0),
+        )
+        if not ok_sync:
+            ds_err = build_dummy_oem_dataset(
+                f"Googleドライブ同期エラーのためダミー起動（{gdiag.get('gdrive_error', '不明')}）"
+            )
+            ds_err["diagnostics"].update(gdiag)
+            return ds_err
+        return build_real_oem_dataset(
+            search_dirs=[gdir],
+            custom_tags=custom_tags,
+            force_dummy=False,
+            source_origin="gdrive",
+            extra_diag=gdiag,
+        )
+    return build_real_oem_dataset(
+        custom_tags=custom_tags,
+        force_dummy=False,
+        source_origin="local",
+    )
 
 
 def build_client_proposal_excel_bytes(set_obj, metrics, company_obj):
@@ -229,12 +279,47 @@ def _run_oem_app():
     st.session_state.setdefault("oem_target_mgn", 30)
     st.session_state.setdefault("oem_order_qty", 100)
 
-    dataset = _load_oem_dataset_cached(
-        bool(st.session_state["oem_force_dummy"]),
-        int(st.session_state["oem_reload_nonce"]),
+    # ローカル環境・クラウドDrive設定・必須パスワードの安全ポリシー判定（実データ読込より先に評価！）
+    local_files = find_local_master_files()
+    has_local_order_r = bool(local_files.get("order_r"))
+    try:
+        secrets_obj = st.secrets
+    except Exception:
+        secrets_obj = None
+    creds_info, folder_id = extract_drive_creds_from_mapping(secrets_obj)
+    configured_pw = extract_oem_password_from_mapping(secrets_obj, os.environ)
+    policy = check_cloud_real_data_policy(
+        has_local_order_r=has_local_order_r,
+        has_drive_creds=bool(creds_info and folder_id),
+        configured_password=configured_pw,
     )
+
+    if st.session_state["oem_force_dummy"]:
+        load_mode = "dummy"
+    elif policy == "cloud_require_password":
+        _render_cloud_password_gate(configured_pw)
+        load_mode = "cloud_gdrive"
+    elif policy == "cloud_blocked_no_password":
+        load_mode = "cloud_blocked_no_password"
+    elif policy == "local_real":
+        load_mode = "local_real"
+    else:
+        load_mode = "dummy"
+
+    if load_mode == "cloud_gdrive":
+        with st.spinner("☁️ Googleドライブから自社商品マスター・在庫を読み取り専用で取得中..."):
+            dataset = _load_oem_dataset_cached(
+                load_mode,
+                int(st.session_state["oem_reload_nonce"]),
+                _creds_info=creds_info,
+                folder_id=folder_id,
+            )
+    else:
+        dataset = _load_oem_dataset_cached(
+            load_mode,
+            int(st.session_state["oem_reload_nonce"]),
+        )
     data_source = dataset["source"]  # "real" | "dummy"
-    _check_optional_password_gate(data_source)
 
     local_data_dir = get_oem_local_data_dir()
     sets_json_path = os.path.join(local_data_dir, f"oem_preset_sets_{data_source}.json")
@@ -395,12 +480,17 @@ def _run_oem_app():
         unsafe_allow_html=True,
     )
 
-    # サイドバーにデータソース管理（実データ読取専用 ↔ ダミー切替・読込診断・再読込）を配置
+    # サイドバーにデータソース管理（実データ読取専用 ↔ ダミー切替・読込診断・再読込・ログアウト）を配置
     with st.sidebar:
         st.markdown("### ⚙️ OEMパズル データ設定")
         if data_source == "real":
+            origin_lbl = (
+                "☁️ **Googleドライブ接続中（読取専用・認証済）**"
+                if diag_info.get("source_origin") == "gdrive"
+                else "💻 **会社PCローカル接続中（読取専用）**"
+            )
             st.success(
-                f"🟢 **自社実データ接続中（読取専用）**\n\n"
+                f"{origin_lbl}\n\n"
                 f"- 登録商品：`{diag_info['sku_total']:,}` 品（防災主力 `{diag_info['core_oem_count']:,}` 品）\n"
                 f"- 得意先：`{diag_info['company_count']:,}` 社\n"
                 f"- 実在庫連動：{'有効' if diag_info['stock_loaded'] else '未検出（在庫表示なし）'}\n"
@@ -408,11 +498,22 @@ def _run_oem_app():
             )
             if diag_info.get("stock_sources"):
                 st.caption("在庫ソース：" + " / ".join(diag_info["stock_sources"]))
+            if diag_info.get("gdrive_downloaded"):
+                st.caption("Drive新規取得：" + ", ".join(diag_info["gdrive_downloaded"]))
+            if diag_info.get("gdrive_reused"):
+                st.caption("Driveキャッシュ再利用：" + ", ".join(diag_info["gdrive_reused"]))
+        elif diag_info.get("blocked_no_password"):
+            st.warning(
+                "🔒 **実データ読込を安全ブロック中**\n\n"
+                "Googleドライブ設定は検出されましたが、Secrets に `OEM_APP_PASSWORD` が未設定のため、"
+                "情報保護のためダミーデータで起動しています。\n\n"
+                "Secrets に `OEM_APP_PASSWORD = \"社内パスワード\"` を追加して Reboot app してください。"
+            )
         else:
             st.info(
                 f"🧪 **ダミーデータで動作中**\n\n"
                 f"理由：{diag_info.get('reason', '')}\n\n"
-                f"会社PCで `G:\\マイドライブ\\売上ダッシュボード\\order_r（マスター）.xlsx` が見つかると自動で実データ読込に切り替わります。"
+                f"クラウドで自社商品を使うには、Secrets にメインアプリと同じ Google Drive 設定と `OEM_APP_PASSWORD` を設定してください。"
             )
 
         use_dummy_chk = st.toggle(
@@ -429,11 +530,17 @@ def _run_oem_app():
             st.session_state["oem_reload_nonce"] += 1
             st.rerun()
 
+        if st.session_state.get("_oem_pw_ok"):
+            if st.button("🔒 ログアウト（認証解除）", use_container_width=True, key="oem_logout_btn"):
+                st.session_state["_oem_pw_ok"] = False
+                st.session_state["oem_internal_mode"] = False
+                st.rerun()
+
         st.markdown("---")
         st.caption(
             "📌 **安全設計**\n"
-            "- 既存の `order_r`・ロジザードCSV・在庫確保ファイルは**読み取り専用**です（一切上書きしません）。\n"
-            "- 保存した定番セット・部材マスターは `_oem_local_data/` にのみ保存されます。"
+            "- Googleドライブは**読み取り専用（`drive.readonly`）**で最小5ファイルのみ取得します。\n"
+            "- 既存の `order_r`・ロジザードCSV・在庫確保ファイルは一切上書きしません。"
         )
 
     if is_internal:

@@ -19,12 +19,17 @@ from core.oem_data_loader import (
     DUMMY_COMPANIES,
     build_real_oem_dataset,
     calc_set_metrics,
+    check_cloud_real_data_policy,
     classify_item_category,
+    extract_drive_creds_from_mapping,
+    extract_oem_password_from_mapping,
     get_company_unit_price,
     load_free_stock_map,
     load_json_safe,
     load_order_r_for_oem,
     save_json_safe,
+    select_oem_drive_targets,
+    verify_oem_password,
 )
 from core.oem_parts_logic import (
     DEFAULT_BOM_PLANS,
@@ -262,6 +267,59 @@ class TestOemPartsLogic(unittest.TestCase):
         self.assertNotIn("工賃", all_texts)
         self.assertNotIn("原価", all_texts)
         self.assertNotIn("粗利", all_texts)
+
+
+class TestOemCloudDriveAndSecurity(unittest.TestCase):
+    def test_cloud_real_data_policy_blocks_without_password(self):
+        self.assertEqual(check_cloud_real_data_policy(True, False, ""), "local_real")
+        self.assertEqual(check_cloud_real_data_policy(True, True, ""), "local_real")
+        self.assertEqual(check_cloud_real_data_policy(False, False, ""), "dummy_only")
+        # クラウドにDrive設定があってもOEM_APP_PASSWORD未設定なら必ずブロック！
+        self.assertEqual(check_cloud_real_data_policy(False, True, ""), "cloud_blocked_no_password")
+        self.assertEqual(check_cloud_real_data_policy(False, True, "   "), "cloud_blocked_no_password")
+        # パスワード設定済みなら認証必須モード
+        self.assertEqual(check_cloud_real_data_policy(False, True, "secret123"), "cloud_require_password")
+
+    def test_extract_drive_creds_and_password(self):
+        info1, fid1 = extract_drive_creds_from_mapping({
+            "folder_id": "FLD_1",
+            "gcp_service_account_json": json.dumps({"client_email": "a@example.com"}),
+        })
+        self.assertEqual(fid1, "FLD_1")
+        self.assertEqual(info1["client_email"], "a@example.com")
+
+        info2, fid2 = extract_drive_creds_from_mapping({
+            "folder_id": "FLD_2",
+            "gcp_service_account": {"client_email": "b@example.com"},
+        })
+        self.assertEqual(fid2, "FLD_2")
+        self.assertEqual(info2["client_email"], "b@example.com")
+
+        self.assertEqual(extract_oem_password_from_mapping({"OEM_APP_PASSWORD": "pw1"}, {}), "pw1")
+        self.assertEqual(extract_oem_password_from_mapping({"OEM_APP_PASSWORD": "pw1"}, {"OEM_APP_PASSWORD": "pw_env"}), "pw_env")
+        self.assertTrue(verify_oem_password("pw1", "pw1"))
+        self.assertFalse(verify_oem_password("wrong", "pw1"))
+        self.assertFalse(verify_oem_password("", ""))
+
+    def test_select_oem_drive_targets_picks_latest_minimal_5_only(self):
+        items = [
+            {"id": "pq", "name": "sales_cache.parquet", "mimeType": "application/octet-stream", "modifiedTime": "2026-12-25T10:00:00Z"},
+            {"id": "yy", "name": "yayoi_202612.csv", "mimeType": "text/csv", "modifiedTime": "2026-12-25T10:00:00Z"},
+            {"id": "hv", "name": "自動見積書原紙.xlsx", "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "modifiedTime": "2026-12-25T10:00:00Z"},
+            {"id": "or1", "name": "order_r_old.xlsx", "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "modifiedTime": "2026-12-20T00:00:00Z"},
+            {"id": "or2", "name": "order_r（マスター）", "mimeType": "application/vnd.google-apps.spreadsheet", "modifiedTime": "2026-12-25T08:00:00Z"},
+            {"id": "ao1", "name": "20261224_ロジザード在庫_青山.csv", "mimeType": "text/csv", "modifiedTime": "2026-12-24T08:00:00Z"},
+            {"id": "ao2", "name": "20261225_ロジザード在庫_青山.csv", "mimeType": "text/csv", "modifiedTime": "2026-12-25T08:00:00Z"},
+            {"id": "ng1", "name": "20261225_ロジザード在庫_名古屋.csv", "mimeType": "text/csv", "modifiedTime": "2026-12-25T08:00:00Z"},
+            {"id": "kk1", "name": "在庫確保.xlsx", "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "modifiedTime": "2026-12-25T07:00:00Z"},
+            {"id": "b2b", "name": "b2b_orders_cache.json", "mimeType": "application/json", "modifiedTime": "2026-12-25T09:00:00Z"},
+        ]
+        selected = select_oem_drive_targets(items)
+        self.assertEqual(selected["order_r"]["id"], "or2")
+        self.assertEqual(selected["logi_aoyama"]["id"], "ao2")
+        self.assertEqual(selected["logi_nagoya"]["id"], "ng1")
+        self.assertEqual(selected["kakuho"]["id"], "kk1")
+        self.assertEqual(selected["b2b_cache"]["id"], "b2b")
 
 
 if __name__ == "__main__":

@@ -12,4 +12,5 @@ _gdrive_sync_cache/
 amazon_daily_csvs/
 _backups/
 _oem_local_data/
+_oem_gdrive_cache/
 __pycache__/
