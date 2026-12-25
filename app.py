@@ -9441,7 +9441,10 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     p_codes = p_pairs["商品コード"].astype(str).str.strip()
     p_names = p_pairs["商品名"].astype(str).str.strip()
     valid_p = ~p_codes.isin(["", "nan", "None"])
-    p_list = ["（すべて）"] + sorted((p_codes[valid_p] + " : " + p_names[valid_p]).tolist())
+    p_list = ["（すべて）"] + sorted(
+        (p_codes[valid_p] + " : " + p_names[valid_p]).tolist(),
+        key=lambda s: (s.split(" : ", 1)[0].upper(), len(s.split(" : ", 1)[0]), s),
+    )
     u_custs = (
         sorted([str(x).strip() for x in df["得意先名"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
         if not df.empty
@@ -9508,6 +9511,8 @@ if _is_sales_analysis_view:
             with _dp2: d_end = st.date_input("終了日", value=e_date_calc, min_value=min_date, max_value=max_date)
 
     # Phase 1 UI第3弾：常設1行（得意先・商品・担当者・クリア）＋折りたたみ（AND検索・表示件数・自社除外・AI用.md）
+    import inspect as _inspect_sb
+    _sb_contains_kw = {"filter_mode": "contains"} if "filter_mode" in _inspect_sb.signature(st.selectbox).parameters else {}
     c1, c3, c_st, clr_col = st.columns([2.1, 2.2, 1.35, 1.05])
     with c1:
         _cur_c_box = st.session_state.get("ana_sel_cust_box")
@@ -9519,6 +9524,7 @@ if _is_sales_analysis_view:
             index=None,
             placeholder="（すべて）",
             key="ana_sel_cust_box",
+            **_sb_contains_kw,
         )
         sel_cust = _raw_sel_cust or "（すべて）"
     with c3:
@@ -9532,6 +9538,7 @@ if _is_sales_analysis_view:
             index=None,
             placeholder="（すべて）",
             key="ana_sel_prod_box",
+            **_sb_contains_kw,
         )
         sel_prod = _raw_sel_prod or "（すべて）"
     with c_st:
