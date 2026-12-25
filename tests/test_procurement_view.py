@@ -365,5 +365,99 @@ class TestSharedEditsProtection(unittest.TestCase):
         self.assertEqual(miss_df.iloc[0]["商品コード"], "NEW-999")
 
 
+class TestDept1CoopVendorExclusion(unittest.TestCase):
+    def test_coop_vendor_matcher_covers_all_7_names_and_variants(self):
+        for name in [
+            "株式会社丸藤",
+            "㈱トップ産業",
+            "ｶﾜﾀｷ コーポレーション",
+            "くらし企画株式会社",
+            "清水産業㈱",
+            "オバタ",
+            "有限会社 アーネスト",
+        ]:
+            self.assertTrue(pv._is_dept1_coop_vendor(name), msg=f"should match: {name}")
+        for other in ["一般商店", "アスクル", "モノタロウ", ""]:
+            self.assertFalse(pv._is_dept1_coop_vendor(other), msg=f"should not match: {other}")
+
+    def test_excludes_coop_vendors_from_dept1_order_point_without_inflating_dept2(self):
+        sales_df = pd.DataFrame({
+            "日付_dt": pd.to_datetime([
+                "2026-10-01", "2026-10-02", "2026-10-03",  # A-1: 1課通常400 / 生協300 / 2課300
+                "2026-10-04",                               # B-2: 生協のみ500
+                "2026-10-05", "2026-10-06",                 # C-3: 生協200 / 2課300
+            ]),
+            "商品コード": ["A-1", "A-1", "A-1", "B-2", "C-3", "C-3"],
+            "得意先名": ["一般得意先", "株式会社丸藤", "二課得意先", "㈱トップ産業", "カワタキ", "二課得意先"],
+            "数量": [400, 300, 300, 500, 200, 300],
+            "金額": [40000, 30000, 30000, 50000, 20000, 30000],
+            "担当者": ["小泉", "水原", "鈴木", "西山", "河端", "田中"],
+        })
+        df_main = _main_df(**{"1課発注点": [1000, 500, 500], "2課発注点": [0, 0, 0]})
+
+        breakdown = pv._compute_dept_weight_breakdown(sales_df, pd.DataFrame(), ["A-1", "B-2", "C-3"])
+        self.assertEqual(breakdown["A-1"], (400.0, 300.0, 300.0))
+        self.assertEqual(breakdown["B-2"], (0.0, 0.0, 500.0))
+        self.assertEqual(breakdown["C-3"], (0.0, 300.0, 200.0))
+
+        # 既存 compute_dept_weights の戻り値型（2要素タプル）の互換性を確認
+        w_compat = pv.compute_dept_weights(sales_df, pd.DataFrame(), ["A-1", "B-2", "C-3"])
+        self.assertEqual(w_compat["A-1"], (700.0, 300.0))
+        self.assertEqual(w_compat["B-2"], (500.0, 0.0))
+
+        excl = {c: wc for c, (_, _, wc) in breakdown.items() if wc > 0}
+        out = pv.allocate_dept_order_points(df_main, w_compat, dept1_excluded_weights=excl)
+        # A-1: 1課通常400 / 2課300（生協300分だけ減額し2課は増えない）
+        self.assertEqual((int(out.loc[0, "1課発注点"]), int(out.loc[0, "2課発注点"])), (400, 300))
+        # B-2: 生協のみなので 1課=0, 2課=0
+        self.assertEqual((int(out.loc[1, "1課発注点"]), int(out.loc[1, "2課発注点"])), (0, 0))
+        # C-3: 生協200・2課300 → 1課=0, 2課=300
+        self.assertEqual((int(out.loc[2, "1課発注点"]), int(out.loc[2, "2課発注点"])), (0, 300))
+
+    def test_pre_split_rows_and_shared_edits_and_reservations_behavior(self):
+        # すでに2課発注点>0の行でも1課発注点から生協比率分のみ除外、共有編集は手入力優先、弥生確保数は除外しない
+        sales_df = pd.DataFrame({
+            "日付_dt": pd.to_datetime(["2026-10-01", "2026-10-02"]),
+            "商品コード": ["A-1", "A-1"],
+            "得意先名": ["一般得意先", "くらし企画"],
+            "数量": [400, 200],
+            "金額": [40000, 20000],
+            "担当者": ["小泉", "松平"],
+        })
+        ydf = pd.DataFrame({
+            "受注番号": ["S1", "S2"],
+            "得意先名": ["清水産業", "オバタ"],
+            "商品コード": ["A-1", "B-2"],
+            "数量": [30, 50],
+            "受注日": ["2026/12/01", "2026/12/01"],
+            "納入期日": ["", ""],
+            "倉庫名": ["", ""],
+            "備考": ["", ""],
+            "担当者名": ["小泉", "水原"],
+            "品番_正規化": ["A-1", "B-2"],
+        })
+        # 確保数マップ自体は生協ベンダーを除外しないこと
+        y_totals, _, _, _ = pv.build_yayoi_maps(ydf)
+        self.assertEqual(y_totals, {"A-1": 30, "B-2": 50})
+
+        # 売上集計自体も生協ベンダーを除外しないこと
+        stats = pv.build_sales_stats(sales_df, ["A-1"])
+        self.assertEqual(stats["konki_qty"]["A-1"], 600)
+
+        # 事前分割行（1課600, 2課200）で生協比率(230/630)だけ1課から除外され2課200は不変
+        df_main = _main_df(**{"1課発注点": [600, 100, 0], "2課発注点": [200, 0, 0]})
+        breakdown = pv._compute_dept_weight_breakdown(sales_df, ydf, ["A-1", "B-2", "C-3"])
+        w_compat = {c: (w1 + wc, w2) for c, (w1, w2, wc) in breakdown.items()}
+        excl = {c: wc for c, (_, _, wc) in breakdown.items() if wc > 0}
+        out = pv.allocate_dept_order_points(df_main, w_compat, dept1_excluded_weights=excl)
+        self.assertEqual(int(out.loc[0, "1課発注点"]), round(600 * (400 / 630)))
+        self.assertEqual(int(out.loc[0, "2課発注点"]), 200)
+        self.assertEqual(int(out.loc[1, "1課発注点"]), 0)  # B-2はオバタ確保のみのため1課=0
+
+        # 共有編集（手動修正）があれば手入力が優先されること
+        out_ed = pv.apply_shared_edits(out, {"A-1": {"p1": 777}})
+        self.assertEqual(int(out_ed.loc[0, "1課発注点"]), 777)
+
+
 if __name__ == "__main__":
     unittest.main()

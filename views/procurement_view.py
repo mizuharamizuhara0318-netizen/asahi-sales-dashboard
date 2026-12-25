@@ -957,7 +957,24 @@ def filter_procurement_rows(df: pd.DataFrame, mode: str = "all", center: str = "
 # =============================================================================
 DEPT1_STAFF_KEYS = ("小泉", "水原", "西山", "松平", "河端")
 DEPT2_STAFF_KEYS = ("鈴木", "穴山", "川村", "田中", "壯太", "壮太", "社長")
+DEPT1_ORDER_POINT_EXCLUDED_COOP_VENDORS = (
+    "丸藤",
+    "トップ産業",
+    "カワタキ",
+    "くらし企画",
+    "清水産業",
+    "オバタ",
+    "アーネスト",
+)
 ALLOC_RECENT_START = pd.Timestamp("2025-07-01")
+
+
+def _is_dept1_coop_vendor(name) -> bool:
+    s = clean_str(name)
+    if not s:
+        return False
+    norm = unicodedata.normalize("NFKC", s).replace(" ", "").replace("\u3000", "")
+    return any(k in norm for k in DEPT1_ORDER_POINT_EXCLUDED_COOP_VENDORS)
 
 
 def _classify_staff_dept(name) -> int:
@@ -975,16 +992,19 @@ def _classify_staff_dept(name) -> int:
     return 0
 
 
-def compute_dept_weights(
+def _compute_dept_weight_breakdown(
     sales_df: Optional[pd.DataFrame],
     df_yayoi: Optional[pd.DataFrame],
     target_codes: Iterable[str],
-) -> Dict[str, Tuple[float, float]]:
+) -> Dict[str, Tuple[float, float, float]]:
+    """品番ごとの (1課通常, 2課, 1課生協ベンダー除外分) の重みを算出する。"""
     targets = set(target_codes)
     rec_d1: Dict[str, float] = {}
     rec_d2: Dict[str, float] = {}
+    rec_coop: Dict[str, float] = {}
     all_d1: Dict[str, float] = {}
     all_d2: Dict[str, float] = {}
+    all_coop: Dict[str, float] = {}
     if (
         sales_df is not None
         and not sales_df.empty
@@ -1003,28 +1023,41 @@ def compute_dept_weights(
             c_mp = {u: normalize_code(u) for u in c_str.unique()}
             s_str = d["担当者"].fillna("").astype(str)
             s_mp = {u: _classify_staff_dept(u) for u in s_str.unique()}
-            d = d.assign(_c=c_str.map(c_mp), _dept=s_str.map(s_mp))
-            d = d[d["_c"].isin(targets) & d["_dept"].isin((1, 2))].copy()
+            if "得意先名" in d.columns:
+                cu_str = d["得意先名"].fillna("").astype(str)
+                cu_mp = {u: _is_dept1_coop_vendor(u) for u in cu_str.unique()}
+                is_coop = cu_str.map(cu_mp)
+            else:
+                is_coop = pd.Series(False, index=d.index)
+            dept_s = s_str.map(s_mp)
+            bucket = np.where(dept_s == 2, 2, np.where(is_coop, 3, np.where(dept_s == 1, 1, 0)))
+            d = d.assign(_c=c_str.map(c_mp), _bucket=bucket)
+            d = d[d["_c"].isin(targets) & d["_bucket"].isin((1, 2, 3))].copy()
             if not d.empty:
                 d["_q"] = pd.to_numeric(d["数量"], errors="coerce").fillna(0.0)
-                for (code, dept), qv in d.groupby(["_c", "_dept"])["_q"].sum().items():
+                for (code, bkt), qv in d.groupby(["_c", "_bucket"])["_q"].sum().items():
                     if qv > 0:
-                        if dept == 1:
+                        if bkt == 1:
                             all_d1[code] = float(qv)
-                        else:
+                        elif bkt == 2:
                             all_d2[code] = float(qv)
+                        else:
+                            all_coop[code] = float(qv)
                 if "日付_dt" in d.columns:
                     dr = d[d["日付_dt"] >= ALLOC_RECENT_START]
                     if not dr.empty:
-                        for (code, dept), qv in dr.groupby(["_c", "_dept"])["_q"].sum().items():
+                        for (code, bkt), qv in dr.groupby(["_c", "_bucket"])["_q"].sum().items():
                             if qv > 0:
-                                if dept == 1:
+                                if bkt == 1:
                                     rec_d1[code] = float(qv)
-                                else:
+                                elif bkt == 2:
                                     rec_d2[code] = float(qv)
+                                else:
+                                    rec_coop[code] = float(qv)
 
     kak_d1: Dict[str, float] = {}
     kak_d2: Dict[str, float] = {}
+    kak_coop: Dict[str, float] = {}
     if (
         df_yayoi is not None
         and not df_yayoi.empty
@@ -1032,57 +1065,96 @@ def compute_dept_weights(
         and "担当者名" in df_yayoi.columns
         and "数量" in df_yayoi.columns
     ):
-        ky = df_yayoi[["品番_正規化", "担当者名", "数量"]].copy()
-        ky["_dept"] = ky["担当者名"].map(_classify_staff_dept)
-        ky = ky[ky["品番_正規化"].isin(targets) & ky["_dept"].isin((1, 2))]
+        y_cols = [c for c in ("品番_正規化", "担当者名", "得意先名", "数量") if c in df_yayoi.columns]
+        ky = df_yayoi[y_cols].copy()
+        ky_dept = ky["担当者名"].map(_classify_staff_dept)
+        ky_coop = ky["得意先名"].map(_is_dept1_coop_vendor) if "得意先名" in ky.columns else pd.Series(False, index=ky.index)
+        ky["_bucket"] = np.where(ky_dept == 2, 2, np.where(ky_coop, 3, np.where(ky_dept == 1, 1, 0)))
+        ky = ky[ky["品番_正規化"].isin(targets) & ky["_bucket"].isin((1, 2, 3))]
         if not ky.empty:
             ky["_q"] = pd.to_numeric(ky["数量"], errors="coerce").fillna(0.0)
-            for (code, dept), qv in ky.groupby(["品番_正規化", "_dept"])["_q"].sum().items():
+            for (code, bkt), qv in ky.groupby(["品番_正規化", "_bucket"])["_q"].sum().items():
                 if qv > 0:
-                    if dept == 1:
+                    if bkt == 1:
                         kak_d1[code] = float(qv)
-                    else:
+                    elif bkt == 2:
                         kak_d2[code] = float(qv)
+                    else:
+                        kak_coop[code] = float(qv)
 
-    weights: Dict[str, Tuple[float, float]] = {}
+    breakdown: Dict[str, Tuple[float, float, float]] = {}
     for code in targets:
-        r1, r2 = rec_d1.get(code, 0.0), rec_d2.get(code, 0.0)
-        if r1 + r2 > 0:
-            s1, s2 = r1, r2
+        r1, r2, rc = rec_d1.get(code, 0.0), rec_d2.get(code, 0.0), rec_coop.get(code, 0.0)
+        if r1 + r2 + rc > 0:
+            s1, s2, sc = r1, r2, rc
         else:
-            s1, s2 = all_d1.get(code, 0.0), all_d2.get(code, 0.0)
-        w1 = max(0.0, s1) + max(0.0, kak_d1.get(code, 0.0))
+            s1, s2, sc = all_d1.get(code, 0.0), all_d2.get(code, 0.0), all_coop.get(code, 0.0)
+        w1_normal = max(0.0, s1) + max(0.0, kak_d1.get(code, 0.0))
         w2 = max(0.0, s2) + max(0.0, kak_d2.get(code, 0.0))
-        weights[code] = (w1, w2)
-    return weights
+        w1_coop = max(0.0, sc) + max(0.0, kak_coop.get(code, 0.0))
+        breakdown[code] = (w1_normal, w2, w1_coop)
+    return breakdown
+
+
+def compute_dept_weights(
+    sales_df: Optional[pd.DataFrame],
+    df_yayoi: Optional[pd.DataFrame],
+    target_codes: Iterable[str],
+) -> Dict[str, Tuple[float, float]]:
+    breakdown = _compute_dept_weight_breakdown(sales_df, df_yayoi, target_codes)
+    return {code: (w1_n + w_c, w2) for code, (w1_n, w2, w_c) in breakdown.items()}
 
 
 def allocate_dept_order_points(
     df_main: pd.DataFrame,
     dept_weights: Dict[str, Tuple[float, float]],
+    dept1_excluded_weights: Optional[Dict[str, float]] = None,
 ) -> pd.DataFrame:
     if df_main.empty:
         return df_main
     out = df_main.copy()
+    excl_map = dept1_excluded_weights or {}
     p1_list, p2_list = [], []
     for cn, raw_p1, raw_p2 in zip(out["品番_正規化"], out["1課発注点"], out["2課発注点"]):
         p1 = int(to_int(raw_p1))
         p2 = int(to_int(raw_p2))
-        if p2 > 0 or p1 <= 0:
+        w1_all, w2 = dept_weights.get(cn, (0.0, 0.0))
+        w1_all = max(0.0, float(w1_all))
+        w2 = max(0.0, float(w2))
+        w_excl = max(0.0, min(w1_all, float(excl_map.get(cn, 0.0))))
+        w1_normal = max(0.0, w1_all - w_excl)
+
+        if p1 <= 0:
             p1_list.append(p1)
             p2_list.append(p2)
             continue
-        w1, w2 = dept_weights.get(cn, (0.0, 0.0))
-        if w1 + w2 <= 0 or w2 <= 0:
-            p1_list.append(p1)
-            p2_list.append(0)
-        elif w1 <= 0:
-            p1_list.append(0)
-            p2_list.append(p1)
-        else:
-            np1 = int(round(p1 * (w1 / (w1 + w2))))
+
+        if p2 > 0:
+            if w_excl > 0 and w1_all > 0:
+                np1 = int(round(p1 * (w1_normal / w1_all)))
+            else:
+                np1 = p1
             p1_list.append(np1)
-            p2_list.append(p1 - np1)
+            p2_list.append(p2)
+            continue
+
+        if w1_all + w2 <= 0 or w2 <= 0:
+            base_p1 = p1
+            np2 = 0
+        elif w1_all <= 0:
+            base_p1 = 0
+            np2 = p1
+        else:
+            base_p1 = int(round(p1 * (w1_all / (w1_all + w2))))
+            np2 = p1 - base_p1
+
+        if base_p1 > 0 and w_excl > 0 and w1_all > 0:
+            np1 = int(round(base_p1 * (w1_normal / w1_all)))
+        else:
+            np1 = base_p1
+
+        p1_list.append(np1)
+        p2_list.append(np2)
     out["1課発注点"] = p1_list
     out["2課発注点"] = p2_list
     return out
@@ -1262,8 +1334,10 @@ def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sale
     y_totals, yayoi_detail, yayoi_rank, yayoi_search = build_yayoi_maps(df_yayoi)
     if not df_yayoi.empty:
         pass  # Excel priority
-    dept_weights = compute_dept_weights(sales_df, df_yayoi, df_main["品番_正規化"].unique())
-    df_main = allocate_dept_order_points(df_main, dept_weights)
+    dept_breakdown = _compute_dept_weight_breakdown(sales_df, df_yayoi, df_main["品番_正規化"].unique())
+    dept_weights = {c: (w1_n + w_c, w2) for c, (w1_n, w2, w_c) in dept_breakdown.items()}
+    dept1_coop_weights = {c: w_c for c, (_, _, w_c) in dept_breakdown.items() if w_c > 0}
+    df_main = allocate_dept_order_points(df_main, dept_weights, dept1_excluded_weights=dept1_coop_weights)
     df_main = apply_shared_edits(df_main, shared_edits)
     df_main = recompute_stock_flags(df_main)
 
@@ -1789,7 +1863,7 @@ def render_procurement_view(ctx: dict) -> None:
     save_edits_fn = ctx.get("save_proc_edits_fn")
     edits_nonce = int(st.session_state.get("_proc_edits_nonce", 0))
     shared_edits = _get_proc_edits_loader(st)(load_edits_fn, edits_nonce) if load_edits_fn else {}
-    sig = ("t_col_good_uninsp_v3", _src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
+    sig = ("t_col_good_uninsp_v4_coop_excl", _src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
            tuple(_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)),
            len(sales_df) if sales_df is not None else 0, _max_dt, len(cost))
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
@@ -1878,7 +1952,7 @@ def render_procurement_view(ctx: dict) -> None:
     _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
     _render_key = json.dumps(
         {
-            "v": "t_col_good_uninsp_v3",
+            "v": "t_col_good_uninsp_v4_coop_excl",
             "main": _src_sig(main_src, "main"),
             "kk": _src_sig(kk_src, "kk"),
             "inv": [_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)],
