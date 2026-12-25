@@ -967,8 +967,8 @@ def _run_oem_app():
                     st.info("選択した案の構成品はすべて同じです。")
 
         with in_tab_edit:
-            # 案名編集 ＋ 1クリック「📋 B案として複製」 ＋ 案削除バー
-            pb1, pb2, pb3 = st.columns([2.2, 1.15, 0.55])
+            # 案名編集 ＋ 1クリック「📋 複製して別案を作る」 ＋ 「➕ 空の新規案」 ＋ 削除バー
+            pb1, pb2, pb3, pb4 = st.columns([2.0, 1.05, 0.9, 0.5])
             with pb1:
                 edited_set_nm = st.text_input(
                     "📝 編集中の案名（例：A案：〇〇様 4,000円セット）",
@@ -979,13 +979,24 @@ def _run_oem_app():
                     active_set["name"] = edited_set_nm.strip()
             with pb2:
                 st.write("")
-                if st.button("📋 複製して別案（B案等）を作る", type="primary", use_container_width=True, key=f"oem_dup_set_btn_{active_set['id']}"):
+                if st.button("📋 今の案を複製して別案作成", type="primary", use_container_width=True, key=f"oem_dup_set_btn_{active_set['id']}"):
                     dup_s = make_duplicated_set_plan(active_set, st.session_state["oem_sets"])
                     st.session_state["oem_sets"].append(dup_s)
                     st.session_state["oem_active_id"] = dup_s["id"]
                     save_json_safe(sets_json_path, st.session_state["oem_sets"])
                     st.rerun()
             with pb3:
+                st.write("")
+                if st.button("➕ 空の新規案を追加", use_container_width=True, key=f"oem_blank_set_btn_{active_set['id']}"):
+                    blank_s = make_duplicated_set_plan(
+                        {**active_set, "name": "新規OEMセット", "items": []},
+                        st.session_state["oem_sets"],
+                    )
+                    st.session_state["oem_sets"].append(blank_s)
+                    st.session_state["oem_active_id"] = blank_s["id"]
+                    save_json_safe(sets_json_path, st.session_state["oem_sets"])
+                    st.rerun()
+            with pb4:
                 st.write("")
                 if len(st.session_state["oem_sets"]) > 1:
                     if st.button("🗑️ 削除", use_container_width=True, key=f"oem_del_set_btn_{active_set['id']}", help="この案を削除"):
@@ -994,26 +1005,37 @@ def _run_oem_app():
                         save_json_safe(sets_json_path, st.session_state["oem_sets"])
                         st.rerun()
 
-            # 💬 ダッシュボード見積画面と同じ「言葉入力（自然文・メール丸ごと貼り付け）」パネル
+            # 💬 ダッシュボード見積画面と同じ「言葉入力（自然文・メール丸ごと貼り付け）」パネル（st.formで1クリック確定送信！）
             with st.expander("💬 言葉入力で一発セット（会社名・予算・セット数・品番/商品名を丸ごと貼り付けOK）", expanded=True):
-                nat_txt = st.text_area(
-                    "依頼文や品番リストを入力・貼り付け",
-                    placeholder="例：ダミー物産 予算4000円 200セット ABO-3500 1個、ABO-3050 1個、ASL-3302 2個（メール丸ごと貼り付けもOK）",
-                    height=68,
-                    label_visibility="collapsed",
-                    key="oem_set_nat_input",
-                )
-                nb1, nb2, nb3 = st.columns(3)
-                with nb1:
-                    btn_nat_rep = st.button("✨ この内容で今の案を上書き", type="primary", use_container_width=True, key="oem_nat_rep_btn")
-                with nb2:
-                    btn_nat_add = st.button("➕ 今の案へ商品を追加", use_container_width=True, key="oem_nat_add_btn")
-                with nb3:
-                    btn_nat_new = st.button("📋 新しい案（B案等）として作成", use_container_width=True, key="oem_nat_new_btn")
+                with st.form("oem_set_nat_form", border=False):
+                    nat_txt = st.text_area(
+                        "依頼文や品番リストを入力・貼り付け",
+                        placeholder="例：丸金 予算4000円 200セット ABO-3500 1個、トイレ、ライト（メール丸ごと貼り付けもOK）",
+                        height=68,
+                        label_visibility="collapsed",
+                        key="oem_set_nat_input",
+                    )
+                    nb1, nb2, nb3 = st.columns(3)
+                    with nb1:
+                        btn_nat_rep = st.form_submit_button("✨ 入力文で今の案を上書き", type="primary", use_container_width=True)
+                    with nb2:
+                        btn_nat_add = st.form_submit_button("➕ 入力文の商品を今の案へ追加", use_container_width=True)
+                    with nb3:
+                        btn_nat_new = st.form_submit_button("📋 入力文から新しい案（B案等）を作成", use_container_width=True)
 
                 if btn_nat_rep or btn_nat_add or btn_nat_new:
                     if not str(nat_txt or "").strip():
-                        st.warning("入力欄に品番・商品名・会社名・予算などを入力してからボタンを押してください。")
+                        if btn_nat_new:
+                            # 空欄で「新しい案を作成」が押された場合は親切に空の新規案を追加
+                            blank_s = make_duplicated_set_plan(
+                                {**active_set, "name": "新規OEMセット", "items": []},
+                                st.session_state["oem_sets"],
+                            )
+                            st.session_state["oem_sets"].append(blank_s)
+                            st.session_state["oem_active_id"] = blank_s["id"]
+                            save_json_safe(sets_json_path, st.session_state["oem_sets"])
+                            st.rerun()
+                        st.warning("上のテキスト欄に品番・商品名・会社名・予算などを入力してからボタンを押してください。")
                         p_res = None
                     else:
                         p_res = parse_oem_set_natural_text(nat_txt, catalog_all, companies_list)
@@ -1790,44 +1812,54 @@ def _run_oem_app():
                         save_json_safe(bom_plans_json_path, st.session_state["oem_bom_plans"])
                         st.rerun()
 
-            # 💬 言葉入力で部材を一発セット
+            # 💬 言葉入力で部材を一発セット（st.formで1クリック確定送信！）
             with st.expander("💬 言葉入力で部材を一発セット（回数・ロット・凝固剤A/B・袋A/B・箱などをまとめて指定）", expanded=True):
-                bom_nat_txt = st.text_input(
-                    "部材条件を入力",
-                    placeholder="例：50回分 500個 凝固剤B 処理袋A 防臭袋A 白無地箱 モノクロ取説 予算2500円",
-                    label_visibility="collapsed",
-                    key="oem_bom_nat_input",
-                )
-                bn1, bn2 = st.columns(2)
-                with bn1:
-                    btn_bn_apply = st.button("✨ この内容で今の案を更新", type="primary", use_container_width=True, key="oem_bom_nat_apply_btn")
-                with bn2:
-                    btn_bn_new = st.button("📋 新しい案（B案等）として作成", use_container_width=True, key="oem_bom_nat_new_btn")
+                with st.form("oem_bom_nat_form", border=False):
+                    bom_nat_txt = st.text_input(
+                        "部材条件を入力",
+                        placeholder="例：50回分 500個 凝固剤B 処理袋A 防臭袋A 白無地箱 モノクロ取説 予算2500円",
+                        label_visibility="collapsed",
+                        key="oem_bom_nat_input",
+                    )
+                    bn1, bn2 = st.columns(2)
+                    with bn1:
+                        btn_bn_apply = st.form_submit_button("✨ 入力文で今の案を更新", type="primary", use_container_width=True)
+                    with bn2:
+                        btn_bn_new = st.form_submit_button("📋 入力文から新しい案（B案等）を作成", use_container_width=True)
 
                 if btn_bn_apply or btn_bn_new:
-                    bp = parse_natural_bom_text(bom_nat_txt, parts_list, base_plan=plan)
-                    if not (bp["use_count"] or bp["lot_qty"] or bp["sell_price"] or bp["matched_parts"]):
-                        st.warning("回数や部材名を読み取れませんでした（例：`50回分 凝固剤B 処理袋A 白無地箱`）。")
-                    else:
-                        tgt_b = plan
+                    if not str(bom_nat_txt or "").strip():
                         if btn_bn_new:
-                            tgt_b = make_duplicated_bom_plan(plan, bom_plans)
-                            bom_plans.append(tgt_b)
-                            st.session_state["oem_bom_active_id"] = tgt_b["id"]
-                        if bp["use_count"]:
-                            tgt_b["use_count"] = int(bp["use_count"])
-                        if bp["lot_qty"]:
-                            tgt_b["lot_qty"] = int(bp["lot_qty"])
-                        if bp["sell_price"]:
-                            tgt_b["price_mode"] = "fixed"
-                            tgt_b["sell_price"] = int(bp["sell_price"])
-                        if bp["matched_parts"]:
-                            tgt_b["lines"] = bp["merged_lines"]
-                        st.session_state["_oem_bom_nat_msg"] = (
-                            f"✅ 反映しました（回数:{tgt_b['use_count']}回 ／ ロット:{tgt_b['lot_qty']:,}個 ／ "
-                            f"反映部材:{len(bp['matched_parts'])}件）"
-                        )
-                        st.rerun()
+                            dup_b = make_duplicated_bom_plan(plan, bom_plans)
+                            bom_plans.append(dup_b)
+                            st.session_state["oem_bom_active_id"] = dup_b["id"]
+                            save_json_safe(bom_plans_json_path, bom_plans)
+                            st.rerun()
+                        st.warning("上の入力欄に回数や部材名を入力してからボタンを押してください（例：`50回分 凝固剤B 処理袋A 白無地箱`）。")
+                    else:
+                        bp = parse_natural_bom_text(bom_nat_txt, parts_list, base_plan=plan)
+                        if not (bp["use_count"] or bp["lot_qty"] or bp["sell_price"] or bp["matched_parts"]):
+                            st.warning("回数や部材名を読み取れませんでした（例：`50回分 凝固剤B 処理袋A 白無地箱`）。")
+                        else:
+                            tgt_b = plan
+                            if btn_bn_new:
+                                tgt_b = make_duplicated_bom_plan(plan, bom_plans)
+                                bom_plans.append(tgt_b)
+                                st.session_state["oem_bom_active_id"] = tgt_b["id"]
+                            if bp["use_count"]:
+                                tgt_b["use_count"] = int(bp["use_count"])
+                            if bp["lot_qty"]:
+                                tgt_b["lot_qty"] = int(bp["lot_qty"])
+                            if bp["sell_price"]:
+                                tgt_b["price_mode"] = "fixed"
+                                tgt_b["sell_price"] = int(bp["sell_price"])
+                            if bp["matched_parts"]:
+                                tgt_b["lines"] = bp["merged_lines"]
+                            st.session_state["_oem_bom_nat_msg"] = (
+                                f"✅ 反映しました（回数:{tgt_b['use_count']}回 ／ ロット:{tgt_b['lot_qty']:,}個 ／ "
+                                f"反映部材:{len(bp['matched_parts'])}件）"
+                            )
+                            st.rerun()
 
                 if st.session_state.get("_oem_bom_nat_msg"):
                     st.success(st.session_state["_oem_bom_nat_msg"])
