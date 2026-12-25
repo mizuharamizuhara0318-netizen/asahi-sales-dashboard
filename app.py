@@ -1,4 +1,5 @@
 import os
+import sys
 import io
 import gc
 import hmac
@@ -745,176 +746,20 @@ from exports.excel_export import (
     generate_meeting_comparison_excel,
     generate_meeting_top_cust_excel,
 )
-from exports.pptx_meeting import (
-    generate_sales_meeting_pptx,
-)
-from views.rakuten_view import (
-    _extract_rakuten_ym_from_meta_or_name,
-    _parse_rakuten_item_csv_cached,
-    _aggregate_rakuten_period_cached,
-    _shift_ym_ja,
-    _diagnose_rakuten_items,
-    _classify_rk_decline_driver,
-    build_rakuten_notebook_markdown,
-    render_rakuten_analysis_view,
-)
-from views.amazon_research_view import (
-    _clean_ss_pct,
-    _format_amz_file_label,
-    _vec_clean_num,
-    _vec_clean_ss_pct,
-    _parse_one_sellersprite_excel,
-    load_sellersprite_competitor_files,
-    _get_amz_research_base_cached,
-    _clear_sellersprite_caches_only,
-    build_amazon_research_notebook_markdown,
-    render_amazon_research_view,
-)
-from views.amazon_ads_view import (
-    _parse_gdrive_mtime_ts,
-    _normalize_ad_fname_digits,
-    _parse_ad_ym_from_filename,
-    _ym_to_abs_month,
-    _extract_sku_from_ad_campaign,
-    _lookup_sku_in_map,
-    _load_amazon_ad_csv_cached,
-    _build_amazon_hist_price_maps,
-    _evaluate_amazon_ads_profitability,
-    _ad_campaign_key,
-    _compute_ad_dataset_hash,
-    _build_ad_snapshot,
-    _prune_ad_history_1year,
-    _compute_ad_roas_news,
-    render_amazon_ads_view,
-)
-from views.amazon_orders_view import (
-    _parse_fba_ym_from_filename,
-    load_fba_detail_df,
-    load_fba_summary_df,
-    load_amz_order_detail_df,
-    load_amz_order_summary_df,
-    build_fba_sku_summary_from_detail,
-    build_amz_order_summary_from_detail,
-    load_amazon_fee_master_from_excel,
-    load_amz_fee_summary_map,
-    load_amz_fee_estimate_map,
-    compute_sku_fee_and_profit,
-    compute_sku_unit_comparison,
-    enrich_fba_summary_table,
-    enrich_amz_order_summary_table,
-    render_amazon_orders_view,
-)
-from views.proposals_view import (
-    PROPOSAL_STATUS_LIST,
-    PROPOSAL_POINT_MAP,
-    PROPOSAL_CLOSED_STATUSES,
-    _get_proposal_stale_days,
-    _get_proposal_ym,
-    _parse_drive_extracted_proposals_cached,
-    apply_proposals_mutations,
-    load_saved_proposals as _load_saved_proposals_view,
-    merge_and_save_proposals as _merge_and_save_proposals_view,
-    build_proposals_notebook_markdown,
-    render_proposals_view,
-)
-from views.meeting_dashboard_view import (
-    build_meeting_notebook_markdown,
-    compute_meeting_core_pure,
-    compute_meeting_topics_pure,
-    build_mtg_top_cust_pure,
-    render_meeting_dashboard_view,
-)
-try:
-    from views.quotation_view import (
-        EST_UNREGISTERED_LABEL,
-        EST_UNREGISTERED_PRICE,
-        EST_MANUAL_LABEL,
-        EST_AUTO_BULK_LABEL,
-        STANDARD_RANKS,
-        BULK_RANK_OPTIONS,
-        build_simulator_master_maps,
-        resolve_customer_rank_for_comp,
-        resolve_lot_price_for_comp_sku,
-        resolve_rank_price_for_sku,
-        resolve_sku_details,
-        generate_quote_excel_bytes,
-        format_inventory_freshness_badge,
-        render_quotation_view,
-    )
-except ImportError:
-    import importlib as _qv_importlib
-    import views.quotation_view as _qv_mod
-    _qv_importlib.reload(_qv_mod)
-    from views.quotation_view import (
-        EST_UNREGISTERED_LABEL,
-        EST_UNREGISTERED_PRICE,
-        EST_MANUAL_LABEL,
-        EST_AUTO_BULK_LABEL,
-        STANDARD_RANKS,
-        BULK_RANK_OPTIONS,
-        build_simulator_master_maps,
-        resolve_customer_rank_for_comp,
-        resolve_lot_price_for_comp_sku,
-        resolve_rank_price_for_sku,
-        resolve_sku_details,
-        generate_quote_excel_bytes,
-        format_inventory_freshness_badge,
-        render_quotation_view,
-    )
-from views.b2b_realtime_view import (
-    _extract_token_dict,
-    _slim_b2b_order,
-    _parse_b2b_orders_json_cached,
-    _build_b2b_tables_cached,
-    build_b2b_tables_pure,
-    compute_b2b_kpi_and_alerts_pure,
-    build_b2b_prod_ranking_pure,
-    get_valid_b2b_access_token as _get_valid_b2b_access_token_view,
-    render_b2b_realtime_view,
-)
-from views.amazon_daily_view import (
-    parse_month_day_from_csv_name,
-    parse_ymd_from_daily_csv_path,
-    read_seller_daily_business_report,
-    _calc_sp_tax_inc_amount,
-    _parse_sp_all_orders_tsv_app,
-    _load_amazon_daily_month_cached,
-    render_amazon_daily_view,
-)
-from views.inventory_alert_view import (
-    build_inventory_code_to_name_map,
-    build_inventory_alert_df,
-    filter_and_sort_inventory_df,
-    select_inventory_display_df,
-    build_sku_kakuho_detail_df,
-    render_inventory_alert_view,
-)
-from views.rank_price_view import (
-    build_rank_code_to_name_map,
-    prepare_rank_price_df,
-    filter_and_format_rank_price_df,
-    render_rank_price_view,
-)
-from views.sales_analysis_view import (
-    SALES_ANALYSIS_VIEW_TYPES,
-    _calc_b2b_unship_raw_all_cached,
-    build_sales_analysis_notebook_markdown,
-    build_meeting_top_customers_summary_df,
-    build_yoy_product_comparison_df,
-    build_yoy_customer_comparison_df,
-    render_sales_analysis_views,
-)
-from views.ai_assistant_view import (
-    AI_ASSISTANT_VIEW_NAME,
-    parse_sales_query,
-    execute_customer_price_query,
-    execute_product_sales_query,
-    execute_customer_sales_query,
-    execute_staff_summary_query,
-    execute_inventory_query,
-    render_ai_assistant_view,
-)
-from views.procurement_view import PROCUREMENT_VIEW_NAME, render_procurement_view
+# ★ メモリ最適化（1GB上限対策）：重いビュー（matplotlib / plotly / pymupdf / python-pptx 等を含む15画面）は
+#   選択された画面のみオンデマンドで遅延 import し、起動時の常駐メモリを大幅に削減する。
+AI_ASSISTANT_VIEW_NAME = "🤖 AI営業アシスタント（チャット抽出）"
+PROCUREMENT_VIEW_NAME = "📦 発注検討表"
+SALES_ANALYSIS_VIEW_TYPES = frozenset({
+    "🏢 得意先別ランキング",
+    "📦 商品別売上ランキング",
+    "👤 担当者別 売上＆目標達成分析",
+    "✨ 新商品売上分析（直近1年）",
+    "📊 営業会議用：上位社 売上比較シート",
+    "📑 営業会議用：上位客先別売上実績",
+    "📈 商品別 前年実績比較",
+    "📊 得意先別 前年実績比較",
+})
 from views.manual_view import (
     MANUAL_VIEW_NAME,
     MANUAL_VERSION,
@@ -1252,7 +1097,7 @@ def _toggle_user_feedback_status_safe(entry_id):
     return _save_user_feedback_list(nxt)
 
 
-@st.cache_data(ttl=30, show_spinner=False, max_entries=8)
+@st.cache_data(ttl=30, show_spinner=False, max_entries=4)
 def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff="", is_staff_role=False):
     now_jst = _now_jst_safe()
     pills = []
@@ -1375,7 +1220,7 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
     return f'<div class="health-bar">{"".join(pills)}</div>'
 
 
-@st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False)
+@st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False, max_entries=32)
 def find_file_multidir(filename_pattern, exclude_substr=None):
     dir_tiers = (
         [BASE_SHARE, GDRIVE_SYNC_DIR],
@@ -1435,6 +1280,19 @@ def _get_gdrive_creds_info():
 def _get_gdrive_sync_lock():
     return threading.Lock()
 
+def _clear_loaded_view_caches(mod_fn_pairs):
+    """既にロード済みのビューモジュール内のキャッシュ関数だけを安全にクリアする（未ロードの重いモジュールは読み込まない）"""
+    for mod_name, fn_name in mod_fn_pairs:
+        mod_obj = sys.modules.get(mod_name)
+        if mod_obj is None:
+            continue
+        fn_obj = getattr(mod_obj, fn_name, None)
+        if fn_obj is not None and hasattr(fn_obj, "clear"):
+            try:
+                fn_obj.clear()
+            except Exception:
+                pass
+
 def clear_all_app_caches():
     """キャッシュデータおよび省メモリ共有リソースキャッシュを安全に一括クリアする"""
     try:
@@ -1445,11 +1303,7 @@ def clear_all_app_caches():
         "load_and_prep_data",
         "_load_order_r_all_sheets",
         "_build_raw_prod_title_map_cached",
-        "_build_simulator_master_cache",
         "load_inventory_and_order_data",
-        "_parse_b2b_orders_json_cached",
-        "load_sellersprite_competitor_files",
-        "_get_meeting_clean_df_cached",
     ):
         _fn_obj = globals().get(_fn_name)
         if _fn_obj is not None and hasattr(_fn_obj, "clear"):
@@ -1457,6 +1311,12 @@ def clear_all_app_caches():
                 _fn_obj.clear()
             except Exception:
                 pass
+    _clear_loaded_view_caches([
+        ("views.quotation_view", "_build_simulator_master_cache"),
+        ("views.b2b_realtime_view", "_parse_b2b_orders_json_cached"),
+        ("views.amazon_research_view", "load_sellersprite_competitor_files"),
+        ("views.meeting_dashboard_view", "_get_meeting_clean_df_cached"),
+    ])
     gc.collect()
 
 def clear_caches_for_changed_files(changed_files):
@@ -1488,13 +1348,9 @@ def clear_caches_for_changed_files(changed_files):
 
     if need_b2b:
         for _fn_name in (
-            "_parse_b2b_orders_json_cached",
             "_read_b2b_json_slim_cached",
             "_extract_smaregi_kakuho_rows_fast",
-            "_build_meeting_inventory_alert_cached",
             "_calc_b2b_unship_raw_all_global",
-            "_calc_b2b_unship_raw_all_cached",
-            "_build_b2b_tables_cached",
         ):
             _fn_obj = globals().get(_fn_name)
             if _fn_obj is not None and hasattr(_fn_obj, "clear"):
@@ -1502,22 +1358,32 @@ def clear_caches_for_changed_files(changed_files):
                     _fn_obj.clear()
                 except Exception:
                     pass
+        _clear_loaded_view_caches([
+            ("views.b2b_realtime_view", "_parse_b2b_orders_json_cached"),
+            ("views.b2b_realtime_view", "_build_b2b_tables_cached"),
+            ("views.meeting_dashboard_view", "_build_meeting_inventory_alert_cached"),
+            ("views.sales_analysis_view", "_calc_b2b_unship_raw_all_cached"),
+        ])
     if need_inv:
-        for _fn_name in ("load_inventory_and_order_data", "_build_meeting_inventory_alert_cached", "find_file_multidir"):
+        for _fn_name in ("load_inventory_and_order_data", "find_file_multidir"):
             _fn_obj = globals().get(_fn_name)
             if _fn_obj is not None and hasattr(_fn_obj, "clear"):
                 try:
                     _fn_obj.clear()
                 except Exception:
                     pass
+        _clear_loaded_view_caches([
+            ("views.meeting_dashboard_view", "_build_meeting_inventory_alert_cached"),
+        ])
     if need_fba:
-        for _fn_name in ("load_fba_detail_df", "load_fba_summary_df", "load_amz_order_detail_df", "load_amz_order_summary_df", "load_amz_fee_summary_map", "load_amz_fee_estimate_map"):
-            _fn_obj = globals().get(_fn_name)
-            if _fn_obj is not None and hasattr(_fn_obj, "clear"):
-                try:
-                    _fn_obj.clear()
-                except Exception:
-                    pass
+        _clear_loaded_view_caches([
+            ("views.amazon_orders_view", "load_fba_detail_df"),
+            ("views.amazon_orders_view", "load_fba_summary_df"),
+            ("views.amazon_orders_view", "load_amz_order_detail_df"),
+            ("views.amazon_orders_view", "load_amz_order_summary_df"),
+            ("views.amazon_orders_view", "load_amz_fee_summary_map"),
+            ("views.amazon_orders_view", "load_amz_fee_estimate_map"),
+        ])
     gc.collect()
 
 def get_gdrive_service_and_folder(timeout_sec=25):
@@ -2758,7 +2624,7 @@ def _safe_open_xlsx_no_filters(path):
     return io.BytesIO(b) if b else path
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False, max_entries=8)
 def _direct_fetch_core_file_from_gdrive(keyword, exact_name):
     if os.path.exists(BASE_SHARE):
         return None, 0
@@ -7002,7 +6868,7 @@ def _get_inv_files_meta_for_freshness():
     }
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False, max_entries=2)
 def _load_shared_proc_edits_cached():
     try:
         d = load_saved_procurement_edits(prefer_drive=(not os.path.exists(BASE_SHARE)))
@@ -8546,8 +8412,9 @@ else:
             hanko_status = "角印: **読込完了**" if hanko_bytes else "⚠️ 印鑑未検出"
             grp_status = f"グループ管理: **{len(member_group_master_dict):,} 件**" if member_group_master_dict else "⚠️ グループ未検出"
             try:
+                from views.quotation_view import format_inventory_freshness_badge as _fmt_inv_badge
                 _b2b_up_fast, _b2b_mt_fast = _read_b2b_cache_updated_at_fast()
-                inv_fresh_status = format_inventory_freshness_badge(
+                inv_fresh_status = _fmt_inv_badge(
                     _get_inv_files_meta_for_freshness(),
                     {"updated_at": _b2b_up_fast or _b2b_mt_fast},
                 )
@@ -8673,6 +8540,7 @@ def load_amazon_sku_and_profit_masters():
 
 # parse_month_day_from_csv_name 〜 画面本体は views/amazon_daily_view.py へ分離済み
 if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
+    from views.amazon_daily_view import render_amazon_daily_view
     render_amazon_daily_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -8706,6 +8574,7 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
 # ★ 🏭 在庫・確保数＆発注検討アラート（views/inventory_alert_view.py へ分離済み）
 # ========================================================
 if view_type == '🏭 在庫・確保数＆発注検討アラート':
+    from views.inventory_alert_view import render_inventory_alert_view
     render_inventory_alert_view({
         "df": df,
         "max_date": max_date,
@@ -8723,6 +8592,7 @@ if view_type == '🏭 在庫・確保数＆発注検討アラート':
 # ★ 📦 発注検討表（views/procurement_view.py へ分離・選択時のみ実行／全ユーザー共通）
 # ========================================================
 if view_type == PROCUREMENT_VIEW_NAME:
+    from views.procurement_view import render_procurement_view
     render_procurement_view({
         "df": df,
         "cost_master_dict": cost_master_dict,
@@ -8847,6 +8717,7 @@ if view_type == MANUAL_VIEW_NAME:
 # ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
 # ========================================================
 if view_type == AI_ASSISTANT_VIEW_NAME:
+    from views.ai_assistant_view import render_ai_assistant_view
     render_ai_assistant_view({
         "df": df,
         "valid_ym": valid_ym,
@@ -9398,6 +9269,7 @@ def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df
 # ★ 🧮 簡易見積＆利益シミュレーター（views/quotation_view.py へ分離済み）
 # ========================================================
 if view_type == '🧮 簡易見積＆利益シミュレーター':
+    from views.quotation_view import render_quotation_view
     render_quotation_view({
         "EST_RANK_MULTIPLIERS": EST_RANK_MULTIPLIERS,
         "active_bookmark_staff": active_bookmark_staff,
@@ -9449,6 +9321,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
 # ★ 🏷️ ランク価格マスタ一覧（views/rank_price_view.py へ分離済み）
 # ========================================================
 if view_type == '🏷️ ランク価格マスタ一覧':
+    from views.rank_price_view import render_rank_price_view
     render_rank_price_view({
         "df": df,
         "cost_master_dict": cost_master_dict,
@@ -9770,7 +9643,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-@st.cache_data(show_spinner=False, max_entries=12)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=180)
 def _compute_sales_filtered_cached(
     data_sig,
     view_key,
@@ -9997,7 +9870,8 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
                         key="prep_ana_nb_md_btn",
                         help="現在の絞り込み条件で『全体サマリー・月別推移・商品別・取引先別・クロス内訳』を正確な確定値のままMarkdown出力します。そのままGemini Notebookへ追加して資料作成できます。",
                     ):
-                        st.session_state["_ana_nb_md_text"] = build_sales_analysis_notebook_markdown(
+                        from views.sales_analysis_view import build_sales_analysis_notebook_markdown as _build_sa_nb_md
+                        st.session_state["_ana_nb_md_text"] = _build_sa_nb_md(
                             view_type, period_text, filtered, ly_filtered, _ana_cond_dict, max_yayoi_str=_max_dt_str,
                             df_to_md_table_fn=_df_to_md_table,
                         )
@@ -10012,6 +9886,7 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
 # ★ 🏛️ 営業会議ダッシュボード（統合版）（views/meeting_dashboard_view.py へ分離済み）
 # ========================================================
 if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
+    from views.meeting_dashboard_view import render_meeting_dashboard_view
     render_meeting_dashboard_view({
         "LOCAL_MEETING_MODE": LOCAL_MEETING_MODE,
         "df": df,
@@ -10068,6 +9943,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
 # ★ 売上分析系8画面（views/sales_analysis_view.py へ分離済み）
 # ========================================================
 if view_type in SALES_ANALYSIS_VIEW_TYPES:
+    from views.sales_analysis_view import render_sales_analysis_views
     _sa_loc = locals()
     render_sales_analysis_views({
         "BASE_DIR": BASE_DIR,
@@ -10146,10 +10022,12 @@ def _build_b2b_ctx():
 
 
 def get_valid_b2b_access_token():
+    from views.b2b_realtime_view import get_valid_b2b_access_token as _get_valid_b2b_access_token_view
     return _get_valid_b2b_access_token_view(_build_b2b_ctx())
 
 
 if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)':
+    from views.b2b_realtime_view import render_b2b_realtime_view
     render_b2b_realtime_view(_build_b2b_ctx())
 
 # ========================================================
@@ -10177,6 +10055,7 @@ def _build_proposals_ctx():
 
 
 def load_saved_proposals(prefer_drive=False, include_deleted=False):
+    from views.proposals_view import load_saved_proposals as _load_saved_proposals_view
     return _load_saved_proposals_view(_build_proposals_ctx(), prefer_drive=prefer_drive, include_deleted=include_deleted)
 
 
@@ -10189,6 +10068,7 @@ def merge_and_save_proposals(
     status_update=None,
     insert_front=False,
 ):
+    from views.proposals_view import merge_and_save_proposals as _merge_and_save_proposals_view
     return _merge_and_save_proposals_view(
         _build_proposals_ctx(),
         upsert_items=upsert_items,
@@ -10202,6 +10082,7 @@ def merge_and_save_proposals(
 
 
 if view_type == '💡 商品提案・進捗管理':
+    from views.proposals_view import render_proposals_view
     render_proposals_view(_build_proposals_ctx())
 # ========================================================
 # ★ 🔍 Amazon売れ筋リサーチ（views/amazon_research_view.py へ分離済み）
@@ -10212,6 +10093,7 @@ AMZ_RESEARCH_PQ = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_cache.parquet")
 AMZ_RESEARCH_META = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_meta.json")
 
 if view_type == '🔍 Amazon売れ筋リサーチ':
+    from views.amazon_research_view import render_amazon_research_view
     render_amazon_research_view({
         "AMZ_RESEARCH_DIR": AMZ_RESEARCH_DIR,
         "AMZ_RESEARCH_PQ": AMZ_RESEARCH_PQ,
@@ -10237,6 +10119,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
 # ★ 📢 Amazon広告ROAS・損益分岐分析（views/amazon_ads_view.py へ分離済み）
 # ========================================================
 if view_type == '📢 Amazon広告ROAS・損益分岐分析':
+    from views.amazon_ads_view import render_amazon_ads_view
     render_amazon_ads_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -10264,6 +10147,7 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
 # ★ 🚚 Amazon注文・FBA出荷実績（SP-API：views/amazon_orders_view.py へ分離済み）
 # ==============================================================================
 if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
+    from views.amazon_orders_view import render_amazon_orders_view
     render_amazon_orders_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -10288,6 +10172,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
 # ★ 🛍️ 楽天：商品分析＆売れない原因診断（views/rakuten_view.py へ分離済み）
 # ========================================================
 if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)':
+    from views.rakuten_view import render_rakuten_analysis_view
     render_rakuten_analysis_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,

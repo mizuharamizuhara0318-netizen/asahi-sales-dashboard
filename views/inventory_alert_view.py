@@ -195,7 +195,7 @@ def build_sku_kakuho_detail_df(yayoi_kakuho_df, sku):
     return sub[[c for c in KAKUHO_DETAIL_COLS if c in sub.columns]]
 
 
-@st.cache_data(show_spinner=False, max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=300)
 def _build_inventory_alert_df_cached(
     cache_sig,
     _df,

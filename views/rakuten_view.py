@@ -259,7 +259,7 @@ def _discover_rakuten_item_csvs(base_share, rakuten_cache_dir, gdrive_sync_dir, 
     return {ym: by_ym[ym] for ym in sorted(by_ym.keys(), reverse=True)}
 
 
-@st.cache_data(show_spinner=False, max_entries=120)
+@st.cache_data(show_spinner=False, max_entries=24, ttl=600)
 def _parse_rakuten_item_csv_cached(file_path, file_mtime, file_size, _norm_fn=None):
     """楽天市場RMS『商品分析CSV（*_item_list.csv）』を高速ベクトル解析し、省メモリ形式で返す"""
     if not file_path or not os.path.exists(file_path):
@@ -368,7 +368,7 @@ def _parse_rakuten_item_csv_cached(file_path, file_mtime, file_size, _norm_fn=No
     return out, period_label
 
 
-@st.cache_data(show_spinner=False, max_entries=16)
+@st.cache_data(show_spinner=False, max_entries=4, ttl=600)
 def _aggregate_rakuten_period_cached(file_sigs_tuple, _norm_fn=None):
     """選択された単月または複数月の楽天商品分析CSVを正確に統合・再計算する"""
     if not file_sigs_tuple:
