@@ -90,7 +90,7 @@ def _prepare(df: pd.DataFrame) -> pd.DataFrame:
     )
     d["_good"] = (q == Q_GOOD) | (qid == Q_GOOD_ID)
     d["_reserved"] = (q == Q_RESERVED) | (qid == Q_RESERVED_ID)
-    d["_uninsp"] = (q == Q_UNINSPECTED) | (qid == Q_UNINSPECTED_ID)
+    d["_uninsp"] = q.isin((Q_UNINSPECTED, "未検品")) | (qid == Q_UNINSPECTED_ID)
     d[COL_WH] = d[COL_WH].astype(str)
     wid = (
         pd.to_numeric(d[COL_WH_ID], errors="coerce")

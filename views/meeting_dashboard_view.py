@@ -247,7 +247,7 @@ def compute_meeting_core_pure(m_df_clean, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, 
     return m_st_base, kpi_sales, kpi_prof, kpi_cust_cnt, kpi_ly, _ytd_sales
 
 
-@st.cache_data(show_spinner=False, max_entries=16, ttl=900)
+@st.cache_data(show_spinner=False, max_entries=4, ttl=300)
 def _compute_meeting_core_cached(df_len, data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, cur_m_staff, fiscal_year, latest_ym, _df):
     """営業会議KPI・担当者別基本集計をキャッシュし、タブ切替やPOP開閉のたびに27万行を再計算しない"""
     m_df_clean = _get_meeting_clean_df_cached(df_len, data_sig, _df)
@@ -313,7 +313,7 @@ def compute_meeting_topics_pure(
     return m_up_cust_df, m_down_cust_df, m_new_prod_df
 
 
-@st.cache_data(show_spinner=False, max_entries=16, ttl=900)
+@st.cache_data(show_spinner=False, max_entries=4, ttl=300)
 def _compute_meeting_topics_cached(
     df_len, data_sig, m_s_ym, m_e_ym, m_ly_s_ym, m_ly_e_ym, cur_m_staff, one_year_ago_iso, max_date_str, jan_len,
     _df, _cust_to_staff_map, _build_sales_lookup_cache,
@@ -377,7 +377,7 @@ def build_mtg_top_cust_pure(m_df_clean, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_ter
     return pd.concat([pd.DataFrame(rows_tc), tot_tc], ignore_index=True)
 
 
-@st.cache_data(show_spinner=False, max_entries=16, ttl=900)
+@st.cache_data(show_spinner=False, max_entries=4, ttl=300)
 def _build_mtg_top_cust_cached(df_len, data_sig, m_tgt_ym, mt_ly_ym, mt_term_s, mt_ly_term_s, mt_ly_term_e, cur_m_staff, top_n=20, _df=None):
     """Tab② 上位客先別売上実績をキャッシュ"""
     m_df_clean = _get_meeting_clean_df_cached(df_len, data_sig, _df)

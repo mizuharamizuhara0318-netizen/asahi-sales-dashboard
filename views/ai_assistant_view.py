@@ -30,6 +30,12 @@ from core.inventory_calc import (
     sanitize_b2b_orders_for_rt_stock,
 )
 from core.normalizers import _now_jst_safe
+from core.memory_guard import trim_ai_history_for_memory
+from core.phase1_helpers import (
+    find_zero_hit_recovery_candidates,
+    mask_df_for_client_safe_mode,
+    mask_kpis_for_client_safe_mode,
+)
 from exports.assistant_pptx_export import generate_sales_assistant_pptx_bytes
 from views.ai_ace_engines import (
     build_customer_ace_dossier,
@@ -160,6 +166,8 @@ def render_ai_assistant_view(ctx):
     inv_files_meta = ctx.get("inv_files_meta") or {}
     b2b_cache_dict = ctx.get("b2b_cache_dict") or {}
     is_mobile_view = bool(ctx.get("is_mobile_view", False))
+    client_safe_mode = bool(ctx.get("client_safe_mode", False))
+    record_zero_hit_query_fn = ctx.get("record_zero_hit_query_fn")
     _norm_comp_key_strict = ctx["_norm_comp_key_strict"]
     render_universal_table = ctx["render_universal_table"]
 
@@ -390,74 +398,87 @@ def render_ai_assistant_view(ctx):
             quick_trigger = typed_q.strip()
             force_fresh_query = True
 
-        # 直近検索履歴3件（未検索時は定番クイックチップ3件）を横並び表示
-        _recent_qs = []
-        for _rh in reversed(hist):
-            _rq_txt = str(_rh.get("query") or "").strip()
-            if _rq_txt and _rq_txt not in _recent_qs:
-                _recent_qs.append(_rq_txt)
-            if len(_recent_qs) >= 3:
-                break
-        if _recent_qs:
-            _rc_cols = st.columns(len(_recent_qs))
-            for _ri, _rq in enumerate(_recent_qs):
-                with _rc_cols[_ri]:
-                    if _ri == 0:
-                        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
-                    if st.button(f"🕘 {_rq[:8]}", key=f"ai_mob_hist_chip_{_ri}", use_container_width=True, help=_rq):
-                        st.session_state["_ai_pending_prompt"] = _rq
-                        st.session_state["_ai_pending_fresh"] = True
-                        st.rerun()
-        else:
+        # スマホ「チャット」タブ：直近検索履歴3件と定番4ボタンは『未検索時・0件時のみ』表示して結果表示中の縦幅を圧迫しない
+        _cur_mob_is_zero = False
+        if hist:
+            _last_h_m = hist[st.session_state.get("ai_ast_active_idx", -1)]
+            _lh_p = _last_h_m.get("parsed") or {}
+            _lh_r = _last_h_m.get("result") or {}
+            if _lh_p.get("intent") == "not_found":
+                _cur_mob_is_zero = True
+            elif _lh_p.get("intent") == "inventory" and not (isinstance(_lh_r.get("df"), pd.DataFrame) and not _lh_r["df"].empty):
+                _cur_mob_is_zero = True
+
+        if (not hist) or _cur_mob_is_zero:
+            _recent_qs = []
+            for _rh in reversed(hist):
+                _rq_txt = str(_rh.get("query") or "").strip()
+                if _rq_txt and _rq_txt not in _recent_qs:
+                    _recent_qs.append(_rq_txt)
+                if len(_recent_qs) >= 3:
+                    break
+            if _recent_qs:
+                _rc_cols = st.columns(len(_recent_qs))
+                for _ri, _rq in enumerate(_recent_qs):
+                    with _rc_cols[_ri]:
+                        if _ri == 0:
+                            st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+                        if st.button(f"🕘 {_rq[:8]}", key=f"ai_mob_hist_chip_{_ri}", use_container_width=True, help=_rq):
+                            st.session_state["_ai_pending_prompt"] = _rq
+                            st.session_state["_ai_pending_fresh"] = True
+                            st.rerun()
             _mob_def_chips = [
                 ("🚨 要発注", "要発注・確保割れしている商品"),
                 ("🔒 確保一覧", "確保一覧を出して"),
+                ("📈 売上上位", "今月の商品別売上ランキングを出して"),
                 ("📖 検索例", "このチャットで何が検索できるか教えて"),
             ]
-            _dc_cols = st.columns(3)
-            for _di, (_dlbl, _dq) in enumerate(_mob_def_chips):
-                with _dc_cols[_di]:
-                    if _di == 0:
-                        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
-                    if st.button(_dlbl, key=f"ai_mob_def_chip_{_di}", use_container_width=True):
-                        st.session_state["_ai_pending_prompt"] = _dq
-                        st.session_state["_ai_pending_fresh"] = True
-                        st.rerun()
+            for _row_s in (0, 2):
+                _dc_cols = st.columns(2)
+                for _ci_m, (_dlbl, _dq) in enumerate(_mob_def_chips[_row_s:_row_s + 2]):
+                    with _dc_cols[_ci_m]:
+                        if _ci_m == 0:
+                            st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+                        if st.button(_dlbl, key=f"ai_mob_def_chip_{_row_s + _ci_m}", use_container_width=True):
+                            st.session_state["_ai_pending_prompt"] = _dq
+                            st.session_state["_ai_pending_fresh"] = True
+                            st.rerun()
     elif not is_chat_ui_mode:
-        col_cmd_form, col_cmd_ex = st.columns([5.15, 2.0])
-        with col_cmd_form:
-            with st.form("ai_cmd_search_form", clear_on_submit=False, border=False):
-                fc1, fc2, fc3 = st.columns([3.0, 1.15, 1.0])
-                with fc1:
-                    typed_q = st.text_input(
-                        "質問・指示",
-                        key="ai_cmd_query_input",
-                        placeholder="例：和気産業の売上が落ちてる理由と対策 ／ 提案メールを作って ／ 4962644664603",
-                        label_visibility="collapsed",
-                    )
-                with fc2:
-                    keep_ctx_chk = st.checkbox(
-                        "🔗 今の結果を深掘り",
-                        value=bool(prev_ctx_obj),
-                        disabled=not bool(prev_ctx_obj),
-                        key="ai_cmd_keep_ctx",
-                        help="ONにすると、現在表示中の分析条件を引き継いで絞り込み・並べ替えします。別テーマを調べる時はOFFにしてください。",
-                    )
-                with fc3:
-                    submitted_q = st.form_submit_button("🚀 分析・作成", type="primary", use_container_width=True)
-        with col_cmd_ex:
-            st.selectbox(
-                "💡 質問例を選ぶ",
-                _AI_SAMPLE_PROMPTS,
-                key="ai_sample_q_sel",
-                on_change=_on_pick_ai_sample_prompt,
-                label_visibility="collapsed",
-                help="質問例を選ぶと左の入力欄にセットされます（商品名や数量を書き換えてEnterまたは「分析・作成」を押してください）",
-            )
+        # Phase 1 UI第3弾：検索バーを横幅いっぱいに広く使い、質問例プルダウンは定番ボタン下／折りたたみへ移動
+        with st.form("ai_cmd_search_form", clear_on_submit=False, border=False):
+            fc1, fc2, fc3 = st.columns([3.8, 1.15, 1.05])
+            with fc1:
+                typed_q = st.text_input(
+                    "質問・指示",
+                    key="ai_cmd_query_input",
+                    placeholder="例：ABO-08 500個いける？ ／ 和気産業の売上が落ちてる理由と対策 ／ 4962644664603",
+                    label_visibility="collapsed",
+                )
+            with fc2:
+                keep_ctx_chk = st.checkbox(
+                    "🔗 今の結果を深掘り",
+                    value=bool(prev_ctx_obj),
+                    disabled=not bool(prev_ctx_obj),
+                    key="ai_cmd_keep_ctx",
+                    help="ONにすると、現在表示中の分析条件を引き継いで絞り込み・並べ替えします。別テーマを調べる時はOFFにしてください。",
+                )
+            with fc3:
+                submitted_q = st.form_submit_button("🚀 分析・作成", type="primary", use_container_width=True)
 
         if submitted_q and typed_q and typed_q.strip():
             quick_trigger = typed_q.strip()
             force_fresh_query = not keep_ctx_chk
+
+        if hist:
+            with st.expander("💡 他の質問例を見る（選択すると検索欄へ自動入力）", expanded=False):
+                st.selectbox(
+                    "💡 質問例を選ぶ",
+                    _AI_SAMPLE_PROMPTS,
+                    key="ai_sample_q_sel",
+                    on_change=_on_pick_ai_sample_prompt,
+                    label_visibility="collapsed",
+                    help="質問例を選ぶと上の入力欄にセットされます（商品名や数量を書き換えてEnterまたは「分析・作成」を押してください）",
+                )
 
     # ==========================================================
     # クエリ実行＆履歴追加（追加後は最新をアクティブ表示）
@@ -525,18 +546,36 @@ def render_ai_assistant_view(ctx):
         if intent == "help_guide":
             result = build_help_guide_result(parsed.get("help_topic") or "chat_search_guide", raw_query=active_prompt)
         elif intent == "not_found":
+            if callable(record_zero_hit_query_fn):
+                try:
+                    record_zero_hit_query_fn(active_prompt, is_mobile=is_mobile_view)
+                except Exception:
+                    pass
             unres = parsed.get("unresolved_terms") or []
             sugg = _suggest_similar_product_terms(unres, df)
+            _sku_title_rec_map = {}
+            for _sk_r in all_skus:
+                _nm_r = str((jan_title_dict or {}).get(_sk_r) or (logi_inv_map or {}).get(_sk_r, {}).get("name") or "").strip()
+                _sku_title_rec_map[_sk_r] = _nm_r
+            _rec_cands = find_zero_hit_recovery_candidates(
+                active_prompt,
+                all_customers=all_customers,
+                cust_kana_alias_map=cust_kana_alias_map,
+                sku_title_map=_sku_title_rec_map,
+                max_items=3,
+                is_inventory_context=is_stock_quick_mode,
+            )
             result = {
                 "title": "該当商品未一致",
                 "summary_md": (
                     f"### ⚠️ 「{' / '.join(unres)}」に一致する商品が見つかりませんでした\n"
                     f"- 無関係な商品が混ざるのを防ぐため、全社データへの自動切替は行っていません。\n"
-                    f"- 下のキーワード候補から選ぶか、品番・別の言い方で再検索してください。"
+                    f"- 下の類似候補から1タップで再検索するか、品番・得意先名の一部でお試しください。"
                 ),
                 "df": pd.DataFrame(),
                 "tabs": [],
                 "alt_keywords": sugg,
+                "recovery_candidates": _rec_cands,
                 "draft_text": "",
                 "notebook_md": "",
             }
@@ -969,13 +1008,18 @@ def render_ai_assistant_view(ctx):
             "result": result,
             "ts": _now_jst_safe().strftime("%H:%M:%S"),
         })
-        if len(st.session_state["ai_ast_history"]) > 8:
-            st.session_state["ai_ast_history"] = st.session_state["ai_ast_history"][-8:]
+        st.session_state["ai_ast_history"] = trim_ai_history_for_memory(
+            st.session_state["ai_ast_history"],
+            max_items=5,
+            keep_full_recent=2,
+        )
         st.session_state["ai_ast_active_idx"] = len(st.session_state["ai_ast_history"]) - 1
         hist = st.session_state["ai_ast_history"]
 
     def _finish_stage_and_stop():
         """チャットモード時は下部固定チャット入力欄を描画してから停止（コックピット時は即停止）"""
+        if is_mobile_view and callable(ctx.get("render_mobile_other_views_footer")):
+            ctx["render_mobile_other_views_footer"](AI_ASSISTANT_VIEW_NAME)
         if is_chat_ui_mode:
             _chat_user_msg = st.chat_input(
                 "何でも相談してください（例：和気産業の売上が落ちてる理由と対策を教えて ／ 提案メールを作って ／ JANコード）",
@@ -1025,10 +1069,11 @@ def render_ai_assistant_view(ctx):
         if not is_mobile_view:
             st.markdown(
                 f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid #2563eb; border-radius:10px; padding:11px 14px; margin:6px 0 10px 0;'>"
-                f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:7px;'>"
+                f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;'>"
                 f"<span style='font-size:14.5px; font-weight:900; color:#0f172a;'>✅ チャット準備OK — 上の検索欄に入力するか、下の定番ボタンを1クリックしてください</span>"
                 f"<span style='font-size:11.5px; font-weight:700; color:#0369a1; background:#e0f2fe; border:1px solid #bae6fd; border-radius:999px; padding:2px 9px;'>📡 {_fresh_txt_init}</span>"
                 f"</div>"
+                f"<div style='font-size:12px; color:#475569; margin-bottom:7px;'>💡 <b>ヒント：</b>品番（例: <code>ABO-08 500個いける？</code>）・商品名（例: <code>防災トイレの在庫</code>）・得意先名（例: <code>和気産業の商談準備</code>）をそのまま入れるだけで確定データから即答します。</div>"
                 f"<div style='display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; font-size:12.5px;'>"
                 f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:7px; padding:6px 10px;'>📦 <b>在庫登録：</b><span style='color:#1d4ed8; font-weight:800;'>{_logi_cnt_init:,} 品番</span></div>"
                 f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:7px; padding:6px 10px;'>🔒 <b>在庫確保中：</b><span style='color:#dc2626; font-weight:800;'>{_kakuho_cnt_init:,} 品番</span></div>"
@@ -1056,6 +1101,22 @@ def render_ai_assistant_view(ctx):
                         if _qtopic:
                             st.session_state["_ai_pending_help_topic"] = _qtopic
                         st.rerun()
+            # 質問例プルダウン（削除せず定番ボタン直下へ配置）
+            st.selectbox(
+                "💡 他の質問例を選ぶ（選択すると上の検索欄へセットされます）",
+                _AI_SAMPLE_PROMPTS,
+                key="ai_sample_q_sel",
+                on_change=_on_pick_ai_sample_prompt,
+                help="質問例を選ぶと上の入力欄にセットされます（商品名や数量を書き換えてEnterまたは「分析・作成」を押してください）",
+            )
+        else:
+            st.markdown(
+                f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:4px solid #2563eb; border-radius:8px; padding:8px 10px; margin:4px 0 8px 0; font-size:12px; color:#334155;'>"
+                f"<div style='font-weight:900; color:#0f172a; margin-bottom:2px;'>✅ チャット準備OK（在庫 {_logi_cnt_init:,}品番）</div>"
+                f"💡 品番（例: <code>ABO-08</code>）・商品名・社名をそのまま入力または🎤音声入力して検索できます。"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
         with st.expander("🎯 会社名・品番を選んで一発スタート（複数品番の見比べもここからOK）", expanded=False):
             sc1, sc2, sc3, sc4 = st.columns([2.2, 1.5, 1.4, 1.0])
             with sc1:
@@ -1134,6 +1195,8 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_prompt"] = "商品提案の12月の資料と進捗を出して"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
+        if is_mobile_view and callable(ctx.get("render_mobile_other_views_footer")):
+            ctx["render_mobile_other_views_footer"](AI_ASSISTANT_VIEW_NAME)
         st.stop()
 
     # ==========================================================
@@ -1242,6 +1305,7 @@ def render_ai_assistant_view(ctx):
                 freshness_info=freshness_info,
                 render_universal_table_fn=render_universal_table,
                 is_mobile_view=is_mobile_view,
+                client_safe_mode=client_safe_mode,
             )
             # 翌朝8:30自動答え合わせログ（翌朝のロジザード実 avail_qty と同一基準：avail_qty - b2b_net_deduct を予測保存）
             _rt_log_dir = ctx.get("GDRIVE_SYNC_DIR") or ctx.get("BASE_DIR") or ""
@@ -1271,13 +1335,14 @@ def render_ai_assistant_view(ctx):
                 with st.expander(f"📋 ヒット品番の在庫・発注検討一覧表（{len(res['df']):,}件）", expanded=(not is_mobile_view)):
                     st.caption("💡 「弥生確保数（在庫確保）」の赤字リンクをクリックすると、誰の確保か（弥生・スマレジ在庫確保明細）をポップアップ表示します。")
                     render_clickable_inventory_table_with_kakuho_popup(
-                        res["df"].head(200),
+                        mask_df_for_client_safe_mode(res["df"].head(200)) if client_safe_mode else res["df"].head(200),
                         yayoi_kakuho_df=yayoi_kakuho_df,
                         jan_title_dict=jan_title_dict,
                         render_universal_table_fn=render_universal_table,
                         max_h=340,
                         comp_key=f"ai_inv_tbl_kakuho_{act_idx}",
                         is_mobile_view=is_mobile_view,
+                        client_safe_mode=client_safe_mode,
                     )
                 if is_mobile_view and _stk_targets:
                     if st.button(f"📋 発注検討表で {_stk_targets[0]} を見る", key=f"ai_mob_jump_proc_{act_idx}", use_container_width=True):
@@ -1286,38 +1351,69 @@ def render_ai_assistant_view(ctx):
                         st.rerun()
             _finish_stage_and_stop()
 
-    # ★ 在庫照会で1件もヒットしなかった場合：原因診断を必ず表示（無言で何も出ない状態をなくす）
+    # ★ 在庫照会で1件もヒットしなかった場合：原因診断＋類似候補（品番・商品名＋得意先カナ/部分一致）＋0件ログ記録
     if cur_parsed.get("intent") == "inventory":
         _inv_df_chk = res.get("df")
         if not (isinstance(_inv_df_chk, pd.DataFrame) and not _inv_df_chk.empty):
+            if callable(record_zero_hit_query_fn):
+                try:
+                    record_zero_hit_query_fn(cur_item["query"], is_mobile=is_mobile_view)
+                except Exception:
+                    pass
             _kw_lbl = " / ".join(_format_clause_label(k) for k in (cur_parsed.get("product_keywords") or [])) or "（なし）"
             st.error("🔎 該当する在庫品番が見つかりませんでした。")
             st.markdown(
                 f"- 解釈した検索条件：`{_kw_lbl}` ／ 品番：`{', '.join(cur_parsed.get('exact_skus') or []) or '（なし）'}`\n"
                 f"- 照合対象：ロジザード登録 **{len(logi_inv_map or {}):,}品番** ／ 商品名マスタ **{len(jan_title_dict or {}):,}品番**\n"
-                f"- 商品名の一部（例：`ストッカー`）や、品番（例：`ADS-001`）でもお試しください。"
+                f"- 下の類似候補から1タップで再検索するか、商品名の一部・品番でお試しください。"
             )
             _pool_dbg = {}
             for _sk_d in set(list((logi_inv_map or {}).keys()) + list((jan_title_dict or {}).keys())):
                 _nm_d = str((jan_title_dict or {}).get(_sk_d) or (logi_inv_map or {}).get(_sk_d, {}).get("name") or "").strip()
                 if _nm_d:
                     _pool_dbg[_sk_d] = _nm_d
-            _q_dbg = _clean_query_for_fuzzy(cur_item["query"])
-            _near = fuzzy_match_skus_by_jp_name(_q_dbg, _pool_dbg, min_score=0.35, max_results=8)
-            if _near:
-                st.caption("💡 近い商品候補（クリックで在庫確認）：")
-                _nc = st.columns(min(len(_near), 4))
-                for _ni, (_nsk, _nsc) in enumerate(_near[:8]):
-                    with _nc[_ni % len(_nc)]:
-                        if st.button(f"{_nsk} {_pool_dbg.get(_nsk, '')[:14]}", key=f"ai_inv_near_{act_idx}_{_ni}", use_container_width=True):
-                            st.session_state["_ai_override_sku"] = _nsk
-                            st.session_state["_ai_pending_prompt"] = f"{_nsk} の在庫数"
+            _rec_inv = find_zero_hit_recovery_candidates(
+                cur_item["query"],
+                all_customers=all_customers,
+                cust_kana_alias_map=cust_kana_alias_map,
+                sku_title_map=_pool_dbg,
+                max_items=3,
+                is_inventory_context=True,
+            )
+            if _rec_inv:
+                st.caption("💡 もしかして（1タップで再検索・品番/商品名/得意先）：")
+                _rc_inv_cols = st.columns(len(_rec_inv))
+                for _ri_i, _rc_it in enumerate(_rec_inv):
+                    with _rc_inv_cols[_ri_i]:
+                        if st.button(_rc_it["label"], key=f"ai_inv_rec_{act_idx}_{_ri_i}", use_container_width=True, help=f"{_rc_it['note']}：{_rc_it['value']}"):
+                            if _rc_it["kind"] == "customer":
+                                st.session_state["_ai_override_cust"] = _rc_it["value"]
+                            else:
+                                st.session_state["_ai_override_sku"] = _rc_it["value"]
+                            st.session_state["_ai_pending_prompt"] = _rc_it["prompt"]
                             st.session_state["_ai_pending_fresh"] = True
                             st.rerun()
             _finish_stage_and_stop()
 
-    # 1) 4つのKPIカード
-    _render_kpi_cards_html(res.get("kpis") or [])
+    # 1) 4つのKPIカード（商談モード時は原価・粗利KPIを自動非表示）
+    _disp_kpis = mask_kpis_for_client_safe_mode(res.get("kpis") or []) if client_safe_mode else (res.get("kpis") or [])
+    _render_kpi_cards_html(_disp_kpis)
+
+    # 0件ヒット時（not_found）の1タップ復旧：品番・商品名＋得意先（カナ・部分一致）の類似候補3ボタン
+    _rec_nf_cands = res.get("recovery_candidates") or []
+    if _rec_nf_cands:
+        st.caption("💡 もしかして（1タップで再検索・品番/商品名/得意先）：")
+        _rnf_cols = st.columns(len(_rec_nf_cands))
+        for _rni, _rnit in enumerate(_rec_nf_cands[:3]):
+            with _rnf_cols[_rni]:
+                if st.button(_rnit["label"], key=f"ai_nf_rec_{act_idx}_{_rni}", use_container_width=True, help=f"{_rnit['note']}：{_rnit['value']}"):
+                    if _rnit["kind"] == "customer":
+                        st.session_state["_ai_override_cust"] = _rnit["value"]
+                    else:
+                        st.session_state["_ai_override_sku"] = _rnit["value"]
+                    st.session_state["_ai_pending_prompt"] = _rnit["prompt"]
+                    st.session_state["_ai_pending_fresh"] = True
+                    st.rerun()
 
     # 関連拠点・別カテゴリ口座の1クリック切替（例：「アマゾンベンダー（アクセサリー）」⇔ 別口座、「和気産業(東京店)」⇔ 豊岡営業所）
     alt_custs = res.get("alt_customers") or []
@@ -1728,19 +1824,22 @@ def render_ai_assistant_view(ctx):
 
         dl1, dl2, dl3 = st.columns(3)
         with dl1:
-            st.download_button(
-                "📊 営業会議用 PowerPoint (.pptx)",
-                data=lambda _r=res, _q=cur_item["query"], _d=today_s: _get_or_build_dl(
-                    "pptx_m",
-                    lambda: generate_sales_assistant_pptx_bytes(_r, query_text=_q, created_date=_d, mode="meeting"),
-                ),
-                file_name=f"{safe_fn}_会議資料_{today_fn}.pptx",
-                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                type="primary",
-                use_container_width=True,
-                key=f"ai_dl_pptx_m_{act_idx}",
-                help="社内会議向け：KPIカード・編集可能グラフ・粗利・得意先シェア・所見つき",
-            )
+            if not client_safe_mode:
+                st.download_button(
+                    "📊 営業会議用 PowerPoint (.pptx)",
+                    data=lambda _r=res, _q=cur_item["query"], _d=today_s: _get_or_build_dl(
+                        "pptx_m",
+                        lambda: generate_sales_assistant_pptx_bytes(_r, query_text=_q, created_date=_d, mode="meeting"),
+                    ),
+                    file_name=f"{safe_fn}_会議資料_{today_fn}.pptx",
+                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"ai_dl_pptx_m_{act_idx}",
+                    help="社内会議向け：KPIカード・編集可能グラフ・粗利・得意先シェア・所見つき",
+                )
+            else:
+                st.caption("🕶️ 商談モード中：会議用資料は非表示")
         with dl2:
             st.download_button(
                 "🤝 商談・提案書 PowerPoint (.pptx)",
@@ -1750,19 +1849,24 @@ def render_ai_assistant_view(ctx):
                 ),
                 file_name=f"{safe_fn}_ご提案資料_{today_fn}.pptx",
                 mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                type="primary" if client_safe_mode else "secondary",
                 use_container_width=True,
                 key=f"ai_dl_pptx_p_{act_idx}",
                 help="お客様提出向け：粗利・原価・他社名を自動非表示にした安全な提案スライド",
             )
         with dl3:
+            _xl_tabs_safe = [
+                (tl, mask_df_for_client_safe_mode(td) if client_safe_mode else td)
+                for tl, td in tabs_data
+            ]
             st.download_button(
                 f"📥 グラフ付Excel（全{len(tabs_data)}シート）",
-                data=lambda _td=tabs_data, _sr=res.get("summary_rows"), _ins=insights, _sb=res.get("sort_by", "sales"): _get_or_build_dl(
-                    "xlsx",
+                data=lambda _td=_xl_tabs_safe, _sr=res.get("summary_rows"), _ins=insights, _sb=res.get("sort_by", "sales"): _get_or_build_dl(
+                    "xlsx_safe" if client_safe_mode else "xlsx",
                     lambda: generate_multisheet_excel_bytes(
                         [(re.sub(r'^[^\w一-龠ァ-ヶぁ-ん]+', '', tl).split("（")[0].strip() or f"シート{i+1}", td) for i, (tl, td) in enumerate(_td)],
-                        summary_rows=_sr,
-                        insights=_ins,
+                        summary_rows=(None if client_safe_mode else _sr),
+                        insights=(None if client_safe_mode else _ins),
                         sort_by=_sb,
                     ),
                 ),
@@ -1800,10 +1904,11 @@ def render_ai_assistant_view(ctx):
         _click_fn = ctx.get("_clickable_prod_table_func")
 
         def _render_ai_result_table(t_df_in, tab_i):
-            has_click_cols = _click_fn is not None and ("得意先名" in t_df_in.columns or "商品コード" in t_df_in.columns)
+            _t_safe = mask_df_for_client_safe_mode(t_df_in) if client_safe_mode else t_df_in
+            has_click_cols = _click_fn is not None and ("得意先名" in _t_safe.columns or "商品コード" in _t_safe.columns)
             if has_click_cols:
                 st.caption("👆 表内の **🏢 得意先名** をクリックすると下に『取引先別詳細』、**📦 商品コード** をクリックすると上の『品番別詳細』が開きます。")
-                ev = render_clickable_ai_table(t_df_in.head(250), _click_fn, comp_key=f"ai_res_clk_{act_idx}_{tab_i}", max_h=420)
+                ev = render_clickable_ai_table(_t_safe.head(250), _click_fn, comp_key=f"ai_res_clk_{act_idx}_{tab_i}", max_h=420)
                 if ev and isinstance(ev, dict) and ev.get("sku"):
                     ts_k = f"_ai_tbl_clk_ts_{act_idx}_{tab_i}"
                     if ev.get("ts", 0) != st.session_state.get(ts_k, 0):
@@ -1818,7 +1923,7 @@ def render_ai_assistant_view(ctx):
                             st.toast(f"📦 「{picked_sk_c}」を上の『⚡ 品番別詳細』へセットしました！")
                             st.rerun()
             else:
-                render_universal_table(t_df_in.head(300), max_h=420)
+                render_universal_table(_t_safe.head(300), max_h=420)
 
         if len(tabs_data) == 1:
             _render_ai_result_table(tabs_data[0][1], 0)

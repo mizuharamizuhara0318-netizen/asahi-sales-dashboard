@@ -68,6 +68,33 @@ class TestInventory(unittest.TestCase):
         self.assertFalse(used2)
         self.assertEqual(out2.loc[0, "在庫数_ロジザード"], 30)
 
+    def test_apply_inventory_uses_t_col_good_plus_uninspected_never_negative(self):
+        # 出荷可能数がマイナス(-429)でも、在庫数_ロジザードはT列『在庫数(引当数を含む)』の良品＋未検(0以上)を出し、入荷予定数に未検を二重加算しない
+        rows = [
+            ["A-1", "A", 1, "青山", 1, "良品", 120, 549, -429, 300, 0],
+            ["A-1", "A", 1, "青山", 2, "未検品", 80, 0, 80, 0, 0],
+            ["A-1", "A", 1, "青山", 3, "不良", 50, 0, 50, 0, 0],
+            ["A-1", "A", 1, "青山", 13, "在庫確保分", 40, 0, 40, 0, 0],
+        ]
+        agg = pv.load_inventory_agg([_inv_csv(rows)])
+        out, used = pv.apply_inventory(_main_df(), agg)
+        self.assertTrue(used)
+        self.assertEqual(out.loc[0, "良品在庫_ロジザード"], 120)
+        self.assertEqual(out.loc[0, "未検在庫_ロジザード"], 80)
+        self.assertEqual(out.loc[0, "在庫数_ロジザード"], 200)   # 良品120 + 未検品80（-429は使わない）
+        self.assertEqual(out.loc[0, "入荷予定数_ロジザード"], 300)  # 未検80を二重加算しない
+        self.assertEqual(out.loc[0, "確保数_ロジザード"], 40)
+
+    def test_template_has_synced_top_horizontal_scrollbar(self):
+        path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('id="top-x-scroll"', html)
+        self.assertIn("overflow-x: scroll;", html)
+        self.assertIn("scrollTableX(", html)
+        self.assertIn("良品在庫_ロジザード", html)
+        self.assertIn("未検在庫_ロジザード", html)
+
 
 class TestStockFormulas(unittest.TestCase):
     def test_free_stock_after_arrival(self):
@@ -336,6 +363,152 @@ class TestSharedEditsProtection(unittest.TestCase):
         self.assertIsNotNone(miss_df)
         self.assertEqual(len(miss_df), 1)
         self.assertEqual(miss_df.iloc[0]["商品コード"], "NEW-999")
+
+
+class TestDept1CoopVendorExclusion(unittest.TestCase):
+    def test_coop_vendor_matcher_covers_all_7_names_and_variants(self):
+        for name in [
+            "株式会社丸藤",
+            "㈱トップ産業",
+            "ｶﾜﾀｷ コーポレーション",
+            "くらし企画株式会社",
+            "清水産業㈱",
+            "オバタ",
+            "有限会社 アーネスト",
+        ]:
+            self.assertTrue(pv._is_dept1_coop_vendor(name), msg=f"should match: {name}")
+        for other in ["一般商店", "アスクル", "モノタロウ", ""]:
+            self.assertFalse(pv._is_dept1_coop_vendor(other), msg=f"should not match: {other}")
+
+    def test_excludes_coop_vendors_from_dept1_order_point_without_inflating_dept2(self):
+        sales_df = pd.DataFrame({
+            "日付_dt": pd.to_datetime([
+                "2026-10-01", "2026-10-02", "2026-10-03",  # A-1: 1課通常400 / 生協300 / 2課300
+                "2026-10-04",                               # B-2: 生協のみ500
+                "2026-10-05", "2026-10-06",                 # C-3: 生協200 / 2課300
+            ]),
+            "商品コード": ["A-1", "A-1", "A-1", "B-2", "C-3", "C-3"],
+            "得意先名": ["一般得意先", "株式会社丸藤", "二課得意先", "㈱トップ産業", "カワタキ", "二課得意先"],
+            "数量": [400, 300, 300, 500, 200, 300],
+            "金額": [40000, 30000, 30000, 50000, 20000, 30000],
+            "担当者": ["小泉", "水原", "鈴木", "西山", "河端", "田中"],
+        })
+        df_main = _main_df(**{"1課発注点": [1000, 500, 500], "2課発注点": [0, 0, 0]})
+
+        breakdown = pv._compute_dept_weight_breakdown(sales_df, pd.DataFrame(), ["A-1", "B-2", "C-3"])
+        self.assertEqual(breakdown["A-1"], (400.0, 300.0, 300.0))
+        self.assertEqual(breakdown["B-2"], (0.0, 0.0, 500.0))
+        self.assertEqual(breakdown["C-3"], (0.0, 300.0, 200.0))
+
+        # 既存 compute_dept_weights の戻り値型（2要素タプル）の互換性を確認
+        w_compat = pv.compute_dept_weights(sales_df, pd.DataFrame(), ["A-1", "B-2", "C-3"])
+        self.assertEqual(w_compat["A-1"], (700.0, 300.0))
+        self.assertEqual(w_compat["B-2"], (500.0, 0.0))
+
+        excl = {c: wc for c, (_, _, wc) in breakdown.items() if wc > 0}
+        out = pv.allocate_dept_order_points(df_main, w_compat, dept1_excluded_weights=excl)
+        # A-1: 1課通常400 / 2課300（生協300分だけ減額し2課は増えない）
+        self.assertEqual((int(out.loc[0, "1課発注点"]), int(out.loc[0, "2課発注点"])), (400, 300))
+        # B-2: 生協のみなので 1課=0, 2課=0
+        self.assertEqual((int(out.loc[1, "1課発注点"]), int(out.loc[1, "2課発注点"])), (0, 0))
+        # C-3: 生協200・2課300 → 1課=0, 2課=300
+        self.assertEqual((int(out.loc[2, "1課発注点"]), int(out.loc[2, "2課発注点"])), (0, 300))
+
+    def test_pre_split_rows_and_shared_edits_and_reservations_behavior(self):
+        # すでに2課発注点>0の行でも1課発注点から生協比率分のみ除外、共有編集は手入力優先、弥生確保数は除外しない
+        sales_df = pd.DataFrame({
+            "日付_dt": pd.to_datetime(["2026-10-01", "2026-10-02"]),
+            "商品コード": ["A-1", "A-1"],
+            "得意先名": ["一般得意先", "くらし企画"],
+            "数量": [400, 200],
+            "金額": [40000, 20000],
+            "担当者": ["小泉", "松平"],
+        })
+        ydf = pd.DataFrame({
+            "受注番号": ["S1", "S2"],
+            "得意先名": ["清水産業", "オバタ"],
+            "商品コード": ["A-1", "B-2"],
+            "数量": [30, 50],
+            "受注日": ["2026/12/01", "2026/12/01"],
+            "納入期日": ["", ""],
+            "倉庫名": ["", ""],
+            "備考": ["", ""],
+            "担当者名": ["小泉", "水原"],
+            "品番_正規化": ["A-1", "B-2"],
+        })
+        # 確保数マップ自体は生協ベンダーを除外しないこと
+        y_totals, _, _, _ = pv.build_yayoi_maps(ydf)
+        self.assertEqual(y_totals, {"A-1": 30, "B-2": 50})
+
+        # 売上集計自体も生協ベンダーを除外しないこと
+        stats = pv.build_sales_stats(sales_df, ["A-1"])
+        self.assertEqual(stats["konki_qty"]["A-1"], 600)
+
+        # 事前分割行（1課600, 2課200）で生協比率(230/630)だけ1課から除外され2課200は不変
+        df_main = _main_df(**{"1課発注点": [600, 100, 0], "2課発注点": [200, 0, 0]})
+        breakdown = pv._compute_dept_weight_breakdown(sales_df, ydf, ["A-1", "B-2", "C-3"])
+        w_compat = {c: (w1 + wc, w2) for c, (w1, w2, wc) in breakdown.items()}
+        excl = {c: wc for c, (_, _, wc) in breakdown.items() if wc > 0}
+        out = pv.allocate_dept_order_points(df_main, w_compat, dept1_excluded_weights=excl)
+        self.assertEqual(int(out.loc[0, "1課発注点"]), round(600 * (400 / 630)))
+        self.assertEqual(int(out.loc[0, "2課発注点"]), 200)
+        self.assertEqual(int(out.loc[1, "1課発注点"]), 0)  # B-2はオバタ確保のみのため1課=0
+
+        # 共有編集（手動修正）があれば手入力が優先されること
+        out_ed = pv.apply_shared_edits(out, {"A-1": {"p1": 777}})
+        self.assertEqual(int(out_ed.loc[0, "1課発注点"]), 777)
+
+
+class TestDecisionRolloverAndUiCleanup(unittest.TestCase):
+    def test_apply_shared_edits_supports_prev_dec_backward_compatibly(self):
+        df = _main_df(**{"前回決定事項": ["旧メモA", "旧メモB", ""], "決定事項": ["今回A", "今回B", ""]})
+        df["発注日"] = ""
+        # prev_dec を含む品番は前回決定事項を更新し、含まない品番は元の前回決定事項を維持
+        out = pv.apply_shared_edits(df, {
+            "A-1": {"prev_dec": "前回会議で3000個", "dec": ""},
+            "B-2": {"dec": "新メモB"},
+        })
+        self.assertEqual(out.loc[0, "前回決定事項"], "前回会議で3000個")
+        self.assertEqual(out.loc[0, "決定事項"], "")
+        self.assertEqual(out.loc[1, "前回決定事項"], "旧メモB")
+        self.assertEqual(out.loc[1, "決定事項"], "新メモB")
+
+    def test_build_rollover_decision_updates_moves_only_non_empty_decisions(self):
+        df = _main_df(**{
+            "前回決定事項": ["古いA", "残すべきB", ""],
+            "決定事項": ["3000個発注", "   ", "様子見"],
+        })
+        updates = pv.build_rollover_decision_updates(df, updated_at="2026/12/25 11:30", updated_by="admin")
+        # 決定事項が空の B-2 は対象外（元の前回決定事項を消さない）
+        self.assertEqual(set(updates.keys()), {"A-1", "C-3"})
+        self.assertEqual(updates["A-1"]["prev_dec"], "3000個発注")
+        self.assertEqual(updates["A-1"]["dec"], "")
+        self.assertEqual(updates["C-3"]["prev_dec"], "様子見")
+        self.assertEqual(updates["C-3"]["dec"], "")
+        # 自動計算の発注点をロックしないよう p1/p2 は含めない
+        self.assertNotIn("p1", updates["A-1"])
+        self.assertNotIn("p2", updates["A-1"])
+
+        # 移し替え適用後の確認
+        applied = pv.apply_shared_edits(df, updates)
+        self.assertEqual(applied.loc[0, "前回決定事項"], "3000個発注")
+        self.assertEqual(applied.loc[0, "決定事項"], "")
+        self.assertEqual(applied.loc[1, "前回決定事項"], "残すべきB")
+        self.assertEqual(applied.loc[2, "前回決定事項"], "様子見")
+        self.assertEqual(applied.loc[2, "決定事項"], "")
+
+    def test_cost_missing_warning_removed_and_move_to_prev_buttons_present(self):
+        with open(pv.__file__, encoding="utf-8") as f:
+            py_src = f.read()
+        self.assertNotIn("原価が 0円／未登録の品番が", py_src)
+        self.assertIn("決定事項→前回へ一括移し替え", py_src)
+
+        path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("moveDecisionToPrev(", html)
+        self.assertIn("moveDecisionToPrevFromModal()", html)
+        self.assertIn('rec.prev_dec = String(rowObj["前回決定事項"] || "").trim();', html)
 
 
 if __name__ == "__main__":

@@ -943,13 +943,13 @@ def convert_excel_to_1page_pdf_via_gdrive(excel_bytes, temp_name="temp_proposal_
         return None, str(e)
 
 
-@st.cache_data(show_spinner=False, max_entries=32, ttl=600)
+@st.cache_data(show_spinner=False, max_entries=12, ttl=600)
 def get_excel_sheet_names_cached(excel_path, file_mtime):
     """Excelのシート名一覧をキャッシュ付きで超高速取得（詳細パネル開閉の高速化）"""
     return _extract_excel_sheet_names_fast(excel_path)
 
 
-@st.cache_data(show_spinner=False, max_entries=16, ttl=600)
+@st.cache_data(show_spinner=False, max_entries=4, ttl=300)
 def read_excel_sheet_df_cached(excel_path, file_mtime, sheet_name):
     """ExcelシートのDataFrameをキャッシュ付きで取得"""
     with pd.ExcelFile(excel_path) as xf:
@@ -957,7 +957,7 @@ def read_excel_sheet_df_cached(excel_path, file_mtime, sheet_name):
         return pd.read_excel(xf, sheet_name=sh_use).round(2).fillna("")
 
 
-@st.cache_data(show_spinner=False, max_entries=32, ttl=600)
+@st.cache_data(show_spinner=False, max_entries=8, ttl=600)
 def export_excel_sheet_to_1page_pdf_via_win_excel(excel_path, file_mtime, sheet_name, cache_dir=""):
     """
     Windows ローカルPC用：インストール済みの本物 Microsoft Excel（COM）を使い、
@@ -1068,7 +1068,7 @@ def export_excel_sheet_to_1page_pdf_via_win_excel(excel_path, file_mtime, sheet_
         return None, str(e)
 
 
-@st.cache_data(show_spinner=False, max_entries=6, ttl=600)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=300)
 def render_excel_sheet_as_1page_png(excel_path, file_mtime, sheet_name):
     import gc
     import shutil
@@ -1393,7 +1393,7 @@ def _build_proposal_form_sheet_html(ws, images_with_pos):
     return f'<div style="overflow-x:auto; padding:4px 0;">{main_sheet_html}</div>'
 
 
-@st.cache_data(show_spinner=False, max_entries=24, ttl=600)
+@st.cache_data(show_spinner=False, max_entries=6, ttl=300)
 def extract_excel_sheet_preview_data(excel_path, file_mtime, sheet_name):
     """
     pymupdf(fitz) や LibreOffice が無いローカルPC環境でも提案書Excelを本番1ページPDFそっくりに閲覧できるよう、
@@ -1773,6 +1773,7 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
         st.warning(f"⚠️ 提案 **【{item['prop_id']}】{item['prod_name']}** を本当に削除しますか？（誤操作防止の確認）")
         pd_c1, pd_c2 = st.columns([1.5, 1.5])
         with pd_c1:
+            st.markdown("<span class='asahi-danger-btn-marker' style='display:none;'></span>", unsafe_allow_html=True)
             if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"cfm_del_prop_yes_{prop_id}"):
                 st.session_state.pop(_prop_del_key, None)
                 child_del_ids = [
@@ -1876,6 +1877,7 @@ def render_proposal_detail_panel(ctx, prop_id, filtered_ids=None, current_user="
                             st.session_state[_cm_del_key] = True
                             st.rerun()
                     else:
+                        st.markdown("<span class='asahi-danger-btn-marker' style='display:none;'></span>", unsafe_allow_html=True)
                         if st.button("⚠️確定", key=f"del_cm_yes_{prop_id}_{c_idx}", type="primary", help="クリックで削除確定"):
                             st.session_state.pop(_cm_del_key, None)
                             merge_and_save_proposals(ctx, comment_delete=(prop_id, cm, c_idx))
@@ -2658,6 +2660,7 @@ def render_proposals_view(ctx):
                     st.warning(f"⚠️ 選択した **{len(sel_del_ids)} 件** の提案を本当に削除しますか？（誤操作防止の確認）")
                     bd_c1, bd_c2 = st.columns([1.5, 1.5])
                     with bd_c1:
+                        st.markdown("<span class='asahi-danger-btn-marker' style='display:none;'></span>", unsafe_allow_html=True)
                         if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key="cfm_bulk_del_props_yes"):
                             del_set_all = set(sel_del_ids)
                             for p_it in proposals_list:

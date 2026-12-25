@@ -133,7 +133,7 @@ def filter_and_format_rank_price_df(work_rk, sel_rank="（すべて）", search_
     return out_rank_df
 
 
-@st.cache_data(show_spinner=False, max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=300)
 def _prepare_rank_price_df_cached(
     cache_sig,
     _raw_rank_df,

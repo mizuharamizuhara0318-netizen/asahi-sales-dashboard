@@ -195,7 +195,7 @@ def build_sku_kakuho_detail_df(yayoi_kakuho_df, sku):
     return sub[[c for c in KAKUHO_DETAIL_COLS if c in sub.columns]]
 
 
-@st.cache_data(show_spinner=False, max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=300)
 def _build_inventory_alert_df_cached(
     cache_sig,
     _df,
@@ -220,6 +220,7 @@ def render_inventory_alert_view(ctx):
     yayoi_kakuho_df = ctx["yayoi_kakuho_df"]
     hacchu_master_map = ctx["hacchu_master_map"]
     is_mobile_view = ctx["is_mobile_view"]
+    client_safe_mode = bool(ctx.get("client_safe_mode", False))
     render_universal_table = ctx["render_universal_table"]
 
     _inv_cache_sig = (
@@ -295,9 +296,11 @@ def render_inventory_alert_view(ctx):
             )
 
         sub_k_df = build_sku_kakuho_detail_df(yayoi_kakuho_df, sel_insp_sku)
-        if not sub_k_df.empty:
+        if (not client_safe_mode) and (not sub_k_df.empty):
             with st.expander(f"🔒 【{sel_insp_sku}】弥生・在庫確保の得意先別明細（{len(sub_k_df)}件 / 合計 {int(sub_k_df['確保残数'].sum()):,} 個）", expanded=True):
                 render_universal_table(sub_k_df, max_h=240)
+        elif client_safe_mode and (not sub_k_df.empty):
+            st.caption(f"🕶️ 商談モードONのため【{sel_insp_sku}】の他社在庫確保明細（{len(sub_k_df)}件）は非表示にしています。")
 
     disp_inv_df = select_inventory_display_df(work_inv, inv_limit, is_mobile_view=is_mobile_view)
     render_universal_table(disp_inv_df, max_h=560)

@@ -1,4 +1,5 @@
 import os
+import sys
 import io
 import gc
 import hmac
@@ -52,19 +53,81 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    .main-header { background-color: #2a75d3; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    /* Phase 1 色ルール統一：削除・危険操作ボタンは primaryColor(青) と分離して必ず赤で表示 */
+    :root {
+        --asahi-action: #2563eb;
+        --asahi-sales: #1e3a8a;
+        --asahi-danger: #dc2626;
+        --asahi-profit: #15803d;
+        --asahi-warn: #c2410c;
+    }
+    div[data-testid="stElementContainer"]:has(.asahi-danger-btn-marker) + div[data-testid="stElementContainer"] button,
+    div.element-container:has(.asahi-danger-btn-marker) + div.element-container button {
+        background-color: #dc2626 !important;
+        border-color: #b91c1c !important;
+        color: #ffffff !important;
+        font-weight: 800 !important;
+    }
+    div[data-testid="stElementContainer"]:has(.asahi-danger-btn-marker) + div[data-testid="stElementContainer"] button:hover,
+    div.element-container:has(.asahi-danger-btn-marker) + div.element-container button:hover {
+        background-color: #b91c1c !important;
+        border-color: #991b1b !important;
+    }
+    /* 非表示マーカーのラッパー枠自体を完全非表示（高さ0・余白0）にして、横並び先頭ボタンの高さズレを全画面で解消 */
+    div[data-testid="stElementContainer"]:has(.mob-keep-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.mob-ratio-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.mob-util-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.ana-align-bottom-row):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.asahi-danger-btn-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.mob-keep-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.mob-ratio-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.mob-util-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.ana-align-bottom-row):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.asahi-danger-btn-marker):not(:has(button)):not(:has(input)):not(:has(select)) {
+        display: none !important;
+        height: 0 !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    .main-header { background-color: #1e3a8a; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
     .total-card { background-color: #f0f4f8; padding: 10px 14px; border-radius: 7px; border-left: 5px solid #2a75d3; margin-bottom: 8px; font-size: 14.5px; line-height: 1.5; color: #0f172a; }
     .side-panel-header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: white; padding: 8px 14px; border-radius: 6px; font-size: 15px; font-weight: bold; margin-bottom: 8px; }
     .est-card { border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff; margin-bottom: 16px; overflow: hidden; }
     .est-header { background-color: #f8fafc; padding: 10px 14px; border-bottom: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
     .badge-green { background-color: #16a34a; color: white; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; }
     /* Phase 2: 同期鮮度アラートバー */
-    .health-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; padding: 6px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; }
-    .h-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+    .health-bar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-bottom: 4px; padding: 4px 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 11.5px; }
+    .h-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
     .h-ok { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
     .h-info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
     .h-warn { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
     .h-err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; font-weight: 700; }
+    /* Phase 1 UI第2・3弾：商談モード緑帯 ＆ PCコンパクトヘッダー */
+    .client-safe-banner {
+        background: linear-gradient(90deg, #065f46, #15803d);
+        color: #ffffff;
+        border-radius: 8px;
+        padding: 6px 12px;
+        margin: 0 0 6px 0;
+        font-size: 12.5px;
+        font-weight: 800;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        box-shadow: 0 1px 4px rgba(6, 95, 70, 0.22);
+    }
+    .pc-hdr-title-line {
+        font-size: 13px;
+        color: #334155;
+        line-height: 1.35;
+        padding-top: 6px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     /* Phase 2: サイドバーのカテゴリメニュー調整 */
     .sb-cat-title { font-size: 12px; font-weight: 800; color: #475569; margin: 10px 0 4px 2px; padding-bottom: 2px; border-bottom: 1px solid #e2e8f0; letter-spacing: 0.3px; }
     .sb-quick-title { font-size: 12.5px; font-weight: 900; color: #1d4ed8; margin: 6px 0 6px 2px; letter-spacing: 0.2px; }
@@ -653,6 +716,33 @@ from core.sales_calc import (
     _extract_top5_and_other,
     _build_meeting_inventory_alert_summary,
 )
+from core.phase1_helpers import (
+    append_feedback_entry,
+    append_zero_hit_query_to_usage_dict,
+    compute_column_max_positive,
+    count_active_sales_detail_filters,
+    evaluate_table_cell_visuals,
+    format_sales_detail_expander_label,
+    is_client_safe_supported_view,
+    mask_df_for_client_safe_mode,
+    record_page_view_to_usage_dict,
+    should_record_zero_hit_query,
+    toggle_feedback_status,
+)
+from core.csv_inspector import inspect_csv_or_excel
+from core.health_monitor import (
+    ALERT_NOTIFICATION_LOG_FILENAME,
+    ALERT_STATE_FILENAME,
+    HEALTH_BASELINE_FILENAME,
+    compute_sales_health_snapshot,
+    evaluate_health_checks,
+    reconcile_alert_state,
+)
+from core.alert_notifier import LogFileNotificationAdapter, dispatch_alerts
+from core.memory_guard import (
+    cleanup_transient_session_state,
+    intern_sales_df_strings,
+)
 from exports.excel_export import (
     generate_excel_bytes,
     build_meeting_comparison_card_data,
@@ -660,176 +750,20 @@ from exports.excel_export import (
     generate_meeting_comparison_excel,
     generate_meeting_top_cust_excel,
 )
-from exports.pptx_meeting import (
-    generate_sales_meeting_pptx,
-)
-from views.rakuten_view import (
-    _extract_rakuten_ym_from_meta_or_name,
-    _parse_rakuten_item_csv_cached,
-    _aggregate_rakuten_period_cached,
-    _shift_ym_ja,
-    _diagnose_rakuten_items,
-    _classify_rk_decline_driver,
-    build_rakuten_notebook_markdown,
-    render_rakuten_analysis_view,
-)
-from views.amazon_research_view import (
-    _clean_ss_pct,
-    _format_amz_file_label,
-    _vec_clean_num,
-    _vec_clean_ss_pct,
-    _parse_one_sellersprite_excel,
-    load_sellersprite_competitor_files,
-    _get_amz_research_base_cached,
-    _clear_sellersprite_caches_only,
-    build_amazon_research_notebook_markdown,
-    render_amazon_research_view,
-)
-from views.amazon_ads_view import (
-    _parse_gdrive_mtime_ts,
-    _normalize_ad_fname_digits,
-    _parse_ad_ym_from_filename,
-    _ym_to_abs_month,
-    _extract_sku_from_ad_campaign,
-    _lookup_sku_in_map,
-    _load_amazon_ad_csv_cached,
-    _build_amazon_hist_price_maps,
-    _evaluate_amazon_ads_profitability,
-    _ad_campaign_key,
-    _compute_ad_dataset_hash,
-    _build_ad_snapshot,
-    _prune_ad_history_1year,
-    _compute_ad_roas_news,
-    render_amazon_ads_view,
-)
-from views.amazon_orders_view import (
-    _parse_fba_ym_from_filename,
-    load_fba_detail_df,
-    load_fba_summary_df,
-    load_amz_order_detail_df,
-    load_amz_order_summary_df,
-    build_fba_sku_summary_from_detail,
-    build_amz_order_summary_from_detail,
-    load_amazon_fee_master_from_excel,
-    load_amz_fee_summary_map,
-    load_amz_fee_estimate_map,
-    compute_sku_fee_and_profit,
-    compute_sku_unit_comparison,
-    enrich_fba_summary_table,
-    enrich_amz_order_summary_table,
-    render_amazon_orders_view,
-)
-from views.proposals_view import (
-    PROPOSAL_STATUS_LIST,
-    PROPOSAL_POINT_MAP,
-    PROPOSAL_CLOSED_STATUSES,
-    _get_proposal_stale_days,
-    _get_proposal_ym,
-    _parse_drive_extracted_proposals_cached,
-    apply_proposals_mutations,
-    load_saved_proposals as _load_saved_proposals_view,
-    merge_and_save_proposals as _merge_and_save_proposals_view,
-    build_proposals_notebook_markdown,
-    render_proposals_view,
-)
-from views.meeting_dashboard_view import (
-    build_meeting_notebook_markdown,
-    compute_meeting_core_pure,
-    compute_meeting_topics_pure,
-    build_mtg_top_cust_pure,
-    render_meeting_dashboard_view,
-)
-try:
-    from views.quotation_view import (
-        EST_UNREGISTERED_LABEL,
-        EST_UNREGISTERED_PRICE,
-        EST_MANUAL_LABEL,
-        EST_AUTO_BULK_LABEL,
-        STANDARD_RANKS,
-        BULK_RANK_OPTIONS,
-        build_simulator_master_maps,
-        resolve_customer_rank_for_comp,
-        resolve_lot_price_for_comp_sku,
-        resolve_rank_price_for_sku,
-        resolve_sku_details,
-        generate_quote_excel_bytes,
-        format_inventory_freshness_badge,
-        render_quotation_view,
-    )
-except ImportError:
-    import importlib as _qv_importlib
-    import views.quotation_view as _qv_mod
-    _qv_importlib.reload(_qv_mod)
-    from views.quotation_view import (
-        EST_UNREGISTERED_LABEL,
-        EST_UNREGISTERED_PRICE,
-        EST_MANUAL_LABEL,
-        EST_AUTO_BULK_LABEL,
-        STANDARD_RANKS,
-        BULK_RANK_OPTIONS,
-        build_simulator_master_maps,
-        resolve_customer_rank_for_comp,
-        resolve_lot_price_for_comp_sku,
-        resolve_rank_price_for_sku,
-        resolve_sku_details,
-        generate_quote_excel_bytes,
-        format_inventory_freshness_badge,
-        render_quotation_view,
-    )
-from views.b2b_realtime_view import (
-    _extract_token_dict,
-    _slim_b2b_order,
-    _parse_b2b_orders_json_cached,
-    _build_b2b_tables_cached,
-    build_b2b_tables_pure,
-    compute_b2b_kpi_and_alerts_pure,
-    build_b2b_prod_ranking_pure,
-    get_valid_b2b_access_token as _get_valid_b2b_access_token_view,
-    render_b2b_realtime_view,
-)
-from views.amazon_daily_view import (
-    parse_month_day_from_csv_name,
-    parse_ymd_from_daily_csv_path,
-    read_seller_daily_business_report,
-    _calc_sp_tax_inc_amount,
-    _parse_sp_all_orders_tsv_app,
-    _load_amazon_daily_month_cached,
-    render_amazon_daily_view,
-)
-from views.inventory_alert_view import (
-    build_inventory_code_to_name_map,
-    build_inventory_alert_df,
-    filter_and_sort_inventory_df,
-    select_inventory_display_df,
-    build_sku_kakuho_detail_df,
-    render_inventory_alert_view,
-)
-from views.rank_price_view import (
-    build_rank_code_to_name_map,
-    prepare_rank_price_df,
-    filter_and_format_rank_price_df,
-    render_rank_price_view,
-)
-from views.sales_analysis_view import (
-    SALES_ANALYSIS_VIEW_TYPES,
-    _calc_b2b_unship_raw_all_cached,
-    build_sales_analysis_notebook_markdown,
-    build_meeting_top_customers_summary_df,
-    build_yoy_product_comparison_df,
-    build_yoy_customer_comparison_df,
-    render_sales_analysis_views,
-)
-from views.ai_assistant_view import (
-    AI_ASSISTANT_VIEW_NAME,
-    parse_sales_query,
-    execute_customer_price_query,
-    execute_product_sales_query,
-    execute_customer_sales_query,
-    execute_staff_summary_query,
-    execute_inventory_query,
-    render_ai_assistant_view,
-)
-from views.procurement_view import PROCUREMENT_VIEW_NAME, render_procurement_view
+# ★ メモリ最適化（1GB上限対策）：重いビュー（matplotlib / plotly / pymupdf / python-pptx 等を含む15画面）は
+#   選択された画面のみオンデマンドで遅延 import し、起動時の常駐メモリを大幅に削減する。
+AI_ASSISTANT_VIEW_NAME = "🤖 AI営業アシスタント（チャット抽出）"
+PROCUREMENT_VIEW_NAME = "📦 発注検討表"
+SALES_ANALYSIS_VIEW_TYPES = frozenset({
+    "🏢 得意先別ランキング",
+    "📦 商品別売上ランキング",
+    "👤 担当者別 売上＆目標達成分析",
+    "✨ 新商品売上分析（直近1年）",
+    "📊 営業会議用：上位社 売上比較シート",
+    "📑 営業会議用：上位客先別売上実績",
+    "📈 商品別 前年実績比較",
+    "📊 得意先別 前年実績比較",
+})
 from views.manual_view import (
     MANUAL_VIEW_NAME,
     MANUAL_VERSION,
@@ -1045,8 +979,130 @@ def _read_b2b_token_remaining_days():
         pass
     return None, "missing"
 
-@st.cache_data(ttl=30, show_spinner=False, max_entries=8)
-def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""):
+USAGE_STATS_FILENAME = "usage_stats.json"
+USER_FEEDBACK_FILENAME = "user_feedback_log.json"
+
+
+def _get_lightweight_log_paths(filename):
+    return [
+        os.path.join(BASE_SHARE, filename),
+        os.path.join(BASE_DIR, filename),
+        os.path.join(GDRIVE_SYNC_DIR, filename),
+    ]
+
+
+def _get_lightweight_log_primary_path(filename):
+    return os.path.join(BASE_SHARE, filename) if os.path.exists(BASE_SHARE) else os.path.join(BASE_DIR, filename)
+
+
+def _load_usage_stats_data(prefer_drive=False):
+    if prefer_drive:
+        try:
+            d_gd = _fetch_latest_json_from_gdrive(USAGE_STATS_FILENAME, dict)
+            if isinstance(d_gd, dict):
+                return d_gd
+        except Exception:
+            pass
+    d = _load_newest_json_from_paths(_get_lightweight_log_paths(USAGE_STATS_FILENAME), dict)
+    return d if isinstance(d, dict) else {}
+
+
+def _save_usage_stats_data(data_dict):
+    try:
+        target_p = _get_lightweight_log_primary_path(USAGE_STATS_FILENAME)
+        _atomic_write_json(target_p, data_dict, keep_backups=2)
+        _mirror_json_to_sync_cache(data_dict, USAGE_STATS_FILENAME)
+        try:
+            upload_file_to_gdrive(target_p, USAGE_STATS_FILENAME)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _record_staff_page_view_if_changed(view_name, is_mobile=False):
+    """IS_STAFF_ROLE かつ非ローカル会議モード時のみ、セッション内の画面切替ごとに日別アクセスを1カウント記録。"""
+    if (not IS_STAFF_ROLE) or LOCAL_MEETING_MODE:
+        return
+    vn = str(view_name or "").strip()
+    if not vn:
+        return
+    if st.session_state.get("_last_logged_view_name") == vn:
+        return
+    st.session_state["_last_logged_view_name"] = vn
+    try:
+        cur = _load_usage_stats_data(prefer_drive=False)
+        today_iso = _now_jst_safe().strftime("%Y-%m-%d")
+        nxt = record_page_view_to_usage_dict(cur, vn, today_iso, is_mobile=bool(is_mobile))
+        _save_usage_stats_data(nxt)
+    except Exception:
+        pass
+
+
+def _record_zero_hit_query_safe(query_text, is_mobile=False):
+    """0件検索語ログへ安全記録（30文字超・電話番号・郵便番号は自動除外）。"""
+    q_s = str(query_text or "").strip()
+    if not should_record_zero_hit_query(q_s):
+        return False
+    _dedupe_k = f"{q_s}|{'m' if is_mobile else 'p'}"
+    if st.session_state.get("_last_logged_zero_hit_key") == _dedupe_k:
+        return False
+    st.session_state["_last_logged_zero_hit_key"] = _dedupe_k
+    try:
+        cur = _load_usage_stats_data(prefer_drive=False)
+        ts_s = _now_jst_safe().strftime("%Y-%m-%d %H:%M")
+        nxt, recorded = append_zero_hit_query_to_usage_dict(cur, q_s, ts_s, is_mobile=bool(is_mobile), max_items=80)
+        if recorded:
+            _save_usage_stats_data(nxt)
+        return recorded
+    except Exception:
+        return False
+
+
+def _load_user_feedback_list(prefer_drive=False):
+    if prefer_drive:
+        try:
+            d_gd = _fetch_latest_json_from_gdrive(USER_FEEDBACK_FILENAME, list)
+            if isinstance(d_gd, list):
+                return d_gd
+        except Exception:
+            pass
+    d = _load_newest_json_from_paths(_get_lightweight_log_paths(USER_FEEDBACK_FILENAME), list)
+    return d if isinstance(d, list) else []
+
+
+def _save_user_feedback_list(items):
+    try:
+        target_p = _get_lightweight_log_primary_path(USER_FEEDBACK_FILENAME)
+        _atomic_write_json(target_p, items, keep_backups=2)
+        _mirror_json_to_sync_cache(items, USER_FEEDBACK_FILENAME)
+        try:
+            upload_file_to_gdrive(target_p, USER_FEEDBACK_FILENAME)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _append_user_feedback_safe(text, staff="", view_name="", is_mobile=False):
+    body = str(text or "").strip()
+    if not body:
+        return False
+    cur = _load_user_feedback_list(prefer_drive=True)
+    ts_s = _now_jst_safe().strftime("%Y-%m-%d %H:%M")
+    nxt = append_feedback_entry(cur, body, staff=staff, view_name=view_name, ts_str=ts_s, is_mobile=bool(is_mobile))
+    return _save_user_feedback_list(nxt)
+
+
+def _toggle_user_feedback_status_safe(entry_id):
+    cur = _load_user_feedback_list(prefer_drive=True)
+    nxt = toggle_feedback_status(cur, entry_id)
+    return _save_user_feedback_list(nxt)
+
+
+@st.cache_data(ttl=30, show_spinner=False, max_entries=4)
+def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff="", is_staff_role=False):
     now_jst = _now_jst_safe()
     pills = []
 
@@ -1086,19 +1142,23 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
             days = diff_min // 1440
             pills.append(f'<span class="h-pill h-err">🚨 B2B同期停止注意: {days}日前 ({b2b_dt.strftime("%m/%d %H:%M")})</span>')
 
-    # 2. B2Bトークン残日数
+    # 2. B2Bトークン残日数（一般スタッフ時はノイズ削減のため正常時非表示・期限7日以内等の異常時のみ警告表示）
     rem_days, tok_src = _read_b2b_token_remaining_days()
     if tok_src == "file" and rem_days is not None:
         if rem_days > 14:
-            pills.append(f'<span class="h-pill h-ok">🔑 トークン残: {rem_days}日</span>')
+            if not is_staff_role:
+                pills.append(f'<span class="h-pill h-ok">🔑 トークン残: {rem_days}日</span>')
         elif rem_days >= 1:
-            pills.append(f'<span class="h-pill h-warn">⚠️ トークン残: {rem_days}日 (更新間近)</span>')
+            if (not is_staff_role) or rem_days <= 7:
+                pills.append(f'<span class="h-pill h-warn">⚠️ トークン残: {rem_days}日 (更新間近)</span>')
         else:
             pills.append('<span class="h-pill h-err">🚨 トークン期限切れ (要再認可)</span>')
     elif tok_src == "secret":
-        pills.append('<span class="h-pill h-info">🔑 トークン: Secrets設定済</span>')
+        if not is_staff_role:
+            pills.append('<span class="h-pill h-info">🔑 トークン: Secrets設定済</span>')
     else:
-        pills.append('<span class="h-pill h-warn">🔑 トークン: 未設定</span>')
+        if not is_staff_role:
+            pills.append('<span class="h-pill h-warn">🔑 トークン: 未設定</span>')
 
     # 3. ロジザード在庫更新日（平日10時以降に前日以前のままなら即警告）
     inv_mt = max(float(ao_mtime or 0), float(ng_mtime or 0))
@@ -1164,7 +1224,7 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
     return f'<div class="health-bar">{"".join(pills)}</div>'
 
 
-@st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False)
+@st.cache_data(ttl=(86400 if LOCAL_MEETING_MODE else 120), show_spinner=False, max_entries=32)
 def find_file_multidir(filename_pattern, exclude_substr=None):
     dir_tiers = (
         [BASE_SHARE, GDRIVE_SYNC_DIR],
@@ -1224,6 +1284,19 @@ def _get_gdrive_creds_info():
 def _get_gdrive_sync_lock():
     return threading.Lock()
 
+def _clear_loaded_view_caches(mod_fn_pairs):
+    """既にロード済みのビューモジュール内のキャッシュ関数だけを安全にクリアする（未ロードの重いモジュールは読み込まない）"""
+    for mod_name, fn_name in mod_fn_pairs:
+        mod_obj = sys.modules.get(mod_name)
+        if mod_obj is None:
+            continue
+        fn_obj = getattr(mod_obj, fn_name, None)
+        if fn_obj is not None and hasattr(fn_obj, "clear"):
+            try:
+                fn_obj.clear()
+            except Exception:
+                pass
+
 def clear_all_app_caches():
     """キャッシュデータおよび省メモリ共有リソースキャッシュを安全に一括クリアする"""
     try:
@@ -1234,11 +1307,8 @@ def clear_all_app_caches():
         "load_and_prep_data",
         "_load_order_r_all_sheets",
         "_build_raw_prod_title_map_cached",
-        "_build_simulator_master_cache",
         "load_inventory_and_order_data",
-        "_parse_b2b_orders_json_cached",
-        "load_sellersprite_competitor_files",
-        "_get_meeting_clean_df_cached",
+        "_read_b2b_json_slim_cached",
     ):
         _fn_obj = globals().get(_fn_name)
         if _fn_obj is not None and hasattr(_fn_obj, "clear"):
@@ -1246,6 +1316,12 @@ def clear_all_app_caches():
                 _fn_obj.clear()
             except Exception:
                 pass
+    _clear_loaded_view_caches([
+        ("views.quotation_view", "_build_simulator_master_cache"),
+        ("views.b2b_realtime_view", "_parse_b2b_orders_json_cached"),
+        ("views.amazon_research_view", "load_sellersprite_competitor_files"),
+        ("views.meeting_dashboard_view", "_get_meeting_clean_df_cached"),
+    ])
     gc.collect()
 
 def clear_caches_for_changed_files(changed_files):
@@ -1277,13 +1353,9 @@ def clear_caches_for_changed_files(changed_files):
 
     if need_b2b:
         for _fn_name in (
-            "_parse_b2b_orders_json_cached",
             "_read_b2b_json_slim_cached",
             "_extract_smaregi_kakuho_rows_fast",
-            "_build_meeting_inventory_alert_cached",
             "_calc_b2b_unship_raw_all_global",
-            "_calc_b2b_unship_raw_all_cached",
-            "_build_b2b_tables_cached",
         ):
             _fn_obj = globals().get(_fn_name)
             if _fn_obj is not None and hasattr(_fn_obj, "clear"):
@@ -1291,22 +1363,32 @@ def clear_caches_for_changed_files(changed_files):
                     _fn_obj.clear()
                 except Exception:
                     pass
+        _clear_loaded_view_caches([
+            ("views.b2b_realtime_view", "_parse_b2b_orders_json_cached"),
+            ("views.b2b_realtime_view", "_build_b2b_tables_cached"),
+            ("views.meeting_dashboard_view", "_build_meeting_inventory_alert_cached"),
+            ("views.sales_analysis_view", "_calc_b2b_unship_raw_all_cached"),
+        ])
     if need_inv:
-        for _fn_name in ("load_inventory_and_order_data", "_build_meeting_inventory_alert_cached", "find_file_multidir"):
+        for _fn_name in ("load_inventory_and_order_data", "find_file_multidir"):
             _fn_obj = globals().get(_fn_name)
             if _fn_obj is not None and hasattr(_fn_obj, "clear"):
                 try:
                     _fn_obj.clear()
                 except Exception:
                     pass
+        _clear_loaded_view_caches([
+            ("views.meeting_dashboard_view", "_build_meeting_inventory_alert_cached"),
+        ])
     if need_fba:
-        for _fn_name in ("load_fba_detail_df", "load_fba_summary_df", "load_amz_order_detail_df", "load_amz_order_summary_df", "load_amz_fee_summary_map", "load_amz_fee_estimate_map"):
-            _fn_obj = globals().get(_fn_name)
-            if _fn_obj is not None and hasattr(_fn_obj, "clear"):
-                try:
-                    _fn_obj.clear()
-                except Exception:
-                    pass
+        _clear_loaded_view_caches([
+            ("views.amazon_orders_view", "load_fba_detail_df"),
+            ("views.amazon_orders_view", "load_fba_summary_df"),
+            ("views.amazon_orders_view", "load_amz_order_detail_df"),
+            ("views.amazon_orders_view", "load_amz_order_summary_df"),
+            ("views.amazon_orders_view", "load_amz_fee_summary_map"),
+            ("views.amazon_orders_view", "load_amz_fee_estimate_map"),
+        ])
     gc.collect()
 
 def get_gdrive_service_and_folder(timeout_sec=25):
@@ -2547,7 +2629,7 @@ def _safe_open_xlsx_no_filters(path):
     return io.BytesIO(b) if b else path
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False, max_entries=8)
 def _direct_fetch_core_file_from_gdrive(keyword, exact_name):
     if os.path.exists(BASE_SHARE):
         return None, 0
@@ -5242,6 +5324,8 @@ def load_and_prep_data(file_sig=""):
                 df["単価原価"] = df["単価原価"].astype("float32")
             except Exception:
                 pass
+        # 文字列列の重複オブジェクトを sys.intern で共有化（dtype・値完全不変で数百MB級の省メモリ）
+        df = intern_sales_df_strings(df)
         gc.collect()
     return df, len(csv_candidates), cost_master
 
@@ -5262,6 +5346,7 @@ def render_universal_table(df_data, max_h=600):
         "安全チェック", "自動判定", "現行根拠", "採用根拠", "原価判定", "過去購入先（提案候補）", "即納可否", "対象区分", "同社過去見積", "同社過去売上",
     }
     narrow_cols = {"番号", "順位", "優先"}
+    col_max_map = compute_column_max_positive(df_data)
 
     header_cells = []
     for c in df_data.columns:
@@ -5270,6 +5355,7 @@ def render_universal_table(df_data, max_h=600):
         header_cells.append(f"<th style='border:1px solid #cbd5e1; padding:8px 10px; background:#f1f5f9; text-align:{align}; {w_style} white-space:nowrap;'>{c}</th>")
     header_html = "".join(header_cells)
 
+    has_copy_btn = False
     body_rows = []
     for r_i, row in df_data.iterrows():
         _is_tot_row = any(
@@ -5290,10 +5376,54 @@ def render_universal_table(df_data, max_h=600):
                 val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "数量増減", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減", "アクセス増減", "個数増減"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "color: #0f172a;")
-            cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} {_tot_fw} white-space:nowrap;'>{val_str}</td>")
+            vis = evaluate_table_cell_visuals(
+                c, val, val_str,
+                max_val_in_col=col_max_map.get(c, 0.0),
+                is_total_row=_is_tot_row,
+            )
+            cell_content = val_str
+            if vis.get("copy_value"):
+                has_copy_btn = True
+                safe_cp = str(vis["copy_value"]).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+                cell_content = f"{val_str}<button type='button' class='asahi-cp-btn' data-copy=\"{safe_cp}\" title='クリックでコピー'>📋</button>"
+            cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} {vis.get('bg_css', '')} {_tot_fw} white-space:nowrap;'>{cell_content}</td>")
         body_rows.append(f"<tr style='background:{bg};'>{''.join(cells)}</tr>")
 
+    copy_script = """
+    <style>
+      .asahi-cp-btn { margin-left: 5px; padding: 0 4px; font-size: 11px; line-height: 1.4; border: 1px solid #cbd5e1; border-radius: 4px; background: #f8fafc; color: #334155; cursor: pointer; vertical-align: middle; }
+      .asahi-cp-btn:hover { background: #dbeafe; border-color: #2563eb; color: #1d4ed8; }
+      .asahi-cp-btn.copied { background: #dcfce7; border-color: #16a34a; color: #15803d; }
+    </style>
+    <script>
+      document.addEventListener('click', function(e) {
+        var btn = e.target && e.target.closest ? e.target.closest('.asahi-cp-btn') : null;
+        if (!btn) return;
+        e.stopPropagation();
+        var txt = btn.getAttribute('data-copy') || '';
+        if (!txt) return;
+        var done = function() {
+          btn.textContent = '✓';
+          btn.classList.add('copied');
+          setTimeout(function() { btn.textContent = '📋'; btn.classList.remove('copied'); }, 1100);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(done).catch(function() {
+            var ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select();
+            try { document.execCommand('copy'); done(); } catch(err) {}
+            document.body.removeChild(ta);
+          });
+        } else {
+          var ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select();
+          try { document.execCommand('copy'); done(); } catch(err) {}
+          document.body.removeChild(ta);
+        }
+      });
+    </script>
+    """ if has_copy_btn else ""
+
     table_html = f"""
+    {copy_script}
     <div style="overflow-x: auto; max-height: {max_h}px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff;">
     <table style="width: 100%; border-collapse: collapse; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 13px;">
     <thead><tr style="position: sticky; top: 0; z-index: 1;">{header_html}</tr></thead>
@@ -6138,6 +6268,7 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
         w_px = col_width_map.get(c, "90px")
         header_cells.append(f"<th style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px};'>{c}</th>")
 
+    col_max_map = compute_column_max_positive(df_data)
     body_rows = []
     for _, row in df_data.iterrows():
         cells = []
@@ -6154,12 +6285,13 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-")))
             is_pos_diff = (c in ["増減", "増減額"] and _is_fin_num and val > 0)
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if is_pos_diff else "")
+            vis = evaluate_table_cell_visuals(c, val, val_str, max_val_in_col=col_max_map.get(c, 0.0), is_total_row=False)
 
             if c == "得意先名":
                 safe_c = val_str.replace('"', '&quot;')
                 cells.append(f"<td style='text-align:left; width:{w_px}; min-width:{w_px}; max-width:{w_px};' title=\"{safe_c}\"><span class='cust-link' data-cust=\"{safe_c}\">🔍 {val_str}</span></td>")
             else:
-                cells.append(f"<td style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px}; {style_extra}'>{val_str}</td>")
+                cells.append(f"<td style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px}; {style_extra} {vis.get('bg_css', '')}'>{val_str}</td>")
         body_rows.append(f"<tr{row_cls}>{''.join(cells)}</tr>")
 
     full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
@@ -6615,7 +6747,7 @@ def ensure_hanko():
         _loaded_master_flags.add("hanko")
     return hanko_bytes, hanko_file_path
 
-@st.cache_data(show_spinner=False, ttl=60, max_entries=1)
+@st.cache_resource(show_spinner=False, ttl=120, max_entries=1)
 def _read_b2b_json_slim_cached(file_path, file_mtime):
     try:
         with open(file_path, "r", encoding="utf-8") as fp:
@@ -6743,7 +6875,7 @@ def _get_inv_files_meta_for_freshness():
     }
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False, max_entries=2)
 def _load_shared_proc_edits_cached():
     try:
         d = load_saved_procurement_edits(prefer_drive=(not os.path.exists(BASE_SHARE)))
@@ -6884,31 +7016,58 @@ _cur_bm_staff_preview = "" if st.session_state.get("_bookmark_staff_sel", "（�
 is_mobile_view = bool(st.session_state.get("mobile_opt_toggle", False))
 if (not _is_mtg_proj_clean) and (not is_mobile_view):
     st.markdown(
-        build_sync_health_bar_html(_max_yayoi_dt, ao_info[1], ng_info[1], active_staff=_cur_bm_staff_preview),
+        build_sync_health_bar_html(
+            _max_yayoi_dt,
+            ao_info[1],
+            ng_info[1],
+            active_staff=_cur_bm_staff_preview,
+            is_staff_role=IS_STAFF_ROLE,
+        ),
         unsafe_allow_html=True
     )
 
-    col_status, col_mob_toggle, col_upload = st.columns([2.6, 0.95, 1.65])
+    _cur_vm_hdr_preview = st.session_state.get("active_view_mode", "")
+    _show_client_safe_pc = is_client_safe_supported_view(_cur_vm_hdr_preview)
+    if _show_client_safe_pc:
+        col_status, col_safe_tg, col_mob_toggle, col_upload = st.columns([2.25, 0.95, 0.95, 1.55])
+    else:
+        col_status, col_mob_toggle, col_upload = st.columns([2.85, 0.95, 1.6])
+        col_safe_tg = None
     with col_status:
-        _diag_msg = st.session_state.get("_gdrive_diag", "同期ステータス未実行")
-        st.caption(f"📊 **最新日: {_max_dt_str}**（{len(df):,}行）｜ 🔍 {_diag_msg}")
+        if IS_STAFF_ROLE:
+            st.markdown(
+                f"<div class='pc-hdr-title-line'>📊 <b>売上管理＆営業分析</b> ｜ 最新日: <b>{_max_dt_str}</b>（{len(df):,}行）</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            _diag_msg = st.session_state.get("_gdrive_diag", "同期未実行")
+            st.markdown(
+                f"<div class='pc-hdr-title-line' title='{str(_diag_msg).replace(chr(39), '')}'>📊 <b>売上管理＆営業分析</b> ｜ 最新日: <b>{_max_dt_str}</b>（{len(df):,}行）｜ 🔍 {_diag_msg}</div>",
+                unsafe_allow_html=True,
+            )
+    if col_safe_tg is not None:
+        with col_safe_tg:
+            st.toggle(
+                "🕶️ 商談モード",
+                value=bool(st.session_state.get("client_safe_mode", False)),
+                key="client_safe_mode",
+                help="ONにすると原価・粗利・他社名（確保内訳等）を一括非表示にします（チャット・売上・発注画面対象）。",
+            )
     with col_mob_toggle:
-        is_mobile_view = st.toggle("📱 スマホ最適化表示", value=False, key="mobile_opt_toggle")
+        is_mobile_view = st.toggle("📱 スマホ表示", value=False, key="mobile_opt_toggle")
     with col_upload:
         if LOCAL_MEETING_MODE:
-            if st.button("🔄 ローカル最新データに再読込", type="primary", use_container_width=True, key="top_local_reload_btn"):
+            if st.button("🔄 ローカル再読込", type="primary", use_container_width=True, key="top_local_reload_btn", help="ローカル会議モード（自動同期OFF）でキャッシュを再読込します"):
                 clear_all_app_caches()
                 st.rerun()
-            st.caption("⚡ ローカル会議モード（自動同期OFF）")
         elif IS_STAFF_ROLE:
-            if st.button("🔄 最新データに更新（手動差分同期）", type="primary", use_container_width=True, key="staff_manual_diff_sync_btn"):
+            if st.button("🔄 最新データに更新", type="primary", use_container_width=True, key="staff_manual_diff_sync_btn", help="スタッフは自動同期OFFで高速動作中です。最新化したい時だけ押してください。"):
                 with st.spinner("最新ファイルを差分確認しています..."):
                     sync_all_from_gdrive(force=False, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
                 st.rerun()
-            st.caption("※スタッフは自動同期OFFで高速動作中（最新化したい時だけ押してください）")
         if IS_ADMIN_ROLE:
-            with st.expander("🔑 管理人メニュー：同期・データ追加・バックアップ", expanded=False):
+            with st.expander("🔑 管理人メニュー", expanded=False):
                 if _AUTH_USING_DEFAULT_PW:
                     st.warning(
                         "⚠️ 初期パスワードが有効です。Streamlit Cloud の **Secrets** に "
@@ -7016,10 +7175,12 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                             time.sleep(0.5)
                             st.rerun()
 
-                up_tab1, up_tab2, up_tab3 = st.tabs([
+                up_tab1, up_tab2, up_tab3, up_tab4, up_tab5 = st.tabs([
                     "📄 売上CSV追加",
                     "📦 在庫・確保更新",
-                    "💾 バックアップ"
+                    "💾 バックアップ",
+                    "📊 利用ログ・要望",
+                    "🛡️ 検品・障害監視"
                 ])
 
                 with up_tab1:
@@ -7070,23 +7231,39 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                                 st.error(f"保存エラー: {e}")
 
                 with up_tab2:
-                    st.caption("ロジザード在庫csv（青山・名古屋）、在庫確保.xlsx、発注検討表.xlsx、order_r（マスター）.xlsxを最新に上書きします。")
+                    st.caption("ロジザード在庫csv（青山・名古屋）、在庫確保.xlsx、発注検討表.xlsx、order_r（マスター）.xlsxを自動検品してから最新に上書きします。")
                     inv_up_files = st.file_uploader("在庫・確保・マスターファイルを選択", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="inv_uploader_widget")
-                    if inv_up_files and st.button("📁 データを最新に更新", type="primary", use_container_width=True):
+                    _inv_insp_results = []
+                    _inv_has_ng = False
+                    if inv_up_files:
                         for iuf in inv_up_files:
+                            _ires = inspect_csv_or_excel(iuf.getvalue(), filename=iuf.name)
+                            _inv_insp_results.append((iuf, _ires))
+                            if not _ires["ok"]:
+                                _inv_has_ng = True
+                                st.error(f"🔴 `{iuf.name}`：{_ires['summary']}")
+                                for _ie in _ires["errors"][:3]:
+                                    st.caption(f"・{_ie}")
+                            elif _ires["warnings"]:
+                                st.warning(f"🟡 `{iuf.name}`：{_ires['summary']}")
+                            else:
+                                st.success(f"✅ `{iuf.name}` → `{_ires.get('target_filename') or iuf.name}`（{_ires['detected_label']} / {_ires['row_count']:,}行）")
+                    if inv_up_files and st.button("📁 検品済データを最新に更新", type="primary", use_container_width=True, disabled=_inv_has_ng):
+                        for iuf, _ires in _inv_insp_results:
                             fn = iuf.name
-                            save_name = fn
-                            if "青山" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (青山).csv"
-                            elif "名古屋" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (名古屋).csv"
-                            elif "在庫確保" in fn: save_name = "在庫確保.xlsx"
-                            elif "発注検討" in fn: save_name = "発注検討表.xlsx"
-                            elif "order_r" in fn.lower() or "マスター" in fn: save_name = "order_r（マスター）.xlsx"
+                            save_name = _ires.get("target_filename") or fn
+                            if save_name == fn:
+                                if "青山" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (青山).csv"
+                                elif "名古屋" in fn and fn.endswith(".csv"): save_name = "ロジザード在庫 (名古屋).csv"
+                                elif "在庫確保" in fn: save_name = "在庫確保.xlsx"
+                                elif "発注検討" in fn: save_name = "発注検討表.xlsx"
+                                elif "order_r" in fn.lower() or "マスター" in fn: save_name = "order_r（マスター）.xlsx"
                             for target_d in [GDRIVE_SYNC_DIR, BASE_DIR]:
                                 with open(os.path.join(target_d, save_name), "wb") as f_out:
                                     f_out.write(iuf.getbuffer())
                             upload_file_to_gdrive(os.path.join(BASE_DIR, save_name), save_name)
                         clear_all_app_caches()
-                        st.success("✅ データを更新しました！")
+                        st.success("✅ 検品済みデータを更新しました！")
                         time.sleep(0.4)
                         st.rerun()
 
@@ -7128,6 +7305,229 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                             st.rerun()
                         except Exception as e:
                             st.error(f"復元エラー: {e}")
+
+                with up_tab4:
+                    _u_stats = _load_usage_stats_data(prefer_drive=False)
+                    _u_fb_list = _load_user_feedback_list(prefer_drive=False)
+                    _lg_r1, _lg_r2 = st.columns([1.8, 1.0])
+                    with _lg_r1:
+                        st.caption("※スタッフ利用分のみ集計（管理人除外）。棚卸し・辞書追加・要望対応に使えます。")
+                    with _lg_r2:
+                        if st.button("☁️ 最新ログ再取得", key="admin_reload_usage_logs_btn", use_container_width=True):
+                            _u_stats = _load_usage_stats_data(prefer_drive=True)
+                            _u_fb_list = _load_user_feedback_list(prefer_drive=True)
+                            st.rerun()
+
+                    st.markdown("**💬 1行要望・不具合メモ**")
+                    if not _u_fb_list:
+                        st.caption("まだ要望メモはありません。")
+                    else:
+                        _open_cnt = sum(1 for x in _u_fb_list if str(x.get("status", "open")) != "done")
+                        st.caption(f"未対応：{_open_cnt}件 ／ 全{len(_u_fb_list)}件")
+                        for _fbi, _fb in enumerate(_u_fb_list[:20]):
+                            _fb_id = str(_fb.get("id") or f"idx_{_fbi}")
+                            _fb_done = str(_fb.get("status", "open")) == "done"
+                            _fb_badge = "✅ 対応済" if _fb_done else "🟡 未対応"
+                            _fbc1, _fbc2 = st.columns([3.2, 1.0])
+                            with _fbc1:
+                                st.markdown(
+                                    f"<div style='font-size:12px; padding:4px 7px; border-radius:6px; border:1px solid #e2e8f0; background:{'#f8fafc' if _fb_done else '#fffbeb'}; margin-bottom:4px;'>"
+                                    f"<b>{_fb_badge}</b> [{_fb.get('ts', '')}] 👤{_fb.get('staff', '未指定')} ({_fb.get('device', 'pc')})<br>"
+                                    f"<span style='color:#0f172a;'>{str(_fb.get('text', '')).replace('<', '&lt;')}</span>"
+                                    f"<div style='font-size:10.5px; color:#64748b;'>画面: {str(_fb.get('view', '')).replace('<', '&lt;')}</div>"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with _fbc2:
+                                if st.button(
+                                    "↩️ 戻す" if _fb_done else "✅ 対応済",
+                                    key=f"admin_fb_toggle_{_fb_id}_{_fbi}",
+                                    use_container_width=True,
+                                ):
+                                    _toggle_user_feedback_status_safe(_fb_id)
+                                    st.rerun()
+
+                    st.markdown("**📈 スタッフ画面別アクセス累計**")
+                    _u_tots = _u_stats.get("totals") or {}
+                    if _u_tots:
+                        _u_rows = sorted(
+                            [
+                                {
+                                    "画面": k,
+                                    "合計": int(v or 0),
+                                    "PC": int((_u_stats.get("pc_totals") or {}).get(k, 0) or 0),
+                                    "スマホ": int((_u_stats.get("mobile_totals") or {}).get(k, 0) or 0),
+                                }
+                                for k, v in _u_tots.items()
+                            ],
+                            key=lambda r: -r["合計"],
+                        )
+                        st.dataframe(pd.DataFrame(_u_rows), use_container_width=True, hide_index=True, height=180)
+                    else:
+                        st.caption("まだ画面アクセス記録はありません。")
+
+                    st.markdown("**🔎 0件検索語ログ（直近・辞書追加ヒント）**")
+                    _u_zh = _u_stats.get("zero_hit_queries") or []
+                    if _u_zh:
+                        _zh_rows = [
+                            {
+                                "日時": x.get("ts", ""),
+                                "検索語": x.get("query", ""),
+                                "回数": int(x.get("count", 1) or 1),
+                                "端末": x.get("device", "pc"),
+                            }
+                            for x in _u_zh[:30]
+                            if isinstance(x, dict)
+                        ]
+                        st.dataframe(pd.DataFrame(_zh_rows), use_container_width=True, hide_index=True, height=180)
+                    else:
+                        st.caption("0件検索語はまだありません。")
+
+                with up_tab5:
+                    st.markdown("**🔍 アップロード前 総合CSV検品チェッカー（投入箱バッチと同一エンジン）**")
+                    st.caption("スマレジ注文CSV・価格変更CSV・ロジザード在庫CSV・弥生/Amazon CSVをドロップすると、別会社上書き・原価割れ・99999・未登録品番・±25%ズレ等を即診断します。")
+                    _chk_files = st.file_uploader(
+                        "検品したいCSV / Excelを選択（複数可・反映は行いません）",
+                        type=["csv", "xlsx", "xls"],
+                        accept_multiple_files=True,
+                        key="admin_precheck_csv_uploader",
+                    )
+                    if _chk_files:
+                        ensure_cost_master()
+                        ensure_jan_master()
+                        ensure_member_price_master()
+                        _known_skus_chk = set(clean_code_str(k) for k in (jan_title_dict or {}).keys()) | set(clean_code_str(k) for k in (cost_master_dict or {}).keys())
+                        if not df.empty and "商品コード" in df.columns:
+                            _known_skus_chk |= set(clean_code_str(s) for s in df["商品コード"].dropna().unique())
+                        _b2b_chk_dict = _load_b2b_cache_for_stock_chat()
+                        for _cf in _chk_files:
+                            _cres = inspect_csv_or_excel(
+                                _cf.getvalue(),
+                                filename=_cf.name,
+                                known_skus=_known_skus_chk if _known_skus_chk else None,
+                                cost_master_dict=cost_master_dict,
+                                registered_price_map=member_default_min_map,
+                                b2b_orders_map=(_b2b_chk_dict or {}).get("orders_map") if isinstance(_b2b_chk_dict, dict) else None,
+                            )
+                            if _cres["ok"] and not _cres["warnings"]:
+                                st.success(f"✅ `{_cf.name}` — {_cres['summary']}")
+                            elif _cres["ok"]:
+                                st.warning(f"🟡 `{_cf.name}` — {_cres['summary']}")
+                            else:
+                                st.error(f"🔴 `{_cf.name}` — {_cres['summary']}")
+                            for _em in _cres["errors"]:
+                                st.markdown(f"- 🔴 **エラー**：{_em}")
+                            for _wm in _cres["warnings"]:
+                                st.markdown(f"- 🟡 **注意**：{_wm}")
+
+                    st.markdown("---")
+                    st.markdown("**🛡️ サイレント障害ヘルスチェック ＆ 2段階通知ログ**")
+                    _hc_b1, _hc_b2 = st.columns(2)
+                    with _hc_b1:
+                        _run_hc_now = st.button("🔍 今すぐヘルスチェック実行", type="primary", use_container_width=True, key="admin_run_health_check_btn")
+                    with _hc_b2:
+                        _save_bl_now = st.button("📌 現在の状態をベースライン保存", use_container_width=True, key="admin_save_health_baseline_btn")
+
+                    if _save_bl_now or _run_hc_now:
+                        ensure_cost_master()
+                        ensure_jan_master()
+                        ensure_member_price_master()
+                        _cur_snap = compute_sales_health_snapshot(
+                            df,
+                            cost_master_dict=cost_master_dict,
+                            jan_master_dict=jan_master_dict,
+                            member_default_min_map=member_default_min_map,
+                            now_jst=_now_jst_safe(),
+                        )
+                        if _save_bl_now:
+                            _bl_path = _get_lightweight_log_primary_path(HEALTH_BASELINE_FILENAME)
+                            _atomic_write_json(_bl_path, _cur_snap, keep_backups=2)
+                            _mirror_json_to_sync_cache(_cur_snap, HEALTH_BASELINE_FILENAME)
+                            try:
+                                upload_file_to_gdrive(_bl_path, HEALTH_BASELINE_FILENAME)
+                            except Exception:
+                                pass
+                            st.success(f"✅ ベースラインを保存しました（対象月数: {len(_cur_snap.get('monthly_sales') or {})}ヶ月 / 原価0円: {_cur_snap.get('zero_cost_count', 0)}件）。")
+
+                        if _run_hc_now:
+                            _prev_bl = _load_newest_json_from_paths(_get_lightweight_log_paths(HEALTH_BASELINE_FILENAME), dict) or {}
+                            _prev_as = _load_newest_json_from_paths(_get_lightweight_log_paths(ALERT_STATE_FILENAME), dict) or {}
+                            _ov_alerts_list = _load_newest_json_from_paths(_get_lightweight_log_paths("b2b_overwrite_alerts.json"), list) or []
+                            _ov_open_cnt = sum(1 for x in _ov_alerts_list if isinstance(x, dict) and str(x.get("status", "open")) != "resolved")
+                            _ng_dir_chk = os.path.join(BASE_SHARE, "投入箱", "要修正")
+                            _ng_files_now = [
+                                f for f in os.listdir(_ng_dir_chk)
+                                if os.path.isfile(os.path.join(_ng_dir_chk, f)) and not f.endswith("_エラー理由.txt")
+                            ] if os.path.isdir(_ng_dir_chk) else []
+                            _b2b_up_s, _b2b_mt_v = _read_b2b_cache_updated_at_fast()
+                            _b2b_dt_v = None
+                            if _b2b_up_s:
+                                for _fmt_h in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+                                    try:
+                                        _b2b_dt_v = datetime.strptime(_b2b_up_s, _fmt_h)
+                                        break
+                                    except Exception:
+                                        continue
+                            if _b2b_dt_v is None and _b2b_mt_v > 0:
+                                _b2b_dt_v = datetime.utcfromtimestamp(_b2b_mt_v) + timedelta(hours=9)
+
+                            _act_alerts = evaluate_health_checks(
+                                current_snapshot=_cur_snap,
+                                baseline_snapshot=_prev_bl,
+                                b2b_overwrite_open_count=_ov_open_cnt,
+                                inbox_ng_files=_ng_files_now,
+                                aoyama_mtime=float(ao_info[1] or 0),
+                                nagoya_mtime=float(ng_info[1] or 0),
+                                b2b_updated_at=_b2b_dt_v,
+                                now_jst=_now_jst_safe(),
+                            )
+                            _next_as, _to_notify, _recovered = reconcile_alert_state(_prev_as, _act_alerts, now_jst=_now_jst_safe())
+                            _as_path = _get_lightweight_log_primary_path(ALERT_STATE_FILENAME)
+                            _atomic_write_json(_as_path, _next_as, keep_backups=2)
+                            _mirror_json_to_sync_cache(_next_as, ALERT_STATE_FILENAME)
+                            try:
+                                upload_file_to_gdrive(_as_path, ALERT_STATE_FILENAME)
+                            except Exception:
+                                pass
+                            _nlog_path = _get_lightweight_log_primary_path(ALERT_NOTIFICATION_LOG_FILENAME)
+                            dispatch_alerts([LogFileNotificationAdapter(_nlog_path)], _to_notify, _recovered)
+                            if not _act_alerts:
+                                st.success("✅ 異常は検知されませんでした（オールグリーン）。")
+                            else:
+                                st.info(f"検知完了：発生中 {len(_act_alerts)}件（新規/再通知 {len(_to_notify)}件・復旧 {len(_recovered)}件）")
+
+                    _disp_as = _load_newest_json_from_paths(_get_lightweight_log_paths(ALERT_STATE_FILENAME), dict) or {}
+                    _disp_active = (_disp_as.get("active") or {}).values()
+                    if _disp_active:
+                        st.markdown("**現在発生中のアラート**")
+                        for _da in _disp_active:
+                            if not isinstance(_da, dict):
+                                continue
+                            if str(_da.get("severity")) == "critical":
+                                st.error(f"**{_da.get('title', '')}**\n\n{_da.get('detail', '')}")
+                            else:
+                                st.warning(f"**{_da.get('title', '')}**\n\n{_da.get('detail', '')}")
+                    else:
+                        st.caption("現在アクティブな障害アラートはありません。")
+
+                    _disp_hist = _disp_as.get("history") or []
+                    if _disp_hist:
+                        with st.expander(f"📜 通知・復旧履歴（直近 {min(len(_disp_hist), 20)} 件）", expanded=False):
+                            st.dataframe(
+                                pd.DataFrame([
+                                    {
+                                        "日時": h.get("ts", ""),
+                                        "種別": "✅復旧" if h.get("event") == "recovered" else ("🔴即通知" if h.get("severity") == "critical" else "🟡ログ"),
+                                        "タイトル": h.get("title", ""),
+                                        "詳細": h.get("detail", ""),
+                                    }
+                                    for h in _disp_hist[:20]
+                                    if isinstance(h, dict)
+                                ]),
+                                use_container_width=True,
+                                hide_index=True,
+                                height=180,
+                            )
 
 if df.empty:
     st.error("売上データが見つかりませんでした。右上の「📥 データ追加・在庫更新・バックアップ」から「☁️ Googleドライブの最新ファイルを今すぐ同期」を押すか、GitHubの `sales_cache.parquet` を確認してください。")
@@ -7376,12 +7776,33 @@ with st.sidebar:
                 st.session_state["b2b_drill_staff"] = "（すべて）"
 
         _sb_auto_close_on = st.toggle(
-            "⏱️ 10秒でサイドバーを自動収納",
+            "⏱️ 30秒でサイドバーを自動収納",
             value=True,
             key="sb_auto_close_10s_toggle",
-            help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「☰ 全メニュー」からいつでも再表示できます）。"
+            help="サイドバー上で操作がない状態が30秒続くと自然に閉じます（上部の「☰ 全メニューを開く」からいつでも再表示できます）。"
         )
         st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
+
+    with st.expander("💬 1行要望・不具合メモ", expanded=False):
+        with st.form("sb_user_feedback_form", clear_on_submit=True):
+            _fb_txt_in = st.text_input(
+                "要望・気付き（1行）",
+                placeholder="例：〇〇で検索しても出なかった / △△が欲しい",
+                label_visibility="collapsed",
+                key="sb_feedback_text_input",
+            )
+            _fb_sub = st.form_submit_button("📨 管理人へメモ送信", use_container_width=True)
+        if _fb_sub and _fb_txt_in and _fb_txt_in.strip():
+            _ok_fb = _append_user_feedback_safe(
+                _fb_txt_in.strip(),
+                staff=active_bookmark_staff or ("管理人" if IS_ADMIN_ROLE else "スタッフ"),
+                view_name=st.session_state.get("active_view_mode", ""),
+                is_mobile=bool(st.session_state.get("mobile_opt_toggle", False)),
+            )
+            if _ok_fb:
+                st.success("✅ 送信しました！ありがとうございます。")
+            else:
+                st.warning("送信に失敗しました。時間をおいて再度お試しください。")
 
 # ★ iPhone 12 mini（幅375px）向け アプリ風スマホUI（?mobile=1 または スマホ最適化ON時のみ表示・PC表示は完全不変）
 if is_mobile_view and (not _is_mtg_proj_clean):
@@ -7408,6 +7829,17 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             gap: 6px !important;
             align-items: center !important;
         }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) [data-testid="stVerticalBlock"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) [data-testid="stVerticalBlock"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) [data-testid="stVerticalBlock"] {
+            gap: 0 !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) div.stButton,
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) div.stButton,
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) div.stButton {
+            margin: 0 !important;
+            padding: 0 !important;
+        }
         div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > div[data-testid="column"],
         div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > div[data-testid="stColumn"] {
             flex: 1 1 0 !important;
@@ -7415,11 +7847,14 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             width: auto !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) button {
-            padding: 0.45rem 0.35rem !important;
+            padding: 0 0.35rem !important;
+            height: 42px !important;
             min-height: 42px !important;
+            margin: 0 !important;
             font-size: 13.5px !important;
             font-weight: 800 !important;
             white-space: nowrap !important;
+            box-sizing: border-box !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) {
             flex-direction: row !important;
@@ -7432,11 +7867,36 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             min-width: 0 !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) button {
-            padding: 0.4rem 0.45rem !important;
+            padding: 0 0.45rem !important;
+            height: 42px !important;
             min-height: 42px !important;
+            margin: 0 !important;
             font-size: 13.5px !important;
             font-weight: 800 !important;
             white-space: nowrap !important;
+            box-sizing: border-box !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) {
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            gap: 6px !important;
+            align-items: center !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) > div[data-testid="column"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) > div[data-testid="stColumn"] {
+            flex: 1 1 0 !important;
+            min-width: 0 !important;
+            width: auto !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) button {
+            padding: 0 0.35rem !important;
+            height: 36px !important;
+            min-height: 36px !important;
+            margin: 0 !important;
+            font-size: 12.5px !important;
+            font-weight: 700 !important;
+            white-space: nowrap !important;
+            box-sizing: border-box !important;
         }
         .mob-app-meta-strip {
             display: flex;
@@ -7461,15 +7921,26 @@ if is_mobile_view and (not _is_mtg_proj_clean):
         """,
         unsafe_allow_html=True,
     )
-    _mob_staff_badge = f" 👤{_cur_bm_staff_preview}" if _cur_bm_staff_preview else ""
-    st.markdown(
-        f"<div class='mob-app-meta-strip'>"
-        f"<span>📦 営業アプリモード{_mob_staff_badge}</span>"
-        f"<span style='font-size:11px; color:#bae6fd;'>更新: {_max_dt_str}</span>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
     _cur_vm_mob = st.session_state.get("active_view_mode", AI_ASSISTANT_VIEW_NAME)
+    _mob_safe_supported = is_client_safe_supported_view(_cur_vm_mob)
+    _mob_safe_on = bool(st.session_state.get("client_safe_mode", False)) and _mob_safe_supported
+    _mob_staff_badge = f" 👤{_cur_bm_staff_preview}" if _cur_bm_staff_preview else ""
+    if _mob_safe_on:
+        st.markdown(
+            f"<div class='mob-app-meta-strip' style='background:linear-gradient(90deg, #065f46, #15803d);'>"
+            f"<span>🕶️ 商談モードON（社外秘非表示）{_mob_staff_badge}</span>"
+            f"<span style='font-size:11px; color:#bbf7d0;'>更新: {_max_dt_str}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f"<div class='mob-app-meta-strip'>"
+            f"<span>📦 営業アプリモード{_mob_staff_badge}</span>"
+            f"<span style='font-size:11px; color:#bae6fd;'>更新: {_max_dt_str}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
     _is_mob_chat = (_cur_vm_mob == AI_ASSISTANT_VIEW_NAME)
     _is_mob_sales = _cur_vm_mob in (
         '👤 担当者別 売上＆目標達成分析',
@@ -7529,10 +8000,14 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                 pass
             st.rerun()
 
-    _mu1, _mu2 = st.columns(2)
+    if _mob_safe_supported:
+        _mu1, _mu2, _mu3 = st.columns(3)
+    else:
+        _mu1, _mu3 = st.columns(2)
+        _mu2 = None
     with _mu1:
-        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
-        if st.button("🔄 最新データ更新", key="mob_top_sync_btn", use_container_width=True):
+        st.markdown("<span class='mob-keep-row-marker mob-util-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button("🔄 更新", key="mob_top_sync_btn", use_container_width=True):
             if LOCAL_MEETING_MODE:
                 clear_all_app_caches()
             else:
@@ -7540,8 +8015,19 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                     sync_all_from_gdrive(force=False, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
             st.rerun()
-    with _mu2:
-        if st.button("🖥️ PC表示へ戻す", key="mob_top_exit_btn", use_container_width=True):
+    if _mu2 is not None:
+        with _mu2:
+            if st.button(
+                "🕶️ 商談:ON" if _mob_safe_on else "🕶️ 商談OFF",
+                key="mob_top_client_safe_btn",
+                type="primary" if _mob_safe_on else "secondary",
+                use_container_width=True,
+                help="原価・粗利・他社名（確保内訳）を一括非表示にします",
+            ):
+                st.session_state["client_safe_mode"] = not bool(st.session_state.get("client_safe_mode", False))
+                st.rerun()
+    with _mu3:
+        if st.button("🖥️ PC表示", key="mob_top_exit_btn", use_container_width=True):
             st.session_state["mobile_opt_toggle"] = False
             st.session_state["_mobile_mode_locked"] = False
             st.session_state["_ai_stock_quick_mode"] = False
@@ -7579,14 +8065,14 @@ if (not is_mobile_view) and (not _is_mtg_proj_clean):
                         pass
                     st.rerun()
 
-# サイドバー10秒自動収納コントローラ ＆ PC「☰ 全メニューを開く」ボタン連携（10秒無操作で自然に閉じる動作は現行維持）
+# サイドバー30秒自動収納コントローラ ＆ PC「☰ 全メニューを開く」ボタン連携（操作中・ホバー移動中はカウントリセット）
 components.html(f"""<script>
 (function() {{
   try {{
     var pWin = window.parent;
     var pDoc = pWin.document;
     var ENABLED = {"true" if _sb_auto_close_on else "false"};
-    var DELAY_MS = 10000;
+    var DELAY_MS = 30000;
 
     if (!pWin.__asahiSbAutoClose) {{
       pWin.__asahiSbAutoClose = {{
@@ -7866,17 +8352,46 @@ try:
 except Exception:
     pass
 
-if is_mobile_view and (not _is_mtg_proj_clean):
-    # iOS Safari のプルダウン上方向スクロールロック・仮想キーボード起動を回避し、全画面へ上下自在に1タップ移動できる切替パネル
-    if st.session_state.get("_last_synced_mob_view") != view_type:
-        st.session_state["mobile_view_mode_sel"] = view_type
-        st.session_state["_last_synced_mob_view"] = view_type
-    with st.expander(f"📂 表示モード切替（現在：{view_type}）", expanded=False):
-        for _mv_idx, _mv_name in enumerate(VIEW_MODES):
+# Phase 1 軽量ログ：スタッフ画面アクセス集計（管理人除外・セッション内の画面切替時のみカウント）
+_prev_rendered_view_mem = str(st.session_state.get("_last_rendered_view_mem", "") or "")
+if _prev_rendered_view_mem and _prev_rendered_view_mem != view_type:
+    cleanup_transient_session_state(st.session_state, _prev_rendered_view_mem, view_type)
+st.session_state["_last_rendered_view_mem"] = view_type
+_record_staff_page_view_if_changed(view_type, is_mobile=is_mobile_view)
+
+# Phase 1 商談モード（チャット・売上・発注の3画面限定で有効化）
+_active_client_safe_mode = bool(st.session_state.get("client_safe_mode", False)) and is_client_safe_supported_view(view_type)
+if _active_client_safe_mode and (not is_mobile_view) and (not _is_mtg_proj_clean):
+    st.markdown(
+        "<div class='client-safe-banner'>"
+        "<span>🕶️ 商談モードON — 原価・粗利・他社名（在庫確保内訳等）を自動非表示にしています</span>"
+        "<span style='font-size:11.5px; color:#bbf7d0;'>右上の「🕶️ 商談モード」でいつでも解除できます</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+_MOB_TOP_PRIMARY_VIEWS = frozenset({
+    AI_ASSISTANT_VIEW_NAME,
+    '📦 商品別売上ランキング',
+    PROCUREMENT_VIEW_NAME,
+})
+
+
+def _render_mobile_other_views_footer(cur_view_name):
+    """スマホ最下部の『その他の画面』切替パネル（上部3ボタンと重複する3画面は除外し、ファーストビューの重複をゼロ化）"""
+    if not is_mobile_view or _is_mtg_proj_clean:
+        return
+    if st.session_state.get("_last_synced_mob_view") != cur_view_name:
+        st.session_state["mobile_view_mode_sel"] = cur_view_name
+        st.session_state["_last_synced_mob_view"] = cur_view_name
+    other_modes = [m for m in VIEW_MODES if m not in _MOB_TOP_PRIMARY_VIEWS]
+    st.markdown("---")
+    with st.expander(f"📂 その他の画面へ切替（現在：{cur_view_name}）", expanded=False):
+        for _mv_idx, _mv_name in enumerate(other_modes):
             if st.button(
                 _mv_name,
                 key=f"mob_view_switch_btn_{_mv_idx}",
-                type="primary" if _mv_name == view_type else "secondary",
+                type="primary" if _mv_name == cur_view_name else "secondary",
                 use_container_width=True,
             ):
                 st.session_state["active_view_mode"] = _mv_name
@@ -7887,6 +8402,7 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                 except Exception:
                     pass
                 st.rerun()
+
 
 if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     quick_choice = '当月'
@@ -7907,8 +8423,9 @@ else:
             hanko_status = "角印: **読込完了**" if hanko_bytes else "⚠️ 印鑑未検出"
             grp_status = f"グループ管理: **{len(member_group_master_dict):,} 件**" if member_group_master_dict else "⚠️ グループ未検出"
             try:
+                from views.quotation_view import format_inventory_freshness_badge as _fmt_inv_badge
                 _b2b_up_fast, _b2b_mt_fast = _read_b2b_cache_updated_at_fast()
-                inv_fresh_status = format_inventory_freshness_badge(
+                inv_fresh_status = _fmt_inv_badge(
                     _get_inv_files_meta_for_freshness(),
                     {"updated_at": _b2b_up_fast or _b2b_mt_fast},
                 )
@@ -8034,6 +8551,7 @@ def load_amazon_sku_and_profit_masters():
 
 # parse_month_day_from_csv_name 〜 画面本体は views/amazon_daily_view.py へ分離済み
 if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
+    from views.amazon_daily_view import render_amazon_daily_view
     render_amazon_daily_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -8067,6 +8585,7 @@ if view_type == '🛒 アマゾン日別注文数＆利益計算出力':
 # ★ 🏭 在庫・確保数＆発注検討アラート（views/inventory_alert_view.py へ分離済み）
 # ========================================================
 if view_type == '🏭 在庫・確保数＆発注検討アラート':
+    from views.inventory_alert_view import render_inventory_alert_view
     render_inventory_alert_view({
         "df": df,
         "max_date": max_date,
@@ -8076,6 +8595,7 @@ if view_type == '🏭 在庫・確保数＆発注検討アラート':
         "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
         "render_universal_table": render_universal_table,
     })
 
@@ -8083,6 +8603,7 @@ if view_type == '🏭 在庫・確保数＆発注検討アラート':
 # ★ 📦 発注検討表（views/procurement_view.py へ分離・選択時のみ実行／全ユーザー共通）
 # ========================================================
 if view_type == PROCUREMENT_VIEW_NAME:
+    from views.procurement_view import render_procurement_view
     render_procurement_view({
         "df": df,
         "cost_master_dict": cost_master_dict,
@@ -8090,11 +8611,13 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "sync_fn": sync_all_from_gdrive,
         "sync_b2b_cache_fn": _sync_b2b_cache_lightweight_if_needed,
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
         "load_proc_edits_fn": load_saved_procurement_edits,
         "save_proc_edits_fn": merge_and_save_procurement_edits,
         "get_proc_save_err_fn": get_last_gdrive_upload_error,
         "auth_role": st.session_state.get("auth_role", ""),
     })
+    _render_mobile_other_views_footer(view_type)
     st.stop()
 
 # ========================================================
@@ -8118,6 +8641,10 @@ _PROD_COMP_CONTENT = """<!DOCTYPE html>
   tr:hover { background: #eff6ff !important; }
   .sku-link { color: #1d4ed8; font-weight: bold; text-decoration: underline; cursor: pointer; }
   .sku-link:hover { color: #1e40af; }
+  .sku-sub-name { display: block; font-size: 11px; color: #475569; font-weight: 500; max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .asahi-cp-btn { margin-left: 5px; padding: 0 4px; font-size: 11px; line-height: 1.4; border: 1px solid #cbd5e1; border-radius: 4px; background: #f8fafc; color: #334155; cursor: pointer; vertical-align: middle; }
+  .asahi-cp-btn:hover { background: #dbeafe; border-color: #2563eb; color: #1d4ed8; }
+  .asahi-cp-btn.copied { background: #dcfce7; border-color: #16a34a; color: #15803d; }
   .cust-cnt-link { color: #0f766e; font-weight: bold; text-decoration: underline; cursor: pointer; background: #f0fdfa; padding: 2px 7px; border-radius: 4px; border: 1px solid #99f6e4; display: inline-block; }
   .cust-cnt-link:hover { background: #ccfbf1; color: #115e59; }
 </style>
@@ -8152,6 +8679,31 @@ window.addEventListener("message", function(event) {
       sendValue({sku: s_code, action: "customers", ts: Date.now()});
     });
   });
+  var cpBtns = root.querySelectorAll(".asahi-cp-btn");
+  cpBtns.forEach(function(btn) {
+    btn.addEventListener("click", function(ev) {
+      ev.stopPropagation();
+      var txt = this.getAttribute("data-copy") || "";
+      if (!txt) return;
+      var self = this;
+      var done = function() {
+        self.textContent = "✓";
+        self.classList.add("copied");
+        setTimeout(function() { self.textContent = "📋"; self.classList.remove("copied"); }, 1100);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(function() {
+          var ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select();
+          try { document.execCommand("copy"); done(); } catch(err) {}
+          document.body.removeChild(ta);
+        });
+      } else {
+        var ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); done(); } catch(err) {}
+        document.body.removeChild(ta);
+      }
+    });
+  });
   setFrameHeight(args.height || 610);
 });
 init();
@@ -8176,6 +8728,7 @@ if view_type == MANUAL_VIEW_NAME:
 # ★ 🤖 AI営業アシスタント（完全無料・ローカル確定抽出チャット）
 # ========================================================
 if view_type == AI_ASSISTANT_VIEW_NAME:
+    from views.ai_assistant_view import render_ai_assistant_view
     render_ai_assistant_view({
         "df": df,
         "valid_ym": valid_ym,
@@ -8208,6 +8761,8 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "inv_files_meta": _get_inv_files_meta_for_freshness(),
         "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
+        "record_zero_hit_query_fn": _record_zero_hit_query_safe,
         "_norm_comp_key_strict": _norm_comp_key_strict,
         "render_universal_table": render_universal_table,
         "BASE_DIR": BASE_DIR,
@@ -8221,9 +8776,10 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
         "upload_file_to_gdrive": upload_file_to_gdrive,
         "_clickable_prod_table_func": _clickable_prod_table_func,
+        "render_mobile_other_views_footer": _render_mobile_other_views_footer,
     })
 
-def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False):
+def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False, two_line_sku_name=False):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return None
@@ -8234,18 +8790,23 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
         "キャンペーン名", "原価根拠", "ターゲティング"
     }
     narrow_cols = {"番号", "順位", "優先"}
+    _use_two_line = bool(two_line_sku_name) and ("商品コード" in df_data.columns) and ("商品名" in df_data.columns)
+    disp_cols = [c for c in df_data.columns if not (_use_two_line and c == "商品名")]
+    col_max_map = compute_column_max_positive(df_data)
 
     header_cells = []
-    for c in df_data.columns:
+    for c in disp_cols:
         align = 'center' if (c in center_cols or (clickable_cust_count and c == "導入社数")) else ('left' if c in left_cols else 'right')
         w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
-        header_cells.append(f"<th style='text-align:{align}; {w_style}'>{c}</th>")
+        hdr_lbl = "品番 / 商品名" if (_use_two_line and c == "商品コード") else c
+        header_cells.append(f"<th style='text-align:{align}; {w_style}'>{hdr_lbl}</th>")
 
     body_rows = []
     for _, row in df_data.iterrows():
         row_sku_val = str(row.get("商品コード", "") or "").strip() if "商品コード" in df_data.columns else ""
+        row_pname_val = str(row.get("商品名", "") or "").strip() if _use_two_line else ""
         cells = []
-        for c in df_data.columns:
+        for c in disp_cols:
             val = row[c]
             val_str = "" if pd.isna(val) else str(val)
             align = "center" if c in center_cols else ("left" if c in left_cols else "right")
@@ -8255,20 +8816,31 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
                 val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減", "広告純利益"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "")
+            vis = evaluate_table_cell_visuals(c, val, val_str, max_val_in_col=col_max_map.get(c, 0.0), is_total_row=False)
 
             if c in ("商品コード", "SKU"):
                 safe_s = val_str.replace('"', '&quot;')
                 _tip = "クリックして1個あたりの手数料・粗利を表示" if c == "SKU" else "クリックして在庫・確保情報を表示"
-                cells.append(f"<td style='text-align:left;' title='{_tip}'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span></td>")
+                cp_html = "" if _use_two_line else f"<button type='button' class='asahi-cp-btn' data-copy=\"{safe_s}\" title='品番をコピー'>📋</button>"
+                sub_name_html = ""
+                if _use_two_line and row_pname_val:
+                    safe_pn = row_pname_val.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+                    sub_name_html = f"<span class='sku-sub-name' title=\"{safe_pn}\">{safe_pn}</span>"
+                cells.append(f"<td style='text-align:left;' title='{_tip}'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span>{cp_html}{sub_name_html}</td>")
             elif clickable_cust_count and c == "導入社数" and row_sku_val and _is_fin_num and int(round(val)) > 0:
                 safe_row_sku = row_sku_val.replace('"', '&quot;')
                 cells.append(f"<td style='text-align:center;' title='クリックして導入会社の内訳を表示'><span class='cust-cnt-link' data-sku=\"{safe_row_sku}\">🏢 {int(round(val)):,}社</span></td>")
             else:
-                cells.append(f"<td style='text-align:{align}; {w_style} {style_extra}'>{val_str}</td>")
+                cp_html = ""
+                if vis.get("copy_value"):
+                    safe_cp = str(vis["copy_value"]).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+                    cp_html = f"<button type='button' class='asahi-cp-btn' data-copy=\"{safe_cp}\" title='クリックでコピー'>📋</button>"
+                cells.append(f"<td style='text-align:{align}; {w_style} {style_extra} {vis.get('bg_css', '')}'>{val_str}{cp_html}</td>")
         body_rows.append(f"<tr>{''.join(cells)}</tr>")
 
     full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
-    calc_h = min(max_h + 20, 80 + len(df_data) * 36)
+    row_px = 46 if _use_two_line else 36
+    calc_h = min(max_h + 20, 80 + len(df_data) * row_px)
     return _clickable_prod_table_func(table_html=full_html, height=calc_h, key=comp_key)
 
 @st.dialog("📦 商品別 在庫・確保数・発注検討ステータス詳細", width="large")
@@ -8708,6 +9280,7 @@ def show_staff_backlog_dialog(staff_name, orders_df, details_df, kakuho_items_df
 # ★ 🧮 簡易見積＆利益シミュレーター（views/quotation_view.py へ分離済み）
 # ========================================================
 if view_type == '🧮 簡易見積＆利益シミュレーター':
+    from views.quotation_view import render_quotation_view
     render_quotation_view({
         "EST_RANK_MULTIPLIERS": EST_RANK_MULTIPLIERS,
         "active_bookmark_staff": active_bookmark_staff,
@@ -8759,6 +9332,7 @@ if view_type == '🧮 簡易見積＆利益シミュレーター':
 # ★ 🏷️ ランク価格マスタ一覧（views/rank_price_view.py へ分離済み）
 # ========================================================
 if view_type == '🏷️ ランク価格マスタ一覧':
+    from views.rank_price_view import render_rank_price_view
     render_rank_price_view({
         "df": df,
         "cost_master_dict": cost_master_dict,
@@ -8924,7 +9498,10 @@ def _build_sales_lookup_cache(df_len, max_dt_str, jan_len):
     p_codes = p_pairs["商品コード"].astype(str).str.strip()
     p_names = p_pairs["商品名"].astype(str).str.strip()
     valid_p = ~p_codes.isin(["", "nan", "None"])
-    p_list = ["（すべて）"] + sorted((p_codes[valid_p] + " : " + p_names[valid_p]).tolist())
+    p_list = ["（すべて）"] + sorted(
+        (p_codes[valid_p] + " : " + p_names[valid_p]).tolist(),
+        key=lambda s: (s.split(" : ", 1)[0].upper(), len(s.split(" : ", 1)[0]), s),
+    )
     u_custs = (
         sorted([str(x).strip() for x in df["得意先名"].dropna().unique() if str(x).strip() not in ["", "nan", "None"]])
         if not df.empty
@@ -8960,7 +9537,7 @@ if _is_sales_analysis_view:
         st.session_state["ana_search_prod_box"] = ""
         st.session_state["analysis_staff_sel_v2"] = "（すべて）"
 
-    col_mode, col_ym_area, col_staff = st.columns([1.0, 2.5, 1.5])
+    col_mode, col_ym_area = st.columns([1.05, 3.95])
     with col_mode:
         date_mode = st.radio("指定単位", ["年月で指定", "日で指定"], horizontal=True, key="date_mode_radio_analysis")
     if date_mode == "年月で指定":
@@ -8990,43 +9567,74 @@ if _is_sales_analysis_view:
             with _dp1: d_start = st.date_input("開始日", value=s_date_calc, min_value=min_date, max_value=max_date)
             with _dp2: d_end = st.date_input("終了日", value=e_date_calc, min_value=min_date, max_value=max_date)
 
-    with col_staff:
-        staff_options = ["（すべて）"] + list(cached_staff_list)
-        _ana_def_st = active_bookmark_staff if active_bookmark_staff in staff_options else "（すべて）"
-        if st.session_state.get("analysis_staff_sel_v2") not in staff_options:
-            st.session_state["analysis_staff_sel_v2"] = _ana_def_st
-        sel_staff = st.selectbox("担当者指定", staff_options, key="analysis_staff_sel_v2")
-
-    c1, c2, c3, c4 = st.columns(4)
+    # Phase 1 UI第3弾：常設1行（得意先・商品・担当者・クリア）＋折りたたみ（AND検索・表示件数・自社除外・AI用.md）
+    import inspect as _inspect_sb
+    _sb_contains_kw = {"filter_mode": "contains"} if "filter_mode" in _inspect_sb.signature(st.selectbox).parameters else {}
+    c1, c3, c_st, clr_col = st.columns([2.1, 2.2, 1.35, 1.05])
     with c1:
         _cur_c_box = st.session_state.get("ana_sel_cust_box")
         if _cur_c_box in (None, "", "（すべて）") or _cur_c_box not in all_unique_custs:
             st.session_state["ana_sel_cust_box"] = None
         _raw_sel_cust = st.selectbox(
-            "得意先名",
+            "🏢 得意先名（入力絞り込み可）",
             all_unique_custs,
             index=None,
             placeholder="（すべて）",
             key="ana_sel_cust_box",
+            **_sb_contains_kw,
         )
         sel_cust = _raw_sel_cust or "（すべて）"
-    with c2:
-        search_cust = st.text_input("🔍 得意先検索（AND・大文字小文字無視）", placeholder="例: 丸藤 / アマゾン セラー...", key="ana_search_cust_box")
     with c3:
         _prod_opts_ana = [p for p in prod_list if p != "（すべて）"]
         _cur_p_box = st.session_state.get("ana_sel_prod_box")
         if _cur_p_box in (None, "", "（すべて）") or _cur_p_box not in _prod_opts_ana:
             st.session_state["ana_sel_prod_box"] = None
         _raw_sel_prod = st.selectbox(
-            "商品選択",
+            "📦 商品選択（入力絞り込み可）",
             _prod_opts_ana,
             index=None,
             placeholder="（すべて）",
             key="ana_sel_prod_box",
+            **_sb_contains_kw,
         )
         sel_prod = _raw_sel_prod or "（すべて）"
-    with c4:
-        search_prod = st.text_input("🔍 商品検索（AND・品番/品名横断）", placeholder="例: 防災 トイレ / abo-08...", key="ana_search_prod_box")
+    with c_st:
+        staff_options = ["（すべて）"] + list(cached_staff_list)
+        _ana_def_st = active_bookmark_staff if active_bookmark_staff in staff_options else "（すべて）"
+        if st.session_state.get("analysis_staff_sel_v2") not in staff_options:
+            st.session_state["analysis_staff_sel_v2"] = _ana_def_st
+        sel_staff = st.selectbox("👤 担当者", staff_options, key="analysis_staff_sel_v2")
+    with clr_col:
+        st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button("🔄 条件クリア", use_container_width=True, key="ana_reset_filters_btn", help="得意先・商品・担当者の検索条件をすべてリセットします"):
+            st.session_state["_ana_reset_filters_req"] = True
+            st.rerun()
+
+    _detail_active_cnt = count_active_sales_detail_filters(
+        search_cust=st.session_state.get("ana_search_cust_box", ""),
+        search_prod=st.session_state.get("ana_search_prod_box", ""),
+        limit_val=st.session_state.get("ana_limit_val_box", 50),
+        exclude_smilekids=bool(st.session_state.get("ana_exclude_smilekids_chk", False)),
+    )
+    with st.expander(format_sales_detail_expander_label(_detail_active_cnt), expanded=(_detail_active_cnt > 0 and bool(st.session_state.get("ana_search_cust_box", "").strip() or st.session_state.get("ana_search_prod_box", "").strip()))):
+        d_c2, d_c4 = st.columns(2)
+        with d_c2:
+            search_cust = st.text_input("🔍 得意先AND検索（大文字小文字無視）", placeholder="例: 丸藤 / アマゾン セラー...", key="ana_search_cust_box")
+        with d_c4:
+            search_prod = st.text_input("🔍 商品AND検索（品番/品名横断）", placeholder="例: 防災 トイレ / abo-08...", key="ana_search_prod_box")
+
+        limit_col, sk_col, nb_btn_col = st.columns([1.0, 1.85, 1.65])
+        with limit_col:
+            st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
+            limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0, key="ana_limit_val_box")
+        with sk_col:
+            exclude_smilekids_ana = st.checkbox(
+                "🏢 自社拠点（スマイルキッズ）を除外",
+                value=False,
+                key="ana_exclude_smilekids_chk",
+                help="ONにすると営業会議ダッシュボードと同じくスマイルキッズ株式会社（自社拠点）の売上を除外して集計します。",
+            )
+        _ana_nb_btn_slot = nb_btn_col.empty()
 
     matched_custs = []
     chosen_sub_branch = "（すべて合算）"
@@ -9036,23 +9644,6 @@ if _is_sales_analysis_view:
     if len(matched_custs) > 1:
         st.info(f"💡 「{search_cust.strip()}」で **{len(matched_custs)} 件** の得意先が見つかりました：")
         chosen_sub_branch = st.selectbox("🎯 対象の取引先を選択", [f"（該当する全{len(matched_custs)}件を合算表示）"] + matched_custs, key="ana_chosen_sub_branch_box")
-
-    limit_col, sk_col, clr_col, nb_btn_col = st.columns([0.85, 1.75, 1.15, 1.45])
-    with limit_col:
-        st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
-        limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0, key="ana_limit_val_box")
-    with sk_col:
-        exclude_smilekids_ana = st.checkbox(
-            "🏢 自社拠点（スマイルキッズ）を除外",
-            value=False,
-            key="ana_exclude_smilekids_chk",
-            help="ONにすると営業会議ダッシュボードと同じくスマイルキッズ株式会社（自社拠点）の売上を除外して集計します。",
-        )
-    with clr_col:
-        if st.button("🔄 検索条件クリア", use_container_width=True, key="ana_reset_filters_btn"):
-            st.session_state["_ana_reset_filters_req"] = True
-            st.rerun()
-    _ana_nb_btn_slot = nb_btn_col.empty()
 else:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = {}, {}, ["（すべて）"], []
     _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = [], [], []
@@ -9063,7 +9654,7 @@ else:
 one_year_ago_date = pd.Timestamp(max_date) - pd.DateOffset(years=1)
 active_months_list = []
 
-@st.cache_data(show_spinner=False, max_entries=12)
+@st.cache_data(show_spinner=False, max_entries=2, ttl=180)
 def _compute_sales_filtered_cached(
     data_sig,
     view_key,
@@ -9248,14 +9839,24 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
             _tag_parts.append(f"📦 商品: <b>{_cond_prod_lbl}</b>")
         if exclude_smilekids_ana:
             _tag_parts.append("🚫 自社拠点除外")
+        _profit_chip_html = (
+            ""
+            if _active_client_safe_mode
+            else f"<span>粗利 <b style='color:#15803d; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
+        )
+        _cust_cnt_html = (
+            f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_sku_cnt:,}品番</b></span>"
+            if _active_client_safe_mode
+            else f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_cust_cnt:,}社</b>・<b>{_ana_sku_cnt:,}品番</b></span>"
+        )
         st.markdown(
-            f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid #2563eb; border-radius:8px; padding:10px 14px; font-size:15px; line-height:1.5; color:#0f172a; display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin-bottom:6px;'>"
+            f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid {'#15803d' if _active_client_safe_mode else '#2563eb'}; border-radius:8px; padding:10px 14px; font-size:15px; line-height:1.5; color:#0f172a; display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin-bottom:6px;'>"
             f"<span style='font-size:14.5px;'>🎯 {' ｜ '.join(_tag_parts)}</span>"
-            f"<span>📊 <b>確定合計:</b> <span style='color:#d93025; font-size:20px; font-weight:900; font-variant-numeric:tabular-nums;'>¥{total_sales:,}</span></span>"
-            f"<span>数量 <b style='color:#1d4ed8; font-size:16.5px; font-variant-numeric:tabular-nums;'>{_ana_tot_qty:,}個</b></span>"
-            f"<span>粗利 <b style='color:#158038; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
+            f"<span>📊 <b>確定合計:</b> <span style='color:#1e3a8a; font-size:20px; font-weight:900; font-variant-numeric:tabular-nums;'>¥{total_sales:,}</span></span>"
+            f"<span>数量 <b style='color:#2563eb; font-size:16.5px; font-variant-numeric:tabular-nums;'>{_ana_tot_qty:,}個</b></span>"
+            f"{_profit_chip_html}"
             f"<span>前年比 <b style='font-size:16px; font-variant-numeric:tabular-nums;'>{_ana_yoy_str}</b></span>"
-            f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_cust_cnt:,}社</b>・<b>{_ana_sku_cnt:,}品番</b></span>"
+            f"{_cust_cnt_html}"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -9280,7 +9881,8 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
                         key="prep_ana_nb_md_btn",
                         help="現在の絞り込み条件で『全体サマリー・月別推移・商品別・取引先別・クロス内訳』を正確な確定値のままMarkdown出力します。そのままGemini Notebookへ追加して資料作成できます。",
                     ):
-                        st.session_state["_ana_nb_md_text"] = build_sales_analysis_notebook_markdown(
+                        from views.sales_analysis_view import build_sales_analysis_notebook_markdown as _build_sa_nb_md
+                        st.session_state["_ana_nb_md_text"] = _build_sa_nb_md(
                             view_type, period_text, filtered, ly_filtered, _ana_cond_dict, max_yayoi_str=_max_dt_str,
                             df_to_md_table_fn=_df_to_md_table,
                         )
@@ -9295,6 +9897,7 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
 # ★ 🏛️ 営業会議ダッシュボード（統合版）（views/meeting_dashboard_view.py へ分離済み）
 # ========================================================
 if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
+    from views.meeting_dashboard_view import render_meeting_dashboard_view
     render_meeting_dashboard_view({
         "LOCAL_MEETING_MODE": LOCAL_MEETING_MODE,
         "df": df,
@@ -9351,6 +9954,7 @@ if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
 # ★ 売上分析系8画面（views/sales_analysis_view.py へ分離済み）
 # ========================================================
 if view_type in SALES_ANALYSIS_VIEW_TYPES:
+    from views.sales_analysis_view import render_sales_analysis_views
     _sa_loc = locals()
     render_sales_analysis_views({
         "BASE_DIR": BASE_DIR,
@@ -9359,6 +9963,7 @@ if view_type in SALES_ANALYSIS_VIEW_TYPES:
         "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
         "view_type": view_type,
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
         "active_bookmark_staff": active_bookmark_staff,
         "df": df,
         "desc_valid_ym": desc_valid_ym,
@@ -9401,6 +10006,7 @@ if view_type in SALES_ANALYSIS_VIEW_TYPES:
         "show_product_inventory_dialog": show_product_inventory_dialog,
         "show_staff_backlog_dialog": show_staff_backlog_dialog,
         "show_staff_customers_sales_dialog": show_staff_customers_sales_dialog,
+        "render_mobile_other_views_footer": _render_mobile_other_views_footer,
     })
 
 # ========================================================
@@ -9427,10 +10033,12 @@ def _build_b2b_ctx():
 
 
 def get_valid_b2b_access_token():
+    from views.b2b_realtime_view import get_valid_b2b_access_token as _get_valid_b2b_access_token_view
     return _get_valid_b2b_access_token_view(_build_b2b_ctx())
 
 
 if view_type == '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)':
+    from views.b2b_realtime_view import render_b2b_realtime_view
     render_b2b_realtime_view(_build_b2b_ctx())
 
 # ========================================================
@@ -9458,6 +10066,7 @@ def _build_proposals_ctx():
 
 
 def load_saved_proposals(prefer_drive=False, include_deleted=False):
+    from views.proposals_view import load_saved_proposals as _load_saved_proposals_view
     return _load_saved_proposals_view(_build_proposals_ctx(), prefer_drive=prefer_drive, include_deleted=include_deleted)
 
 
@@ -9470,6 +10079,7 @@ def merge_and_save_proposals(
     status_update=None,
     insert_front=False,
 ):
+    from views.proposals_view import merge_and_save_proposals as _merge_and_save_proposals_view
     return _merge_and_save_proposals_view(
         _build_proposals_ctx(),
         upsert_items=upsert_items,
@@ -9483,6 +10093,7 @@ def merge_and_save_proposals(
 
 
 if view_type == '💡 商品提案・進捗管理':
+    from views.proposals_view import render_proposals_view
     render_proposals_view(_build_proposals_ctx())
 # ========================================================
 # ★ 🔍 Amazon売れ筋リサーチ（views/amazon_research_view.py へ分離済み）
@@ -9493,6 +10104,7 @@ AMZ_RESEARCH_PQ = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_cache.parquet")
 AMZ_RESEARCH_META = os.path.join(GDRIVE_SYNC_DIR, "_amz_research_meta.json")
 
 if view_type == '🔍 Amazon売れ筋リサーチ':
+    from views.amazon_research_view import render_amazon_research_view
     render_amazon_research_view({
         "AMZ_RESEARCH_DIR": AMZ_RESEARCH_DIR,
         "AMZ_RESEARCH_PQ": AMZ_RESEARCH_PQ,
@@ -9518,6 +10130,7 @@ if view_type == '🔍 Amazon売れ筋リサーチ':
 # ★ 📢 Amazon広告ROAS・損益分岐分析（views/amazon_ads_view.py へ分離済み）
 # ========================================================
 if view_type == '📢 Amazon広告ROAS・損益分岐分析':
+    from views.amazon_ads_view import render_amazon_ads_view
     render_amazon_ads_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -9545,6 +10158,7 @@ if view_type == '📢 Amazon広告ROAS・損益分岐分析':
 # ★ 🚚 Amazon注文・FBA出荷実績（SP-API：views/amazon_orders_view.py へ分離済み）
 # ==============================================================================
 if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
+    from views.amazon_orders_view import render_amazon_orders_view
     render_amazon_orders_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -9569,6 +10183,7 @@ if view_type == '📦 Amazon注文・FBA出荷実績（SP-API）':
 # ★ 🛍️ 楽天：商品分析＆売れない原因診断（views/rakuten_view.py へ分離済み）
 # ========================================================
 if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)':
+    from views.rakuten_view import render_rakuten_analysis_view
     render_rakuten_analysis_view({
         "BASE_DIR": BASE_DIR,
         "BASE_SHARE": BASE_SHARE,
@@ -9588,3 +10203,6 @@ if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)'
         "render_month_calendar_picker": render_month_calendar_picker,
         "render_universal_table": render_universal_table,
     })
+
+if is_mobile_view:
+    _render_mobile_other_views_footer(view_type)

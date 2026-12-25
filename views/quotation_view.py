@@ -1661,6 +1661,7 @@ def render_quotation_view(ctx):
                         st.warning(f"⚠️ 見積番号 **{est.get('q_no', '')}**（{est.get('cust_comp', '')}）を本当に削除しますか？")
                     with dc_yes:
                         st.write("")
+                        st.markdown("<span class='asahi-danger-btn-marker' style='display:none;'></span>", unsafe_allow_html=True)
                         if st.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"del_est_yes_{idx_q}"):
                             st.session_state.pop(_est_del_key, None)
                             st.session_state.saved_estimates = delete_saved_quote(est)

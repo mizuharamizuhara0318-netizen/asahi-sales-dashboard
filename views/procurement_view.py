@@ -387,7 +387,7 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
         k77 = to_int(r[c_k77]) if c_k77 < len(r) and not is_na_val(r[c_k77]) else 0
         p1 = to_int(r[c_p1]) if c_p1 < len(r) and not is_na_val(r[c_p1]) else int(round(k77 / 12 * 5, 0))
         p2 = to_int(r[c_p2]) if 0 <= c_p2 < len(r) and not is_na_val(r[c_p2]) else 0
-        stock = to_int(r[c_stock]) if c_stock < len(r) else 0
+        stock = max(0, to_int(r[c_stock]) if c_stock < len(r) else 0)
         incoming = to_int(r[c_in]) if c_in < len(r) else 0
         sec = to_int(r[c_sec]) if c_sec < len(r) else 0
         y_sec = to_int(r[c_ysec]) if 0 <= c_ysec < len(r) else 0
@@ -421,6 +421,7 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
             "平均単価": 0, "売上高": 0, "粗利額": 0, "粗利率": 0.0,
             "ABCランク": "C", "新商品": False, "急増": False, "滞留": False, "バッジ表示": "",
             "1課発注点": p1, "2課発注点": p2,
+            "良品在庫_ロジザード": stock, "未検在庫_ロジザード": 0,
             "在庫数_ロジザード": stock, "入荷予定数_ロジザード": incoming, "入荷予定日_ロジザード": ndate,
             "確保数_ロジザード": sec, "在庫確保_弥生": y_sec,
             "確保数のズレ": sec - y_sec, "入荷後のフリー在庫": (stock + incoming) - y_sec,
@@ -636,16 +637,28 @@ def apply_inventory(df_main: pd.DataFrame, agg: Optional[pd.DataFrame]) -> Tuple
             return int(li) if int(li) > 0 else int(si)
     m = agg.drop_duplicates(COL_SKU).set_index(COL_SKU)
     out = df_main.copy()
-    stock_src = "free_stock" if "free_stock" in m.columns else "good_total_stock"
-    out["在庫数_ロジザード"] = out["品番_正規化"].map(m[stock_src]).fillna(0).astype(int)
+    # T列『在庫数(引当数を含む)』の良品在庫＋未検在庫を合算（出荷可能数のマイナスは使わず0未満にしない）
+    good_s = (
+        out["品番_正規化"].map(m["good_total_stock"]).fillna(0).astype(int)
+        if "good_total_stock" in m.columns
+        else pd.Series(0, index=out.index)
+    ).clip(lower=0).astype(int)
+    uninsp_s = (
+        out["品番_正規化"].map(m["uninspected_qty"]).fillna(0).astype(int)
+        if "uninspected_qty" in m.columns
+        else pd.Series(0, index=out.index)
+    ).clip(lower=0).astype(int)
+    out["良品在庫_ロジザード"] = good_s
+    out["未検在庫_ロジザード"] = uninsp_s
+    out["在庫数_ロジザード"] = (good_s + uninsp_s).astype(int)
     out["確保数_ロジザード"] = out["品番_正規化"].map(m["logizard_reserved_qty"]).fillna(0).astype(int)
-    uninsp_s = out["品番_正規化"].map(m["uninspected_qty"]).fillna(0).astype(int) if "uninspected_qty" in m.columns else pd.Series(0, index=out.index)
     logi_inc_s = out["品番_正規化"].map(m["incoming_qty"]).fillna(0).astype(int) if "incoming_qty" in m.columns else pd.Series(0, index=out.index)
     sheet_inc_s = pd.to_numeric(out["入荷予定数_ロジザード"], errors="coerce").fillna(0).astype(int)
     ndate_s = out["入荷予定日_ロジザード"].fillna("").astype(str) if "入荷予定日_ロジザード" in out.columns else pd.Series("", index=out.index)
+    # 未検在庫は在庫数_ロジザードへ含めたため、入荷予定数側での二重加算を防止
     out["入荷予定数_ロジザード"] = [
-        int(resolve_valid_incoming_qty(li, si, nd)) + int(ui)
-        for li, si, nd, ui in zip(logi_inc_s, sheet_inc_s, ndate_s, uninsp_s)
+        int(resolve_valid_incoming_qty(li, si, nd))
+        for li, si, nd in zip(logi_inc_s, sheet_inc_s, ndate_s)
     ]
     return out, True
 
@@ -944,7 +957,24 @@ def filter_procurement_rows(df: pd.DataFrame, mode: str = "all", center: str = "
 # =============================================================================
 DEPT1_STAFF_KEYS = ("小泉", "水原", "西山", "松平", "河端")
 DEPT2_STAFF_KEYS = ("鈴木", "穴山", "川村", "田中", "壯太", "壮太", "社長")
+DEPT1_ORDER_POINT_EXCLUDED_COOP_VENDORS = (
+    "丸藤",
+    "トップ産業",
+    "カワタキ",
+    "くらし企画",
+    "清水産業",
+    "オバタ",
+    "アーネスト",
+)
 ALLOC_RECENT_START = pd.Timestamp("2025-07-01")
+
+
+def _is_dept1_coop_vendor(name) -> bool:
+    s = clean_str(name)
+    if not s:
+        return False
+    norm = unicodedata.normalize("NFKC", s).replace(" ", "").replace("\u3000", "")
+    return any(k in norm for k in DEPT1_ORDER_POINT_EXCLUDED_COOP_VENDORS)
 
 
 def _classify_staff_dept(name) -> int:
@@ -962,16 +992,19 @@ def _classify_staff_dept(name) -> int:
     return 0
 
 
-def compute_dept_weights(
+def _compute_dept_weight_breakdown(
     sales_df: Optional[pd.DataFrame],
     df_yayoi: Optional[pd.DataFrame],
     target_codes: Iterable[str],
-) -> Dict[str, Tuple[float, float]]:
+) -> Dict[str, Tuple[float, float, float]]:
+    """品番ごとの (1課通常, 2課, 1課生協ベンダー除外分) の重みを算出する。"""
     targets = set(target_codes)
     rec_d1: Dict[str, float] = {}
     rec_d2: Dict[str, float] = {}
+    rec_coop: Dict[str, float] = {}
     all_d1: Dict[str, float] = {}
     all_d2: Dict[str, float] = {}
+    all_coop: Dict[str, float] = {}
     if (
         sales_df is not None
         and not sales_df.empty
@@ -990,28 +1023,41 @@ def compute_dept_weights(
             c_mp = {u: normalize_code(u) for u in c_str.unique()}
             s_str = d["担当者"].fillna("").astype(str)
             s_mp = {u: _classify_staff_dept(u) for u in s_str.unique()}
-            d = d.assign(_c=c_str.map(c_mp), _dept=s_str.map(s_mp))
-            d = d[d["_c"].isin(targets) & d["_dept"].isin((1, 2))].copy()
+            if "得意先名" in d.columns:
+                cu_str = d["得意先名"].fillna("").astype(str)
+                cu_mp = {u: _is_dept1_coop_vendor(u) for u in cu_str.unique()}
+                is_coop = cu_str.map(cu_mp)
+            else:
+                is_coop = pd.Series(False, index=d.index)
+            dept_s = s_str.map(s_mp)
+            bucket = np.where(dept_s == 2, 2, np.where(is_coop, 3, np.where(dept_s == 1, 1, 0)))
+            d = d.assign(_c=c_str.map(c_mp), _bucket=bucket)
+            d = d[d["_c"].isin(targets) & d["_bucket"].isin((1, 2, 3))].copy()
             if not d.empty:
                 d["_q"] = pd.to_numeric(d["数量"], errors="coerce").fillna(0.0)
-                for (code, dept), qv in d.groupby(["_c", "_dept"])["_q"].sum().items():
+                for (code, bkt), qv in d.groupby(["_c", "_bucket"])["_q"].sum().items():
                     if qv > 0:
-                        if dept == 1:
+                        if bkt == 1:
                             all_d1[code] = float(qv)
-                        else:
+                        elif bkt == 2:
                             all_d2[code] = float(qv)
+                        else:
+                            all_coop[code] = float(qv)
                 if "日付_dt" in d.columns:
                     dr = d[d["日付_dt"] >= ALLOC_RECENT_START]
                     if not dr.empty:
-                        for (code, dept), qv in dr.groupby(["_c", "_dept"])["_q"].sum().items():
+                        for (code, bkt), qv in dr.groupby(["_c", "_bucket"])["_q"].sum().items():
                             if qv > 0:
-                                if dept == 1:
+                                if bkt == 1:
                                     rec_d1[code] = float(qv)
-                                else:
+                                elif bkt == 2:
                                     rec_d2[code] = float(qv)
+                                else:
+                                    rec_coop[code] = float(qv)
 
     kak_d1: Dict[str, float] = {}
     kak_d2: Dict[str, float] = {}
+    kak_coop: Dict[str, float] = {}
     if (
         df_yayoi is not None
         and not df_yayoi.empty
@@ -1019,57 +1065,96 @@ def compute_dept_weights(
         and "担当者名" in df_yayoi.columns
         and "数量" in df_yayoi.columns
     ):
-        ky = df_yayoi[["品番_正規化", "担当者名", "数量"]].copy()
-        ky["_dept"] = ky["担当者名"].map(_classify_staff_dept)
-        ky = ky[ky["品番_正規化"].isin(targets) & ky["_dept"].isin((1, 2))]
+        y_cols = [c for c in ("品番_正規化", "担当者名", "得意先名", "数量") if c in df_yayoi.columns]
+        ky = df_yayoi[y_cols].copy()
+        ky_dept = ky["担当者名"].map(_classify_staff_dept)
+        ky_coop = ky["得意先名"].map(_is_dept1_coop_vendor) if "得意先名" in ky.columns else pd.Series(False, index=ky.index)
+        ky["_bucket"] = np.where(ky_dept == 2, 2, np.where(ky_coop, 3, np.where(ky_dept == 1, 1, 0)))
+        ky = ky[ky["品番_正規化"].isin(targets) & ky["_bucket"].isin((1, 2, 3))]
         if not ky.empty:
             ky["_q"] = pd.to_numeric(ky["数量"], errors="coerce").fillna(0.0)
-            for (code, dept), qv in ky.groupby(["品番_正規化", "_dept"])["_q"].sum().items():
+            for (code, bkt), qv in ky.groupby(["品番_正規化", "_bucket"])["_q"].sum().items():
                 if qv > 0:
-                    if dept == 1:
+                    if bkt == 1:
                         kak_d1[code] = float(qv)
-                    else:
+                    elif bkt == 2:
                         kak_d2[code] = float(qv)
+                    else:
+                        kak_coop[code] = float(qv)
 
-    weights: Dict[str, Tuple[float, float]] = {}
+    breakdown: Dict[str, Tuple[float, float, float]] = {}
     for code in targets:
-        r1, r2 = rec_d1.get(code, 0.0), rec_d2.get(code, 0.0)
-        if r1 + r2 > 0:
-            s1, s2 = r1, r2
+        r1, r2, rc = rec_d1.get(code, 0.0), rec_d2.get(code, 0.0), rec_coop.get(code, 0.0)
+        if r1 + r2 + rc > 0:
+            s1, s2, sc = r1, r2, rc
         else:
-            s1, s2 = all_d1.get(code, 0.0), all_d2.get(code, 0.0)
-        w1 = max(0.0, s1) + max(0.0, kak_d1.get(code, 0.0))
+            s1, s2, sc = all_d1.get(code, 0.0), all_d2.get(code, 0.0), all_coop.get(code, 0.0)
+        w1_normal = max(0.0, s1) + max(0.0, kak_d1.get(code, 0.0))
         w2 = max(0.0, s2) + max(0.0, kak_d2.get(code, 0.0))
-        weights[code] = (w1, w2)
-    return weights
+        w1_coop = max(0.0, sc) + max(0.0, kak_coop.get(code, 0.0))
+        breakdown[code] = (w1_normal, w2, w1_coop)
+    return breakdown
+
+
+def compute_dept_weights(
+    sales_df: Optional[pd.DataFrame],
+    df_yayoi: Optional[pd.DataFrame],
+    target_codes: Iterable[str],
+) -> Dict[str, Tuple[float, float]]:
+    breakdown = _compute_dept_weight_breakdown(sales_df, df_yayoi, target_codes)
+    return {code: (w1_n + w_c, w2) for code, (w1_n, w2, w_c) in breakdown.items()}
 
 
 def allocate_dept_order_points(
     df_main: pd.DataFrame,
     dept_weights: Dict[str, Tuple[float, float]],
+    dept1_excluded_weights: Optional[Dict[str, float]] = None,
 ) -> pd.DataFrame:
     if df_main.empty:
         return df_main
     out = df_main.copy()
+    excl_map = dept1_excluded_weights or {}
     p1_list, p2_list = [], []
     for cn, raw_p1, raw_p2 in zip(out["品番_正規化"], out["1課発注点"], out["2課発注点"]):
         p1 = int(to_int(raw_p1))
         p2 = int(to_int(raw_p2))
-        if p2 > 0 or p1 <= 0:
+        w1_all, w2 = dept_weights.get(cn, (0.0, 0.0))
+        w1_all = max(0.0, float(w1_all))
+        w2 = max(0.0, float(w2))
+        w_excl = max(0.0, min(w1_all, float(excl_map.get(cn, 0.0))))
+        w1_normal = max(0.0, w1_all - w_excl)
+
+        if p1 <= 0:
             p1_list.append(p1)
             p2_list.append(p2)
             continue
-        w1, w2 = dept_weights.get(cn, (0.0, 0.0))
-        if w1 + w2 <= 0 or w2 <= 0:
-            p1_list.append(p1)
-            p2_list.append(0)
-        elif w1 <= 0:
-            p1_list.append(0)
-            p2_list.append(p1)
-        else:
-            np1 = int(round(p1 * (w1 / (w1 + w2))))
+
+        if p2 > 0:
+            if w_excl > 0 and w1_all > 0:
+                np1 = int(round(p1 * (w1_normal / w1_all)))
+            else:
+                np1 = p1
             p1_list.append(np1)
-            p2_list.append(p1 - np1)
+            p2_list.append(p2)
+            continue
+
+        if w1_all + w2 <= 0 or w2 <= 0:
+            base_p1 = p1
+            np2 = 0
+        elif w1_all <= 0:
+            base_p1 = 0
+            np2 = p1
+        else:
+            base_p1 = int(round(p1 * (w1_all / (w1_all + w2))))
+            np2 = p1 - base_p1
+
+        if base_p1 > 0 and w_excl > 0 and w1_all > 0:
+            np1 = int(round(base_p1 * (w1_normal / w1_all)))
+        else:
+            np1 = base_p1
+
+        p1_list.append(np1)
+        p2_list.append(np2)
     out["1課発注点"] = p1_list
     out["2課発注点"] = p2_list
     return out
@@ -1096,11 +1181,49 @@ def apply_shared_edits(df_main: pd.DataFrame, shared_edits: Optional[dict]) -> p
             out.at[idx, "2課発注点"] = to_int(ed["p2"])
         if "ndate" in ed and ed["ndate"] is not None:
             out.at[idx, "入荷予定日_ロジザード"] = str(ed["ndate"]).strip()
+        if "prev_dec" in ed and ed["prev_dec"] is not None:
+            out.at[idx, "前回決定事項"] = str(ed["prev_dec"]).strip()
         if "dec" in ed and ed["dec"] is not None:
             out.at[idx, "決定事項"] = str(ed["dec"]).strip()
         if "odate" in ed and ed["odate"] is not None:
             out.at[idx, "発注日"] = str(ed["odate"]).strip()
     return out
+
+
+def build_rollover_decision_updates(
+    df_main: pd.DataFrame,
+    target_skus: Optional[Iterable[str]] = None,
+    updated_at: str = "",
+    updated_by: str = "staff",
+) -> dict:
+    """決定事項が入力されている品番だけ『前回決定事項←決定事項／決定事項←空欄』へ移し替える更新辞書を作る。
+
+    - 決定事項が空欄の品番は対象外（元の前回決定事項を消さない）。
+    - p1/p2/ndate/odate は含めないため、既存の手動修正は残しつつ自動計算の発注点もロックしない。
+    """
+    if df_main is None or df_main.empty:
+        return {}
+    if "品番_正規化" not in df_main.columns or "決定事項" not in df_main.columns:
+        return {}
+    allowed = {normalize_code(s) for s in target_skus if normalize_code(s)} if target_skus is not None else None
+    updates: dict = {}
+    for _, row in df_main.iterrows():
+        cn = normalize_code(row.get("品番_正規化") or row.get("品番", ""))
+        if not cn:
+            continue
+        if allowed is not None and cn not in allowed:
+            continue
+        cur_dec = clean_str(row.get("決定事項", ""))
+        if not cur_dec:
+            continue
+        updates[cn] = {
+            "sku": clean_str(row.get("品番", "")) or cn,
+            "prev_dec": cur_dec,
+            "dec": "",
+            "updated_at": str(updated_at or ""),
+            "updated_by": str(updated_by or "staff"),
+        }
+    return updates
 
 
 _SM_KAKUHO_MEM_CACHE: dict = {}
@@ -1249,8 +1372,10 @@ def build_procurement_data(main_src, kakuho_src, inv_sources, cost_by_code, sale
     y_totals, yayoi_detail, yayoi_rank, yayoi_search = build_yayoi_maps(df_yayoi)
     if not df_yayoi.empty:
         pass  # Excel priority
-    dept_weights = compute_dept_weights(sales_df, df_yayoi, df_main["品番_正規化"].unique())
-    df_main = allocate_dept_order_points(df_main, dept_weights)
+    dept_breakdown = _compute_dept_weight_breakdown(sales_df, df_yayoi, df_main["品番_正規化"].unique())
+    dept_weights = {c: (w1_n + w_c, w2) for c, (w1_n, w2, w_c) in dept_breakdown.items()}
+    dept1_coop_weights = {c: w_c for c, (_, _, w_c) in dept_breakdown.items() if w_c > 0}
+    df_main = allocate_dept_order_points(df_main, dept_weights, dept1_excluded_weights=dept1_coop_weights)
     df_main = apply_shared_edits(df_main, shared_edits)
     df_main = recompute_stock_flags(df_main)
 
@@ -1338,7 +1463,7 @@ _GDRIVE_FETCHER = None
 def _get_gdrive_fetcher(st):
     global _GDRIVE_FETCHER
     if _GDRIVE_FETCHER is None:
-        @st.cache_data(ttl=900, show_spinner=False)
+        @st.cache_data(ttl=600, show_spinner=False, max_entries=2)
         def _fetch_gdrive_file(keyword: str, exact_name: str):
             import io, json, os, tempfile
             if os.name == "nt":
@@ -1417,7 +1542,7 @@ _PROC_EDITS_LOADER = None
 def _get_proc_edits_loader(st):
     global _PROC_EDITS_LOADER
     if _PROC_EDITS_LOADER is None:
-        @st.cache_data(ttl=30, show_spinner=False)
+        @st.cache_data(ttl=30, show_spinner=False, max_entries=2)
         def _load_edits(_load_fn, nonce: int):
             if _load_fn is None:
                 return {}
@@ -1506,7 +1631,7 @@ def _format_mobile_kakuho_summary(yayoi_rank_rows=None, yayoi_detail_rows=None, 
     return text
 
 
-def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> None:
+def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "", client_safe_mode: bool = False) -> None:
     """iPhone 12 mini (375px) 向けの超軽量・発注検討カードビュー（WebSocket 負荷を数MB→数KBへ削減）"""
     import html as _html
 
@@ -1640,7 +1765,9 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
         sku = _html.escape(sku_raw)
         name = _html.escape(str(r.get("商品区分", "") or "").strip())
         center = _html.escape(str(r.get("商品センター", "") or "").strip())
-        stock_v = to_int(r.get("在庫数_ロジザード", 0))
+        stock_v = max(0, to_int(r.get("在庫数_ロジザード", 0)))
+        good_v = max(0, to_int(r.get("良品在庫_ロジザード", stock_v)))
+        uninsp_v = max(0, to_int(r.get("未検在庫_ロジザード", 0)))
         inc_v = to_int(r.get("入荷予定数_ロジザード", 0))
         ndate_v = _html.escape(str(r.get("入荷予定日_ロジザード", "") or "").strip() or "-")
         kk_v = to_int(r.get("在庫確保_弥生", 0))
@@ -1649,7 +1776,7 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
         dec_v = _html.escape(str(r.get("決定事項", "") or "").strip())
         pdec_v = _html.escape(str(r.get("前回決定事項", "") or "").strip())
         odate_v = _html.escape(str(r.get("発注日", "") or "").strip())
-        kk_summary_txt = _format_mobile_kakuho_summary(
+        kk_summary_txt = "" if client_safe_mode else _format_mobile_kakuho_summary(
             y_rank_map.get(norm_sku),
             y_det_map.get(norm_sku),
             max_items=4,
@@ -1688,7 +1815,7 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
             f"<span style='background:{flag_bg}; color:#ffffff; font-size:11.5px; font-weight:800; padding:3px 8px; border-radius:999px; white-space:nowrap;'>{flag_txt}</span>"
             f"</div>"
             f"<div style='display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:7px; font-size:12px;'>"
-            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px;'>🏭 ロジ在庫: <b>{stock_v:,}</b></div>"
+            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px; line-height:1.35;'>🏭 良品: <b>{good_v:,}</b><br><span style='color:{'#b45309' if uninsp_v > 0 else '#64748b'};'>📦 未検: <b>{uninsp_v:,}</b></span></div>"
             f"<div style='background:#eff6ff; border-radius:6px; padding:4px 7px;'>🚢 入荷: <b>{inc_v:,}</b>（{ndate_v}）</div>"
             f"<div style='background:#f0fdf4; border-radius:6px; padding:4px 7px;'>✅ 入荷後フリー: <b>{free_v:,}</b></div>"
             f"<div style='background:{kk_box_bg}; border-radius:6px; padding:4px 7px;'>🔒 弥生在庫確保: <b style='color:{kk_val_col};'>{kk_v:,}</b></div>"
@@ -1715,6 +1842,7 @@ def render_procurement_view(ctx: dict) -> None:
     import streamlit.components.v1 as components
 
     is_mobile_view = bool(ctx.get("is_mobile_view", False))
+    client_safe_mode = bool(ctx.get("client_safe_mode", False))
     builder = _get_cached_builder(st)
     inv_files = ctx.get("inv_files") or ((None, 0),) * 4
     (p_ao, _), (p_ng, _), (p_kk, _), (p_hc, _) = inv_files
@@ -1774,7 +1902,7 @@ def render_procurement_view(ctx: dict) -> None:
     save_edits_fn = ctx.get("save_proc_edits_fn")
     edits_nonce = int(st.session_state.get("_proc_edits_nonce", 0))
     shared_edits = _get_proc_edits_loader(st)(load_edits_fn, edits_nonce) if load_edits_fn else {}
-    sig = (_src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
+    sig = ("t_col_good_uninsp_v4_coop_excl", _src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
            tuple(_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)),
            len(sales_df) if sales_df is not None else 0, _max_dt, len(cost))
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
@@ -1807,37 +1935,38 @@ def render_procurement_view(ctx: dict) -> None:
     # ★ スマホ表示時は数MBのPC用巨大HTMLを送らず、超軽量カードビューを描画して WebSocket エラーを根絶
     if is_mobile_view:
         _jump_sku_mob = str(st.session_state.pop("_jump_proc_sku", "") or "").strip()
-        _render_mobile_procurement_cards(st, data, jump_sku_q=_jump_sku_mob)
+        _render_mobile_procurement_cards(st, data, jump_sku_q=_jump_sku_mob, client_safe_mode=client_safe_mode)
         return
 
     s = data["summary"]
+    _gp_cap_part = "" if client_safe_mode else f"👑 総粗利(原価登録済のみ): **¥{s['total_gross_profit']:,}** ｜ "
     st.caption(
         f"📦 在庫元: **{data['inventory_source']}** ｜ 📑 確保元(表示のみ): **{data['yayoi_label']}** ({data['yayoi_rows']:,}行) ｜ "
         f"🔥 売上: **既存の売上データ**（〜{data['stats']['this_w_end'] or '未取得'}） ｜ "
-        f"👑 総粗利(原価登録済のみ): **¥{s['total_gross_profit']:,}** ｜ 🚨 要発注: **{s['need_order']:,}** 件"
+        f"{_gp_cap_part}🚨 要発注: **{s['need_order']:,}** 件"
     )
     _sm_miss_df = data.get("smaregi_missing_df")
-    if isinstance(_sm_miss_df, pd.DataFrame) and not _sm_miss_df.empty:
+    if (not client_safe_mode) and isinstance(_sm_miss_df, pd.DataFrame) and not _sm_miss_df.empty:
         _miss_n_sku = int(_sm_miss_df["商品コード"].nunique()) if "商品コード" in _sm_miss_df.columns else len(_sm_miss_df)
         with st.expander(f"⚠️ 発注検討表に掲載されていない品番のスマレジ在庫確保（{_miss_n_sku}品番 / {len(_sm_miss_df)}明細・見落とし防止）", expanded=False):
             st.caption("発注検討表Excelのマスターに未掲載のため下の表には表示されませんが、スマレジ在庫確保フォルダに入っている注文です。")
             st.dataframe(_sm_miss_df, use_container_width=True, hide_index=True)
-    if s["cost_missing_count"] > 0:
-        st.warning(
-            f"⚠️ 原価が 0円／未登録の品番が **{s['cost_missing_count']:,}** 件あります"
-            f"（うち今期売上あり **{s['cost_missing_sold_count']:,}** 件）。一覧には残しますが、粗利・粗利率・ABCランクの集計からは除外しています。"
-        )
     if s["dup_code_rows"] > 0:
         st.caption(f"ℹ️ マスター重複品番: {s['dup_code_rows']:,} 行（総粗利は重複除外済）")
     if not inv_srcs:
         st.info("ℹ️ ロジザード在庫CSVが未検出のため、在庫・入荷・確保は発注検討表Excelの貼付値（参考）を表示しています。")
 
     # --- Direct Table Save & Share (Google Drive) ---
+    _rollover_msg = str(st.session_state.pop("_proc_rollover_msg", "") or "").strip()
+    if _rollover_msg:
+        st.success(_rollover_msg)
     n_saved = len(shared_edits) if isinstance(shared_edits, dict) else 0
-    _bar1, _bar2 = st.columns([3.2, 1.2])
+    _dec_col_s = data["m_df"]["決定事項"].map(clean_str) if "決定事項" in data["m_df"].columns else pd.Series("", index=data["m_df"].index)
+    n_has_dec = int(_dec_col_s.ne("").sum())
+    _bar1, _bar2, _bar3 = st.columns([2.5, 1.35, 1.15])
     with _bar1:
         st.caption(
-            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力し、「💾 入力を保存・全員共有」ボタン（または Ctrl+S）を押すとまとめて Googleドライブ保存＆全員共有されます（現在 {n_saved} 品番共有済み）"
+            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力（各行の `◀` で前回へ移し替え可）し、「💾 入力を保存・全員共有」ボタン（または Ctrl+S）で Googleドライブ保存＆全員共有されます（現在 {n_saved} 品番共有済み）"
         )
     if not bool(st.session_state.get("_proc_last_save_ok", True)):
         _err_txt = str(st.session_state.get("_proc_last_save_err", "") or "Googleドライブへの書き込みに失敗しました")
@@ -1847,6 +1976,45 @@ def render_procurement_view(ctx: dict) -> None:
             f"※ 入力内容は画面の赤い「未保存」ボタンに保持されています。Googleドライブの `procurement_shared_edits.json` の編集権限（サービスアカウントが編集者になっているか）等を確認の上、再度「💾 入力を保存・全員共有」を押してください。"
         )
     with _bar2:
+        if save_edits_fn is not None:
+            with st.popover(f"◀ 決定事項→前回へ一括移し替え ({n_has_dec})"):
+                if n_has_dec <= 0:
+                    st.caption("現在、決定事項が入力されている品番はありません。")
+                else:
+                    st.caption(
+                        f"現在「決定事項」が入っている **{n_has_dec:,} 品番** を「前回決定事項」へ移し替え、決定事項欄を空欄にします。"
+                        "（決定事項が空欄の品番は、元の前回決定事項をそのまま残します）"
+                    )
+                    st.caption("※ 表に入力中の未保存内容がある場合は、先に右下の「💾 入力を保存・全員共有」を押してから実行してください。")
+                    if st.button("◀ 一括移し替えを実行して全員共有", type="primary", key="proc_rollover_all_dec_btn"):
+                        _jst_now = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
+                        _who = str(ctx.get("auth_role") or "staff")
+                        _roll_updates = build_rollover_decision_updates(
+                            data["m_df"], updated_at=_jst_now, updated_by=_who
+                        )
+                        if _roll_updates:
+                            _, _ok = save_edits_fn(sku_updates=_roll_updates)
+                            _get_err_fn = ctx.get("get_proc_save_err_fn")
+                            _save_err_msg = ""
+                            if not _ok:
+                                try:
+                                    _save_err_msg = str(_get_err_fn() or "") if callable(_get_err_fn) else ""
+                                except Exception:
+                                    _save_err_msg = ""
+                                if not _save_err_msg:
+                                    _save_err_msg = "Googleドライブへのアップロードが False を返しました"
+                            st.session_state["_proc_last_save_ok"] = bool(_ok)
+                            st.session_state["_proc_last_save_err"] = _save_err_msg
+                            if _ok:
+                                st.session_state["_proc_rollover_msg"] = (
+                                    f"✅ {len(_roll_updates):,} 品番の決定事項を「前回決定事項」へ移し替えて保存・全員共有しました。"
+                                )
+                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                            st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
+                            _get_proc_edits_loader(st).clear()
+                            _HTML_RENDER_CACHE.clear()
+                            st.rerun()
+    with _bar3:
         if save_edits_fn is not None and n_saved > 0 and ctx.get("auth_role") == "admin":
             with st.popover("🗑️ 共有メモを全件リセット"):
                 st.caption("会議後に新しい発注検討表Excelへ切り替える際に使います。")
@@ -1863,6 +2031,7 @@ def render_procurement_view(ctx: dict) -> None:
     _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
     _render_key = json.dumps(
         {
+            "v": "t_col_good_uninsp_v5_prev_dec",
             "main": _src_sig(main_src, "main"),
             "kk": _src_sig(kk_src, "kk"),
             "inv": [_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)],
@@ -1883,7 +2052,7 @@ def render_procurement_view(ctx: dict) -> None:
     _comp_ret = _proc_comp(
         html=_render_html_cached(_html_cache_key, data, initial_search=_jump_sku_q),
         render_key=_render_key,
-        height=740,
+        height=660,
         ack_save_id=str(st.session_state.get("_proc_last_save_id", "")),
         ack_ok=bool(st.session_state.get("_proc_last_save_ok", True)),
         ack_err=str(st.session_state.get("_proc_last_save_err", "")),
@@ -1907,7 +2076,7 @@ def render_procurement_view(ctx: dict) -> None:
                 _cn = normalize_code(_k)
                 if not _cn:
                     continue
-                _updates[_cn] = {
+                _upd_rec = {
                     "sku": clean_str(_v.get("sku") or _k),
                     "p1": to_int(_v.get("p1", 0)),
                     "p2": to_int(_v.get("p2", 0)),
@@ -1917,6 +2086,9 @@ def render_procurement_view(ctx: dict) -> None:
                     "updated_at": _jst_now,
                     "updated_by": _who,
                 }
+                if "prev_dec" in _v and _v.get("prev_dec") is not None:
+                    _upd_rec["prev_dec"] = clean_str(_v.get("prev_dec", ""))
+                _updates[_cn] = _upd_rec
             if _updates:
                 _, _ok = save_edits_fn(sku_updates=_updates)
                 _get_err_fn = ctx.get("get_proc_save_err_fn")
