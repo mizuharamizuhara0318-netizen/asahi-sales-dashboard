@@ -579,6 +579,7 @@ def render_instant_stock_chat_card(
     freshness_info=None,
     render_universal_table_fn=None,
     is_mobile_view=False,
+    client_safe_mode=False,
 ):
     """
     指定SKU群（1品番〜複数品番）の「5秒即答 在庫チャットカード」を描画する。
@@ -754,11 +755,17 @@ def render_instant_stock_chat_card(
     active_k_df = _extract_yayoi_kakuho_df(yayoi_kakuho_df, [active_sk], jan_title_dict=jan_title_dict)
     kk_brk = split_kakuho_breakdown_for_sku(active_k_df, active_sk, total_kakuho_qty=tot_kakuho_disp)
     _sm_dept_cmp = format_smaregi_dept_breakdown_text(kk_brk, compact=True)
-    if kk_brk["smaregi_qty"] > 0:
+    if client_safe_mode:
+        kakuho_box_title = "③ 🔒 在庫確保数"
+        kakuho_sub_hint = "🕶️ 商談モード中（他社名非表示）"
+        kakuho_formula_lbl = f"在庫確保 {tot_kakuho_disp:,}"
+        kakuho_num_cls = ""
+    elif kk_brk["smaregi_qty"] > 0:
         kakuho_box_title = "③ 🔒 在庫確保数"
         _sm_sub_d = f"({_sm_dept_cmp})" if _sm_dept_cmp else ""
         kakuho_sub_hint = f"弥生 {kk_brk['yayoi_only_qty']:,} / スマレジ {kk_brk['smaregi_qty']:,}{_sm_sub_d}（{len(active_k_df)}件・詳細）"
         kakuho_formula_lbl = f"在庫確保 {tot_kakuho_disp:,}（弥生{kk_brk['yayoi_only_qty']:,}+スマレジ{kk_brk['smaregi_qty']:,}{_sm_sub_d}）"
+        kakuho_num_cls = "kakuho-click-num" if (tot_kakuho_disp > 0 or not active_k_df.empty) else ""
     else:
         kakuho_box_title = "③ 🔒 在庫確保数"
         kakuho_sub_hint = (
@@ -767,7 +774,7 @@ def render_instant_stock_chat_card(
             else "🔍 クリックで確保明細を確認（0件）"
         )
         kakuho_formula_lbl = f"在庫確保 {tot_kakuho_disp:,}"
-    kakuho_num_cls = "kakuho-click-num" if (tot_kakuho_disp > 0 or not active_k_df.empty) else ""
+        kakuho_num_cls = "kakuho-click-num" if (tot_kakuho_disp > 0 or not active_k_df.empty) else ""
     safe_attr_sku = _esc_1line(active_sk).replace('"', '&quot;')
 
     _mob_wrap_cls = "stk-mob" if is_mobile_view else ""
@@ -833,19 +840,22 @@ def render_instant_stock_chat_card(
         _click_ts = _card_click.get("ts")
         if _click_ts and st.session_state.get("_last_stk_card_kakuho_ts") != _click_ts:
             st.session_state["_last_stk_card_kakuho_ts"] = _click_ts
-            _show_yayoi_kakuho_popup(
-                active_sk,
-                info["name"],
-                active_k_df,
-                tot_kakuho_disp,
-                all_kakuho_df=sub_k_df,
-                all_skus=skus,
-                render_universal_table_fn=render_universal_table_fn,
-                is_mobile_view=is_mobile_view,
-            )
+            if client_safe_mode:
+                st.info("🕶️ 商談モードONのため、他社名を含む在庫確保明細は非表示にしています。")
+            else:
+                _show_yayoi_kakuho_popup(
+                    active_sk,
+                    info["name"],
+                    active_k_df,
+                    tot_kakuho_disp,
+                    all_kakuho_df=sub_k_df,
+                    all_skus=skus,
+                    render_universal_table_fn=render_universal_table_fn,
+                    is_mobile_view=is_mobile_view,
+                )
 
-    # 対策①：弥生確保 ⇄ スマレジ発送待ち かぶり注意警告（安全側表示）
-    if ov_qty > 0:
+    # 対策①：弥生確保 ⇄ スマレジ発送待ち かぶり注意警告（安全側表示 ※商談モード時は他社名保護のため非表示）
+    if (not client_safe_mode) and ov_qty > 0:
         ov_summary = " ／ ".join(
             f"{x['得意先名']}（弥生確保 {x['弥生確保']:,}個 ⇄ スマレジ発送待ち {x['スマレジ発送待ち']:,}個）"
             for x in ov_list
@@ -855,8 +865,8 @@ def render_instant_stock_chat_card(
             f"同一案件なら二重引きのため、実質フリー在庫は **＋{ov_qty:,}個（計 {disp_free + ov_qty:,}個）** です。"
         )
 
-    # 移行期ガード：弥生確保 ⇄ スマレジ在庫確保フォルダ 二重確保警告
-    if ov_kk_qty > 0:
+    # 移行期ガード：弥生確保 ⇄ スマレジ在庫確保フォルダ 二重確保警告（※商談モード時は非表示）
+    if (not client_safe_mode) and ov_kk_qty > 0:
         ov_kk_summary = " ／ ".join(
             f"{x['得意先名']}（弥生確保 {x['弥生確保']:,}個 ⇄ スマレジ在庫確保 {x['スマレジ在庫確保']:,}個）"
             for x in ov_kk_list
@@ -866,8 +876,8 @@ def render_instant_stock_chat_card(
             f"同一案件なら二重引きのため、実質フリー在庫は **＋{ov_kk_qty:,}個（計 {disp_free + ov_kk_qty:,}個）** です。"
         )
 
-    # 長期放置・期日超過のスマレジ在庫確保アラート
-    if kk_brk["stale_count"] > 0:
+    # 長期放置・期日超過のスマレジ在庫確保アラート（※商談モード時は非表示）
+    if (not client_safe_mode) and kk_brk["stale_count"] > 0:
         _st_summary = " ／ ".join(
             f"{x['得意先名']}（{x['数量']:,}個・{x['理由']}）" for x in kk_brk["stale_items"][:4]
         )
@@ -966,7 +976,10 @@ def render_instant_stock_chat_card(
     cust_reply, int_memo = build_stock_quick_reply_and_internal_memo(
         info, customer_name=customer_name, unit_price=unit_price, staff_name=staff_name
     )
-    if is_mobile_view:
+    if client_safe_mode:
+        with st.expander("✉️ お客様返信文（社外秘マスク済）を開く", expanded=False):
+            st.code(cust_reply, language="text")
+    elif is_mobile_view:
         with st.expander("✉️ お客様返信文 ＆ 社内確保依頼メモを開く", expanded=False):
             ex1, ex2 = st.tabs([
                 "✉️ お客様返信文（社外秘マスク済）",
@@ -996,6 +1009,7 @@ def render_clickable_inventory_table_with_kakuho_popup(
     max_h=340,
     comp_key="ai_inv_tbl_kakuho",
     is_mobile_view=False,
+    client_safe_mode=False,
 ):
     """
     ヒット品番の在庫・発注検討一覧表を描画し、「弥生確保数」列の数値（>0）をクリックすると
@@ -1034,7 +1048,7 @@ def render_clickable_inventory_table_with_kakuho_popup(
             num_int = int(round(float(val))) if _is_fin_num else 0
             if _is_fin_num and c not in center_cols:
                 val_str = f"{num_int:+,}" if c in signed_cols else f"{num_int:,}"
-            if c in ("弥生確保数", "在庫確保数") and row_sku and _is_fin_num and num_int > 0:
+            if (not client_safe_mode) and c in ("弥生確保数", "在庫確保数") and row_sku and _is_fin_num and num_int > 0:
                 safe_sk = _esc_1line(row_sku).replace('"', '&quot;')
                 cells.append(
                     f"<td style='text-align:right; {w_style}'>"
