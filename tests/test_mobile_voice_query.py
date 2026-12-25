@@ -313,6 +313,53 @@ class TestMobileVoiceQuery(unittest.TestCase):
         self.assertEqual(len(quick_items), 5)
         self.assertIn("🏢 得意先別ランキング", [m for _, m in quick_items])
 
+    def test_phase1_ui_wave1_theme_and_sidebar_and_staff_health_bar(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        cfg_txt = root.joinpath(".streamlit", "config.toml").read_text(encoding="utf-8")
+        self.assertIn('primaryColor = "#2563eb"', cfg_txt)
+
+        app_src = root.joinpath("app.py").read_text(encoding="utf-8")
+        self.assertIn("var DELAY_MS = 30000;", app_src)
+        self.assertIn('key="sb_auto_close_10s_toggle"', app_src)
+        self.assertIn("30秒でサイドバーを自動収納", app_src)
+        self.assertIn("asahi-danger-btn-marker", app_src)
+        self.assertIn("def _render_mobile_other_views_footer(", app_src)
+        self.assertIn("def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=\"\", is_staff_role=False):", app_src)
+
+        # build_sync_health_bar_html のスタッフ向けトークンピル非表示（7日以内のみ警告）ロジック単体検証
+        import ast
+        from datetime import datetime, timedelta
+
+        tree = ast.parse(app_src)
+        fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_sync_health_bar_html")
+        fn_node.decorator_list = []
+        ns = {
+            "datetime": datetime,
+            "timedelta": timedelta,
+            "pd": pd,
+            "os": __import__("os"),
+            "glob": __import__("glob"),
+            "BASE_SHARE": "__nonexistent_share__",
+            "AMZ_SHIP_CACHE_DIR": "__nonexistent_cache__",
+            "_now_jst_safe": lambda: datetime(2026, 12, 25, 10, 30, 0),
+            "_read_b2b_cache_updated_at_fast": lambda: ("2026/12/25 10:20:00", 0.0),
+            "_read_b2b_token_remaining_days": lambda: (60, "file"),
+        }
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<test_health>", "exec"), ns)
+        fn = ns["build_sync_health_bar_html"]
+
+        html_admin = fn(datetime(2026, 12, 24), 0, 0, is_staff_role=False)
+        html_staff_ok = fn(datetime(2026, 12, 24), 0, 0, is_staff_role=True)
+        self.assertIn("トークン残: 60日", html_admin)
+        self.assertNotIn("トークン残", html_staff_ok)
+
+        # 残り5日（7日以内）はスタッフにも警告表示されること
+        ns["_read_b2b_token_remaining_days"] = lambda: (5, "file")
+        html_staff_warn = fn(datetime(2026, 12, 24), 0, 0, is_staff_role=True)
+        self.assertIn("トークン残: 5日", html_staff_warn)
+
 
 if __name__ == "__main__":
     unittest.main()
