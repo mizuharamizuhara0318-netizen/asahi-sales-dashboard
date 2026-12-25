@@ -17,6 +17,7 @@ import openpyxl
 from core.oem_data_loader import (
     DUMMY_CATALOG,
     DUMMY_COMPANIES,
+    apply_set_comparison_qty_edits,
     build_real_oem_dataset,
     calc_set_metrics,
     check_cloud_real_data_policy,
@@ -363,6 +364,23 @@ class TestOemNaturalInputAndPlanCompare(unittest.TestCase):
         self.assertTrue(dup["name"].startswith("B案："))
         self.assertNotEqual(dup["id"], src["id"])
         self.assertEqual(dup["items"], src["items"])
+
+        # 見比べ表での個数変更（0で削除、1→3で変更、未収録→2で追加）
+        sets_pair = [
+            {"id": "A", "name": "A案", "items": [{"sku": "DMY-LT02", "qty": 1}, {"sku": "DMY-HY01", "qty": 1}]},
+            {"id": "B", "name": "B案", "items": [{"sku": "DMY-LT02", "qty": 1}]},
+        ]
+        changed = apply_set_comparison_qty_edits(
+            sets_pair,
+            {"A案": "A", "B案": "B"},
+            [
+                {"品番": "DMY-LT02", "A案": 0, "B案": 3},
+                {"品番": "DMY-HY01", "A案": 1, "B案": 2},
+            ],
+        )
+        self.assertTrue(changed)
+        self.assertEqual(sets_pair[0]["items"], [{"sku": "DMY-HY01", "qty": 1}])
+        self.assertEqual(sets_pair[1]["items"], [{"sku": "DMY-LT02", "qty": 3}, {"sku": "DMY-HY01", "qty": 2}])
 
     def test_parse_natural_bom_text_and_duplicate(self):
         base = DEFAULT_BOM_PLANS[0]  # 50回高品質(凝固剤A・処理袋A・フルカラー箱)

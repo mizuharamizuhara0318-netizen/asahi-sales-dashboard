@@ -30,6 +30,7 @@ from core.oem_data_loader import (
     DISASTER_CATEGORIES,
     PACKAGING_PRESETS,
     USAGE_TAGS_ALL,
+    apply_set_comparison_qty_edits,
     build_dummy_oem_dataset,
     build_real_oem_dataset,
     calc_set_metrics,
@@ -838,14 +839,31 @@ def _run_oem_app():
             f"🏢 **選択中の見積先：{cur_company['name']}**（{cur_company['rank']}）｜ {cur_company['memo']}"
         )
 
-        # 社内モードを「編集＆言葉入力」と「A案・B案・C案 見比べ（原価・粗利・中身差分）」の2タブ構成に
-        in_tab_edit, in_tab_cmp = st.tabs([
-            "🧩 セット編集 ＆ 💬 言葉入力",
-            f"⚖️ A案・B案・C案 見比べ（現在 {len(st.session_state['oem_sets'])}案）",
-        ])
+        # 社内モードの2画面切替（ボタン制御なので見比べカードから1クリックで編集へジャンプ可能！）
+        st.session_state.setdefault("oem_in_subview", "edit")
+        st.session_state.setdefault("oem_cmp_ed_ver", 0)
+        sv1, sv2 = st.columns(2)
+        with sv1:
+            if st.button(
+                "🧩 セット編集 ＆ 💬 言葉入力",
+                type="primary" if st.session_state["oem_in_subview"] == "edit" else "secondary",
+                use_container_width=True,
+                key="oem_subview_btn_edit",
+            ):
+                st.session_state["oem_in_subview"] = "edit"
+                st.rerun()
+        with sv2:
+            if st.button(
+                f"⚖️ A案・B案・C案 見比べ（現在 {len(st.session_state['oem_sets'])}案）",
+                type="primary" if st.session_state["oem_in_subview"] == "compare" else "secondary",
+                use_container_width=True,
+                key="oem_subview_btn_cmp",
+            ):
+                st.session_state["oem_in_subview"] = "compare"
+                st.rerun()
 
-        with in_tab_cmp:
-            st.caption("作成した A案・B案・C案 を横に並べて、売価・原価・粗利・在庫・構成品の差分を一目で比較できます。")
+        if st.session_state["oem_in_subview"] == "compare":
+            st.caption("A案・B案・C案を横並び比較できます。カード下の **「✏️ この案を編集」** でその案へ即移動、下の比較表では**個数を直接クリックしてリアルタイム編集（0で削除）**できます。")
             all_set_labels = {
                 s["id"]: f"¥{calc_set_metrics(s, cur_company, catalog_map, target_margin=target_margin_cur, order_qty=order_qty_cur, rank_price_map=rank_price_map)['price']:,}｜{s['name']}"
                 for s in st.session_state["oem_sets"]
@@ -860,7 +878,7 @@ def _run_oem_app():
             )
             picked_in = [s for s in st.session_state["oem_sets"] if s["id"] in pick_in_ids]
             if len(picked_in) < 2:
-                st.info("見比べたい案を2つ以上選んでください（「🧩 セット編集」の **📋 複製して別案を作る** でB案・C案をすぐ増やせます）。")
+                st.info("見比べたい案を2つ以上選んでください（「🧩 セット編集」の **📋 今の案を複製して別案作成** でB案・C案をすぐ増やせます）。")
             else:
                 in_metrics = [
                     (ps, calc_set_metrics(
@@ -873,13 +891,16 @@ def _run_oem_app():
                 base_m = in_metrics[0][1]
                 ic_cols = st.columns(len(in_metrics))
                 in_col_labels = []
+                col_to_plan_id = {}
                 used_in_lbl = set()
                 summary_rows_in = []
                 for idx_im, (ps, pm) in enumerate(in_metrics):
-                    base_l = f"{ps['name'][:11]} (¥{pm['price']:,})"
+                    # 編集テーブルの列名は価格変動に左右されない安定ラベルにする
+                    base_l = f"{ps['name'][:14]}"
                     c_lbl = base_l if base_l not in used_in_lbl else f"{base_l} #{idx_im + 1}"
                     used_in_lbl.add(c_lbl)
                     in_col_labels.append(c_lbl)
+                    col_to_plan_id[c_lbl] = ps["id"]
 
                     dp = pm["price"] - base_m["price"]
                     dc = pm["total_cost"] - base_m["total_cost"]
@@ -905,7 +926,7 @@ def _run_oem_app():
                     with ic_cols[idx_im]:
                         st.markdown(
                             f'<div style="background:#ffffff; border:2px solid {"#ea580c" if ps["id"] == active_set["id"] else "#cbd5e1"}; '
-                            f'border-radius:10px; padding:10px 12px; margin-bottom:8px;">'
+                            f'border-radius:10px; padding:10px 12px; margin-bottom:6px;">'
                             f'<div style="font-size:13px; font-weight:900; color:#0f172a;">{_html.escape(ps["name"])}</div>'
                             f'<div style="font-size:21px; font-weight:900; color:#0c4a6e; margin:4px 0 2px 0;">¥{pm["price"]:,} <span style="font-size:11px;">({ship_s})</span></div>'
                             f'<div style="font-size:12px; color:#475569;">総原価 <b>¥{pm["total_cost"]:,}</b>（商品¥{pm["goods_cost"]:,}＋諸掛¥{pm["overhead_cost"]:,}）</div>'
@@ -918,6 +939,25 @@ def _run_oem_app():
                             f'</div>',
                             unsafe_allow_html=True,
                         )
+                        ca1, ca2 = st.columns([1.6, 0.9])
+                        with ca1:
+                            if st.button(
+                                "✏️ この案を編集",
+                                key=f"cmp_edit_set_{ps['id']}",
+                                type="primary" if ps["id"] == active_set["id"] else "secondary",
+                                use_container_width=True,
+                            ):
+                                st.session_state["oem_active_id"] = ps["id"]
+                                st.session_state["oem_in_subview"] = "edit"
+                                st.rerun()
+                        with ca2:
+                            if st.button("📋 複製", key=f"cmp_dup_set_{ps['id']}", use_container_width=True):
+                                dup_c = make_duplicated_set_plan(ps, st.session_state["oem_sets"])
+                                st.session_state["oem_sets"].append(dup_c)
+                                st.session_state["oem_active_id"] = dup_c["id"]
+                                save_json_safe(sets_json_path, st.session_state["oem_sets"])
+                                st.rerun()
+
                     summary_rows_in.append({
                         "案名": ps["name"],
                         "販売金額": f"¥{pm['price']:,}",
@@ -954,19 +994,78 @@ def _run_oem_app():
                     }
                     qtys_in = []
                     for (ps, _pm), clbl in zip(in_metrics, in_col_labels):
-                        hq = sum(x["qty"] for x in ps["items"] if x["sku"] == sk)
+                        hq = sum(int(x["qty"]) for x in ps["items"] if x["sku"] == sk)
                         qtys_in.append(hq)
-                        row_d[clbl] = f"◎ {hq}個 (¥{u_sell_d * hq:,})" if hq > 0 else "—"
+                        row_d[clbl] = hq
                     if only_diff_in and len(set(qtys_in)) <= 1:
                         continue
                     diff_rows_in.append(row_d)
-                st.markdown("###### 🔍 構成品の差分比較（どの案に何が入っているか）")
-                if diff_rows_in:
-                    st.dataframe(pd.DataFrame(diff_rows_in), use_container_width=True, hide_index=True)
-                else:
-                    st.info("選択した案の構成品はすべて同じです。")
 
-        with in_tab_edit:
+                st.markdown("###### ✏️ 構成品の差分比較（各案の個数を直接クリックして変更OK・`0`で削除→即時再計算）")
+                if diff_rows_in:
+                    col_cfg_cmp = {
+                        clbl: st.column_config.NumberColumn(
+                            clbl,
+                            min_value=0,
+                            max_value=999,
+                            step=1,
+                            format="%d個",
+                            help="0にするとその案から削除、1以上で個数変更・追加されます",
+                        )
+                        for clbl in in_col_labels
+                    }
+                    ed_sig = f"{'_'.join(col_to_plan_id.values())}_{only_diff_in}_{st.session_state['oem_cmp_ed_ver']}"
+                    edited_cmp_df = st.data_editor(
+                        pd.DataFrame(diff_rows_in),
+                        disabled=["カテゴリ", "品番", "商品名", "原価/売価"],
+                        column_config=col_cfg_cmp,
+                        hide_index=True,
+                        use_container_width=True,
+                        key=f"oem_in_cmp_editor_{ed_sig}",
+                    )
+                    if apply_set_comparison_qty_edits(
+                        st.session_state["oem_sets"],
+                        col_to_plan_id,
+                        edited_cmp_df.to_dict("records"),
+                    ):
+                        st.session_state["oem_cmp_ed_ver"] += 1
+                        save_json_safe(sets_json_path, st.session_state["oem_sets"])
+                        st.rerun()
+                else:
+                    st.info("選択した案の構成品はすべて同じです（または未登録です）。")
+
+                # 見比べ画面のまま新しい商品を任意の案へ追加できるクイックバー
+                st.markdown("###### ➕ 見比べ画面のまま商品を追加")
+                qa1, qa2, qa3, qa4 = st.columns([2.2, 1.3, 0.55, 0.75])
+                with qa1:
+                    all_skus_cmp = [it["sku"] for it in catalog_all]
+                    qa_sku = _safe_selectbox(
+                        "追加する商品",
+                        all_skus_cmp,
+                        format_func=lambda sk: f"{sk}｜{catalog_map[sk]['name'][:24]}（売¥{get_company_unit_price(catalog_map[sk], cur_company, rank_price_map=rank_price_map)[0]:,}/原¥{catalog_map[sk]['cost']:,}）",
+                        label_visibility="collapsed",
+                        key="oem_cmp_quick_add_sku",
+                    )
+                with qa2:
+                    qa_target_pid = st.selectbox(
+                        "追加先の案",
+                        [ps["id"] for ps, _ in in_metrics],
+                        format_func=lambda pid: next((ps["name"] for ps, _ in in_metrics if ps["id"] == pid), pid),
+                        label_visibility="collapsed",
+                        key="oem_cmp_quick_add_plan",
+                    )
+                with qa3:
+                    qa_qty = st.number_input("個数", min_value=1, max_value=100, value=1, step=1, label_visibility="collapsed", key="oem_cmp_quick_add_qty")
+                with qa4:
+                    if st.button("➕ 追加", type="primary", use_container_width=True, key="oem_cmp_quick_add_btn"):
+                        tgt_p = next((s for s in st.session_state["oem_sets"] if s["id"] == qa_target_pid), None)
+                        if tgt_p is not None:
+                            _add_sku_to_set(tgt_p, qa_sku, int(qa_qty))
+                            st.session_state["oem_cmp_ed_ver"] += 1
+                            save_json_safe(sets_json_path, st.session_state["oem_sets"])
+                            st.rerun()
+
+        else:
             # 案名編集 ＋ 1クリック「📋 複製して別案を作る」 ＋ 「➕ 空の新規案」 ＋ 削除バー
             pb1, pb2, pb3, pb4 = st.columns([2.0, 1.05, 0.9, 0.5])
             with pb1:
@@ -1711,13 +1810,29 @@ def _run_oem_app():
         # ---------- 5B. 社内・裏採算＆部材パズル編集モード ----------
         st.info("🧪 **部材組み合わせ（BOM試算）モード**｜現在ダミー部材マスター20種で試算中。言葉入力やA↔B差し替えで1個原価・ロット総粗利の変化を即確認できます。")
 
-        bom_tab_edit, bom_tab_cmp = st.tabs([
-            "🧪 部材編集 ＆ 💬 言葉入力",
-            f"⚖️ A案・B案・C案 見比べ（現在 {len(bom_plans)}案）",
-        ])
+        st.session_state.setdefault("oem_bom_subview", "edit")
+        bsv1, bsv2 = st.columns(2)
+        with bsv1:
+            if st.button(
+                "🧪 部材編集 ＆ 💬 言葉入力",
+                type="primary" if st.session_state["oem_bom_subview"] == "edit" else "secondary",
+                use_container_width=True,
+                key="oem_bom_subview_btn_edit",
+            ):
+                st.session_state["oem_bom_subview"] = "edit"
+                st.rerun()
+        with bsv2:
+            if st.button(
+                f"⚖️ A案・B案・C案 見比べ（現在 {len(bom_plans)}案）",
+                type="primary" if st.session_state["oem_bom_subview"] == "compare" else "secondary",
+                use_container_width=True,
+                key="oem_bom_subview_btn_cmp",
+            ):
+                st.session_state["oem_bom_subview"] = "compare"
+                st.rerun()
 
-        with bom_tab_cmp:
-            st.caption("A案・B案・C案の1個原価・1回原価・下代・粗利・採用部材の差分を横に並べて比較できます。")
+        if st.session_state["oem_bom_subview"] == "compare":
+            st.caption("A案・B案・C案の1個原価・1回原価・下代・粗利・採用部材の差分を横に並べて比較できます。カード下の **「✏️ この案を編集」** でそのまま編集画面へ切替できます。")
             bom_lbl_map = {
                 po["id"]: f"原¥{calc_bom_metrics(po, parts_map)['unit_cost_int']:,}→売¥{calc_bom_metrics(po, parts_map)['sell_price']:,}｜{po['name']}"
                 for po in bom_plans
@@ -1754,7 +1869,7 @@ def _run_oem_app():
                     with bc_cards[bi_c]:
                         st.markdown(
                             f'<div style="background:#ffffff; border:2px solid {"#ea580c" if po["id"] == plan["id"] else "#cbd5e1"}; '
-                            f'border-radius:10px; padding:10px 12px; margin-bottom:8px;">'
+                            f'border-radius:10px; padding:10px 12px; margin-bottom:6px;">'
                             f'<div style="font-size:13px; font-weight:900; color:#0f172a;">{_html.escape(po["name"])}</div>'
                             f'<div style="font-size:20px; font-weight:900; color:#0c4a6e; margin:4px 0 2px 0;">下代 ¥{pm["sell_price"]:,} <span style="font-size:11px;">({pm["use_count"]}回)</span></div>'
                             f'<div style="font-size:12px; color:#475569;">1個原価 <b>¥{pm["unit_cost_total"]:,.1f}</b>（1回 ¥{pm["cost_per_use"]:,.1f}）</div>'
@@ -1764,6 +1879,24 @@ def _run_oem_app():
                             f'</div>',
                             unsafe_allow_html=True,
                         )
+                        bca1, bca2 = st.columns([1.6, 0.9])
+                        with bca1:
+                            if st.button(
+                                "✏️ この案を編集",
+                                key=f"cmp_edit_bom_{po['id']}",
+                                type="primary" if po["id"] == plan["id"] else "secondary",
+                                use_container_width=True,
+                            ):
+                                st.session_state["oem_bom_active_id"] = po["id"]
+                                st.session_state["oem_bom_subview"] = "edit"
+                                st.rerun()
+                        with bca2:
+                            if st.button("📋 複製", key=f"cmp_dup_bom_{po['id']}", use_container_width=True):
+                                dup_bc = make_duplicated_bom_plan(po, bom_plans)
+                                bom_plans.append(dup_bc)
+                                st.session_state["oem_bom_active_id"] = dup_bc["id"]
+                                save_json_safe(bom_plans_json_path, bom_plans)
+                                st.rerun()
 
                 only_diff_bom = st.checkbox("🔍 案ごとの違いがある部材区分だけ表示", value=False, key="oem_bom_only_diff")
                 mat_rows = []
@@ -1784,7 +1917,7 @@ def _run_oem_app():
                 else:
                     st.info("選択した案の採用部材はすべて同じです。")
 
-        with bom_tab_edit:
+        else:
             # 案名編集 ＋ 1クリック「📋 B案として複製」 ＋ 案削除バー
             bb1, bb2, bb3 = st.columns([2.2, 1.15, 0.55])
             with bb1:

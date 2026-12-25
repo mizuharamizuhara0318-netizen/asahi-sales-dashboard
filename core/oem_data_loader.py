@@ -1830,3 +1830,51 @@ def make_duplicated_set_plan(src_set: dict, existing_sets: list[dict], custom_na
         "items": [dict(x) for x in src_set.get("items", [])],
         "memo": f"{src_set.get('name', '')} をベースに作成した比較案",
     }
+
+
+def apply_set_comparison_qty_edits(
+    sets_list: list[dict],
+    col_to_plan_id: dict[str, str],
+    edited_rows: list[dict],
+) -> bool:
+    """
+    見比べ画面の差分比較テーブル（st.data_editor）での個数変更を各セットへ反映する純粋関数。
+    - 0 に変更 → その案から該当SKUを削除
+    - 1以上に変更 → 既存SKUの個数を更新（未収録なら新規追加）
+    変更が1件でもあれば True を返す。
+    """
+    sets_by_id = {s["id"]: s for s in sets_list}
+    changed = False
+    for row in edited_rows:
+        sk = str(row.get("品番") or "").strip()
+        if not sk:
+            continue
+        for col_name, pid in col_to_plan_id.items():
+            target_set = sets_by_id.get(pid)
+            if target_set is None:
+                continue
+            raw_v = row.get(col_name, 0)
+            try:
+                new_q = max(0, int(round(float(raw_v)))) if (raw_v is not None and not (isinstance(raw_v, float) and math.isnan(raw_v))) else 0
+            except Exception:
+                new_q = 0
+            cur_items = target_set.get("items", [])
+            cur_q = sum(int(x.get("qty", 0)) for x in cur_items if x.get("sku") == sk)
+            if new_q == cur_q:
+                continue
+            changed = True
+            # 対象SKUの既存行を更新または削除
+            found = False
+            next_items = []
+            for it in cur_items:
+                if it.get("sku") == sk:
+                    if new_q > 0 and not found:
+                        next_items.append({**it, "qty": new_q})
+                        found = True
+                    # new_q == 0 や重複行は落とす
+                else:
+                    next_items.append(it)
+            if new_q > 0 and not found:
+                next_items.append({"sku": sk, "qty": new_q})
+            target_set["items"] = next_items
+    return changed
