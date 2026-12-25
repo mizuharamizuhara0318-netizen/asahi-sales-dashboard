@@ -1538,7 +1538,63 @@ def sync_oem_files_from_gdrive(
 # 10. 言葉入力（自然文解析）＆ A案・B案・C案 複製ヘルパー
 # ==========================================================
 _OEM_BUDGET_RE = re.compile(r"(?:予算|下代|売価|単価|目標価格|価格)\s*[:：]?\s*[¥￥]?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})\s*円?")
+_OEM_BARE_YEN_RE = re.compile(r"[¥￥]?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})\s*円(?:くらい|ぐらい|前後|程度|以内|まで|セット|台|の)?")
 _OEM_ORDER_QTY_RE = re.compile(r"(\d{1,3}(?:,\d{3})+|\d{1,6})\s*(?:セット|set|SET|組)")
+_OEM_ITEM_QTY_TAIL_RE = re.compile(r"(?:[×xX\*]\s*|[\s\u3000]*)(\d{1,4})\s*(?:個|本|枚|袋|箱|点|冊|パック|組)?\s*$")
+_OEM_NOISE_WORDS = (
+    "お願い", "お願いします", "してください", "ください", "作って", "つくって", "組んで", "くんで",
+    "入れて", "いれて", "追加", "見積", "見積もり", "見積り", "提案", "防災セット", "セット",
+    "オリジナル", "oem", "OEM", "くらい", "ぐらい", "前後", "程度", "以内", "まで", "向け",
+    "用", "で", "を", "に", "へ", "の", "から", "など", "とか", "です", "ます",
+)
+
+
+def _match_catalog_by_jp_keyword(phrase: str, catalog: list[dict], max_candidates: int = 8) -> list[dict]:
+    """日本語キーワード（例：『トイレ』『LEDライト』『防寒ブランケット』）から自社カタログ候補を検索"""
+    p_norm = unicodedata.normalize("NFKC", str(phrase or "")).strip()
+    if not p_norm:
+        return []
+    # 末尾の数量表記（「2個」「×3」など）を除いた語句で検索
+    p_core = re.sub(r"\s*(?:[×xX\*]\s*\d+|\d+\s*(?:個|本|枚|袋|箱|点|パック))\s*$", "", p_norm).strip()
+    for nw in _OEM_NOISE_WORDS:
+        if p_core == nw:
+            return []
+        if p_core.endswith(nw) and len(p_core) > len(nw) + 1:
+            p_core = p_core[:-len(nw)].strip()
+    p_core = re.sub(r"^[・･\-*●◆■□▶▷\s\u3000]+", "", p_core).strip()
+    if len(p_core) < 2:
+        return []
+
+    tokens = [t.lower() for t in re.split(r"[\s\u3000]+", p_core) if len(t) >= 1]
+    if not tokens:
+        return []
+
+    scored = []
+    p_low = p_core.lower()
+    for it in catalog:
+        sku_s = str(it.get("sku", "") or "")
+        nm_s = str(it.get("name", "") or "")
+        note_s = str(it.get("note", "") or "")
+        hay_nm = unicodedata.normalize("NFKC", f"{sku_s} {nm_s}").lower()
+        hay_all = unicodedata.normalize("NFKC", f"{sku_s} {nm_s} {note_s}").lower()
+        if all(t in hay_nm for t in tokens):
+            sc = 100
+            if p_low == sku_s.lower() or p_low == nm_s.lower():
+                sc += 50
+            elif p_low in nm_s.lower():
+                sc += 25
+        elif len(tokens) >= 1 and all(t in hay_all for t in tokens):
+            sc = 60
+        else:
+            continue
+        if it.get("is_core_oem"):
+            sc += 15
+        if (it.get("stock") or 0) > 0:
+            sc += 10
+        scored.append((-sc, len(nm_s), sku_s, it))
+
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in scored[:max_candidates]]
 
 
 def parse_oem_set_natural_text(
@@ -1547,8 +1603,9 @@ def parse_oem_set_natural_text(
     companies: list[dict],
 ) -> dict:
     """
-    ダッシュボード見積画面と同じ自然文解析（core.chat_datagen.parse_natural_order_or_price_text）を使い、
-    会社名・品番/JAN/商品名・個数・予算・希望セット数を一括抽出する純粋関数。
+    ダッシュボード見積画面と同じ自然文解析（core.chat_datagen.parse_natural_order_or_price_text）に加え、
+    個数なしの日本語キーワード（例：『3000円 トイレ、LEDライト、ブランケット』）でも
+    会社名・予算・希望セット数・商品候補を一括抽出する純粋関数。
     """
     from core.chat_datagen import parse_natural_order_or_price_text
 
@@ -1575,6 +1632,15 @@ def parse_oem_set_natural_text(
                 budget = bv
         except Exception:
             pass
+    if budget is None:
+        m_yen = _OEM_BARE_YEN_RE.search(norm_txt)
+        if m_yen:
+            try:
+                bv = int(m_yen.group(1).replace(",", ""))
+                if 300 <= bv <= 500000:
+                    budget = bv
+            except Exception:
+                pass
 
     order_qty = None
     m_oq = _OEM_ORDER_QTY_RE.search(norm_txt)
@@ -1588,6 +1654,7 @@ def parse_oem_set_natural_text(
 
     # 予算・希望セット数の記述を商品名誤認識から外すため前処理したコピーをパーサーへ渡す
     cleaned_for_parse = _OEM_BUDGET_RE.sub(" ", norm_txt)
+    cleaned_for_parse = _OEM_BARE_YEN_RE.sub(" ", cleaned_for_parse)
     cleaned_for_parse = _OEM_ORDER_QTY_RE.sub(" ", cleaned_for_parse)
 
     all_skus = [it["sku"] for it in catalog if it.get("sku")]
@@ -1621,7 +1688,6 @@ def parse_oem_set_natural_text(
         if nm in comp_name_to_id
     ]
 
-    # 商品名キーワードでの補完（品番が書かれていない「トイレ 1個、ライト 1個」等への配慮）
     items_out = []
     seen_skus = {}
     for it in (parsed.get("items") or []):
@@ -1634,17 +1700,93 @@ def parse_oem_set_natural_text(
             seen_skus[sk] = row
             items_out.append(row)
 
+    variant_choices = list(parsed.get("variant_choices") or [])
+    already_variant_bases = {str(vc.get("base_code", "")).lower() for vc in variant_choices}
+
+    # 品番・数量付き解析で拾えなかった日本語キーワード（例：『トイレ、ライト、ブランケット』『ABO-3500、マット』）も救済検索！
+    rem_text = cleaned_for_parse
+    # 既に品番一致したSKUや会社名は除去して未マッチ語句だけ抽出
+    for sk_done in seen_skus.keys():
+        rem_text = re.sub(re.escape(sk_done), " ", rem_text, flags=re.IGNORECASE)
+    for vc_done in variant_choices:
+        bc_done = str(vc_done.get("base_code") or "").strip()
+        if bc_done:
+            rem_text = re.sub(re.escape(bc_done), " ", rem_text, flags=re.IGNORECASE)
+    if matched_comp_name:
+        rem_text = rem_text.replace(matched_comp_name, " ")
+        short_c = re.sub(r"(?:株式会社|有限会社|合同会社|\(株\)|（株）|㈱|様|御中)", "", matched_comp_name).strip()
+        if len(short_c) >= 2:
+            rem_text = rem_text.replace(short_c, " ")
+    for cm in comp_matches[:3]:
+        short_c = re.sub(r"(?:株式会社|有限会社|合同会社|\(株\)|（株）|㈱|様|御中)", "", cm["name"]).strip()
+        if len(short_c) >= 2:
+            rem_text = rem_text.replace(short_c, " ")
+
+    # 改行・読点・カンマ・中黒・「と」「＋」「/」およびスペースで分割
+    chunks = [c.strip() for c in re.split(r"[\r\n、,，・＋+/／]+|(?<=[一-龥ぁ-んァ-ヶーa-zA-Z0-9])と(?=[一-龥ぁ-んァ-ヶーa-zA-Z0-9])", rem_text) if c.strip()]
+    expanded_chunks = []
+    for ch in chunks:
+        if len(chunks) == 1 and re.search(r"[\s\u3000]+", ch):
+            whole_hits = _match_catalog_by_jp_keyword(ch, catalog, max_candidates=8)
+            if whole_hits:
+                expanded_chunks.append(ch)
+            else:
+                expanded_chunks.extend([s.strip() for s in re.split(r"[\s\u3000]+", ch) if s.strip()])
+        else:
+            expanded_chunks.append(ch)
+
+    for ch in expanded_chunks:
+        qty_ch = 1
+        m_q = _OEM_ITEM_QTY_TAIL_RE.search(ch)
+        if m_q and re.search(r"(?:個|本|枚|袋|箱|点|冊|パック|組|[×xX\*])", ch[m_q.start():]):
+            try:
+                qty_ch = max(1, int(m_q.group(1)))
+            except Exception:
+                qty_ch = 1
+        hits = _match_catalog_by_jp_keyword(ch, catalog, max_candidates=8)
+        if len(hits) == 1:
+            sk = hits[0]["sku"]
+            if sk in seen_skus:
+                seen_skus[sk]["qty"] += qty_ch
+            else:
+                row = {"sku": sk, "qty": qty_ch}
+                seen_skus[sk] = row
+                items_out.append(row)
+        elif len(hits) >= 2:
+            base_lbl = ch[:18]
+            if base_lbl.lower() not in already_variant_bases:
+                already_variant_bases.add(base_lbl.lower())
+                variant_choices.append({
+                    "base_code": base_lbl,
+                    "candidates": [h["sku"] for h in hits],
+                    "qty": qty_ch,
+                    "price": None,
+                    "raw_line": ch,
+                })
+        elif not matched_comp_id and not comp_matches and len(ch) >= 2:
+            # 会社名の略称（例：『丸藤』『アスクル』等）でのフォールバック検出
+            ch_norm = _norm_comp_key(re.sub(r"(?:様|御中|向け|宛|用)$", "", ch))
+            if len(ch_norm) >= 2:
+                c_hits = [
+                    {"id": c["id"], "name": c["name"]}
+                    for c in companies
+                    if c.get("id") != "STD" and ch_norm in _norm_comp_key(c.get("name", ""))
+                ]
+                if len(c_hits) == 1:
+                    matched_comp_id = c_hits[0]["id"]
+                    matched_comp_name = c_hits[0]["name"]
+                elif 2 <= len(c_hits) <= 12:
+                    comp_matches = c_hits
+
     unresolved_final = []
-    for u_line in (parsed.get("unresolved_lines") or []):
-        u_clean = str(u_line or "").strip()
-        if not u_clean:
-            continue
-        # 社名・予算・セット数だけの行は未解決扱いから除外
-        if matched_comp_name and _norm_comp_key(u_clean) in _norm_comp_key(matched_comp_name):
-            continue
-        if len(u_clean) <= 1:
-            continue
-        unresolved_final.append(u_clean)
+    if not items_out and not variant_choices:
+        for u_line in (parsed.get("unresolved_lines") or []):
+            u_clean = str(u_line or "").strip()
+            if not u_clean or len(u_clean) <= 1:
+                continue
+            if matched_comp_name and _norm_comp_key(u_clean) in _norm_comp_key(matched_comp_name):
+                continue
+            unresolved_final.append(u_clean)
 
     return {
         "company_id": matched_comp_id,
@@ -1653,7 +1795,7 @@ def parse_oem_set_natural_text(
         "order_qty": order_qty,
         "budget": budget,
         "items": items_out,
-        "variant_choices": list(parsed.get("variant_choices") or []),
+        "variant_choices": variant_choices,
         "unresolved_lines": unresolved_final,
     }
 

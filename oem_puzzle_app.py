@@ -1012,8 +1012,12 @@ def _run_oem_app():
                     btn_nat_new = st.button("📋 新しい案（B案等）として作成", use_container_width=True, key="oem_nat_new_btn")
 
                 if btn_nat_rep or btn_nat_add or btn_nat_new:
-                    p_res = parse_oem_set_natural_text(nat_txt, catalog_all, companies_list)
-                    has_any = bool(
+                    if not str(nat_txt or "").strip():
+                        st.warning("入力欄に品番・商品名・会社名・予算などを入力してからボタンを押してください。")
+                        p_res = None
+                    else:
+                        p_res = parse_oem_set_natural_text(nat_txt, catalog_all, companies_list)
+                    has_any = bool(p_res) and bool(
                         p_res["items"]
                         or p_res["variant_choices"]
                         or p_res["company_id"]
@@ -1021,9 +1025,9 @@ def _run_oem_app():
                         or p_res["budget"]
                         or p_res["order_qty"]
                     )
-                    if not has_any:
-                        st.warning("会社名・品番・商品名・予算を読み取れませんでした。品番（例：`ABO-3500 1個`）や会社名を含めてお試しください。")
-                    else:
+                    if p_res is not None and not has_any:
+                        st.warning(f"「{nat_txt.strip()[:40]}」に一致する会社名・商品・予算が見つかりませんでした（例：`3000円 トイレ、ライト、ブランケット` や `ABO-3500 1個`）。")
+                    elif p_res is not None:
                         act_mode = "new" if btn_nat_new else ("replace" if btn_nat_rep else "append")
                         if p_res["order_qty"]:
                             st.session_state["oem_order_qty"] = int(p_res["order_qty"])
@@ -1091,20 +1095,23 @@ def _run_oem_app():
                             pend["company_matches"] = []
                             st.rerun()
 
-                    # カラー・バリエーション選択UI
+                    # カラー・バリエーション・複数ヒット候補の選択UI
                     vc_list = pend.get("variant_choices") or []
                     if vc_list:
-                        st.warning("🎨 カラー・仕様の展開がある商品が見つかりました。追加したい品番にチェックを入れて確定してください。")
+                        st.warning("🎨 該当候補が複数見つかりました。セットへ入れたい商品にチェックを入れて確定してください。")
                         picked_v_skus = []
                         for vi, vc in enumerate(vc_list):
-                            st.markdown(f"**{vc['base_code']}**（数量目安：{vc.get('qty', 1)}個）")
-                            v_cols = st.columns(min(len(vc["candidates"]), 3) or 1)
+                            st.markdown(f"**「{vc['base_code']}」の候補**（数量目安：{vc.get('qty', 1)}個）")
+                            v_cols = st.columns(min(len(vc["candidates"]), 2) or 1)
                             for ci_v, sk_c in enumerate(vc["candidates"]):
                                 with v_cols[ci_v % len(v_cols)]:
-                                    c_nm = catalog_map.get(sk_c, {}).get("name", sk_c)
-                                    if st.checkbox(f"{sk_c}｜{c_nm[:16]}", key=f"oem_nat_vchk_{vi}_{sk_c}"):
+                                    c_obj = catalog_map.get(sk_c, {})
+                                    c_nm = c_obj.get("name", sk_c)
+                                    u_s, _ = get_company_unit_price(c_obj, cur_company, rank_price_map=rank_price_map) if c_obj else (0, "")
+                                    st_s = "別途" if c_obj.get("stock") is None else f"残{c_obj['stock']:,}"
+                                    if st.checkbox(f"{sk_c}｜{c_nm[:20]}（売¥{u_s:,}/原¥{c_obj.get('cost', 0):,}/{st_s}）", key=f"oem_nat_vchk_{vi}_{sk_c}"):
                                         picked_v_skus.append((sk_c, max(1, int(vc.get("qty") or 1))))
-                        if st.button("✅ チェックしたカラーをセットへ追加", type="primary", key="oem_nat_v_ok"):
+                        if st.button("✅ チェックした商品をセットへ追加", type="primary", key="oem_nat_v_ok"):
                             tgt_obj = next((s for s in st.session_state["oem_sets"] if s["id"] == pend.get("target_set_id")), active_set)
                             for sk_add, q_add in picked_v_skus:
                                 _add_sku_to_set(tgt_obj, sk_add, q_add)

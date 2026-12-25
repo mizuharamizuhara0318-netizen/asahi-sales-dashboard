@@ -340,6 +340,19 @@ class TestOemNaturalInputAndPlanCompare(unittest.TestCase):
         self.assertEqual(qty_map.get("DMY-LT02"), 1)
         self.assertEqual(qty_map.get("DMY-HY01"), 2)
 
+        # 個数なし・品番なしの日本語キーワード＆「予算」なしの金額でもヒットすること
+        res_jp = parse_oem_set_natural_text(
+            "3000円 ランタン、ブランケット、簡易トイレ",
+            DUMMY_CATALOG,
+            DUMMY_COMPANIES,
+        )
+        self.assertEqual(res_jp["budget"], 3000)
+        jp_skus = {x["sku"] for x in res_jp["items"]}
+        self.assertIn("DMY-LT03", jp_skus)  # ソーラー＆手回し充電ランタン（一意ヒット）
+        self.assertIn("DMY-WM01", jp_skus)  # 静音アルミ防寒ブランケット（一意ヒット）
+        # 「簡易トイレ」は10回分/30回分の2件あるため候補選択(variant_choices)に出ること
+        self.assertTrue(any("DMY-HY01" in vc["candidates"] for vc in res_jp["variant_choices"]))
+
         src = {
             "id": "SET-1",
             "name": "A案：標準防災セット",
