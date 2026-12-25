@@ -522,6 +522,12 @@ def render_sales_analysis_views(ctx):
     show_product_inventory_dialog = ctx["show_product_inventory_dialog"]
     show_staff_backlog_dialog = ctx["show_staff_backlog_dialog"]
     show_staff_customers_sales_dialog = ctx.get("show_staff_customers_sales_dialog")
+    render_mobile_other_views_footer = ctx.get("render_mobile_other_views_footer")
+
+    def _finish_sales_view_stop():
+        if is_mobile_view and callable(render_mobile_other_views_footer):
+            render_mobile_other_views_footer(view_type)
+        st.stop()
 
     def _render_empty_result_with_escape(key_prefix):
         st.info(f"該当期間（{period_text}）のデータがありません。期間を広げるか、絞り込み条件を解除してご確認ください。")
@@ -614,7 +620,7 @@ def render_sales_analysis_views(ctx):
                         st.info("該当期間の商品売上データはありません。")
         else:
             _render_empty_result_with_escape("cust_rank")
-        st.stop()
+        _finish_sales_view_stop()
 
     # ========================================================
     # ★ 📦 商品別売上ランキング
@@ -749,7 +755,7 @@ def render_sales_analysis_views(ctx):
                         show_product_inventory_dialog(c_sku, c_pname)
         else:
             _render_empty_result_with_escape("prod_rank")
-        st.stop()
+        _finish_sales_view_stop()
 
     # ========================================================
     # ★ 👤 担当者別 売上＆目標達成分析
@@ -922,10 +928,10 @@ def render_sales_analysis_views(ctx):
             with c_sum1:
                 st.markdown(
                     f"<div class='total-card' style='margin-bottom:0;'>"
-                    f"<b>確定売上合計:</b> <span style='color:#d93025; font-size:16px; font-weight:bold;'>¥{total_sales:,}</span> (達成率: <b>{tot_ach}</b>) &nbsp;|&nbsp; "
-                    f"<b>⏳ 未出荷注文残:</b> <span style='color:#ea580c; font-weight:bold;'>+¥{tot_backlog:,}</span> &nbsp;|&nbsp; "
-                    f"<b>🚀 注文残出荷時の着地見込:</b> <span style='color:#15803d; font-size:16px; font-weight:bold;'>¥{tot_forecast:,}</span> (見込達成率: <b style='color:#1a73e8;'>{tot_fc_ach}</b>) &nbsp;|&nbsp; "
-                    f"<b>期間目標:</b> ¥{tot_tgt:,} &nbsp;|&nbsp; <b>粗利合計:</b> <span style='color:#188038; font-weight:bold;'>¥{tot_prof:,}</span>"
+                    f"<b>確定売上合計:</b> <span style='color:#1e3a8a; font-size:17px; font-weight:900;'>¥{total_sales:,}</span> (達成率: <b>{tot_ach}</b>) &nbsp;|&nbsp; "
+                    f"<b>⏳ 未出荷注文残:</b> <span style='color:#c2410c; font-weight:bold;'>+¥{tot_backlog:,}</span> &nbsp;|&nbsp; "
+                    f"<b>🚀 注文残出荷時の着地見込:</b> <span style='color:#15803d; font-size:17px; font-weight:900;'>¥{tot_forecast:,}</span> (見込達成率: <b style='color:#2563eb;'>{tot_fc_ach}</b>) &nbsp;|&nbsp; "
+                    f"<b>期間目標:</b> ¥{tot_tgt:,} &nbsp;|&nbsp; <b>粗利合計:</b> <span style='color:#15803d; font-weight:bold;'>¥{tot_prof:,}</span>"
                     f"</div>",
                     unsafe_allow_html=True
                 )
@@ -1148,7 +1154,7 @@ def render_sales_analysis_views(ctx):
                             st.rerun()
         else:
             _render_empty_result_with_escape("staff_rank")
-        st.stop()
+        _finish_sales_view_stop()
 
     # ========================================================
     # ★ ✨ 新商品売上分析（直近1年）

@@ -52,7 +52,27 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-    .main-header { background-color: #2a75d3; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    /* Phase 1 色ルール統一：削除・危険操作ボタンは primaryColor(青) と分離して必ず赤で表示 */
+    :root {
+        --asahi-action: #2563eb;
+        --asahi-sales: #1e3a8a;
+        --asahi-danger: #dc2626;
+        --asahi-profit: #15803d;
+        --asahi-warn: #c2410c;
+    }
+    div[data-testid="stElementContainer"]:has(.asahi-danger-btn-marker) + div[data-testid="stElementContainer"] button,
+    div.element-container:has(.asahi-danger-btn-marker) + div.element-container button {
+        background-color: #dc2626 !important;
+        border-color: #b91c1c !important;
+        color: #ffffff !important;
+        font-weight: 800 !important;
+    }
+    div[data-testid="stElementContainer"]:has(.asahi-danger-btn-marker) + div[data-testid="stElementContainer"] button:hover,
+    div.element-container:has(.asahi-danger-btn-marker) + div.element-container button:hover {
+        background-color: #b91c1c !important;
+        border-color: #991b1b !important;
+    }
+    .main-header { background-color: #1e3a8a; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
     .total-card { background-color: #f0f4f8; padding: 10px 14px; border-radius: 7px; border-left: 5px solid #2a75d3; margin-bottom: 8px; font-size: 14.5px; line-height: 1.5; color: #0f172a; }
     .side-panel-header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: white; padding: 8px 14px; border-radius: 6px; font-size: 15px; font-weight: bold; margin-bottom: 8px; }
     .est-card { border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff; margin-bottom: 16px; overflow: hidden; }
@@ -1046,7 +1066,7 @@ def _read_b2b_token_remaining_days():
     return None, "missing"
 
 @st.cache_data(ttl=30, show_spinner=False, max_entries=8)
-def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""):
+def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff="", is_staff_role=False):
     now_jst = _now_jst_safe()
     pills = []
 
@@ -1086,19 +1106,23 @@ def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff=""
             days = diff_min // 1440
             pills.append(f'<span class="h-pill h-err">🚨 B2B同期停止注意: {days}日前 ({b2b_dt.strftime("%m/%d %H:%M")})</span>')
 
-    # 2. B2Bトークン残日数
+    # 2. B2Bトークン残日数（一般スタッフ時はノイズ削減のため正常時非表示・期限7日以内等の異常時のみ警告表示）
     rem_days, tok_src = _read_b2b_token_remaining_days()
     if tok_src == "file" and rem_days is not None:
         if rem_days > 14:
-            pills.append(f'<span class="h-pill h-ok">🔑 トークン残: {rem_days}日</span>')
+            if not is_staff_role:
+                pills.append(f'<span class="h-pill h-ok">🔑 トークン残: {rem_days}日</span>')
         elif rem_days >= 1:
-            pills.append(f'<span class="h-pill h-warn">⚠️ トークン残: {rem_days}日 (更新間近)</span>')
+            if (not is_staff_role) or rem_days <= 7:
+                pills.append(f'<span class="h-pill h-warn">⚠️ トークン残: {rem_days}日 (更新間近)</span>')
         else:
             pills.append('<span class="h-pill h-err">🚨 トークン期限切れ (要再認可)</span>')
     elif tok_src == "secret":
-        pills.append('<span class="h-pill h-info">🔑 トークン: Secrets設定済</span>')
+        if not is_staff_role:
+            pills.append('<span class="h-pill h-info">🔑 トークン: Secrets設定済</span>')
     else:
-        pills.append('<span class="h-pill h-warn">🔑 トークン: 未設定</span>')
+        if not is_staff_role:
+            pills.append('<span class="h-pill h-warn">🔑 トークン: 未設定</span>')
 
     # 3. ロジザード在庫更新日（平日10時以降に前日以前のままなら即警告）
     inv_mt = max(float(ao_mtime or 0), float(ng_mtime or 0))
@@ -6884,14 +6908,23 @@ _cur_bm_staff_preview = "" if st.session_state.get("_bookmark_staff_sel", "（�
 is_mobile_view = bool(st.session_state.get("mobile_opt_toggle", False))
 if (not _is_mtg_proj_clean) and (not is_mobile_view):
     st.markdown(
-        build_sync_health_bar_html(_max_yayoi_dt, ao_info[1], ng_info[1], active_staff=_cur_bm_staff_preview),
+        build_sync_health_bar_html(
+            _max_yayoi_dt,
+            ao_info[1],
+            ng_info[1],
+            active_staff=_cur_bm_staff_preview,
+            is_staff_role=IS_STAFF_ROLE,
+        ),
         unsafe_allow_html=True
     )
 
     col_status, col_mob_toggle, col_upload = st.columns([2.6, 0.95, 1.65])
     with col_status:
-        _diag_msg = st.session_state.get("_gdrive_diag", "同期ステータス未実行")
-        st.caption(f"📊 **最新日: {_max_dt_str}**（{len(df):,}行）｜ 🔍 {_diag_msg}")
+        if IS_STAFF_ROLE:
+            st.caption(f"📊 **反映済データ最新日: {_max_dt_str}**（{len(df):,}行）")
+        else:
+            _diag_msg = st.session_state.get("_gdrive_diag", "同期ステータス未実行")
+            st.caption(f"📊 **最新日: {_max_dt_str}**（{len(df):,}行）｜ 🔍 {_diag_msg}")
     with col_mob_toggle:
         is_mobile_view = st.toggle("📱 スマホ最適化表示", value=False, key="mobile_opt_toggle")
     with col_upload:
@@ -7376,10 +7409,10 @@ with st.sidebar:
                 st.session_state["b2b_drill_staff"] = "（すべて）"
 
         _sb_auto_close_on = st.toggle(
-            "⏱️ 10秒でサイドバーを自動収納",
+            "⏱️ 30秒でサイドバーを自動収納",
             value=True,
             key="sb_auto_close_10s_toggle",
-            help="サイドバー上で操作がない状態が10秒続くと自然に閉じます（左上の「☰ 全メニュー」からいつでも再表示できます）。"
+            help="サイドバー上で操作がない状態が30秒続くと自然に閉じます（上部の「☰ 全メニューを開く」からいつでも再表示できます）。"
         )
         st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
 
@@ -7436,6 +7469,25 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             min-height: 42px !important;
             font-size: 13.5px !important;
             font-weight: 800 !important;
+            white-space: nowrap !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) {
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            gap: 6px !important;
+            align-items: center !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) > div[data-testid="column"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) > div[data-testid="stColumn"] {
+            flex: 1 1 0 !important;
+            min-width: 0 !important;
+            width: auto !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) button {
+            padding: 0.25rem 0.35rem !important;
+            min-height: 34px !important;
+            font-size: 12.5px !important;
+            font-weight: 700 !important;
             white-space: nowrap !important;
         }
         .mob-app-meta-strip {
@@ -7531,7 +7583,7 @@ if is_mobile_view and (not _is_mtg_proj_clean):
 
     _mu1, _mu2 = st.columns(2)
     with _mu1:
-        st.markdown("<span class='mob-keep-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
+        st.markdown("<span class='mob-keep-row-marker mob-util-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
         if st.button("🔄 最新データ更新", key="mob_top_sync_btn", use_container_width=True):
             if LOCAL_MEETING_MODE:
                 clear_all_app_caches()
@@ -7579,14 +7631,14 @@ if (not is_mobile_view) and (not _is_mtg_proj_clean):
                         pass
                     st.rerun()
 
-# サイドバー10秒自動収納コントローラ ＆ PC「☰ 全メニューを開く」ボタン連携（10秒無操作で自然に閉じる動作は現行維持）
+# サイドバー30秒自動収納コントローラ ＆ PC「☰ 全メニューを開く」ボタン連携（操作中・ホバー移動中はカウントリセット）
 components.html(f"""<script>
 (function() {{
   try {{
     var pWin = window.parent;
     var pDoc = pWin.document;
     var ENABLED = {"true" if _sb_auto_close_on else "false"};
-    var DELAY_MS = 10000;
+    var DELAY_MS = 30000;
 
     if (!pWin.__asahiSbAutoClose) {{
       pWin.__asahiSbAutoClose = {{
@@ -7866,17 +7918,28 @@ try:
 except Exception:
     pass
 
-if is_mobile_view and (not _is_mtg_proj_clean):
-    # iOS Safari のプルダウン上方向スクロールロック・仮想キーボード起動を回避し、全画面へ上下自在に1タップ移動できる切替パネル
-    if st.session_state.get("_last_synced_mob_view") != view_type:
-        st.session_state["mobile_view_mode_sel"] = view_type
-        st.session_state["_last_synced_mob_view"] = view_type
-    with st.expander(f"📂 表示モード切替（現在：{view_type}）", expanded=False):
-        for _mv_idx, _mv_name in enumerate(VIEW_MODES):
+_MOB_TOP_PRIMARY_VIEWS = frozenset({
+    AI_ASSISTANT_VIEW_NAME,
+    '📦 商品別売上ランキング',
+    PROCUREMENT_VIEW_NAME,
+})
+
+
+def _render_mobile_other_views_footer(cur_view_name):
+    """スマホ最下部の『その他の画面』切替パネル（上部3ボタンと重複する3画面は除外し、ファーストビューの重複をゼロ化）"""
+    if not is_mobile_view or _is_mtg_proj_clean:
+        return
+    if st.session_state.get("_last_synced_mob_view") != cur_view_name:
+        st.session_state["mobile_view_mode_sel"] = cur_view_name
+        st.session_state["_last_synced_mob_view"] = cur_view_name
+    other_modes = [m for m in VIEW_MODES if m not in _MOB_TOP_PRIMARY_VIEWS]
+    st.markdown("---")
+    with st.expander(f"📂 その他の画面へ切替（現在：{cur_view_name}）", expanded=False):
+        for _mv_idx, _mv_name in enumerate(other_modes):
             if st.button(
                 _mv_name,
                 key=f"mob_view_switch_btn_{_mv_idx}",
-                type="primary" if _mv_name == view_type else "secondary",
+                type="primary" if _mv_name == cur_view_name else "secondary",
                 use_container_width=True,
             ):
                 st.session_state["active_view_mode"] = _mv_name
@@ -7887,6 +7950,7 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                 except Exception:
                     pass
                 st.rerun()
+
 
 if view_type == '🏛️ 営業会議ダッシュボード（統合版）':
     quick_choice = '当月'
@@ -8095,6 +8159,7 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "get_proc_save_err_fn": get_last_gdrive_upload_error,
         "auth_role": st.session_state.get("auth_role", ""),
     })
+    _render_mobile_other_views_footer(view_type)
     st.stop()
 
 # ========================================================
@@ -8221,6 +8286,7 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "get_gdrive_service_and_folder": get_gdrive_service_and_folder,
         "upload_file_to_gdrive": upload_file_to_gdrive,
         "_clickable_prod_table_func": _clickable_prod_table_func,
+        "render_mobile_other_views_footer": _render_mobile_other_views_footer,
     })
 
 def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False):
@@ -9251,9 +9317,9 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
         st.markdown(
             f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid #2563eb; border-radius:8px; padding:10px 14px; font-size:15px; line-height:1.5; color:#0f172a; display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin-bottom:6px;'>"
             f"<span style='font-size:14.5px;'>🎯 {' ｜ '.join(_tag_parts)}</span>"
-            f"<span>📊 <b>確定合計:</b> <span style='color:#d93025; font-size:20px; font-weight:900; font-variant-numeric:tabular-nums;'>¥{total_sales:,}</span></span>"
-            f"<span>数量 <b style='color:#1d4ed8; font-size:16.5px; font-variant-numeric:tabular-nums;'>{_ana_tot_qty:,}個</b></span>"
-            f"<span>粗利 <b style='color:#158038; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
+            f"<span>📊 <b>確定合計:</b> <span style='color:#1e3a8a; font-size:20px; font-weight:900; font-variant-numeric:tabular-nums;'>¥{total_sales:,}</span></span>"
+            f"<span>数量 <b style='color:#2563eb; font-size:16.5px; font-variant-numeric:tabular-nums;'>{_ana_tot_qty:,}個</b></span>"
+            f"<span>粗利 <b style='color:#15803d; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
             f"<span>前年比 <b style='font-size:16px; font-variant-numeric:tabular-nums;'>{_ana_yoy_str}</b></span>"
             f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_cust_cnt:,}社</b>・<b>{_ana_sku_cnt:,}品番</b></span>"
             f"</div>",
@@ -9401,6 +9467,7 @@ if view_type in SALES_ANALYSIS_VIEW_TYPES:
         "show_product_inventory_dialog": show_product_inventory_dialog,
         "show_staff_backlog_dialog": show_staff_backlog_dialog,
         "show_staff_customers_sales_dialog": show_staff_customers_sales_dialog,
+        "render_mobile_other_views_footer": _render_mobile_other_views_footer,
     })
 
 # ========================================================
@@ -9588,3 +9655,6 @@ if view_type == '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)'
         "render_month_calendar_picker": render_month_calendar_picker,
         "render_universal_table": render_universal_table,
     })
+
+if is_mobile_view:
+    _render_mobile_other_views_footer(view_type)

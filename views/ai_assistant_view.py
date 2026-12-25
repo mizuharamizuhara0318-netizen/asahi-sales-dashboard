@@ -976,6 +976,8 @@ def render_ai_assistant_view(ctx):
 
     def _finish_stage_and_stop():
         """チャットモード時は下部固定チャット入力欄を描画してから停止（コックピット時は即停止）"""
+        if is_mobile_view and callable(ctx.get("render_mobile_other_views_footer")):
+            ctx["render_mobile_other_views_footer"](AI_ASSISTANT_VIEW_NAME)
         if is_chat_ui_mode:
             _chat_user_msg = st.chat_input(
                 "何でも相談してください（例：和気産業の売上が落ちてる理由と対策を教えて ／ 提案メールを作って ／ JANコード）",
@@ -1134,6 +1136,8 @@ def render_ai_assistant_view(ctx):
                     st.session_state["_ai_pending_prompt"] = "商品提案の12月の資料と進捗を出して"
                     st.session_state["_ai_pending_fresh"] = True
                     st.rerun()
+        if is_mobile_view and callable(ctx.get("render_mobile_other_views_footer")):
+            ctx["render_mobile_other_views_footer"](AI_ASSISTANT_VIEW_NAME)
         st.stop()
 
     # ==========================================================
