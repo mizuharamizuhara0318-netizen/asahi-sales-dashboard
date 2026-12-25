@@ -387,7 +387,7 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
         k77 = to_int(r[c_k77]) if c_k77 < len(r) and not is_na_val(r[c_k77]) else 0
         p1 = to_int(r[c_p1]) if c_p1 < len(r) and not is_na_val(r[c_p1]) else int(round(k77 / 12 * 5, 0))
         p2 = to_int(r[c_p2]) if 0 <= c_p2 < len(r) and not is_na_val(r[c_p2]) else 0
-        stock = to_int(r[c_stock]) if c_stock < len(r) else 0
+        stock = max(0, to_int(r[c_stock]) if c_stock < len(r) else 0)
         incoming = to_int(r[c_in]) if c_in < len(r) else 0
         sec = to_int(r[c_sec]) if c_sec < len(r) else 0
         y_sec = to_int(r[c_ysec]) if 0 <= c_ysec < len(r) else 0
@@ -421,6 +421,7 @@ def parse_order_master(src) -> Tuple[pd.DataFrame, pd.DataFrame, str, dict]:
             "平均単価": 0, "売上高": 0, "粗利額": 0, "粗利率": 0.0,
             "ABCランク": "C", "新商品": False, "急増": False, "滞留": False, "バッジ表示": "",
             "1課発注点": p1, "2課発注点": p2,
+            "良品在庫_ロジザード": stock, "未検在庫_ロジザード": 0,
             "在庫数_ロジザード": stock, "入荷予定数_ロジザード": incoming, "入荷予定日_ロジザード": ndate,
             "確保数_ロジザード": sec, "在庫確保_弥生": y_sec,
             "確保数のズレ": sec - y_sec, "入荷後のフリー在庫": (stock + incoming) - y_sec,
@@ -641,13 +642,15 @@ def apply_inventory(df_main: pd.DataFrame, agg: Optional[pd.DataFrame]) -> Tuple
         out["品番_正規化"].map(m["good_total_stock"]).fillna(0).astype(int)
         if "good_total_stock" in m.columns
         else pd.Series(0, index=out.index)
-    )
+    ).clip(lower=0).astype(int)
     uninsp_s = (
         out["品番_正規化"].map(m["uninspected_qty"]).fillna(0).astype(int)
         if "uninspected_qty" in m.columns
         else pd.Series(0, index=out.index)
-    )
-    out["在庫数_ロジザード"] = (good_s + uninsp_s).clip(lower=0).astype(int)
+    ).clip(lower=0).astype(int)
+    out["良品在庫_ロジザード"] = good_s
+    out["未検在庫_ロジザード"] = uninsp_s
+    out["在庫数_ロジザード"] = (good_s + uninsp_s).astype(int)
     out["確保数_ロジザード"] = out["品番_正規化"].map(m["logizard_reserved_qty"]).fillna(0).astype(int)
     logi_inc_s = out["品番_正規化"].map(m["incoming_qty"]).fillna(0).astype(int) if "incoming_qty" in m.columns else pd.Series(0, index=out.index)
     sheet_inc_s = pd.to_numeric(out["入荷予定数_ロジザード"], errors="coerce").fillna(0).astype(int)
@@ -1650,7 +1653,9 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
         sku = _html.escape(sku_raw)
         name = _html.escape(str(r.get("商品区分", "") or "").strip())
         center = _html.escape(str(r.get("商品センター", "") or "").strip())
-        stock_v = to_int(r.get("在庫数_ロジザード", 0))
+        stock_v = max(0, to_int(r.get("在庫数_ロジザード", 0)))
+        good_v = max(0, to_int(r.get("良品在庫_ロジザード", stock_v)))
+        uninsp_v = max(0, to_int(r.get("未検在庫_ロジザード", 0)))
         inc_v = to_int(r.get("入荷予定数_ロジザード", 0))
         ndate_v = _html.escape(str(r.get("入荷予定日_ロジザード", "") or "").strip() or "-")
         kk_v = to_int(r.get("在庫確保_弥生", 0))
@@ -1698,7 +1703,7 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
             f"<span style='background:{flag_bg}; color:#ffffff; font-size:11.5px; font-weight:800; padding:3px 8px; border-radius:999px; white-space:nowrap;'>{flag_txt}</span>"
             f"</div>"
             f"<div style='display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:7px; font-size:12px;'>"
-            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px;'>🏭 ロジ在庫: <b>{stock_v:,}</b></div>"
+            f"<div style='background:#f8fafc; border-radius:6px; padding:4px 7px; line-height:1.35;'>🏭 良品: <b>{good_v:,}</b><br><span style='color:{'#b45309' if uninsp_v > 0 else '#64748b'};'>📦 未検: <b>{uninsp_v:,}</b></span></div>"
             f"<div style='background:#eff6ff; border-radius:6px; padding:4px 7px;'>🚢 入荷: <b>{inc_v:,}</b>（{ndate_v}）</div>"
             f"<div style='background:#f0fdf4; border-radius:6px; padding:4px 7px;'>✅ 入荷後フリー: <b>{free_v:,}</b></div>"
             f"<div style='background:{kk_box_bg}; border-radius:6px; padding:4px 7px;'>🔒 弥生在庫確保: <b style='color:{kk_val_col};'>{kk_v:,}</b></div>"
@@ -1784,7 +1789,7 @@ def render_procurement_view(ctx: dict) -> None:
     save_edits_fn = ctx.get("save_proc_edits_fn")
     edits_nonce = int(st.session_state.get("_proc_edits_nonce", 0))
     shared_edits = _get_proc_edits_loader(st)(load_edits_fn, edits_nonce) if load_edits_fn else {}
-    sig = (_src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
+    sig = ("t_col_good_uninsp_v3", _src_sig(main_src, "main"), _src_sig(kk_src, "kk"),
            tuple(_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)),
            len(sales_df) if sales_df is not None else 0, _max_dt, len(cost))
     args = {"main_src": main_src, "kakuho_src": kk_src, "inv_sources": inv_srcs,
@@ -1873,6 +1878,7 @@ def render_procurement_view(ctx: dict) -> None:
     _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
     _render_key = json.dumps(
         {
+            "v": "t_col_good_uninsp_v3",
             "main": _src_sig(main_src, "main"),
             "kk": _src_sig(kk_src, "kk"),
             "inv": [_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)],

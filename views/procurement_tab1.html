@@ -97,6 +97,7 @@
         .w-name { width: 200px; min-width: 200px; max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .w-badge { width: 92px; min-width: 92px; text-align: center; font-weight: bold; font-size: 11px; white-space: nowrap; }
         .w-num { width: 72px; min-width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
+        .w-stock-split { width: 96px; min-width: 96px; text-align: right; font-variant-numeric: tabular-nums; line-height: 1.25; white-space: nowrap; }
         .w-money { width: 88px; min-width: 88px; text-align: right; font-variant-numeric: tabular-nums; }
         .w-date { width: 95px; min-width: 95px; text-align: center; }
         .w-prev-dec { width: 160px; min-width: 160px; max-width: 160px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -221,7 +222,7 @@
                     <th class="w-num" style="background:#ecfdf5;">今期<br>粗利率</th>
                     <th class="w-num" style="background:#e0f2fe;">1課発注点<br><span style="color:#0369a1; font-size:10px;">✏️手動修正可</span></th>
                     <th class="w-num" style="background:#e0f2fe;">2課発注点<br><span style="color:#0369a1; font-size:10px;">✏️手動修正可</span></th>
-                    <th class="w-num bg-cyan" title="ロジザードCSV T列『在庫数(引当数を含む)』の良品在庫＋未検在庫合計">在庫数<br><span class="red-txt">ロジザード<br>(良品+未検)</span></th>
+                    <th class="w-stock-split bg-cyan" title="ロジザードCSV T列『在庫数(引当数を含む)』の良品在庫・未検在庫">在庫数<br><span class="red-txt">ロジザード<br>(良品/未検)</span></th>
                     <th class="w-num bg-cyan">入荷予定<br>数<br><span class="red-txt">ロジザード</span></th>
                     <th class="w-date bg-cyan">入荷予定<br>日<br><span class="red-txt">ロジザード</span></th>
                     <th class="w-num bg-cyan">確保数<br><span class="red-txt">ロジザード<br>(在庫確保)</span></th>
@@ -715,7 +716,7 @@
                     <td class="w-num" style="background:#f0fdf4; font-weight:bold;"><span class="click-link-profit" onclick="openModal(${idx}, 'sales', '今期(26/7〜)')">${r["原価未設定"] && Number(r["売上高"]) > 0 ? "未設定" : r["粗利率"] + "%"}</span></td>
                     <td class="w-num"><input type="number" class="cell-input-point" id="point1-${idx}" value="${r["1課発注点"]}" oninput="tableData[${idx}]['1課発注点']=Number(this.value); recalculateRow(${idx})" onkeydown="handleKeyDown(event, 'point1', ${idx})"></td>
                     <td class="w-num"><input type="number" class="cell-input-point" id="point2-${idx}" value="${r["2課発注点"]}" oninput="tableData[${idx}]['2課発注点']=Number(this.value); recalculateRow(${idx})" onkeydown="handleKeyDown(event, 'point2', ${idx})"></td>
-                    <td class="w-num bg-cyan">${fmtNum(r["在庫数_ロジザード"])}</td>
+                    <td class="w-stock-split bg-cyan" title="合計 ${fmtNum(Math.max(0, Number(r['在庫数_ロジザード'] || 0)))}（良品 ${fmtNum(Math.max(0, Number(r['良品在庫_ロジザード'] !== undefined ? r['良品在庫_ロジザード'] : (r['在庫数_ロジザード'] || 0))))} ＋ 未検 ${fmtNum(Math.max(0, Number(r['未検在庫_ロジザード'] || 0)))}）"><div><span style="font-size:10px; color:#334155;">良品</span> <b>${fmtNum(Math.max(0, Number(r["良品在庫_ロジザード"] !== undefined ? r["良品在庫_ロジザード"] : (r["在庫数_ロジザード"] || 0))))}</b></div><div style="color:${Number(r["未検在庫_ロジザード"] || 0) > 0 ? '#b45309' : '#64748b'};"><span style="font-size:10px;">未検</span> <b>${fmtNum(Math.max(0, Number(r["未検在庫_ロジザード"] || 0)))}</b></div></td>
                     <td class="w-num bg-cyan">${fmtNum(r["入荷予定数_ロジザード"])}</td>
                     <td class="w-date bg-cyan"><input type="text" class="cell-input" id="ndate-${idx}" value="${escHtml(r["入荷予定日_ロジザード"] || "")}" placeholder="日付入力" oninput="updateCell(${idx}, '入荷予定日_ロジザード', this.value)" onkeydown="handleKeyDown(event, 'ndate', ${idx})"></td>
                     <td class="w-num bg-cyan">${fmtNum(r["確保数_ロジザード"])}</td>

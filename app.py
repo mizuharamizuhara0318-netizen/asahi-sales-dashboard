@@ -72,6 +72,23 @@ st.markdown("""
         background-color: #b91c1c !important;
         border-color: #991b1b !important;
     }
+    /* 非表示マーカーのラッパー枠自体を完全非表示（高さ0・余白0）にして、横並び先頭ボタンの高さズレを全画面で解消 */
+    div[data-testid="stElementContainer"]:has(.mob-keep-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.mob-ratio-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.mob-util-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.ana-align-bottom-row):not(:has(button)):not(:has(input)):not(:has(select)),
+    div[data-testid="stElementContainer"]:has(.asahi-danger-btn-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.mob-keep-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.mob-ratio-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.mob-util-row-marker):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.ana-align-bottom-row):not(:has(button)):not(:has(input)):not(:has(select)),
+    div.element-container:has(.asahi-danger-btn-marker):not(:has(button)):not(:has(input)):not(:has(select)) {
+        display: none !important;
+        height: 0 !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
     .main-header { background-color: #1e3a8a; color: white; padding: 8px 15px; font-size: 19px; font-weight: bold; border-radius: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
     .total-card { background-color: #f0f4f8; padding: 10px 14px; border-radius: 7px; border-left: 5px solid #2a75d3; margin-bottom: 8px; font-size: 14.5px; line-height: 1.5; color: #0f172a; }
     .side-panel-header { background: linear-gradient(135deg, #1e3a8a, #2563eb); color: white; padding: 8px 14px; border-radius: 6px; font-size: 15px; font-weight: bold; margin-bottom: 8px; }
@@ -7441,6 +7458,17 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             gap: 6px !important;
             align-items: center !important;
         }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) [data-testid="stVerticalBlock"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) [data-testid="stVerticalBlock"],
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) [data-testid="stVerticalBlock"] {
+            gap: 0 !important;
+        }
+        div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) div.stButton,
+        div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) div.stButton,
+        div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) div.stButton {
+            margin: 0 !important;
+            padding: 0 !important;
+        }
         div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > div[data-testid="column"],
         div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) > div[data-testid="stColumn"] {
             flex: 1 1 0 !important;
@@ -7448,11 +7476,14 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             width: auto !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker) button {
-            padding: 0.45rem 0.35rem !important;
+            padding: 0 0.35rem !important;
+            height: 42px !important;
             min-height: 42px !important;
+            margin: 0 !important;
             font-size: 13.5px !important;
             font-weight: 800 !important;
             white-space: nowrap !important;
+            box-sizing: border-box !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) {
             flex-direction: row !important;
@@ -7465,11 +7496,14 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             min-width: 0 !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-ratio-row-marker) button {
-            padding: 0.4rem 0.45rem !important;
+            padding: 0 0.45rem !important;
+            height: 42px !important;
             min-height: 42px !important;
+            margin: 0 !important;
             font-size: 13.5px !important;
             font-weight: 800 !important;
             white-space: nowrap !important;
+            box-sizing: border-box !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) {
             flex-direction: row !important;
@@ -7484,11 +7518,14 @@ if is_mobile_view and (not _is_mtg_proj_clean):
             width: auto !important;
         }
         div[data-testid="stHorizontalBlock"]:has(.mob-util-row-marker) button {
-            padding: 0.25rem 0.35rem !important;
-            min-height: 34px !important;
+            padding: 0 0.35rem !important;
+            height: 36px !important;
+            min-height: 36px !important;
+            margin: 0 !important;
             font-size: 12.5px !important;
             font-weight: 700 !important;
             white-space: nowrap !important;
+            box-sizing: border-box !important;
         }
         .mob-app-meta-strip {
             display: flex;

@@ -79,6 +79,8 @@ class TestInventory(unittest.TestCase):
         agg = pv.load_inventory_agg([_inv_csv(rows)])
         out, used = pv.apply_inventory(_main_df(), agg)
         self.assertTrue(used)
+        self.assertEqual(out.loc[0, "良品在庫_ロジザード"], 120)
+        self.assertEqual(out.loc[0, "未検在庫_ロジザード"], 80)
         self.assertEqual(out.loc[0, "在庫数_ロジザード"], 200)   # 良品120 + 未検品80（-429は使わない）
         self.assertEqual(out.loc[0, "入荷予定数_ロジザード"], 300)  # 未検80を二重加算しない
         self.assertEqual(out.loc[0, "確保数_ロジザード"], 40)
@@ -90,6 +92,8 @@ class TestInventory(unittest.TestCase):
         self.assertIn('id="top-x-scroll"', html)
         self.assertIn("overflow-x: scroll;", html)
         self.assertIn("scrollTableX(", html)
+        self.assertIn("良品在庫_ロジザード", html)
+        self.assertIn("未検在庫_ロジザード", html)
 
 
 class TestStockFormulas(unittest.TestCase):
