@@ -127,6 +127,13 @@
         .click-link-zure { color: #be123c; font-weight: bold; text-decoration: underline; cursor: pointer; display: block; width: 100%; }
         .cell-input { width: 100%; height: 23px; border: 1px solid #94a3b8; border-radius: 2px; padding: 1px 4px; font-size: 12px; background: rgba(255,255,255,0.9); }
         .cell-input-point { width: 100%; height: 23px; border: 1px solid #3b82f6; border-radius: 2px; padding: 1px 4px; font-size: 12px; font-weight: bold; text-align: right; background: #eff6ff; }
+        .dec-cell-wrap { display: flex; align-items: center; gap: 3px; width: 100%; }
+        .btn-move-prev {
+            flex: 0 0 auto; height: 23px; padding: 0 5px; font-size: 11px; font-weight: bold;
+            border: 1px solid #d97706; border-radius: 3px; background: #fef3c7; color: #92400e;
+            cursor: pointer; line-height: 1;
+        }
+        .btn-move-prev:hover { background: #fde68a; color: #78350f; }
 
         .modal-overlay {
             display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%;
@@ -269,6 +276,7 @@
                     <div style="display:flex; gap:12px; align-items:center;">
                         <label style="font-size:14px; font-weight:bold;">前回:</label>
                         <input type="text" id="modal-view-prev" class="cell-input" style="width:200px; height:32px; background:#fef08a; font-size:14px;" readonly>
+                        <button type="button" class="stamp-btn" style="background:#fef3c7; border-color:#d97706; color:#92400e; white-space:nowrap;" title="今の決定事項を前回欄へ移し替えて空にします" onclick="moveDecisionToPrevFromModal()">◀ 決定を前回へ移す</button>
                         <label style="font-size:14px; font-weight:bold;">入荷予定日:</label>
                         <input type="text" id="modal-input-ndate" class="cell-input" style="width:140px; height:32px; font-size:14px;" placeholder="例: 11/20" oninput="syncFromModal()">
                         <label style="font-size:14px; font-weight:bold;">決定事項:</label>
@@ -726,8 +734,8 @@
                     <td class="w-num ${flagCls}" id="flag-${idx}">${fmtNum(r["発注検討フラグ"])}</td>
                     <td class="w-num ${rateCls}">${fmtNum(r["在庫回転率"]) + "%"}</td>
                     <td class="w-num">${fmtNum(r["リンベル確保数"])}</td>
-                    <td class="w-prev-dec bg-yellow-ro" title="${escHtml(r["前回決定事項"] || "")}">${escHtml(r["前回決定事項"] || "")}</td>
-                    <td class="w-dec bg-yellow-edit"><input type="text" class="cell-input" id="dec-${idx}" value="${escHtml(r["決定事項"] || "")}" oninput="updateCell(${idx}, '決定事項', this.value)" onkeydown="handleKeyDown(event, 'dec', ${idx})"></td>
+                    <td class="w-prev-dec bg-yellow-ro" id="prevdec-${idx}" title="${escHtml(r["前回決定事項"] || "")}">${escHtml(r["前回決定事項"] || "")}</td>
+                    <td class="w-dec bg-yellow-edit"><div class="dec-cell-wrap"><button type="button" class="btn-move-prev" title="今の決定事項を「前回決定事項」へ移し替えて、決定事項欄を空にします" onclick="moveDecisionToPrev(${idx})">◀</button><input type="text" class="cell-input" id="dec-${idx}" value="${escHtml(r["決定事項"] || "")}" oninput="updateCell(${idx}, '決定事項', this.value)" onkeydown="handleKeyDown(event, 'dec', ${idx})"></div></td>
                     <td class="w-date bg-yellow-edit"><input type="text" class="cell-input" id="odate-${idx}" value="${escHtml(r["発注日"] || "")}" oninput="updateCell(${idx}, '発注日', this.value)" onkeydown="handleKeyDown(event, 'odate', ${idx})"></td>
                 </tr>`;
             });
@@ -750,6 +758,41 @@
         function updateCell(idx, field, val) {
             tableData[idx][field] = val;
             saveToStorage(tableData[idx]["品番"], tableData[idx]);
+        }
+
+        function moveDecisionToPrev(origIdx) {
+            const r = tableData[origIdx];
+            if (!r) return;
+            const curDec = String(r["決定事項"] || "").trim();
+            if (!curDec) return;
+            r["前回決定事項"] = curDec;
+            r["決定事項"] = "";
+            r["_prevDecEdited"] = true;
+            const prevEl = document.getElementById(`prevdec-${origIdx}`);
+            if (prevEl) {
+                prevEl.textContent = curDec;
+                prevEl.title = curDec;
+            }
+            const decEl = document.getElementById(`dec-${origIdx}`);
+            if (decEl) {
+                decEl.value = "";
+                if (currentModalIdx === null) decEl.focus();
+            }
+            if (currentModalIdx === origIdx) {
+                const mPrev = document.getElementById("modal-view-prev");
+                const mDec = document.getElementById("modal-input-dec");
+                if (mPrev) mPrev.value = curDec;
+                if (mDec) {
+                    mDec.value = "";
+                    mDec.focus();
+                }
+            }
+            saveToStorage(r["品番"], r);
+        }
+
+        function moveDecisionToPrevFromModal() {
+            if (currentModalIdx === null) return;
+            moveDecisionToPrev(currentModalIdx);
         }
 
         function switchModalMode(mode, kiStr) {
@@ -1030,7 +1073,7 @@
         function _queueRowForShare(code, rowObj) {
             const cn = _normSkuJs((rowObj && rowObj["品番_正規化"]) || code);
             if (!cn || !rowObj) return;
-            _dirtySharedEdits[cn] = {
+            const rec = {
                 sku: String(rowObj["品番"] || code || "").trim(),
                 p1: Number(rowObj["1課発注点"] || 0),
                 p2: Number(rowObj["2課発注点"] || 0),
@@ -1038,6 +1081,10 @@
                 dec: String(rowObj["決定事項"] || "").trim(),
                 odate: String(rowObj["発注日"] || "").trim()
             };
+            if (rowObj["_prevDecEdited"]) {
+                rec.prev_dec = String(rowObj["前回決定事項"] || "").trim();
+            }
+            _dirtySharedEdits[cn] = rec;
             _updateSharedSaveUI("✏️ 未保存の変更あり（入力後に「💾 保存・全員共有」を押してください）");
         }
 

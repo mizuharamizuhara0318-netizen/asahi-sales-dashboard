@@ -1181,11 +1181,49 @@ def apply_shared_edits(df_main: pd.DataFrame, shared_edits: Optional[dict]) -> p
             out.at[idx, "2課発注点"] = to_int(ed["p2"])
         if "ndate" in ed and ed["ndate"] is not None:
             out.at[idx, "入荷予定日_ロジザード"] = str(ed["ndate"]).strip()
+        if "prev_dec" in ed and ed["prev_dec"] is not None:
+            out.at[idx, "前回決定事項"] = str(ed["prev_dec"]).strip()
         if "dec" in ed and ed["dec"] is not None:
             out.at[idx, "決定事項"] = str(ed["dec"]).strip()
         if "odate" in ed and ed["odate"] is not None:
             out.at[idx, "発注日"] = str(ed["odate"]).strip()
     return out
+
+
+def build_rollover_decision_updates(
+    df_main: pd.DataFrame,
+    target_skus: Optional[Iterable[str]] = None,
+    updated_at: str = "",
+    updated_by: str = "staff",
+) -> dict:
+    """決定事項が入力されている品番だけ『前回決定事項←決定事項／決定事項←空欄』へ移し替える更新辞書を作る。
+
+    - 決定事項が空欄の品番は対象外（元の前回決定事項を消さない）。
+    - p1/p2/ndate/odate は含めないため、既存の手動修正は残しつつ自動計算の発注点もロックしない。
+    """
+    if df_main is None or df_main.empty:
+        return {}
+    if "品番_正規化" not in df_main.columns or "決定事項" not in df_main.columns:
+        return {}
+    allowed = {normalize_code(s) for s in target_skus if normalize_code(s)} if target_skus is not None else None
+    updates: dict = {}
+    for _, row in df_main.iterrows():
+        cn = normalize_code(row.get("品番_正規化") or row.get("品番", ""))
+        if not cn:
+            continue
+        if allowed is not None and cn not in allowed:
+            continue
+        cur_dec = clean_str(row.get("決定事項", ""))
+        if not cur_dec:
+            continue
+        updates[cn] = {
+            "sku": clean_str(row.get("品番", "")) or cn,
+            "prev_dec": cur_dec,
+            "dec": "",
+            "updated_at": str(updated_at or ""),
+            "updated_by": str(updated_by or "staff"),
+        }
+    return updates
 
 
 _SM_KAKUHO_MEM_CACHE: dict = {}
@@ -1911,22 +1949,22 @@ def render_procurement_view(ctx: dict) -> None:
         with st.expander(f"⚠️ 発注検討表に掲載されていない品番のスマレジ在庫確保（{_miss_n_sku}品番 / {len(_sm_miss_df)}明細・見落とし防止）", expanded=False):
             st.caption("発注検討表Excelのマスターに未掲載のため下の表には表示されませんが、スマレジ在庫確保フォルダに入っている注文です。")
             st.dataframe(_sm_miss_df, use_container_width=True, hide_index=True)
-    if s["cost_missing_count"] > 0:
-        st.warning(
-            f"⚠️ 原価が 0円／未登録の品番が **{s['cost_missing_count']:,}** 件あります"
-            f"（うち今期売上あり **{s['cost_missing_sold_count']:,}** 件）。一覧には残しますが、粗利・粗利率・ABCランクの集計からは除外しています。"
-        )
     if s["dup_code_rows"] > 0:
         st.caption(f"ℹ️ マスター重複品番: {s['dup_code_rows']:,} 行（総粗利は重複除外済）")
     if not inv_srcs:
         st.info("ℹ️ ロジザード在庫CSVが未検出のため、在庫・入荷・確保は発注検討表Excelの貼付値（参考）を表示しています。")
 
     # --- Direct Table Save & Share (Google Drive) ---
+    _rollover_msg = str(st.session_state.pop("_proc_rollover_msg", "") or "").strip()
+    if _rollover_msg:
+        st.success(_rollover_msg)
     n_saved = len(shared_edits) if isinstance(shared_edits, dict) else 0
-    _bar1, _bar2 = st.columns([3.2, 1.2])
+    _dec_col_s = data["m_df"]["決定事項"].map(clean_str) if "決定事項" in data["m_df"].columns else pd.Series("", index=data["m_df"].index)
+    n_has_dec = int(_dec_col_s.ne("").sum())
+    _bar1, _bar2, _bar3 = st.columns([2.5, 1.35, 1.15])
     with _bar1:
         st.caption(
-            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力し、「💾 入力を保存・全員共有」ボタン（または Ctrl+S）を押すとまとめて Googleドライブ保存＆全員共有されます（現在 {n_saved} 品番共有済み）"
+            f"☁️ 表の「決定事項・発注日・1課/2課発注点・入荷予定日」に直接入力（各行の `◀` で前回へ移し替え可）し、「💾 入力を保存・全員共有」ボタン（または Ctrl+S）で Googleドライブ保存＆全員共有されます（現在 {n_saved} 品番共有済み）"
         )
     if not bool(st.session_state.get("_proc_last_save_ok", True)):
         _err_txt = str(st.session_state.get("_proc_last_save_err", "") or "Googleドライブへの書き込みに失敗しました")
@@ -1936,6 +1974,45 @@ def render_procurement_view(ctx: dict) -> None:
             f"※ 入力内容は画面の赤い「未保存」ボタンに保持されています。Googleドライブの `procurement_shared_edits.json` の編集権限（サービスアカウントが編集者になっているか）等を確認の上、再度「💾 入力を保存・全員共有」を押してください。"
         )
     with _bar2:
+        if save_edits_fn is not None:
+            with st.popover(f"◀ 決定事項→前回へ一括移し替え ({n_has_dec})"):
+                if n_has_dec <= 0:
+                    st.caption("現在、決定事項が入力されている品番はありません。")
+                else:
+                    st.caption(
+                        f"現在「決定事項」が入っている **{n_has_dec:,} 品番** を「前回決定事項」へ移し替え、決定事項欄を空欄にします。"
+                        "（決定事項が空欄の品番は、元の前回決定事項をそのまま残します）"
+                    )
+                    st.caption("※ 表に入力中の未保存内容がある場合は、先に右下の「💾 入力を保存・全員共有」を押してから実行してください。")
+                    if st.button("◀ 一括移し替えを実行して全員共有", type="primary", key="proc_rollover_all_dec_btn"):
+                        _jst_now = (datetime.datetime.utcnow() + datetime.timedelta(hours=9)).strftime("%Y/%m/%d %H:%M")
+                        _who = str(ctx.get("auth_role") or "staff")
+                        _roll_updates = build_rollover_decision_updates(
+                            data["m_df"], updated_at=_jst_now, updated_by=_who
+                        )
+                        if _roll_updates:
+                            _, _ok = save_edits_fn(sku_updates=_roll_updates)
+                            _get_err_fn = ctx.get("get_proc_save_err_fn")
+                            _save_err_msg = ""
+                            if not _ok:
+                                try:
+                                    _save_err_msg = str(_get_err_fn() or "") if callable(_get_err_fn) else ""
+                                except Exception:
+                                    _save_err_msg = ""
+                                if not _save_err_msg:
+                                    _save_err_msg = "Googleドライブへのアップロードが False を返しました"
+                            st.session_state["_proc_last_save_ok"] = bool(_ok)
+                            st.session_state["_proc_last_save_err"] = _save_err_msg
+                            if _ok:
+                                st.session_state["_proc_rollover_msg"] = (
+                                    f"✅ {len(_roll_updates):,} 品番の決定事項を「前回決定事項」へ移し替えて保存・全員共有しました。"
+                                )
+                            st.session_state["_proc_edits_nonce"] = edits_nonce + 1
+                            st.session_state["_proc_reload_nonce"] = int(st.session_state.get("_proc_reload_nonce", 0)) + 1
+                            _get_proc_edits_loader(st).clear()
+                            _HTML_RENDER_CACHE.clear()
+                            st.rerun()
+    with _bar3:
         if save_edits_fn is not None and n_saved > 0 and ctx.get("auth_role") == "admin":
             with st.popover("🗑️ 共有メモを全件リセット"):
                 st.caption("会議後に新しい発注検討表Excelへ切り替える際に使います。")
@@ -1952,7 +2029,7 @@ def render_procurement_view(ctx: dict) -> None:
     _reload_nonce = int(st.session_state.get("_proc_reload_nonce", 0))
     _render_key = json.dumps(
         {
-            "v": "t_col_good_uninsp_v4_coop_excl",
+            "v": "t_col_good_uninsp_v5_prev_dec",
             "main": _src_sig(main_src, "main"),
             "kk": _src_sig(kk_src, "kk"),
             "inv": [_src_sig(s, f"inv{i}") for i, s in enumerate(inv_srcs)],
@@ -1997,7 +2074,7 @@ def render_procurement_view(ctx: dict) -> None:
                 _cn = normalize_code(_k)
                 if not _cn:
                     continue
-                _updates[_cn] = {
+                _upd_rec = {
                     "sku": clean_str(_v.get("sku") or _k),
                     "p1": to_int(_v.get("p1", 0)),
                     "p2": to_int(_v.get("p2", 0)),
@@ -2007,6 +2084,9 @@ def render_procurement_view(ctx: dict) -> None:
                     "updated_at": _jst_now,
                     "updated_by": _who,
                 }
+                if "prev_dec" in _v and _v.get("prev_dec") is not None:
+                    _upd_rec["prev_dec"] = clean_str(_v.get("prev_dec", ""))
+                _updates[_cn] = _upd_rec
             if _updates:
                 _, _ok = save_edits_fn(sku_updates=_updates)
                 _get_err_fn = ctx.get("get_proc_save_err_fn")

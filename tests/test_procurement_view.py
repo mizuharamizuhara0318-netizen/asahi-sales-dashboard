@@ -459,5 +459,57 @@ class TestDept1CoopVendorExclusion(unittest.TestCase):
         self.assertEqual(int(out_ed.loc[0, "1課発注点"]), 777)
 
 
+class TestDecisionRolloverAndUiCleanup(unittest.TestCase):
+    def test_apply_shared_edits_supports_prev_dec_backward_compatibly(self):
+        df = _main_df(**{"前回決定事項": ["旧メモA", "旧メモB", ""], "決定事項": ["今回A", "今回B", ""]})
+        df["発注日"] = ""
+        # prev_dec を含む品番は前回決定事項を更新し、含まない品番は元の前回決定事項を維持
+        out = pv.apply_shared_edits(df, {
+            "A-1": {"prev_dec": "前回会議で3000個", "dec": ""},
+            "B-2": {"dec": "新メモB"},
+        })
+        self.assertEqual(out.loc[0, "前回決定事項"], "前回会議で3000個")
+        self.assertEqual(out.loc[0, "決定事項"], "")
+        self.assertEqual(out.loc[1, "前回決定事項"], "旧メモB")
+        self.assertEqual(out.loc[1, "決定事項"], "新メモB")
+
+    def test_build_rollover_decision_updates_moves_only_non_empty_decisions(self):
+        df = _main_df(**{
+            "前回決定事項": ["古いA", "残すべきB", ""],
+            "決定事項": ["3000個発注", "   ", "様子見"],
+        })
+        updates = pv.build_rollover_decision_updates(df, updated_at="2026/12/25 11:30", updated_by="admin")
+        # 決定事項が空の B-2 は対象外（元の前回決定事項を消さない）
+        self.assertEqual(set(updates.keys()), {"A-1", "C-3"})
+        self.assertEqual(updates["A-1"]["prev_dec"], "3000個発注")
+        self.assertEqual(updates["A-1"]["dec"], "")
+        self.assertEqual(updates["C-3"]["prev_dec"], "様子見")
+        self.assertEqual(updates["C-3"]["dec"], "")
+        # 自動計算の発注点をロックしないよう p1/p2 は含めない
+        self.assertNotIn("p1", updates["A-1"])
+        self.assertNotIn("p2", updates["A-1"])
+
+        # 移し替え適用後の確認
+        applied = pv.apply_shared_edits(df, updates)
+        self.assertEqual(applied.loc[0, "前回決定事項"], "3000個発注")
+        self.assertEqual(applied.loc[0, "決定事項"], "")
+        self.assertEqual(applied.loc[1, "前回決定事項"], "残すべきB")
+        self.assertEqual(applied.loc[2, "前回決定事項"], "様子見")
+        self.assertEqual(applied.loc[2, "決定事項"], "")
+
+    def test_cost_missing_warning_removed_and_move_to_prev_buttons_present(self):
+        with open(pv.__file__, encoding="utf-8") as f:
+            py_src = f.read()
+        self.assertNotIn("原価が 0円／未登録の品番が", py_src)
+        self.assertIn("決定事項→前回へ一括移し替え", py_src)
+
+        path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("moveDecisionToPrev(", html)
+        self.assertIn("moveDecisionToPrevFromModal()", html)
+        self.assertIn('rec.prev_dec = String(rowObj["前回決定事項"] || "").trim();', html)
+
+
 if __name__ == "__main__":
     unittest.main()
