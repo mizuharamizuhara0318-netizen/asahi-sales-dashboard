@@ -68,6 +68,29 @@ class TestInventory(unittest.TestCase):
         self.assertFalse(used2)
         self.assertEqual(out2.loc[0, "在庫数_ロジザード"], 30)
 
+    def test_apply_inventory_uses_t_col_good_plus_uninspected_never_negative(self):
+        # 出荷可能数がマイナス(-429)でも、在庫数_ロジザードはT列『在庫数(引当数を含む)』の良品＋未検(0以上)を出し、入荷予定数に未検を二重加算しない
+        rows = [
+            ["A-1", "A", 1, "青山", 1, "良品", 120, 549, -429, 300, 0],
+            ["A-1", "A", 1, "青山", 2, "未検品", 80, 0, 80, 0, 0],
+            ["A-1", "A", 1, "青山", 3, "不良", 50, 0, 50, 0, 0],
+            ["A-1", "A", 1, "青山", 13, "在庫確保分", 40, 0, 40, 0, 0],
+        ]
+        agg = pv.load_inventory_agg([_inv_csv(rows)])
+        out, used = pv.apply_inventory(_main_df(), agg)
+        self.assertTrue(used)
+        self.assertEqual(out.loc[0, "在庫数_ロジザード"], 200)   # 良品120 + 未検品80（-429は使わない）
+        self.assertEqual(out.loc[0, "入荷予定数_ロジザード"], 300)  # 未検80を二重加算しない
+        self.assertEqual(out.loc[0, "確保数_ロジザード"], 40)
+
+    def test_template_has_synced_top_horizontal_scrollbar(self):
+        path = os.path.join(os.path.dirname(pv.__file__), "procurement_tab1.html")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('id="top-x-scroll"', html)
+        self.assertIn("overflow-x: scroll;", html)
+        self.assertIn("scrollTableX(", html)
+
 
 class TestStockFormulas(unittest.TestCase):
     def test_free_stock_after_arrival(self):

@@ -30,16 +30,40 @@
             cursor: pointer; border: none; background: #2563eb; color: #fff;
         }
         .btn-download:hover { background: #1d4ed8; }
+        .x-scroll-ctrl {
+            display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+            background: #f8fafc; border-left: 1px solid #cbd5e1; border-right: 1px solid #cbd5e1;
+            padding: 4px 10px;
+        }
+        .x-jump-btn {
+            padding: 3px 9px; font-size: 11.5px; font-weight: 700; border-radius: 5px;
+            border: 1px solid #94a3b8; background: #ffffff; color: #1e293b; cursor: pointer; white-space: nowrap;
+        }
+        .x-jump-btn:hover { background: #eff6ff; border-color: #2563eb; color: #1d4ed8; }
+        .top-x-scroll {
+            flex: 1; min-width: 220px; height: 22px; overflow-x: scroll; overflow-y: hidden;
+            border: 1px solid #94a3b8; border-radius: 5px; background: #e2e8f0;
+            scrollbar-color: #475569 #e2e8f0; scrollbar-width: auto;
+        }
+        .top-x-scroll::-webkit-scrollbar { height: 18px; }
+        .top-x-scroll::-webkit-scrollbar-track { background: #e2e8f0; border-radius: 4px; }
+        .top-x-scroll::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; border: 2px solid #e2e8f0; }
+        .top-x-scroll::-webkit-scrollbar-thumb:hover { background: #1e40af; }
         .table-wrap {
     width: 100%;
-    height: 620px;
-    overflow: auto;
+    height: auto;
+    max-height: 500px;
+    min-height: 140px;
+    overflow-x: scroll;
+    overflow-y: auto;
     border: 1px solid #94a3b8;
     position: relative;
+    scrollbar-color: #475569 #e2e8f0;
+    scrollbar-width: auto;
 }
 .table-wrap::-webkit-scrollbar {
-    height: 28px;
-    width: 18px;
+    height: 20px;
+    width: 16px;
 }
 .table-wrap::-webkit-scrollbar-track {
     background: #e2e8f0;
@@ -48,7 +72,7 @@
 .table-wrap::-webkit-scrollbar-thumb {
     background: #475569;
     border-radius: 6px;
-    border: 3px solid #e2e8f0;
+    border: 2px solid #e2e8f0;
 }
 .table-wrap::-webkit-scrollbar-thumb:hover {
     background: #1e40af;
@@ -168,7 +192,14 @@
         </div>
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><span id="shared-save-status" style="font-size:12px; font-weight:700; color:#047857;">☁️ 入力後に右の「💾 入力を保存・全員共有」ボタンでまとめて保存されます</span><button id="btn-shared-save" class="btn-download" style="background:#059669;" onclick="flushSharedEdits(true)">💾 入力を保存・全員共有</button><button class="btn-download" onclick="exportEditedCSV()">📥 編集内容を反映したCSV出力</button></div>
     </div>
-    <div class="table-wrap">
+    <div class="x-scroll-ctrl">
+        <span style="font-size:11.5px; font-weight:700; color:#334155; white-space:nowrap;">↔ 横スライド:</span>
+        <div id="top-x-scroll" class="top-x-scroll" title="ドラッグして表を左右にスクロールできます"><div id="top-x-scroll-inner" style="height:1px;"></div></div>
+        <button type="button" class="x-jump-btn" onclick="scrollTableX(0)">◀ 左端</button>
+        <button type="button" class="x-jump-btn" onclick="scrollTableX(920)">📦 在庫・確保へ</button>
+        <button type="button" class="x-jump-btn" onclick="scrollTableX(9999)">✏️ 決定・発注日へ ⏩</button>
+    </div>
+    <div class="table-wrap" id="main-table-wrap">
         <table>
             <thead>
                 <tr>
@@ -190,7 +221,7 @@
                     <th class="w-num" style="background:#ecfdf5;">今期<br>粗利率</th>
                     <th class="w-num" style="background:#e0f2fe;">1課発注点<br><span style="color:#0369a1; font-size:10px;">✏️手動修正可</span></th>
                     <th class="w-num" style="background:#e0f2fe;">2課発注点<br><span style="color:#0369a1; font-size:10px;">✏️手動修正可</span></th>
-                    <th class="w-num bg-cyan">在庫数<br><span class="red-txt">ロジザード</span></th>
+                    <th class="w-num bg-cyan" title="ロジザードCSV T列『在庫数(引当数を含む)』の良品在庫＋未検在庫合計">在庫数<br><span class="red-txt">ロジザード<br>(良品+未検)</span></th>
                     <th class="w-num bg-cyan">入荷予定<br>数<br><span class="red-txt">ロジザード</span></th>
                     <th class="w-date bg-cyan">入荷予定<br>日<br><span class="red-txt">ロジザード</span></th>
                     <th class="w-num bg-cyan">確保数<br><span class="red-txt">ロジザード<br>(在庫確保)</span></th>
@@ -1083,6 +1114,52 @@
                 }
             }
         });
+
+        // ノートPCでも横スライドバーが常に見えるよう上部バーと表本体を双方向同期
+        function scrollTableX(pos) {
+            const wrap = document.getElementById("main-table-wrap");
+            const topBar = document.getElementById("top-x-scroll");
+            if (!wrap) return;
+            const maxX = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+            const target = Math.max(0, Math.min(pos, maxX));
+            wrap.scrollLeft = target;
+            if (topBar && maxX > 0) {
+                const topMax = Math.max(0, topBar.scrollWidth - topBar.clientWidth);
+                topBar.scrollLeft = (target / maxX) * topMax;
+            }
+        }
+        (function initTopXScrollSync() {
+            const wrap = document.getElementById("main-table-wrap");
+            const topBar = document.getElementById("top-x-scroll");
+            const inner = document.getElementById("top-x-scroll-inner");
+            if (!wrap || !topBar || !inner) return;
+            let syncing = false;
+            function syncWidth() {
+                const tbl = wrap.querySelector("table");
+                const tableW = Math.max(wrap.scrollWidth, tbl ? tbl.scrollWidth : 0);
+                const extra = Math.max(1, tableW - wrap.clientWidth);
+                inner.style.width = (topBar.clientWidth + extra) + "px";
+            }
+            topBar.addEventListener("scroll", function() {
+                if (syncing) return;
+                syncing = true;
+                const topMax = Math.max(1, topBar.scrollWidth - topBar.clientWidth);
+                const wrapMax = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+                wrap.scrollLeft = (topBar.scrollLeft / topMax) * wrapMax;
+                syncing = false;
+            });
+            wrap.addEventListener("scroll", function() {
+                if (syncing) return;
+                syncing = true;
+                const wrapMax = Math.max(1, wrap.scrollWidth - wrap.clientWidth);
+                const topMax = Math.max(0, topBar.scrollWidth - topBar.clientWidth);
+                topBar.scrollLeft = (wrap.scrollLeft / wrapMax) * topMax;
+                syncing = false;
+            });
+            syncWidth();
+            window.addEventListener("resize", syncWidth);
+            setInterval(syncWidth, 800);
+        })();
     </script>
     </body>
     </html>

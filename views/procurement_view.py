@@ -636,16 +636,26 @@ def apply_inventory(df_main: pd.DataFrame, agg: Optional[pd.DataFrame]) -> Tuple
             return int(li) if int(li) > 0 else int(si)
     m = agg.drop_duplicates(COL_SKU).set_index(COL_SKU)
     out = df_main.copy()
-    stock_src = "free_stock" if "free_stock" in m.columns else "good_total_stock"
-    out["在庫数_ロジザード"] = out["品番_正規化"].map(m[stock_src]).fillna(0).astype(int)
+    # T列『在庫数(引当数を含む)』の良品在庫＋未検在庫を合算（出荷可能数のマイナスは使わず0未満にしない）
+    good_s = (
+        out["品番_正規化"].map(m["good_total_stock"]).fillna(0).astype(int)
+        if "good_total_stock" in m.columns
+        else pd.Series(0, index=out.index)
+    )
+    uninsp_s = (
+        out["品番_正規化"].map(m["uninspected_qty"]).fillna(0).astype(int)
+        if "uninspected_qty" in m.columns
+        else pd.Series(0, index=out.index)
+    )
+    out["在庫数_ロジザード"] = (good_s + uninsp_s).clip(lower=0).astype(int)
     out["確保数_ロジザード"] = out["品番_正規化"].map(m["logizard_reserved_qty"]).fillna(0).astype(int)
-    uninsp_s = out["品番_正規化"].map(m["uninspected_qty"]).fillna(0).astype(int) if "uninspected_qty" in m.columns else pd.Series(0, index=out.index)
     logi_inc_s = out["品番_正規化"].map(m["incoming_qty"]).fillna(0).astype(int) if "incoming_qty" in m.columns else pd.Series(0, index=out.index)
     sheet_inc_s = pd.to_numeric(out["入荷予定数_ロジザード"], errors="coerce").fillna(0).astype(int)
     ndate_s = out["入荷予定日_ロジザード"].fillna("").astype(str) if "入荷予定日_ロジザード" in out.columns else pd.Series("", index=out.index)
+    # 未検在庫は在庫数_ロジザードへ含めたため、入荷予定数側での二重加算を防止
     out["入荷予定数_ロジザード"] = [
-        int(resolve_valid_incoming_qty(li, si, nd)) + int(ui)
-        for li, si, nd, ui in zip(logi_inc_s, sheet_inc_s, ndate_s, uninsp_s)
+        int(resolve_valid_incoming_qty(li, si, nd))
+        for li, si, nd in zip(logi_inc_s, sheet_inc_s, ndate_s)
     ]
     return out, True
 
@@ -1883,7 +1893,7 @@ def render_procurement_view(ctx: dict) -> None:
     _comp_ret = _proc_comp(
         html=_render_html_cached(_html_cache_key, data, initial_search=_jump_sku_q),
         render_key=_render_key,
-        height=740,
+        height=660,
         ack_save_id=str(st.session_state.get("_proc_last_save_id", "")),
         ack_ok=bool(st.session_state.get("_proc_last_save_ok", True)),
         ack_err=str(st.session_state.get("_proc_last_save_err", "")),
