@@ -12,6 +12,8 @@ from __future__ import annotations
 from datetime import datetime
 import io
 import math
+import re
+import unicodedata
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -381,3 +383,164 @@ def build_bom_client_excel_bytes(plan_obj: dict, metrics: dict, company_name: st
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+# ==========================================================
+# 5. 部材組み合わせ 言葉入力パーサー ＆ A/B/C案 複製ヘルパー
+# ==========================================================
+_BOM_USE_RE = re.compile(r"(\d{1,3})\s*回分?")
+_BOM_LOT_RE = re.compile(r"(?:ロット\s*[:：]?\s*(\d{1,3}(?:,\d{3})+|\d{1,6})|(\d{1,3}(?:,\d{3})+|\d{2,6})\s*(?:個|セット|箱))")
+_BOM_PRICE_RE = re.compile(r"(?:予算|下代|売価|目標)\s*[:：]?\s*[¥￥]?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})\s*円?")
+
+
+def _norm_bom_tok(s: str) -> str:
+    return re.sub(r"[\s\u3000・･\-‐ー（）()【】「」：:、,/／]+", "", unicodedata.normalize("NFKC", str(s or ""))).lower()
+
+
+# よく使われる言い回し・略称エイリアス
+_PART_ALIAS_HINTS = {
+    "PT-COAG-A": ("凝固剤a", "抗菌凝固剤", "国産凝固剤"),
+    "PT-COAG-B": ("凝固剤b", "標準凝固剤", "安い凝固剤", "コスパ凝固剤"),
+    "PT-COAG-C": ("凝固剤c", "10g凝固剤", "w抗菌", "プレミアム凝固剤"),
+    "PT-BAG-A": ("処理袋a", "袋a", "厚手黒", "厚手袋", "0.03"),
+    "PT-BAG-B": ("処理袋b", "袋b", "標準黒", "標準袋", "安い袋", "0.02"),
+    "PT-BAG-C": ("処理袋c", "袋c", "消臭袋", "消臭練り込み"),
+    "PT-ODOR-A": ("防臭外袋a", "防臭袋a", "高防臭", "bos"),
+    "PT-ODOR-B": ("防臭外袋b", "防臭袋b", "標準防臭", "まとめ袋"),
+    "PT-GLOVE": ("手袋", "ポリ手袋"),
+    "PT-BOX-50W": ("白無地", "無地箱", "50回白", "化粧箱白"),
+    "PT-BOX-50C": ("フルカラー", "カラー箱", "oem箱", "印刷箱"),
+    "PT-BOX-100": ("100回箱", "100回用箱", "強化箱"),
+    "PT-POUCH-10": ("アルミ袋", "チャック袋", "10回袋", "パウチ"),
+    "PT-MAN-A": ("カラー取説", "両面カラー", "カラー説明書"),
+    "PT-MAN-B": ("モノクロ取説", "簡易取説", "モノクロ説明書", "白黒取説"),
+    "PT-LABEL": ("ラベル", "シール", "名入れシール", "janシール"),
+    "PT-LAB-10": ("工賃10", "10回工賃"),
+    "PT-LAB-50": ("工賃50", "50回工賃"),
+    "PT-LAB-100": ("工賃100", "100回工賃"),
+    "PT-SHIP-CTN": ("物流", "カートン", "外装費"),
+}
+
+
+def parse_natural_bom_text(raw_text: str, parts_list: list[dict], base_plan: dict | None = None) -> dict:
+    """
+    自然文（例：『50回分 500個 凝固剤B 処理袋A 防臭袋A 白無地箱 モノクロ取説』）から
+    回数・製造ロット・希望下代・採用部材を自動抽出し、既存構成へ差し替え／追加した行リストを返す純粋関数。
+    """
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return {
+            "use_count": None,
+            "lot_qty": None,
+            "sell_price": None,
+            "matched_parts": [],
+            "merged_lines": list(base_plan.get("lines", [])) if base_plan else [],
+        }
+
+    norm_full = unicodedata.normalize("NFKC", txt)
+    use_count = None
+    m_u = _BOM_USE_RE.search(norm_full)
+    if m_u:
+        uv = int(m_u.group(1))
+        if 1 <= uv <= 500:
+            use_count = uv
+
+    lot_qty = None
+    m_l = _BOM_LOT_RE.search(norm_full)
+    if m_l:
+        raw_l = (m_l.group(1) or m_l.group(2) or "").replace(",", "")
+        if raw_l.isdigit():
+            lv = int(raw_l)
+            if 10 <= lv <= 100000:
+                lot_qty = lv
+
+    sell_price = None
+    m_p = _BOM_PRICE_RE.search(norm_full)
+    if m_p:
+        pv = int(m_p.group(1).replace(",", ""))
+        if 100 <= pv <= 50000:
+            sell_price = pv
+
+    hay_norm = _norm_bom_tok(norm_full)
+    matched_by_cat = {}
+    matched_parts = []
+
+    for pt in parts_list:
+        pid = pt["id"]
+        cat = pt.get("cat", "logistics")
+        score = 0
+        # 1) 部材ID直接一致
+        if _norm_bom_tok(pid) in hay_norm:
+            score = max(score, 100)
+        # 2) 部材名の括弧前（例：凝固剤A / 処理袋B）一致
+        short_nm = str(pt.get("name", "")).split("（")[0].split("(")[0].strip()
+        if short_nm and len(_norm_bom_tok(short_nm)) >= 2 and _norm_bom_tok(short_nm) in hay_norm:
+            score = max(score, 90)
+        # 3) エイリアス辞書一致
+        for alias in _PART_ALIAS_HINTS.get(pid, ()):
+            if _norm_bom_tok(alias) in hay_norm:
+                score = max(score, 80 + len(alias))
+        if score > 0:
+            prev = matched_by_cat.get(cat)
+            if prev is None or score > prev[0]:
+                matched_by_cat[cat] = (score, pt)
+
+    # 回数に合わせて、明示指定がなければ箱・工賃も自然なサイズへ自動追従候補化
+    parts_map = {p["id"]: p for p in parts_list}
+    if use_count is not None:
+        if "labor" not in matched_by_cat:
+            auto_lab = "PT-LAB-100" if use_count >= 80 else ("PT-LAB-10" if use_count <= 20 else "PT-LAB-50")
+            if auto_lab in parts_map:
+                matched_by_cat["labor"] = (50, parts_map[auto_lab])
+
+    for _sc, pt in matched_by_cat.values():
+        matched_parts.append(pt)
+
+    # 既存ベース案の構成をベースに、同カテゴリの部材は差し替え・未収録カテゴリは追加
+    base_lines = [dict(x) for x in (base_plan.get("lines", []) if base_plan else [])]
+    if not base_lines:
+        merged_lines = [{"part_id": pt["id"], "qty_override": None} for pt in matched_parts]
+    else:
+        merged_lines = list(base_lines)
+        for cat_k, (_sc, pt) in matched_by_cat.items():
+            replaced = False
+            for ln in merged_lines:
+                cur_p = parts_map.get(ln.get("part_id"))
+                if cur_p and cur_p.get("cat") == cat_k:
+                    ln["part_id"] = pt["id"]
+                    ln["qty_override"] = None
+                    replaced = True
+                    break
+            if not replaced:
+                merged_lines.append({"part_id": pt["id"], "qty_override": None})
+
+    return {
+        "use_count": use_count,
+        "lot_qty": lot_qty,
+        "sell_price": sell_price,
+        "matched_parts": matched_parts,
+        "merged_lines": merged_lines,
+    }
+
+
+def make_duplicated_bom_plan(src_plan: dict, existing_plans: list[dict], custom_name: str = "") -> dict:
+    """既存の部材BOM案を複製してA/B/C/D案の新しい比較案を生成する純粋関数"""
+    existing_ids = {p.get("id") for p in existing_plans}
+    seq = len(existing_plans) + 1
+    while f"BOM-PLAN-{seq}" in existing_ids:
+        seq += 1
+    used_letters = set()
+    for p in existing_plans:
+        m = re.match(r"^\s*([A-Z])案", str(p.get("name", "")))
+        if m:
+            used_letters.add(m.group(1))
+    next_ch = next((c for c in "ABCDEFGHIJKLMN" if c not in used_letters), str(seq))
+    base_nm = re.sub(r"^\s*[A-Z0-9]+案[：:\s]*", "", str(src_plan.get("name") or "防災トイレ")).strip()
+    new_nm = custom_name.strip() if custom_name and custom_name.strip() else f"{next_ch}案：{base_nm}"
+    return {
+        **src_plan,
+        "id": f"BOM-PLAN-{seq}",
+        "name": new_nm,
+        "lines": [dict(x) for x in src_plan.get("lines", [])],
+        "memo": f"{src_plan.get('name', '')} をベースに作成した比較案",
+    }

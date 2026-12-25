@@ -27,6 +27,8 @@ from core.oem_data_loader import (
     load_free_stock_map,
     load_json_safe,
     load_order_r_for_oem,
+    make_duplicated_set_plan,
+    parse_oem_set_natural_text,
     save_json_safe,
     select_oem_drive_targets,
     verify_oem_password,
@@ -38,6 +40,8 @@ from core.oem_parts_logic import (
     build_bom_client_excel_bytes,
     calc_bom_metrics,
     compute_auto_qty,
+    make_duplicated_bom_plan,
+    parse_natural_bom_text,
     simulate_part_swap_delta,
 )
 
@@ -320,6 +324,53 @@ class TestOemCloudDriveAndSecurity(unittest.TestCase):
         self.assertEqual(selected["logi_nagoya"]["id"], "ng1")
         self.assertEqual(selected["kakuho"]["id"], "kk1")
         self.assertEqual(selected["b2b_cache"]["id"], "b2b")
+
+
+class TestOemNaturalInputAndPlanCompare(unittest.TestCase):
+    def test_parse_oem_set_natural_text_and_duplicate(self):
+        res = parse_oem_set_natural_text(
+            "ダミー物産 予算4500円 250セット DMY-LT02 1個、DMY-HY01 2個",
+            DUMMY_CATALOG,
+            DUMMY_COMPANIES,
+        )
+        self.assertEqual(res["company_id"], "COMP-A")
+        self.assertEqual(res["budget"], 4500)
+        self.assertEqual(res["order_qty"], 250)
+        qty_map = {x["sku"]: x["qty"] for x in res["items"]}
+        self.assertEqual(qty_map.get("DMY-LT02"), 1)
+        self.assertEqual(qty_map.get("DMY-HY01"), 2)
+
+        src = {
+            "id": "SET-1",
+            "name": "A案：標準防災セット",
+            "tags": ["在宅用"],
+            "items": [{"sku": "DMY-LT02", "qty": 1}],
+        }
+        dup = make_duplicated_set_plan(src, [src])
+        self.assertTrue(dup["name"].startswith("B案："))
+        self.assertNotEqual(dup["id"], src["id"])
+        self.assertEqual(dup["items"], src["items"])
+
+    def test_parse_natural_bom_text_and_duplicate(self):
+        base = DEFAULT_BOM_PLANS[0]  # 50回高品質(凝固剤A・処理袋A・フルカラー箱)
+        bp = parse_natural_bom_text(
+            "100回分 300個 予算4200円 凝固剤B 処理袋B 100回箱 モノクロ取説",
+            DEFAULT_DUMMY_PARTS,
+            base_plan=base,
+        )
+        self.assertEqual(bp["use_count"], 100)
+        self.assertEqual(bp["lot_qty"], 300)
+        self.assertEqual(bp["sell_price"], 4200)
+        pids = {x["part_id"] for x in bp["merged_lines"]}
+        self.assertIn("PT-COAG-B", pids)
+        self.assertIn("PT-BAG-B", pids)
+        self.assertIn("PT-BOX-100", pids)
+        self.assertIn("PT-MAN-B", pids)
+        self.assertIn("PT-LAB-100", pids)  # 100回分に連動して100回工賃へ自動追従
+
+        dup_b = make_duplicated_bom_plan(base, DEFAULT_BOM_PLANS)
+        self.assertTrue(dup_b["name"].startswith("D案："))
+        self.assertNotEqual(dup_b["id"], base["id"])
 
 
 if __name__ == "__main__":

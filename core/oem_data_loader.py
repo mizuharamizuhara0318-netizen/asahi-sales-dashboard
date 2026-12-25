@@ -1532,3 +1532,159 @@ def sync_oem_files_from_gdrive(
     except Exception as ex:
         diag["gdrive_error"] = f"{type(ex).__name__}: {ex}"
         return False, target_dir, diag
+
+
+# ==========================================================
+# 10. 言葉入力（自然文解析）＆ A案・B案・C案 複製ヘルパー
+# ==========================================================
+_OEM_BUDGET_RE = re.compile(r"(?:予算|下代|売価|単価|目標価格|価格)\s*[:：]?\s*[¥￥]?\s*(\d{1,3}(?:,\d{3})+|\d{3,6})\s*円?")
+_OEM_ORDER_QTY_RE = re.compile(r"(\d{1,3}(?:,\d{3})+|\d{1,6})\s*(?:セット|set|SET|組)")
+
+
+def parse_oem_set_natural_text(
+    raw_text: str,
+    catalog: list[dict],
+    companies: list[dict],
+) -> dict:
+    """
+    ダッシュボード見積画面と同じ自然文解析（core.chat_datagen.parse_natural_order_or_price_text）を使い、
+    会社名・品番/JAN/商品名・個数・予算・希望セット数を一括抽出する純粋関数。
+    """
+    from core.chat_datagen import parse_natural_order_or_price_text
+
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return {
+            "company_id": None,
+            "company_name": "",
+            "company_matches": [],
+            "order_qty": None,
+            "budget": None,
+            "items": [],
+            "variant_choices": [],
+            "unresolved_lines": [],
+        }
+
+    norm_txt = unicodedata.normalize("NFKC", txt)
+    budget = None
+    m_b = _OEM_BUDGET_RE.search(norm_txt)
+    if m_b:
+        try:
+            bv = int(m_b.group(1).replace(",", ""))
+            if 100 <= bv <= 500000:
+                budget = bv
+        except Exception:
+            pass
+
+    order_qty = None
+    m_oq = _OEM_ORDER_QTY_RE.search(norm_txt)
+    if m_oq:
+        try:
+            qv = int(m_oq.group(1).replace(",", ""))
+            if 1 <= qv <= 1000000:
+                order_qty = qv
+        except Exception:
+            pass
+
+    # 予算・希望セット数の記述を商品名誤認識から外すため前処理したコピーをパーサーへ渡す
+    cleaned_for_parse = _OEM_BUDGET_RE.sub(" ", norm_txt)
+    cleaned_for_parse = _OEM_ORDER_QTY_RE.sub(" ", cleaned_for_parse)
+
+    all_skus = [it["sku"] for it in catalog if it.get("sku")]
+    jan_master_dict = {it["sku"]: str(it.get("jan") or "") for it in catalog if it.get("jan")}
+    jan_title_dict = {it["sku"]: str(it.get("name") or "") for it in catalog if it.get("name")}
+    comp_name_to_id = {}
+    comp_candidates = []
+    for c in companies:
+        if c.get("id") == "STD":
+            continue
+        nm = str(c.get("name") or "").strip()
+        if nm and nm not in comp_name_to_id:
+            comp_name_to_id[nm] = c["id"]
+            comp_candidates.append(nm)
+
+    parsed = parse_natural_order_or_price_text(
+        cleaned_for_parse,
+        all_skus=all_skus,
+        company_candidates=comp_candidates,
+        jan_master_dict=jan_master_dict,
+        jan_title_dict=jan_title_dict,
+        norm_comp_fn=_norm_comp_key,
+        mode="quote",
+    )
+
+    matched_comp_name = str(parsed.get("company") or "").strip()
+    matched_comp_id = comp_name_to_id.get(matched_comp_name)
+    comp_matches = [
+        {"id": comp_name_to_id[nm], "name": nm}
+        for nm in (parsed.get("company_matches") or [])
+        if nm in comp_name_to_id
+    ]
+
+    # 商品名キーワードでの補完（品番が書かれていない「トイレ 1個、ライト 1個」等への配慮）
+    items_out = []
+    seen_skus = {}
+    for it in (parsed.get("items") or []):
+        sk = it["sku"]
+        q = max(1, int(it.get("qty") or 1))
+        if sk in seen_skus:
+            seen_skus[sk]["qty"] += q
+        else:
+            row = {"sku": sk, "qty": q}
+            seen_skus[sk] = row
+            items_out.append(row)
+
+    unresolved_final = []
+    for u_line in (parsed.get("unresolved_lines") or []):
+        u_clean = str(u_line or "").strip()
+        if not u_clean:
+            continue
+        # 社名・予算・セット数だけの行は未解決扱いから除外
+        if matched_comp_name and _norm_comp_key(u_clean) in _norm_comp_key(matched_comp_name):
+            continue
+        if len(u_clean) <= 1:
+            continue
+        unresolved_final.append(u_clean)
+
+    return {
+        "company_id": matched_comp_id,
+        "company_name": matched_comp_name,
+        "company_matches": comp_matches,
+        "order_qty": order_qty,
+        "budget": budget,
+        "items": items_out,
+        "variant_choices": list(parsed.get("variant_choices") or []),
+        "unresolved_lines": unresolved_final,
+    }
+
+
+def _next_plan_letter(existing_names: list[str]) -> str:
+    letters = "ABCDEFGHIJKLMN"
+    used = set()
+    for nm in existing_names:
+        m = re.match(r"^\s*([A-Z])案", str(nm or ""))
+        if m:
+            used.add(m.group(1))
+    for ch in letters:
+        if ch not in used:
+            return ch
+    return f"{len(existing_names) + 1}"
+
+
+def make_duplicated_set_plan(src_set: dict, existing_sets: list[dict], custom_name: str = "") -> dict:
+    """既存セットを複製してA案/B案/C案の新しい比較案オブジェクトを生成する純粋関数"""
+    existing_ids = {s.get("id") for s in existing_sets}
+    seq = len(existing_sets) + 1
+    while f"SET-PLAN-{seq}" in existing_ids:
+        seq += 1
+    letter = _next_plan_letter([s.get("name", "") for s in existing_sets])
+    base_nm = re.sub(r"^\s*[A-Z0-9]+案[：:\s]*", "", str(src_set.get("name") or "OEMセット")).strip()
+    new_nm = custom_name.strip() if custom_name and custom_name.strip() else f"{letter}案：{base_nm}"
+    return {
+        **src_set,
+        "id": f"SET-PLAN-{seq}",
+        "name": new_nm,
+        "tags": list(src_set.get("tags", ["在宅用"])),
+        "items": [dict(x) for x in src_set.get("items", [])],
+        "memo": f"{src_set.get('name', '')} をベースに作成した比較案",
+    }
