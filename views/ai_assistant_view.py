@@ -30,6 +30,7 @@ from core.inventory_calc import (
     sanitize_b2b_orders_for_rt_stock,
 )
 from core.normalizers import _now_jst_safe
+from core.memory_guard import trim_ai_history_for_memory
 from core.phase1_helpers import (
     find_zero_hit_recovery_candidates,
     mask_df_for_client_safe_mode,
@@ -1007,8 +1008,11 @@ def render_ai_assistant_view(ctx):
             "result": result,
             "ts": _now_jst_safe().strftime("%H:%M:%S"),
         })
-        if len(st.session_state["ai_ast_history"]) > 8:
-            st.session_state["ai_ast_history"] = st.session_state["ai_ast_history"][-8:]
+        st.session_state["ai_ast_history"] = trim_ai_history_for_memory(
+            st.session_state["ai_ast_history"],
+            max_items=5,
+            keep_full_recent=2,
+        )
         st.session_state["ai_ast_active_idx"] = len(st.session_state["ai_ast_history"]) - 1
         hist = st.session_state["ai_ast_history"]
 

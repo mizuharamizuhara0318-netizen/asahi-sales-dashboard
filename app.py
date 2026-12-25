@@ -739,6 +739,10 @@ from core.health_monitor import (
     reconcile_alert_state,
 )
 from core.alert_notifier import LogFileNotificationAdapter, dispatch_alerts
+from core.memory_guard import (
+    cleanup_transient_session_state,
+    intern_sales_df_strings,
+)
 from exports.excel_export import (
     generate_excel_bytes,
     build_meeting_comparison_card_data,
@@ -1304,6 +1308,7 @@ def clear_all_app_caches():
         "_load_order_r_all_sheets",
         "_build_raw_prod_title_map_cached",
         "load_inventory_and_order_data",
+        "_read_b2b_json_slim_cached",
     ):
         _fn_obj = globals().get(_fn_name)
         if _fn_obj is not None and hasattr(_fn_obj, "clear"):
@@ -5319,6 +5324,8 @@ def load_and_prep_data(file_sig=""):
                 df["単価原価"] = df["単価原価"].astype("float32")
             except Exception:
                 pass
+        # 文字列列の重複オブジェクトを sys.intern で共有化（dtype・値完全不変で数百MB級の省メモリ）
+        df = intern_sales_df_strings(df)
         gc.collect()
     return df, len(csv_candidates), cost_master
 
@@ -6740,7 +6747,7 @@ def ensure_hanko():
         _loaded_master_flags.add("hanko")
     return hanko_bytes, hanko_file_path
 
-@st.cache_data(show_spinner=False, ttl=60, max_entries=1)
+@st.cache_resource(show_spinner=False, ttl=120, max_entries=1)
 def _read_b2b_json_slim_cached(file_path, file_mtime):
     try:
         with open(file_path, "r", encoding="utf-8") as fp:
@@ -8346,6 +8353,10 @@ except Exception:
     pass
 
 # Phase 1 軽量ログ：スタッフ画面アクセス集計（管理人除外・セッション内の画面切替時のみカウント）
+_prev_rendered_view_mem = str(st.session_state.get("_last_rendered_view_mem", "") or "")
+if _prev_rendered_view_mem and _prev_rendered_view_mem != view_type:
+    cleanup_transient_session_state(st.session_state, _prev_rendered_view_mem, view_type)
+st.session_state["_last_rendered_view_mem"] = view_type
 _record_staff_page_view_if_changed(view_type, is_mobile=is_mobile_view)
 
 # Phase 1 商談モード（チャット・売上・発注の3画面限定で有効化）
