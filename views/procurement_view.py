@@ -1463,7 +1463,7 @@ _GDRIVE_FETCHER = None
 def _get_gdrive_fetcher(st):
     global _GDRIVE_FETCHER
     if _GDRIVE_FETCHER is None:
-        @st.cache_data(ttl=900, show_spinner=False)
+        @st.cache_data(ttl=600, show_spinner=False, max_entries=2)
         def _fetch_gdrive_file(keyword: str, exact_name: str):
             import io, json, os, tempfile
             if os.name == "nt":
@@ -1542,7 +1542,7 @@ _PROC_EDITS_LOADER = None
 def _get_proc_edits_loader(st):
     global _PROC_EDITS_LOADER
     if _PROC_EDITS_LOADER is None:
-        @st.cache_data(ttl=30, show_spinner=False)
+        @st.cache_data(ttl=30, show_spinner=False, max_entries=2)
         def _load_edits(_load_fn, nonce: int):
             if _load_fn is None:
                 return {}
