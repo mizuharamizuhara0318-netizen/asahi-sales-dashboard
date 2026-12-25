@@ -22,6 +22,7 @@ from core.normalizers import (
     clean_product_name,
     normalize_target_staff_name,
 )
+from core.phase1_helpers import mask_df_for_client_safe_mode
 from core.sales_calc import build_customer_all_products_df
 from exports.excel_export import (
     build_meeting_comparison_card_data,
@@ -478,6 +479,7 @@ def render_sales_analysis_views(ctx):
 
     view_type = ctx["view_type"]
     is_mobile_view = ctx["is_mobile_view"]
+    client_safe_mode = bool(ctx.get("client_safe_mode", False))
     active_bookmark_staff = ctx["active_bookmark_staff"]
     df = ctx["df"]
     desc_valid_ym = ctx["desc_valid_ym"]
@@ -547,7 +549,10 @@ def render_sales_analysis_views(ctx):
     if view_type == '🏢 得意先別ランキング':
         _cust_hdr1, _cust_hdr2 = st.columns([3.7, 1.5])
         with _cust_hdr1:
-            _cust_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="cust_rank_sort_radio")
+            _cust_sort_opts = ["販売金額", "数量"] if client_safe_mode else ["販売金額", "数量", "粗利額"]
+            if st.session_state.get("cust_rank_sort_radio") not in _cust_sort_opts:
+                st.session_state["cust_rank_sort_radio"] = "販売金額"
+            _cust_sort_col = st.radio("🔃 並び替え", _cust_sort_opts, horizontal=True, key="cust_rank_sort_radio")
         group_cols = [c for c in ["得意先名", "担当者"] if c in filtered.columns]
         agg = filtered.groupby(group_cols).agg(販売金額=("金額", "sum"), 数量=("数量", "sum"), 原価合計=("原価合計", "sum"), 粗利額=("粗利額", "sum"), 取扱品目数=("商品コード", "nunique")).reset_index() if not filtered.empty else pd.DataFrame()
         if not agg.empty:
@@ -557,7 +562,11 @@ def render_sales_analysis_views(ctx):
             agg.insert(0, "順位", range(1, len(agg) + 1))
             if limit_val != "全件": agg = agg.head(int(limit_val))
             full_cust_df = agg[["順位", "得意先名", "担当者", "販売金額", "粗利額", "粗利率", "原価合計", "数量", "取扱品目数", "構成比"]].copy()
-            show_df = agg[["順位", "得意先名", "販売金額", "粗利額", "粗利率"]].copy() if is_mobile_view else full_cust_df
+            if client_safe_mode:
+                full_cust_df = mask_df_for_client_safe_mode(full_cust_df)
+                show_df = agg[["順位", "得意先名", "販売金額", "数量"]].copy() if is_mobile_view else full_cust_df
+            else:
+                show_df = agg[["順位", "得意先名", "販売金額", "粗利額", "粗利率"]].copy() if is_mobile_view else full_cust_df
         else:
             full_cust_df, show_df = pd.DataFrame(), pd.DataFrame()
 
@@ -600,6 +609,8 @@ def render_sales_analysis_views(ctx):
                 with col_right_detail:
                     target_side_cust = st.session_state["selected_side_cust"]
                     side_prod_df = build_customer_all_products_df(filtered[filtered["得意先名"] == target_side_cust])
+                    if client_safe_mode and not side_prod_df.empty:
+                        side_prod_df = mask_df_for_client_safe_mode(side_prod_df)
                     st.markdown(f"<div class='side-panel-header'>🎯 {target_side_cust} の購入商品内訳（全件）</div>", unsafe_allow_html=True)
                     if not side_prod_df.empty:
                         s_cnt, s_qty, s_amt = len(side_prod_df), int(side_prod_df["数量"].sum()), int(side_prod_df["販売金額"].sum())
@@ -639,9 +650,12 @@ def render_sales_analysis_views(ctx):
                 key="prod_rank_agg_mode_radio",
             )
         with pr_c2:
+            _prod_sort_opts = ["販売金額", "数量"] if client_safe_mode else ["販売金額", "数量", "粗利額"]
             if is_mobile_view and "prod_rank_sort_radio" not in st.session_state:
                 st.session_state["prod_rank_sort_radio"] = "数量"
-            prod_sort_col = st.radio("🔃 並び替え", ["販売金額", "数量", "粗利額"], horizontal=True, key="prod_rank_sort_radio")
+            if st.session_state.get("prod_rank_sort_radio") not in _prod_sort_opts:
+                st.session_state["prod_rank_sort_radio"] = "数量" if is_mobile_view else "販売金額"
+            prod_sort_col = st.radio("🔃 並び替え", _prod_sort_opts, horizontal=True, key="prod_rank_sort_radio")
 
         if prod_agg_mode.startswith("📅"):
             if not filtered.empty and "年月" in filtered.columns:
@@ -656,8 +670,9 @@ def render_sales_analysis_views(ctx):
                 m_agg["粗利率"] = m_agg.apply(lambda r: f"{(r['粗利額'] / r['販売金額'] * 100):.1f}%" if r["販売金額"] > 0 else "-", axis=1)
                 m_agg["構成比"] = (m_agg["販売金額"] / total_sales * 100).round(2).map(lambda x: f"{x:.2f}%") if total_sales > 0 else "0.00%"
 
+                m_disp_base = mask_df_for_client_safe_mode(m_agg) if client_safe_mode else m_agg
                 with pr_c3:
-                    st.download_button(label="📥 月別推移Excel", data=lambda _d=m_agg: generate_excel_bytes(_d, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
+                    st.download_button(label="📥 月別推移Excel", data=lambda _d=m_disp_base: generate_excel_bytes(_d, "商品月別推移"), file_name=f"商品月別推移_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_prod_monthly_xlsx")
 
                 st.bar_chart(m_agg.set_index("年月")[["販売金額"]], height=240, use_container_width=True)
                 m_tot_row = pd.DataFrame([{
@@ -671,10 +686,13 @@ def render_sales_analysis_views(ctx):
                     "取引社数": int(filtered["得意先名"].nunique()),
                     "稼働品番数": int(filtered["商品コード"].nunique()),
                 }])
-                render_universal_table(pd.concat([m_tot_row, m_agg.iloc[::-1].reset_index(drop=True)], ignore_index=True), max_h=480)
+                _m_tbl_all = pd.concat([m_tot_row, m_agg.iloc[::-1].reset_index(drop=True)], ignore_index=True)
+                if client_safe_mode:
+                    _m_tbl_all = mask_df_for_client_safe_mode(_m_tbl_all)
+                render_universal_table(_m_tbl_all, max_h=480)
             else:
                 st.info("該当期間のデータがありません。")
-            st.stop()
+            _finish_sales_view_stop()
 
         is_sku_total_mode = prod_agg_mode.startswith("📦")
         if not filtered.empty:
@@ -704,8 +722,11 @@ def render_sales_analysis_views(ctx):
                 if limit_val != "全件": agg = agg.head(int(limit_val))
                 full_cols = ["順位", "商品コード", "商品名", "導入社数", "数量", "平均単価", "販売価格帯", "単価原価", "販売金額", "原価合計", "粗利額", "粗利率", "構成比", "販売期間"]
                 full_prod_df = agg[[c for c in full_cols if c in agg.columns]].copy()
-                mob_cols = ["順位", "商品コード", "数量", "販売金額", "導入社数", "商品名", "粗利率"]
+                mob_cols = ["順位", "商品コード", "商品名", "数量", "販売金額", "導入社数", "粗利率"]
                 show_df = agg[[c for c in mob_cols if c in agg.columns]].copy() if is_mobile_view else full_prod_df
+                if client_safe_mode:
+                    full_prod_df = mask_df_for_client_safe_mode(full_prod_df)
+                    show_df = mask_df_for_client_safe_mode(show_df)
             else:
                 group_cols = [c for c in ["得意先名", "担当者", "商品コード", "商品名"] if c in filtered.columns]
                 date_agg = valid_date_df.groupby(group_cols).agg(開始日=("日付", "min"), 終了日=("日付", "max")).reset_index()
@@ -723,6 +744,9 @@ def render_sales_analysis_views(ctx):
                 full_prod_df = agg[[c for c in full_cols if c in agg.columns]].copy()
                 mob_cols = ["番号", "得意先名", "商品コード", "商品名", "数量", "販売金額", "粗利率"]
                 show_df = agg[[c for c in mob_cols if c in agg.columns]].copy() if is_mobile_view else full_prod_df
+                if client_safe_mode:
+                    full_prod_df = mask_df_for_client_safe_mode(full_prod_df)
+                    show_df = mask_df_for_client_safe_mode(show_df)
         else:
             full_prod_df, show_df, tot_sku_cnt = pd.DataFrame(), pd.DataFrame(), 0
 
@@ -732,7 +756,7 @@ def render_sales_analysis_views(ctx):
                 st.download_button(label="📥 Excelで保存", data=lambda _d=full_prod_df, _t=_xl_title: generate_excel_bytes(_d, _t), file_name=f"{_xl_title}_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
 
         if not show_df.empty:
-            if is_sku_total_mode:
+            if is_sku_total_mode and not client_safe_mode:
                 st.caption("💡 **「🔍 商品コード」** クリックで **在庫・確保数詳細**、**「🏢 導入社数」** クリックで **導入会社一覧（販売数・売上合計金額）** がポップアップ表示されます。")
             else:
                 st.caption("💡 表内の **「🔍 商品コード」** をクリック（またはタップ）すると、その商品の **「ロジザード現在庫・弥生確保数・発注検討ステータス詳細」** がポップアップ表示されます。")
@@ -740,7 +764,8 @@ def render_sales_analysis_views(ctx):
                 show_df,
                 comp_key=f"prod_rank_clickable_tbl_{'sku' if is_sku_total_mode else 'det'}",
                 max_h=600,
-                clickable_cust_count=is_sku_total_mode,
+                clickable_cust_count=(is_sku_total_mode and not client_safe_mode),
+                two_line_sku_name=is_mobile_view,
             )
             if clicked_prod and isinstance(clicked_prod, dict) and clicked_prod.get("sku"):
                 last_p_ts = st.session_state.get("_last_prod_click_ts", 0)
@@ -914,6 +939,8 @@ def render_sales_analysis_views(ctx):
                 "粗利額", "粗利率", "数量", "担当得意先数", "取扱品目数", "構成比"
             ]
             show_st_df = staff_agg[[c for c in cols_st if c in staff_agg.columns]].copy()
+            if client_safe_mode:
+                show_st_df = mask_df_for_client_safe_mode(show_st_df)
 
             tot_prof = int(staff_agg["粗利額"].sum())
             tot_tgt = int(staff_agg["期間目標額"].sum())
@@ -926,12 +953,13 @@ def render_sales_analysis_views(ctx):
 
             c_sum1, c_sum2 = st.columns([4.2, 1.0])
             with c_sum1:
+                _st_prof_part = "" if client_safe_mode else f" &nbsp;|&nbsp; <b>粗利合計:</b> <span style='color:#15803d; font-weight:bold;'>¥{tot_prof:,}</span>"
                 st.markdown(
                     f"<div class='total-card' style='margin-bottom:0;'>"
                     f"<b>確定売上合計:</b> <span style='color:#1e3a8a; font-size:17px; font-weight:900;'>¥{total_sales:,}</span> (達成率: <b>{tot_ach}</b>) &nbsp;|&nbsp; "
                     f"<b>⏳ 未出荷注文残:</b> <span style='color:#c2410c; font-weight:bold;'>+¥{tot_backlog:,}</span> &nbsp;|&nbsp; "
                     f"<b>🚀 注文残出荷時の着地見込:</b> <span style='color:#15803d; font-size:17px; font-weight:900;'>¥{tot_forecast:,}</span> (見込達成率: <b style='color:#2563eb;'>{tot_fc_ach}</b>) &nbsp;|&nbsp; "
-                    f"<b>期間目標:</b> ¥{tot_tgt:,} &nbsp;|&nbsp; <b>粗利合計:</b> <span style='color:#15803d; font-weight:bold;'>¥{tot_prof:,}</span>"
+                    f"<b>期間目標:</b> ¥{tot_tgt:,}{_st_prof_part}"
                     f"</div>",
                     unsafe_allow_html=True
                 )
@@ -1179,6 +1207,8 @@ def render_sales_analysis_views(ctx):
             if limit_val != "全件": np_agg = np_agg.head(int(limit_val))
             cols_np = ["順位", "商品コード", "商品名", "初回売上日", "最終売上日", "導入社数", "数量", "単価原価", "販売金額", "粗利額", "粗利率"]
             show_np_df = np_agg[[c for c in cols_np if c in np_agg.columns]].copy()
+            if client_safe_mode:
+                show_np_df = mask_df_for_client_safe_mode(show_np_df)
 
             with c_sort3:
                 st.download_button(label="📥 Excelで保存", data=lambda _d=show_np_df: generate_excel_bytes(_d, "新商品売上分析"), file_name=f"新商品売上分析_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
@@ -1376,6 +1406,9 @@ def render_sales_analysis_views(ctx):
             tot_diff_p = _yp_sum["tot_diff"]
             tot_yoy_p = _yp_sum["tot_yoy"]
 
+            if client_safe_mode:
+                full_cp = mask_df_for_client_safe_mode(full_cp)
+                show_cp = mask_df_for_client_safe_mode(show_cp)
             with yp_r2:
                 st.download_button("📥 Excelで保存", data=lambda _d=full_cp: generate_excel_bytes(_d, "商品別前年比較"), file_name=f"商品別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_prod_xlsx")
             st.markdown(f"<div class='total-card' style='margin-bottom:6px; font-size:15px;'><b>全 {len(full_cp):,} 品番計:</b> 当年 <b style='font-size:17px;'>¥{tot_cy_p:,}</b>（{tot_cy_qp:,}個） &nbsp;｜&nbsp; 前年 <b style='font-size:16px;'>¥{tot_ly_p:,}</b>（{tot_ly_qp:,}個） &nbsp;｜&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_p < 0 else '#15803d'}; font-weight:900; font-size:17px;'>{tot_diff_p:+,}円</span>（前年比 <b style='font-size:16px;'>{tot_yoy_p}</b>）</div>", unsafe_allow_html=True)
@@ -1402,6 +1435,9 @@ def render_sales_analysis_views(ctx):
             tot_diff_c = _yc_sum["tot_diff"]
             tot_yoy_c = _yc_sum["tot_yoy"]
 
+            if client_safe_mode:
+                full_cc = mask_df_for_client_safe_mode(full_cc)
+                show_cc = mask_df_for_client_safe_mode(show_cc)
             with yc_r2:
                 st.download_button("📥 Excelで保存", data=lambda _d=full_cc: generate_excel_bytes(_d, "得意先別前年比較"), file_name=f"得意先別前年比較_{datetime.now().strftime('%Y%m%d')}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key="dl_yoy_cust_xlsx")
             st.markdown(f"<div class='total-card' style='margin-bottom:6px; font-size:15px;'><b>全 {len(full_cc):,} 社計:</b> 当年 <b style='font-size:17px;'>¥{tot_cy_c:,}</b>（{tot_cy_qc:,}個） &nbsp;｜&nbsp; 前年 <b style='font-size:16px;'>¥{tot_ly_c:,}</b>（{tot_ly_qc:,}個） &nbsp;｜&nbsp; 増減 <span style='color:{'#dc2626' if tot_diff_c < 0 else '#15803d'}; font-weight:900; font-size:17px;'>{tot_diff_c:+,}円</span>（前年比 <b style='font-size:16px;'>{tot_yoy_c}</b>）</div>", unsafe_allow_html=True)

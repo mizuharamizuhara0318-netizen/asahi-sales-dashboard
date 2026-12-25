@@ -1631,7 +1631,7 @@ def _format_mobile_kakuho_summary(yayoi_rank_rows=None, yayoi_detail_rows=None, 
     return text
 
 
-def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> None:
+def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "", client_safe_mode: bool = False) -> None:
     """iPhone 12 mini (375px) 向けの超軽量・発注検討カードビュー（WebSocket 負荷を数MB→数KBへ削減）"""
     import html as _html
 
@@ -1776,7 +1776,7 @@ def _render_mobile_procurement_cards(st, data: dict, jump_sku_q: str = "") -> No
         dec_v = _html.escape(str(r.get("決定事項", "") or "").strip())
         pdec_v = _html.escape(str(r.get("前回決定事項", "") or "").strip())
         odate_v = _html.escape(str(r.get("発注日", "") or "").strip())
-        kk_summary_txt = _format_mobile_kakuho_summary(
+        kk_summary_txt = "" if client_safe_mode else _format_mobile_kakuho_summary(
             y_rank_map.get(norm_sku),
             y_det_map.get(norm_sku),
             max_items=4,
@@ -1842,6 +1842,7 @@ def render_procurement_view(ctx: dict) -> None:
     import streamlit.components.v1 as components
 
     is_mobile_view = bool(ctx.get("is_mobile_view", False))
+    client_safe_mode = bool(ctx.get("client_safe_mode", False))
     builder = _get_cached_builder(st)
     inv_files = ctx.get("inv_files") or ((None, 0),) * 4
     (p_ao, _), (p_ng, _), (p_kk, _), (p_hc, _) = inv_files
@@ -1934,17 +1935,18 @@ def render_procurement_view(ctx: dict) -> None:
     # ★ スマホ表示時は数MBのPC用巨大HTMLを送らず、超軽量カードビューを描画して WebSocket エラーを根絶
     if is_mobile_view:
         _jump_sku_mob = str(st.session_state.pop("_jump_proc_sku", "") or "").strip()
-        _render_mobile_procurement_cards(st, data, jump_sku_q=_jump_sku_mob)
+        _render_mobile_procurement_cards(st, data, jump_sku_q=_jump_sku_mob, client_safe_mode=client_safe_mode)
         return
 
     s = data["summary"]
+    _gp_cap_part = "" if client_safe_mode else f"👑 総粗利(原価登録済のみ): **¥{s['total_gross_profit']:,}** ｜ "
     st.caption(
         f"📦 在庫元: **{data['inventory_source']}** ｜ 📑 確保元(表示のみ): **{data['yayoi_label']}** ({data['yayoi_rows']:,}行) ｜ "
         f"🔥 売上: **既存の売上データ**（〜{data['stats']['this_w_end'] or '未取得'}） ｜ "
-        f"👑 総粗利(原価登録済のみ): **¥{s['total_gross_profit']:,}** ｜ 🚨 要発注: **{s['need_order']:,}** 件"
+        f"{_gp_cap_part}🚨 要発注: **{s['need_order']:,}** 件"
     )
     _sm_miss_df = data.get("smaregi_missing_df")
-    if isinstance(_sm_miss_df, pd.DataFrame) and not _sm_miss_df.empty:
+    if (not client_safe_mode) and isinstance(_sm_miss_df, pd.DataFrame) and not _sm_miss_df.empty:
         _miss_n_sku = int(_sm_miss_df["商品コード"].nunique()) if "商品コード" in _sm_miss_df.columns else len(_sm_miss_df)
         with st.expander(f"⚠️ 発注検討表に掲載されていない品番のスマレジ在庫確保（{_miss_n_sku}品番 / {len(_sm_miss_df)}明細・見落とし防止）", expanded=False):
             st.caption("発注検討表Excelのマスターに未掲載のため下の表には表示されませんが、スマレジ在庫確保フォルダに入っている注文です。")

@@ -96,12 +96,37 @@ st.markdown("""
     .est-header { background-color: #f8fafc; padding: 10px 14px; border-bottom: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
     .badge-green { background-color: #16a34a; color: white; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; }
     /* Phase 2: 同期鮮度アラートバー */
-    .health-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; padding: 6px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; }
-    .h-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+    .health-bar { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-bottom: 4px; padding: 4px 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 11.5px; }
+    .h-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
     .h-ok { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
     .h-info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
     .h-warn { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
     .h-err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; font-weight: 700; }
+    /* Phase 1 UI第2・3弾：商談モード緑帯 ＆ PCコンパクトヘッダー */
+    .client-safe-banner {
+        background: linear-gradient(90deg, #065f46, #15803d);
+        color: #ffffff;
+        border-radius: 8px;
+        padding: 6px 12px;
+        margin: 0 0 6px 0;
+        font-size: 12.5px;
+        font-weight: 800;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        box-shadow: 0 1px 4px rgba(6, 95, 70, 0.22);
+    }
+    .pc-hdr-title-line {
+        font-size: 13px;
+        color: #334155;
+        line-height: 1.35;
+        padding-top: 6px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
     /* Phase 2: サイドバーのカテゴリメニュー調整 */
     .sb-cat-title { font-size: 12px; font-weight: 800; color: #475569; margin: 10px 0 4px 2px; padding-bottom: 2px; border-bottom: 1px solid #e2e8f0; letter-spacing: 0.3px; }
     .sb-quick-title { font-size: 12.5px; font-weight: 900; color: #1d4ed8; margin: 6px 0 6px 2px; letter-spacing: 0.2px; }
@@ -690,6 +715,19 @@ from core.sales_calc import (
     _extract_top5_and_other,
     _build_meeting_inventory_alert_summary,
 )
+from core.phase1_helpers import (
+    append_feedback_entry,
+    append_zero_hit_query_to_usage_dict,
+    compute_column_max_positive,
+    count_active_sales_detail_filters,
+    evaluate_table_cell_visuals,
+    format_sales_detail_expander_label,
+    is_client_safe_supported_view,
+    mask_df_for_client_safe_mode,
+    record_page_view_to_usage_dict,
+    should_record_zero_hit_query,
+    toggle_feedback_status,
+)
 from exports.excel_export import (
     generate_excel_bytes,
     build_meeting_comparison_card_data,
@@ -1081,6 +1119,128 @@ def _read_b2b_token_remaining_days():
     except Exception:
         pass
     return None, "missing"
+
+USAGE_STATS_FILENAME = "usage_stats.json"
+USER_FEEDBACK_FILENAME = "user_feedback_log.json"
+
+
+def _get_lightweight_log_paths(filename):
+    return [
+        os.path.join(BASE_SHARE, filename),
+        os.path.join(BASE_DIR, filename),
+        os.path.join(GDRIVE_SYNC_DIR, filename),
+    ]
+
+
+def _get_lightweight_log_primary_path(filename):
+    return os.path.join(BASE_SHARE, filename) if os.path.exists(BASE_SHARE) else os.path.join(BASE_DIR, filename)
+
+
+def _load_usage_stats_data(prefer_drive=False):
+    if prefer_drive:
+        try:
+            d_gd = _fetch_latest_json_from_gdrive(USAGE_STATS_FILENAME, dict)
+            if isinstance(d_gd, dict):
+                return d_gd
+        except Exception:
+            pass
+    d = _load_newest_json_from_paths(_get_lightweight_log_paths(USAGE_STATS_FILENAME), dict)
+    return d if isinstance(d, dict) else {}
+
+
+def _save_usage_stats_data(data_dict):
+    try:
+        target_p = _get_lightweight_log_primary_path(USAGE_STATS_FILENAME)
+        _atomic_write_json(target_p, data_dict, keep_backups=2)
+        _mirror_json_to_sync_cache(data_dict, USAGE_STATS_FILENAME)
+        try:
+            upload_file_to_gdrive(target_p, USAGE_STATS_FILENAME)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _record_staff_page_view_if_changed(view_name, is_mobile=False):
+    """IS_STAFF_ROLE かつ非ローカル会議モード時のみ、セッション内の画面切替ごとに日別アクセスを1カウント記録。"""
+    if (not IS_STAFF_ROLE) or LOCAL_MEETING_MODE:
+        return
+    vn = str(view_name or "").strip()
+    if not vn:
+        return
+    if st.session_state.get("_last_logged_view_name") == vn:
+        return
+    st.session_state["_last_logged_view_name"] = vn
+    try:
+        cur = _load_usage_stats_data(prefer_drive=False)
+        today_iso = _now_jst_safe().strftime("%Y-%m-%d")
+        nxt = record_page_view_to_usage_dict(cur, vn, today_iso, is_mobile=bool(is_mobile))
+        _save_usage_stats_data(nxt)
+    except Exception:
+        pass
+
+
+def _record_zero_hit_query_safe(query_text, is_mobile=False):
+    """0件検索語ログへ安全記録（30文字超・電話番号・郵便番号は自動除外）。"""
+    q_s = str(query_text or "").strip()
+    if not should_record_zero_hit_query(q_s):
+        return False
+    _dedupe_k = f"{q_s}|{'m' if is_mobile else 'p'}"
+    if st.session_state.get("_last_logged_zero_hit_key") == _dedupe_k:
+        return False
+    st.session_state["_last_logged_zero_hit_key"] = _dedupe_k
+    try:
+        cur = _load_usage_stats_data(prefer_drive=False)
+        ts_s = _now_jst_safe().strftime("%Y-%m-%d %H:%M")
+        nxt, recorded = append_zero_hit_query_to_usage_dict(cur, q_s, ts_s, is_mobile=bool(is_mobile), max_items=80)
+        if recorded:
+            _save_usage_stats_data(nxt)
+        return recorded
+    except Exception:
+        return False
+
+
+def _load_user_feedback_list(prefer_drive=False):
+    if prefer_drive:
+        try:
+            d_gd = _fetch_latest_json_from_gdrive(USER_FEEDBACK_FILENAME, list)
+            if isinstance(d_gd, list):
+                return d_gd
+        except Exception:
+            pass
+    d = _load_newest_json_from_paths(_get_lightweight_log_paths(USER_FEEDBACK_FILENAME), list)
+    return d if isinstance(d, list) else []
+
+
+def _save_user_feedback_list(items):
+    try:
+        target_p = _get_lightweight_log_primary_path(USER_FEEDBACK_FILENAME)
+        _atomic_write_json(target_p, items, keep_backups=2)
+        _mirror_json_to_sync_cache(items, USER_FEEDBACK_FILENAME)
+        try:
+            upload_file_to_gdrive(target_p, USER_FEEDBACK_FILENAME)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _append_user_feedback_safe(text, staff="", view_name="", is_mobile=False):
+    body = str(text or "").strip()
+    if not body:
+        return False
+    cur = _load_user_feedback_list(prefer_drive=True)
+    ts_s = _now_jst_safe().strftime("%Y-%m-%d %H:%M")
+    nxt = append_feedback_entry(cur, body, staff=staff, view_name=view_name, ts_str=ts_s, is_mobile=bool(is_mobile))
+    return _save_user_feedback_list(nxt)
+
+
+def _toggle_user_feedback_status_safe(entry_id):
+    cur = _load_user_feedback_list(prefer_drive=True)
+    nxt = toggle_feedback_status(cur, entry_id)
+    return _save_user_feedback_list(nxt)
+
 
 @st.cache_data(ttl=30, show_spinner=False, max_entries=8)
 def build_sync_health_bar_html(max_yayoi_dt, ao_mtime, ng_mtime, active_staff="", is_staff_role=False):
@@ -5303,6 +5463,7 @@ def render_universal_table(df_data, max_h=600):
         "安全チェック", "自動判定", "現行根拠", "採用根拠", "原価判定", "過去購入先（提案候補）", "即納可否", "対象区分", "同社過去見積", "同社過去売上",
     }
     narrow_cols = {"番号", "順位", "優先"}
+    col_max_map = compute_column_max_positive(df_data)
 
     header_cells = []
     for c in df_data.columns:
@@ -5311,6 +5472,7 @@ def render_universal_table(df_data, max_h=600):
         header_cells.append(f"<th style='border:1px solid #cbd5e1; padding:8px 10px; background:#f1f5f9; text-align:{align}; {w_style} white-space:nowrap;'>{c}</th>")
     header_html = "".join(header_cells)
 
+    has_copy_btn = False
     body_rows = []
     for r_i, row in df_data.iterrows():
         _is_tot_row = any(
@@ -5331,10 +5493,54 @@ def render_universal_table(df_data, max_h=600):
                 val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "数量増減", "目標差額", "見込目標差額", "粗利増減", "発注検討差", "確保ズレ", "広告純利益", "V純利益", "S純利益", "純利益増減", "費用増減", "売上増減", "アクセス増減", "個数増減"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "color: #0f172a;")
-            cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} {_tot_fw} white-space:nowrap;'>{val_str}</td>")
+            vis = evaluate_table_cell_visuals(
+                c, val, val_str,
+                max_val_in_col=col_max_map.get(c, 0.0),
+                is_total_row=_is_tot_row,
+            )
+            cell_content = val_str
+            if vis.get("copy_value"):
+                has_copy_btn = True
+                safe_cp = str(vis["copy_value"]).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+                cell_content = f"{val_str}<button type='button' class='asahi-cp-btn' data-copy=\"{safe_cp}\" title='クリックでコピー'>📋</button>"
+            cells.append(f"<td style='border:1px solid #e2e8f0; padding:6px 10px; text-align:{align}; {w_style} font-variant-numeric:tabular-nums; {style_extra} {vis.get('bg_css', '')} {_tot_fw} white-space:nowrap;'>{cell_content}</td>")
         body_rows.append(f"<tr style='background:{bg};'>{''.join(cells)}</tr>")
 
+    copy_script = """
+    <style>
+      .asahi-cp-btn { margin-left: 5px; padding: 0 4px; font-size: 11px; line-height: 1.4; border: 1px solid #cbd5e1; border-radius: 4px; background: #f8fafc; color: #334155; cursor: pointer; vertical-align: middle; }
+      .asahi-cp-btn:hover { background: #dbeafe; border-color: #2563eb; color: #1d4ed8; }
+      .asahi-cp-btn.copied { background: #dcfce7; border-color: #16a34a; color: #15803d; }
+    </style>
+    <script>
+      document.addEventListener('click', function(e) {
+        var btn = e.target && e.target.closest ? e.target.closest('.asahi-cp-btn') : null;
+        if (!btn) return;
+        e.stopPropagation();
+        var txt = btn.getAttribute('data-copy') || '';
+        if (!txt) return;
+        var done = function() {
+          btn.textContent = '✓';
+          btn.classList.add('copied');
+          setTimeout(function() { btn.textContent = '📋'; btn.classList.remove('copied'); }, 1100);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(done).catch(function() {
+            var ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select();
+            try { document.execCommand('copy'); done(); } catch(err) {}
+            document.body.removeChild(ta);
+          });
+        } else {
+          var ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select();
+          try { document.execCommand('copy'); done(); } catch(err) {}
+          document.body.removeChild(ta);
+        }
+      });
+    </script>
+    """ if has_copy_btn else ""
+
     table_html = f"""
+    {copy_script}
     <div style="overflow-x: auto; max-height: {max_h}px; border: 1px solid #cbd5e1; border-radius: 6px; background-color: #ffffff;">
     <table style="width: 100%; border-collapse: collapse; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-size: 13px;">
     <thead><tr style="position: sticky; top: 0; z-index: 1;">{header_html}</tr></thead>
@@ -6179,6 +6385,7 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
         w_px = col_width_map.get(c, "90px")
         header_cells.append(f"<th style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px};'>{c}</th>")
 
+    col_max_map = compute_column_max_positive(df_data)
     body_rows = []
     for _, row in df_data.iterrows():
         cells = []
@@ -6195,12 +6402,13 @@ def render_clickable_customer_table(df_data, selected_cust="", comp_key="cust_ra
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-")))
             is_pos_diff = (c in ["増減", "増減額"] and _is_fin_num and val > 0)
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if is_pos_diff else "")
+            vis = evaluate_table_cell_visuals(c, val, val_str, max_val_in_col=col_max_map.get(c, 0.0), is_total_row=False)
 
             if c == "得意先名":
                 safe_c = val_str.replace('"', '&quot;')
                 cells.append(f"<td style='text-align:left; width:{w_px}; min-width:{w_px}; max-width:{w_px};' title=\"{safe_c}\"><span class='cust-link' data-cust=\"{safe_c}\">🔍 {val_str}</span></td>")
             else:
-                cells.append(f"<td style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px}; {style_extra}'>{val_str}</td>")
+                cells.append(f"<td style='text-align:{align}; width:{w_px}; min-width:{w_px}; max-width:{w_px}; {style_extra} {vis.get('bg_css', '')}'>{val_str}</td>")
         body_rows.append(f"<tr{row_cls}>{''.join(cells)}</tr>")
 
     full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
@@ -6935,30 +7143,48 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
         unsafe_allow_html=True
     )
 
-    col_status, col_mob_toggle, col_upload = st.columns([2.6, 0.95, 1.65])
+    _cur_vm_hdr_preview = st.session_state.get("active_view_mode", "")
+    _show_client_safe_pc = is_client_safe_supported_view(_cur_vm_hdr_preview)
+    if _show_client_safe_pc:
+        col_status, col_safe_tg, col_mob_toggle, col_upload = st.columns([2.25, 0.95, 0.95, 1.55])
+    else:
+        col_status, col_mob_toggle, col_upload = st.columns([2.85, 0.95, 1.6])
+        col_safe_tg = None
     with col_status:
         if IS_STAFF_ROLE:
-            st.caption(f"📊 **反映済データ最新日: {_max_dt_str}**（{len(df):,}行）")
+            st.markdown(
+                f"<div class='pc-hdr-title-line'>📊 <b>売上管理＆営業分析</b> ｜ 最新日: <b>{_max_dt_str}</b>（{len(df):,}行）</div>",
+                unsafe_allow_html=True,
+            )
         else:
-            _diag_msg = st.session_state.get("_gdrive_diag", "同期ステータス未実行")
-            st.caption(f"📊 **最新日: {_max_dt_str}**（{len(df):,}行）｜ 🔍 {_diag_msg}")
+            _diag_msg = st.session_state.get("_gdrive_diag", "同期未実行")
+            st.markdown(
+                f"<div class='pc-hdr-title-line' title='{str(_diag_msg).replace(chr(39), '')}'>📊 <b>売上管理＆営業分析</b> ｜ 最新日: <b>{_max_dt_str}</b>（{len(df):,}行）｜ 🔍 {_diag_msg}</div>",
+                unsafe_allow_html=True,
+            )
+    if col_safe_tg is not None:
+        with col_safe_tg:
+            st.toggle(
+                "🕶️ 商談モード",
+                value=bool(st.session_state.get("client_safe_mode", False)),
+                key="client_safe_mode",
+                help="ONにすると原価・粗利・他社名（確保内訳等）を一括非表示にします（チャット・売上・発注画面対象）。",
+            )
     with col_mob_toggle:
-        is_mobile_view = st.toggle("📱 スマホ最適化表示", value=False, key="mobile_opt_toggle")
+        is_mobile_view = st.toggle("📱 スマホ表示", value=False, key="mobile_opt_toggle")
     with col_upload:
         if LOCAL_MEETING_MODE:
-            if st.button("🔄 ローカル最新データに再読込", type="primary", use_container_width=True, key="top_local_reload_btn"):
+            if st.button("🔄 ローカル再読込", type="primary", use_container_width=True, key="top_local_reload_btn", help="ローカル会議モード（自動同期OFF）でキャッシュを再読込します"):
                 clear_all_app_caches()
                 st.rerun()
-            st.caption("⚡ ローカル会議モード（自動同期OFF）")
         elif IS_STAFF_ROLE:
-            if st.button("🔄 最新データに更新（手動差分同期）", type="primary", use_container_width=True, key="staff_manual_diff_sync_btn"):
+            if st.button("🔄 最新データに更新", type="primary", use_container_width=True, key="staff_manual_diff_sync_btn", help="スタッフは自動同期OFFで高速動作中です。最新化したい時だけ押してください。"):
                 with st.spinner("最新ファイルを差分確認しています..."):
                     sync_all_from_gdrive(force=False, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
                 st.rerun()
-            st.caption("※スタッフは自動同期OFFで高速動作中（最新化したい時だけ押してください）")
         if IS_ADMIN_ROLE:
-            with st.expander("🔑 管理人メニュー：同期・データ追加・バックアップ", expanded=False):
+            with st.expander("🔑 管理人メニュー", expanded=False):
                 if _AUTH_USING_DEFAULT_PW:
                     st.warning(
                         "⚠️ 初期パスワードが有効です。Streamlit Cloud の **Secrets** に "
@@ -7066,10 +7292,11 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                             time.sleep(0.5)
                             st.rerun()
 
-                up_tab1, up_tab2, up_tab3 = st.tabs([
+                up_tab1, up_tab2, up_tab3, up_tab4 = st.tabs([
                     "📄 売上CSV追加",
                     "📦 在庫・確保更新",
-                    "💾 バックアップ"
+                    "💾 バックアップ",
+                    "📊 利用ログ・要望"
                 ])
 
                 with up_tab1:
@@ -7178,6 +7405,83 @@ if (not _is_mtg_proj_clean) and (not is_mobile_view):
                             st.rerun()
                         except Exception as e:
                             st.error(f"復元エラー: {e}")
+
+                with up_tab4:
+                    _u_stats = _load_usage_stats_data(prefer_drive=False)
+                    _u_fb_list = _load_user_feedback_list(prefer_drive=False)
+                    _lg_r1, _lg_r2 = st.columns([1.8, 1.0])
+                    with _lg_r1:
+                        st.caption("※スタッフ利用分のみ集計（管理人除外）。棚卸し・辞書追加・要望対応に使えます。")
+                    with _lg_r2:
+                        if st.button("☁️ 最新ログ再取得", key="admin_reload_usage_logs_btn", use_container_width=True):
+                            _u_stats = _load_usage_stats_data(prefer_drive=True)
+                            _u_fb_list = _load_user_feedback_list(prefer_drive=True)
+                            st.rerun()
+
+                    st.markdown("**💬 1行要望・不具合メモ**")
+                    if not _u_fb_list:
+                        st.caption("まだ要望メモはありません。")
+                    else:
+                        _open_cnt = sum(1 for x in _u_fb_list if str(x.get("status", "open")) != "done")
+                        st.caption(f"未対応：{_open_cnt}件 ／ 全{len(_u_fb_list)}件")
+                        for _fbi, _fb in enumerate(_u_fb_list[:20]):
+                            _fb_id = str(_fb.get("id") or f"idx_{_fbi}")
+                            _fb_done = str(_fb.get("status", "open")) == "done"
+                            _fb_badge = "✅ 対応済" if _fb_done else "🟡 未対応"
+                            _fbc1, _fbc2 = st.columns([3.2, 1.0])
+                            with _fbc1:
+                                st.markdown(
+                                    f"<div style='font-size:12px; padding:4px 7px; border-radius:6px; border:1px solid #e2e8f0; background:{'#f8fafc' if _fb_done else '#fffbeb'}; margin-bottom:4px;'>"
+                                    f"<b>{_fb_badge}</b> [{_fb.get('ts', '')}] 👤{_fb.get('staff', '未指定')} ({_fb.get('device', 'pc')})<br>"
+                                    f"<span style='color:#0f172a;'>{str(_fb.get('text', '')).replace('<', '&lt;')}</span>"
+                                    f"<div style='font-size:10.5px; color:#64748b;'>画面: {str(_fb.get('view', '')).replace('<', '&lt;')}</div>"
+                                    f"</div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with _fbc2:
+                                if st.button(
+                                    "↩️ 戻す" if _fb_done else "✅ 対応済",
+                                    key=f"admin_fb_toggle_{_fb_id}_{_fbi}",
+                                    use_container_width=True,
+                                ):
+                                    _toggle_user_feedback_status_safe(_fb_id)
+                                    st.rerun()
+
+                    st.markdown("**📈 スタッフ画面別アクセス累計**")
+                    _u_tots = _u_stats.get("totals") or {}
+                    if _u_tots:
+                        _u_rows = sorted(
+                            [
+                                {
+                                    "画面": k,
+                                    "合計": int(v or 0),
+                                    "PC": int((_u_stats.get("pc_totals") or {}).get(k, 0) or 0),
+                                    "スマホ": int((_u_stats.get("mobile_totals") or {}).get(k, 0) or 0),
+                                }
+                                for k, v in _u_tots.items()
+                            ],
+                            key=lambda r: -r["合計"],
+                        )
+                        st.dataframe(pd.DataFrame(_u_rows), use_container_width=True, hide_index=True, height=180)
+                    else:
+                        st.caption("まだ画面アクセス記録はありません。")
+
+                    st.markdown("**🔎 0件検索語ログ（直近・辞書追加ヒント）**")
+                    _u_zh = _u_stats.get("zero_hit_queries") or []
+                    if _u_zh:
+                        _zh_rows = [
+                            {
+                                "日時": x.get("ts", ""),
+                                "検索語": x.get("query", ""),
+                                "回数": int(x.get("count", 1) or 1),
+                                "端末": x.get("device", "pc"),
+                            }
+                            for x in _u_zh[:30]
+                            if isinstance(x, dict)
+                        ]
+                        st.dataframe(pd.DataFrame(_zh_rows), use_container_width=True, hide_index=True, height=180)
+                    else:
+                        st.caption("0件検索語はまだありません。")
 
 if df.empty:
     st.error("売上データが見つかりませんでした。右上の「📥 データ追加・在庫更新・バックアップ」から「☁️ Googleドライブの最新ファイルを今すぐ同期」を押すか、GitHubの `sales_cache.parquet` を確認してください。")
@@ -7433,6 +7737,27 @@ with st.sidebar:
         )
         st.caption(f"📘 マニュアル {build_manual_version_badge_text()}")
 
+    with st.expander("💬 1行要望・不具合メモ", expanded=False):
+        with st.form("sb_user_feedback_form", clear_on_submit=True):
+            _fb_txt_in = st.text_input(
+                "要望・気付き（1行）",
+                placeholder="例：〇〇で検索しても出なかった / △△が欲しい",
+                label_visibility="collapsed",
+                key="sb_feedback_text_input",
+            )
+            _fb_sub = st.form_submit_button("📨 管理人へメモ送信", use_container_width=True)
+        if _fb_sub and _fb_txt_in and _fb_txt_in.strip():
+            _ok_fb = _append_user_feedback_safe(
+                _fb_txt_in.strip(),
+                staff=active_bookmark_staff or ("管理人" if IS_ADMIN_ROLE else "スタッフ"),
+                view_name=st.session_state.get("active_view_mode", ""),
+                is_mobile=bool(st.session_state.get("mobile_opt_toggle", False)),
+            )
+            if _ok_fb:
+                st.success("✅ 送信しました！ありがとうございます。")
+            else:
+                st.warning("送信に失敗しました。時間をおいて再度お試しください。")
+
 # ★ iPhone 12 mini（幅375px）向け アプリ風スマホUI（?mobile=1 または スマホ最適化ON時のみ表示・PC表示は完全不変）
 if is_mobile_view and (not _is_mtg_proj_clean):
     st.markdown(
@@ -7550,15 +7875,26 @@ if is_mobile_view and (not _is_mtg_proj_clean):
         """,
         unsafe_allow_html=True,
     )
-    _mob_staff_badge = f" 👤{_cur_bm_staff_preview}" if _cur_bm_staff_preview else ""
-    st.markdown(
-        f"<div class='mob-app-meta-strip'>"
-        f"<span>📦 営業アプリモード{_mob_staff_badge}</span>"
-        f"<span style='font-size:11px; color:#bae6fd;'>更新: {_max_dt_str}</span>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
     _cur_vm_mob = st.session_state.get("active_view_mode", AI_ASSISTANT_VIEW_NAME)
+    _mob_safe_supported = is_client_safe_supported_view(_cur_vm_mob)
+    _mob_safe_on = bool(st.session_state.get("client_safe_mode", False)) and _mob_safe_supported
+    _mob_staff_badge = f" 👤{_cur_bm_staff_preview}" if _cur_bm_staff_preview else ""
+    if _mob_safe_on:
+        st.markdown(
+            f"<div class='mob-app-meta-strip' style='background:linear-gradient(90deg, #065f46, #15803d);'>"
+            f"<span>🕶️ 商談モードON（社外秘非表示）{_mob_staff_badge}</span>"
+            f"<span style='font-size:11px; color:#bbf7d0;'>更新: {_max_dt_str}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f"<div class='mob-app-meta-strip'>"
+            f"<span>📦 営業アプリモード{_mob_staff_badge}</span>"
+            f"<span style='font-size:11px; color:#bae6fd;'>更新: {_max_dt_str}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
     _is_mob_chat = (_cur_vm_mob == AI_ASSISTANT_VIEW_NAME)
     _is_mob_sales = _cur_vm_mob in (
         '👤 担当者別 売上＆目標達成分析',
@@ -7618,10 +7954,14 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                 pass
             st.rerun()
 
-    _mu1, _mu2 = st.columns(2)
+    if _mob_safe_supported:
+        _mu1, _mu2, _mu3 = st.columns(3)
+    else:
+        _mu1, _mu3 = st.columns(2)
+        _mu2 = None
     with _mu1:
         st.markdown("<span class='mob-keep-row-marker mob-util-row-marker' style='display:none;'></span>", unsafe_allow_html=True)
-        if st.button("🔄 最新データ更新", key="mob_top_sync_btn", use_container_width=True):
+        if st.button("🔄 更新", key="mob_top_sync_btn", use_container_width=True):
             if LOCAL_MEETING_MODE:
                 clear_all_app_caches()
             else:
@@ -7629,8 +7969,19 @@ if is_mobile_view and (not _is_mtg_proj_clean):
                     sync_all_from_gdrive(force=False, ignore_interval=True)
                     st.session_state["_just_gdrive_sync_msg"] = st.session_state.get("_gdrive_diag", "")
             st.rerun()
-    with _mu2:
-        if st.button("🖥️ PC表示へ戻す", key="mob_top_exit_btn", use_container_width=True):
+    if _mu2 is not None:
+        with _mu2:
+            if st.button(
+                "🕶️ 商談:ON" if _mob_safe_on else "🕶️ 商談OFF",
+                key="mob_top_client_safe_btn",
+                type="primary" if _mob_safe_on else "secondary",
+                use_container_width=True,
+                help="原価・粗利・他社名（確保内訳）を一括非表示にします",
+            ):
+                st.session_state["client_safe_mode"] = not bool(st.session_state.get("client_safe_mode", False))
+                st.rerun()
+    with _mu3:
+        if st.button("🖥️ PC表示", key="mob_top_exit_btn", use_container_width=True):
             st.session_state["mobile_opt_toggle"] = False
             st.session_state["_mobile_mode_locked"] = False
             st.session_state["_ai_stock_quick_mode"] = False
@@ -7955,6 +8306,20 @@ try:
 except Exception:
     pass
 
+# Phase 1 軽量ログ：スタッフ画面アクセス集計（管理人除外・セッション内の画面切替時のみカウント）
+_record_staff_page_view_if_changed(view_type, is_mobile=is_mobile_view)
+
+# Phase 1 商談モード（チャット・売上・発注の3画面限定で有効化）
+_active_client_safe_mode = bool(st.session_state.get("client_safe_mode", False)) and is_client_safe_supported_view(view_type)
+if _active_client_safe_mode and (not is_mobile_view) and (not _is_mtg_proj_clean):
+    st.markdown(
+        "<div class='client-safe-banner'>"
+        "<span>🕶️ 商談モードON — 原価・粗利・他社名（在庫確保内訳等）を自動非表示にしています</span>"
+        "<span style='font-size:11.5px; color:#bbf7d0;'>右上の「🕶️ 商談モード」でいつでも解除できます</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
 _MOB_TOP_PRIMARY_VIEWS = frozenset({
     AI_ASSISTANT_VIEW_NAME,
     '📦 商品別売上ランキング',
@@ -8177,6 +8542,7 @@ if view_type == '🏭 在庫・確保数＆発注検討アラート':
         "yayoi_kakuho_df": yayoi_kakuho_df,
         "hacchu_master_map": hacchu_master_map,
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
         "render_universal_table": render_universal_table,
     })
 
@@ -8191,6 +8557,7 @@ if view_type == PROCUREMENT_VIEW_NAME:
         "sync_fn": sync_all_from_gdrive,
         "sync_b2b_cache_fn": _sync_b2b_cache_lightweight_if_needed,
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
         "load_proc_edits_fn": load_saved_procurement_edits,
         "save_proc_edits_fn": merge_and_save_procurement_edits,
         "get_proc_save_err_fn": get_last_gdrive_upload_error,
@@ -8220,6 +8587,10 @@ _PROD_COMP_CONTENT = """<!DOCTYPE html>
   tr:hover { background: #eff6ff !important; }
   .sku-link { color: #1d4ed8; font-weight: bold; text-decoration: underline; cursor: pointer; }
   .sku-link:hover { color: #1e40af; }
+  .sku-sub-name { display: block; font-size: 11px; color: #475569; font-weight: 500; max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .asahi-cp-btn { margin-left: 5px; padding: 0 4px; font-size: 11px; line-height: 1.4; border: 1px solid #cbd5e1; border-radius: 4px; background: #f8fafc; color: #334155; cursor: pointer; vertical-align: middle; }
+  .asahi-cp-btn:hover { background: #dbeafe; border-color: #2563eb; color: #1d4ed8; }
+  .asahi-cp-btn.copied { background: #dcfce7; border-color: #16a34a; color: #15803d; }
   .cust-cnt-link { color: #0f766e; font-weight: bold; text-decoration: underline; cursor: pointer; background: #f0fdfa; padding: 2px 7px; border-radius: 4px; border: 1px solid #99f6e4; display: inline-block; }
   .cust-cnt-link:hover { background: #ccfbf1; color: #115e59; }
 </style>
@@ -8252,6 +8623,31 @@ window.addEventListener("message", function(event) {
     el.addEventListener("click", function() {
       var s_code = this.getAttribute("data-sku");
       sendValue({sku: s_code, action: "customers", ts: Date.now()});
+    });
+  });
+  var cpBtns = root.querySelectorAll(".asahi-cp-btn");
+  cpBtns.forEach(function(btn) {
+    btn.addEventListener("click", function(ev) {
+      ev.stopPropagation();
+      var txt = this.getAttribute("data-copy") || "";
+      if (!txt) return;
+      var self = this;
+      var done = function() {
+        self.textContent = "✓";
+        self.classList.add("copied");
+        setTimeout(function() { self.textContent = "📋"; self.classList.remove("copied"); }, 1100);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(function() {
+          var ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select();
+          try { document.execCommand("copy"); done(); } catch(err) {}
+          document.body.removeChild(ta);
+        });
+      } else {
+        var ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); done(); } catch(err) {}
+        document.body.removeChild(ta);
+      }
     });
   });
   setFrameHeight(args.height || 610);
@@ -8310,6 +8706,8 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "inv_files_meta": _get_inv_files_meta_for_freshness(),
         "b2b_cache_dict": _load_b2b_cache_for_stock_chat(),
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
+        "record_zero_hit_query_fn": _record_zero_hit_query_safe,
         "_norm_comp_key_strict": _norm_comp_key_strict,
         "render_universal_table": render_universal_table,
         "BASE_DIR": BASE_DIR,
@@ -8326,7 +8724,7 @@ if view_type == AI_ASSISTANT_VIEW_NAME:
         "render_mobile_other_views_footer": _render_mobile_other_views_footer,
     })
 
-def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False):
+def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1", max_h=620, clickable_cust_count=False, two_line_sku_name=False):
     if df_data is None or df_data.empty:
         st.info("該当するデータがありません。")
         return None
@@ -8337,18 +8735,23 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
         "キャンペーン名", "原価根拠", "ターゲティング"
     }
     narrow_cols = {"番号", "順位", "優先"}
+    _use_two_line = bool(two_line_sku_name) and ("商品コード" in df_data.columns) and ("商品名" in df_data.columns)
+    disp_cols = [c for c in df_data.columns if not (_use_two_line and c == "商品名")]
+    col_max_map = compute_column_max_positive(df_data)
 
     header_cells = []
-    for c in df_data.columns:
+    for c in disp_cols:
         align = 'center' if (c in center_cols or (clickable_cust_count and c == "導入社数")) else ('left' if c in left_cols else 'right')
         w_style = "width: 48px; min-width: 48px; max-width: 52px;" if c in narrow_cols else ""
-        header_cells.append(f"<th style='text-align:{align}; {w_style}'>{c}</th>")
+        hdr_lbl = "品番 / 商品名" if (_use_two_line and c == "商品コード") else c
+        header_cells.append(f"<th style='text-align:{align}; {w_style}'>{hdr_lbl}</th>")
 
     body_rows = []
     for _, row in df_data.iterrows():
         row_sku_val = str(row.get("商品コード", "") or "").strip() if "商品コード" in df_data.columns else ""
+        row_pname_val = str(row.get("商品名", "") or "").strip() if _use_two_line else ""
         cells = []
-        for c in df_data.columns:
+        for c in disp_cols:
             val = row[c]
             val_str = "" if pd.isna(val) else str(val)
             align = "center" if c in center_cols else ("left" if c in left_cols else "right")
@@ -8358,20 +8761,31 @@ def render_clickable_product_table(df_data, comp_key="prod_rank_clickable_tbl_v1
                 val_str = f"{int(round(val)):+,}" if c in ["増減", "増減額", "目標差額", "粗利増減", "広告純利益"] else f"{int(round(val)):,}"
             is_neg = (_is_fin_num and val < 0) or (isinstance(val_str, str) and (val_str.startswith("-") or val_str.startswith("▲-") or "🚨" in val_str or "🔻" in val_str or "🔥" in val_str or "📉" in val_str))
             style_extra = "color: #dc2626; font-weight: bold;" if is_neg else ("color: #16a34a; font-weight: bold;" if any(k in val_str for k in ("✅", "🌟", "🔺", "🚀", "✨")) else "")
+            vis = evaluate_table_cell_visuals(c, val, val_str, max_val_in_col=col_max_map.get(c, 0.0), is_total_row=False)
 
             if c in ("商品コード", "SKU"):
                 safe_s = val_str.replace('"', '&quot;')
                 _tip = "クリックして1個あたりの手数料・粗利を表示" if c == "SKU" else "クリックして在庫・確保情報を表示"
-                cells.append(f"<td style='text-align:left;' title='{_tip}'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span></td>")
+                cp_html = "" if _use_two_line else f"<button type='button' class='asahi-cp-btn' data-copy=\"{safe_s}\" title='品番をコピー'>📋</button>"
+                sub_name_html = ""
+                if _use_two_line and row_pname_val:
+                    safe_pn = row_pname_val.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+                    sub_name_html = f"<span class='sku-sub-name' title=\"{safe_pn}\">{safe_pn}</span>"
+                cells.append(f"<td style='text-align:left;' title='{_tip}'><span class='sku-link' data-sku=\"{safe_s}\">🔍 {val_str}</span>{cp_html}{sub_name_html}</td>")
             elif clickable_cust_count and c == "導入社数" and row_sku_val and _is_fin_num and int(round(val)) > 0:
                 safe_row_sku = row_sku_val.replace('"', '&quot;')
                 cells.append(f"<td style='text-align:center;' title='クリックして導入会社の内訳を表示'><span class='cust-cnt-link' data-sku=\"{safe_row_sku}\">🏢 {int(round(val)):,}社</span></td>")
             else:
-                cells.append(f"<td style='text-align:{align}; {w_style} {style_extra}'>{val_str}</td>")
+                cp_html = ""
+                if vis.get("copy_value"):
+                    safe_cp = str(vis["copy_value"]).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+                    cp_html = f"<button type='button' class='asahi-cp-btn' data-copy=\"{safe_cp}\" title='クリックでコピー'>📋</button>"
+                cells.append(f"<td style='text-align:{align}; {w_style} {style_extra} {vis.get('bg_css', '')}'>{val_str}{cp_html}</td>")
         body_rows.append(f"<tr>{''.join(cells)}</tr>")
 
     full_html = f"<div class='tbl-wrap' style='max-height:{max_h}px;'><table><thead><tr>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>"
-    calc_h = min(max_h + 20, 80 + len(df_data) * 36)
+    row_px = 46 if _use_two_line else 36
+    calc_h = min(max_h + 20, 80 + len(df_data) * row_px)
     return _clickable_prod_table_func(table_html=full_html, height=calc_h, key=comp_key)
 
 @st.dialog("📦 商品別 在庫・確保数・発注検討ステータス詳細", width="large")
@@ -9063,7 +9477,7 @@ if _is_sales_analysis_view:
         st.session_state["ana_search_prod_box"] = ""
         st.session_state["analysis_staff_sel_v2"] = "（すべて）"
 
-    col_mode, col_ym_area, col_staff = st.columns([1.0, 2.5, 1.5])
+    col_mode, col_ym_area = st.columns([1.05, 3.95])
     with col_mode:
         date_mode = st.radio("指定単位", ["年月で指定", "日で指定"], horizontal=True, key="date_mode_radio_analysis")
     if date_mode == "年月で指定":
@@ -9093,43 +9507,70 @@ if _is_sales_analysis_view:
             with _dp1: d_start = st.date_input("開始日", value=s_date_calc, min_value=min_date, max_value=max_date)
             with _dp2: d_end = st.date_input("終了日", value=e_date_calc, min_value=min_date, max_value=max_date)
 
-    with col_staff:
-        staff_options = ["（すべて）"] + list(cached_staff_list)
-        _ana_def_st = active_bookmark_staff if active_bookmark_staff in staff_options else "（すべて）"
-        if st.session_state.get("analysis_staff_sel_v2") not in staff_options:
-            st.session_state["analysis_staff_sel_v2"] = _ana_def_st
-        sel_staff = st.selectbox("担当者指定", staff_options, key="analysis_staff_sel_v2")
-
-    c1, c2, c3, c4 = st.columns(4)
+    # Phase 1 UI第3弾：常設1行（得意先・商品・担当者・クリア）＋折りたたみ（AND検索・表示件数・自社除外・AI用.md）
+    c1, c3, c_st, clr_col = st.columns([2.1, 2.2, 1.35, 1.05])
     with c1:
         _cur_c_box = st.session_state.get("ana_sel_cust_box")
         if _cur_c_box in (None, "", "（すべて）") or _cur_c_box not in all_unique_custs:
             st.session_state["ana_sel_cust_box"] = None
         _raw_sel_cust = st.selectbox(
-            "得意先名",
+            "🏢 得意先名（入力絞り込み可）",
             all_unique_custs,
             index=None,
             placeholder="（すべて）",
             key="ana_sel_cust_box",
         )
         sel_cust = _raw_sel_cust or "（すべて）"
-    with c2:
-        search_cust = st.text_input("🔍 得意先検索（AND・大文字小文字無視）", placeholder="例: 丸藤 / アマゾン セラー...", key="ana_search_cust_box")
     with c3:
         _prod_opts_ana = [p for p in prod_list if p != "（すべて）"]
         _cur_p_box = st.session_state.get("ana_sel_prod_box")
         if _cur_p_box in (None, "", "（すべて）") or _cur_p_box not in _prod_opts_ana:
             st.session_state["ana_sel_prod_box"] = None
         _raw_sel_prod = st.selectbox(
-            "商品選択",
+            "📦 商品選択（入力絞り込み可）",
             _prod_opts_ana,
             index=None,
             placeholder="（すべて）",
             key="ana_sel_prod_box",
         )
         sel_prod = _raw_sel_prod or "（すべて）"
-    with c4:
-        search_prod = st.text_input("🔍 商品検索（AND・品番/品名横断）", placeholder="例: 防災 トイレ / abo-08...", key="ana_search_prod_box")
+    with c_st:
+        staff_options = ["（すべて）"] + list(cached_staff_list)
+        _ana_def_st = active_bookmark_staff if active_bookmark_staff in staff_options else "（すべて）"
+        if st.session_state.get("analysis_staff_sel_v2") not in staff_options:
+            st.session_state["analysis_staff_sel_v2"] = _ana_def_st
+        sel_staff = st.selectbox("👤 担当者", staff_options, key="analysis_staff_sel_v2")
+    with clr_col:
+        st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
+        if st.button("🔄 条件クリア", use_container_width=True, key="ana_reset_filters_btn", help="得意先・商品・担当者の検索条件をすべてリセットします"):
+            st.session_state["_ana_reset_filters_req"] = True
+            st.rerun()
+
+    _detail_active_cnt = count_active_sales_detail_filters(
+        search_cust=st.session_state.get("ana_search_cust_box", ""),
+        search_prod=st.session_state.get("ana_search_prod_box", ""),
+        limit_val=st.session_state.get("ana_limit_val_box", 50),
+        exclude_smilekids=bool(st.session_state.get("ana_exclude_smilekids_chk", False)),
+    )
+    with st.expander(format_sales_detail_expander_label(_detail_active_cnt), expanded=(_detail_active_cnt > 0 and bool(st.session_state.get("ana_search_cust_box", "").strip() or st.session_state.get("ana_search_prod_box", "").strip()))):
+        d_c2, d_c4 = st.columns(2)
+        with d_c2:
+            search_cust = st.text_input("🔍 得意先AND検索（大文字小文字無視）", placeholder="例: 丸藤 / アマゾン セラー...", key="ana_search_cust_box")
+        with d_c4:
+            search_prod = st.text_input("🔍 商品AND検索（品番/品名横断）", placeholder="例: 防災 トイレ / abo-08...", key="ana_search_prod_box")
+
+        limit_col, sk_col, nb_btn_col = st.columns([1.0, 1.85, 1.65])
+        with limit_col:
+            st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
+            limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0, key="ana_limit_val_box")
+        with sk_col:
+            exclude_smilekids_ana = st.checkbox(
+                "🏢 自社拠点（スマイルキッズ）を除外",
+                value=False,
+                key="ana_exclude_smilekids_chk",
+                help="ONにすると営業会議ダッシュボードと同じくスマイルキッズ株式会社（自社拠点）の売上を除外して集計します。",
+            )
+        _ana_nb_btn_slot = nb_btn_col.empty()
 
     matched_custs = []
     chosen_sub_branch = "（すべて合算）"
@@ -9139,23 +9580,6 @@ if _is_sales_analysis_view:
     if len(matched_custs) > 1:
         st.info(f"💡 「{search_cust.strip()}」で **{len(matched_custs)} 件** の得意先が見つかりました：")
         chosen_sub_branch = st.selectbox("🎯 対象の取引先を選択", [f"（該当する全{len(matched_custs)}件を合算表示）"] + matched_custs, key="ana_chosen_sub_branch_box")
-
-    limit_col, sk_col, clr_col, nb_btn_col = st.columns([0.85, 1.75, 1.15, 1.45])
-    with limit_col:
-        st.markdown("<span class='ana-align-bottom-row' style='display:none;'></span>", unsafe_allow_html=True)
-        limit_val = st.selectbox("表示件数", [50, 100, 200, 500, "全件"], index=0, key="ana_limit_val_box")
-    with sk_col:
-        exclude_smilekids_ana = st.checkbox(
-            "🏢 自社拠点（スマイルキッズ）を除外",
-            value=False,
-            key="ana_exclude_smilekids_chk",
-            help="ONにすると営業会議ダッシュボードと同じくスマイルキッズ株式会社（自社拠点）の売上を除外して集計します。",
-        )
-    with clr_col:
-        if st.button("🔄 検索条件クリア", use_container_width=True, key="ana_reset_filters_btn"):
-            st.session_state["_ana_reset_filters_req"] = True
-            st.rerun()
-    _ana_nb_btn_slot = nb_btn_col.empty()
 else:
     prod_first_seen_dt, code_to_name, prod_list, all_unique_custs = {}, {}, ["（すべて）"], []
     _cust_norm_pairs, _sku_norm_pairs, _pname_norm_pairs = [], [], []
@@ -9351,14 +9775,24 @@ if view_type not in _SKIP_GLOBAL_SALES_FILTER_VIEWS:
             _tag_parts.append(f"📦 商品: <b>{_cond_prod_lbl}</b>")
         if exclude_smilekids_ana:
             _tag_parts.append("🚫 自社拠点除外")
+        _profit_chip_html = (
+            ""
+            if _active_client_safe_mode
+            else f"<span>粗利 <b style='color:#15803d; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
+        )
+        _cust_cnt_html = (
+            f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_sku_cnt:,}品番</b></span>"
+            if _active_client_safe_mode
+            else f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_cust_cnt:,}社</b>・<b>{_ana_sku_cnt:,}品番</b></span>"
+        )
         st.markdown(
-            f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid #2563eb; border-radius:8px; padding:10px 14px; font-size:15px; line-height:1.5; color:#0f172a; display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin-bottom:6px;'>"
+            f"<div style='background:#f8fafc; border:1px solid #cbd5e1; border-left:5px solid {'#15803d' if _active_client_safe_mode else '#2563eb'}; border-radius:8px; padding:10px 14px; font-size:15px; line-height:1.5; color:#0f172a; display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; margin-bottom:6px;'>"
             f"<span style='font-size:14.5px;'>🎯 {' ｜ '.join(_tag_parts)}</span>"
             f"<span>📊 <b>確定合計:</b> <span style='color:#1e3a8a; font-size:20px; font-weight:900; font-variant-numeric:tabular-nums;'>¥{total_sales:,}</span></span>"
             f"<span>数量 <b style='color:#2563eb; font-size:16.5px; font-variant-numeric:tabular-nums;'>{_ana_tot_qty:,}個</b></span>"
-            f"<span>粗利 <b style='color:#15803d; font-size:16.5px; font-variant-numeric:tabular-nums;'>¥{_ana_tot_prof:,}</b> <span style='font-size:14.5px; font-weight:700; color:#334155;'>[{_ana_tot_mgn}]</span></span>"
+            f"{_profit_chip_html}"
             f"<span>前年比 <b style='font-size:16px; font-variant-numeric:tabular-nums;'>{_ana_yoy_str}</b></span>"
-            f"<span style='font-size:14.5px; color:#334155;'><b>{_ana_cust_cnt:,}社</b>・<b>{_ana_sku_cnt:,}品番</b></span>"
+            f"{_cust_cnt_html}"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -9462,6 +9896,7 @@ if view_type in SALES_ANALYSIS_VIEW_TYPES:
         "GDRIVE_SYNC_DIR": GDRIVE_SYNC_DIR,
         "view_type": view_type,
         "is_mobile_view": is_mobile_view,
+        "client_safe_mode": _active_client_safe_mode,
         "active_bookmark_staff": active_bookmark_staff,
         "df": df,
         "desc_valid_ym": desc_valid_ym,
