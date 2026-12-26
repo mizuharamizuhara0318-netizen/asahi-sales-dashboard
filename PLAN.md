@@ -897,6 +897,40 @@
      - 社内側の「メール＆稟議」ポップオーバーに第3タブ **「添付PDF一覧(〇)」** を追加し、同梱すべき試験成績書PDFリンクと `？未確認` 残件警告を自動表示して提出漏れを防止。
 - **本番移植時のGoogleドライブ保存ファイル整理（最小4ファイル）**：`oem_proposals.json`（案件）／`oem_templates.json`（社内定番テンプレ）／`oem_parts_master.json`（部材単価）／`oem_spec_evidence.json`（仕様・試験データDB）。
 
+### 2026-12-26（自宅PC・最終仕上げ試作③）：PDF/Excel原本保存＆Gドライブ`_backup`設計・遅延提出ZIP・実務6大ガード確定（`5efd967`）
+- **ジェミニ最終レビュー反映 ＆ ダミー試作完全版（`feat/oem-stylish-ui-mock` `5efd967`・`tests/oem_stylish_ui_mock.py`・`SYNTAX_OK`）**
+  1. **🔴 社外提出OK vs 社内確認専用（工場名・仕入先名あり・要マスク）ガード**：
+     - 全試験データに `external_share_ok`（`True`＝社外提出OK ／ `False`＝社内確認専用）を付与。
+     - A4提案書・Excel・提出一式ZIPは **`◎` かつ `社外提出OK` かつ `要再確認OFF`** のみ自動採用。社内確認専用や要再確認がある場合は誤流出防止のため自動除外し、画面へ赤/黄警告を表示。
+  2. **遅延2ステップ「提出一式ZIP」（A4提案書HTML＋Excel＋社外OK試験書）**：
+     - 画面表示時には生成せず、ボタン押下時のみメモリ上でZIP化（Streamlit Cloud 1GBメモリ保護）。ZIP内は `00_A4企画提案書_...html` / `00_比較提案書.xlsx` / `01_商品名_試験項目.pdf` へ自動リネーム。15MB超時はメール添付上限警告を自動表示。
+  3. **形骸化・事故防止の4軽量ブレーキ**：
+     - **試験実施年月（`test_date`）＆ 3年超 `⚠️ 要鮮度確認` バッジ**自動点灯。
+     - **1クリック `⚠️ 仕様変更・要再確認` ブレーキ（`needs_recheck`）**（PDFを消さずにZIP・適合判定から安全除外）。
+     - **`✕` / `△` 時の「代替品番1行メモ（`alt_sku`）」**（入札要件チェック結果直下に「💡 代替提案ガイド」を自動表示）。
+     - **案件ステータス `提案済` / `成約` 時の上書き防止ロック注意バナー**（編集画面最上部に表示＋1クリック「流用して新規作成」ボタン）。
+  4. **PDF・Excel・画像（最大10MB・`.pdf/.xlsx/.xls/.png/.jpg`）の直接アップロード ＆ `_backup` 自動退避**：
+     - 命名規則 `{SKU}_{試験項目}_{YYYYMMDD}.{ext}` で保存し、差し替え時は旧ファイルを `_backup/{stem}_old_{YYYYMMDD_HHMMSS}{ext}` へ自動退避。インラインPDFプレビュー（iframe/画像変換）は重くなるため採用せず、Drive別タブ＋DLボタンに割り切る。
+- **会社PC本番移植の確定2フェーズ計画（手戻りゼロ構成）**
+  - **本番Googleドライブ専用フォルダ構成（既存売上・在庫フォルダとは物理・権限を完全分離）**：
+    ```text
+    OEM_Puzzle_Data/                ← st.secrets["OEM_WRITE_FOLDER_ID"]（編集権限を渡す唯一のフォルダ）
+    ├── json/
+    │   ├── oem_proposals.json      （商談・案件データ）
+    │   ├── oem_templates.json      （社内定番テンプレ）
+    │   ├── oem_parts_master.json   （部材単価マスター）
+    │   └── oem_spec_evidence.json  （仕様・試験DB：Phase 1から drive_file_id/file_name/test_date/external_share_ok/needs_recheck/alt_sku/updated_by の全枠を先取り実装）
+    └── evidence/
+        ├── {SKU}_{試験項目}_{YYYYMMDD}.pdf
+        └── _backup/
+            └── {SKU}_{試験項目}_{YYYYMMDD}_old_{YYYYMMDD}.pdf
+    ```
+  - **Phase 1（最速本番化・数日で実戦投入）**：
+    - `feat/oem-bousai-puzzle-proto` を4ファイル分割（`oem_puzzle_app.py` / `core/oem_calc.py` / `core/oem_export.py` / `views/oem_ui_*.py`）し、「スタイリッシュ2ペイン ＋ 法人提案フル装備 ＋ 案件一覧 ＋ 仕様・試験DB（まずはURL管理・JSONフル枠先取り）＋ 入札要件チェック ＋ 6大ガード」を実データ（`99999`ガード・実会社ランク/特値・実フリー在庫）へ移植。
+  - **Phase 2（バイナリファイル基盤合流）**：
+    - 着手前に会社PCで **10行検証スクリプト** を実行し、サービスアカウントの容量ゼロ問題（`storageQuotaExceeded`）を確認 → **Google Workspace「共有ドライブ」の `OEM_Puzzle_Data` へSA登録** または **OAuthリフレッシュトークン経由アップロード** の方式を確定したうえで、PDF/Excel直接アップロード・`_backup` 自動移動・遅延2ステップ提出一式ZIPを合流させる。
+
+
 
 
 
