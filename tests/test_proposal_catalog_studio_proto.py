@@ -188,13 +188,18 @@ class TestProposalCatalogStudioProtoV2(unittest.TestCase):
         )
         self.assertIn("touchstart", fb_html)
         self.assertIn("toggleHeart", fb_html)
-        self.assertIn("max-width: 1140px", fb_html)
+        self.assertIn("max-width: 1580px", fb_html)
+        self.assertNotIn("PC見開き/スマホ両対応", fb_html)
         self.assertIn("PR-2501", fb_html)
         self.assertIn("OEM-A", fb_html)
         self.assertIn("SPC-502", fb_html)
         self.assertNotIn("粗利40%超", fb_html)
         self.assertNotIn("想定原価", fb_html)
         self.assertNotIn("社内メモ", fb_html)
+
+        raw_xl_png = studio.build_dummy_raw_excel_sheet_png(self.data["proposals"][0], proposer="水原")
+        self.assertTrue(raw_xl_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(raw_xl_png), 10_000)
 
     def test_excel_extractor_extracts_image_and_redacts_secrets(self) -> None:
         import openpyxl

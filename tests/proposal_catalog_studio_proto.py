@@ -782,6 +782,87 @@ def extract_proposal_from_pdf_bytes(
     return _ai_polish_proposal_fields(filename, raw_lines, page_png, proposer=proposer, seq_no=seq_no)
 
 
+def build_dummy_raw_excel_sheet_png(item: dict[str, Any], proposer: str = "水原") -> bytes:
+    """
+    Before比較用：社内でよくある『原価・粗利・工場名・社内メモが混在した提案Excelシート』を
+    リアルなExcelグリッド（A〜E列・1〜13行）＆社外秘の赤枠ハイライト付きで描画する。
+    """
+    W, H = 760, 480
+    img = Image.new("RGB", (W, H), "#ffffff")
+    draw = ImageDraw.Draw(img)
+
+    f_bar = _load_font(15, bold=True)
+    f_hdr = _load_font(13, bold=True)
+    f_cell = _load_font(14, bold=False)
+    f_bold = _load_font(15, bold=True)
+    f_warn = _load_font(12, bold=True)
+
+    # Excel風グリーンタイトルバー
+    draw.rectangle([0, 0, W, 34], fill="#1d6f42")
+    draw.text((14, 8), f"Excel  ｜  202612_商品提案_{item['企画ID']}_{proposer}.xlsx  [原本・未加工]", font=f_bar, fill="#ffffff")
+
+    # 列ヘッダー A〜E
+    col_x = [0, 36, 170, 430, 580, W]
+    col_names = ["", "A", "B", "C", "D"]
+    draw.rectangle([0, 34, W, 58], fill="#f1f5f9")
+    for i in range(1, 5):
+        draw.line([col_x[i], 34, col_x[i], H], fill="#cbd5e1", width=1)
+        draw.text((col_x[i] + 50, 39), col_names[i], font=f_hdr, fill="#475569")
+
+    # 行グリッド 1〜13
+    row_h = 32
+    y0 = 58
+    for r in range(14):
+        y = y0 + r * row_h
+        draw.line([0, y, W, y], fill="#cbd5e1", width=1)
+        if r < 13:
+            draw.rectangle([0, y, 36, y + row_h], fill="#f1f5f9", outline="#cbd5e1")
+            draw.text((10, y + 8), str(r + 1), font=f_hdr, fill="#64748b")
+
+    margin = round((int(item["標準下代"]) - int(item["想定原価"])) / max(1, int(item["標準下代"])) * 100.0, 1)
+    rows_data = [
+        ("企画書タイトル", f"【社内提案書】{item['企画名'][:22]}", False),
+        ("起案者 / 年月", f"起案：{proposer}　／　{item['提案年月']}　（{item['進捗']}）", False),
+        ("カテゴリ / 販路", f"{item['カテゴリ']}（想定：{' / '.join(item['販路'])}）", False),
+        ("参考上代", f"¥{int(item['想定上代']):,}（税別）", False),
+        ("想定原価(社外秘)", f"¥{int(item['想定原価']):,}（中国協力工場見積・FOB）", True),
+        ("標準下代 / 粗利率", f"下代 ¥{int(item['標準下代']):,}　／　想定粗利率 {margin}%", True),
+        ("社内推しメモ", f"{item['推しポイント'][:26]}", True),
+        ("社内検討コメント", f"{item['社内メモ'][:26]}", True),
+        ("商品キャッチ案", f"{item['キャッチ'][:26]}", False),
+        ("仕様・特長メモ", f"{item['特長'][:28]}", False),
+        ("ロット目安", f"{item['MOQ目安']}（金型・帯調整は要相談）", False),
+    ]
+
+    for idx, (k, v, is_secret) in enumerate(rows_data):
+        ry = y0 + idx * row_h
+        draw.rectangle([37, ry + 1, 169, ry + row_h - 1], fill="#f8fafc")
+        draw.text((44, ry + 8), k, font=f_hdr, fill="#991b1b" if is_secret else "#334155")
+        if is_secret:
+            # 社外秘セルを淡い赤背景＋赤枠でハイライト
+            draw.rectangle([171, ry + 1, 579, ry + row_h - 1], fill="#fef2f2", outline="#ef4444", width=2)
+            draw.text((178, ry + 8), v, font=f_cell, fill="#991b1b")
+            draw.rectangle([502, ry + 5, 574, ry + 26], fill="#dc2626")
+            draw.text((508, ry + 8), "🚫社外秘", font=f_warn, fill="#ffffff")
+        else:
+            draw.text((178, ry + 8), v, font=f_bold if idx == 0 else f_cell, fill="#0f172a")
+
+    # 右側 D列に雑に貼られたExcel画像枠を再現
+    draw.rectangle([590, y0 + 12, W - 12, y0 + 220], fill="#f8fafc", outline="#64748b", width=2)
+    draw.rectangle([604, y0 + 28, W - 26, y0 + 160], fill=item.get("背景", "#ecfdf5"), outline=item.get("カラー", "#047857"), width=2)
+    draw.text((624, y0 + 76), str(item.get("アイコン", "PHOTO")), font=_load_font(22, bold=True), fill=item.get("カラー", "#047857"))
+    draw.text((602, y0 + 174), "貼付商品画像（生）", font=f_hdr, fill="#475569")
+    draw.text((602, y0 + 194), "※書式バラバラ", font=f_warn, fill="#64748b")
+
+    # 下部注記
+    draw.rectangle([37, y0 + 11 * row_h + 4, W - 10, H - 8], fill="#fffbeb", outline="#f59e0b", width=1)
+    draw.text((48, y0 + 11 * row_h + 14), "⚠️ 原本Excelのまま送ると、赤枠の【原価・工場名・粗利率・社内メモ】がお客様に丸見えになります", font=f_hdr, fill="#92400e")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def calc_oem_set_summary(oem_set: dict[str, Any], customer_rate: float = 1.0) -> dict[str, Any]:
     item_cost = sum(int(x["原価"]) * int(x["個数"]) for x in oem_set["構成品"])
     item_sell = sum(int(round(int(x["下代"]) * customer_rate)) * int(x["個数"]) for x in oem_set["構成品"])
@@ -1407,9 +1488,9 @@ def build_flipbook_catalog_html(
     overflow: hidden; user-select: none;
   }}
   .stage {{
-    width: 100%; height: calc(100% - 66px);
+    width: 100%; height: calc(100% - 60px);
     display: flex; align-items: stretch; justify-content: center;
-    padding: 8px 12px 6px 12px; position: relative; overflow: hidden;
+    padding: 6px 8px 4px 8px; position: relative; overflow: hidden;
     perspective: 1400px;
   }}
   .track {{
@@ -1421,37 +1502,46 @@ def build_flipbook_catalog_html(
   .slide-slot {{
     flex: 0 0 100%; width: 100%; height: 100%;
     display: flex; align-items: stretch; justify-content: center;
-    padding: 2px 6px;
+    padding: 0 4px;
   }}
+  /* 📱 スマホ既定：1ページにピタッと綺麗にまとまるカード */
   .page {{
-    width: 100%; max-width: 560px; height: 100%;
-    background: #ffffff; border-radius: 18px;
-    box-shadow: 0 18px 44px rgba(0,0,0,0.42), 0 0 0 1px rgba(255,255,255,0.08);
-    display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden;
-    transition: transform 0.32s ease, opacity 0.32s ease;
+    width: 100%; max-width: 520px; height: 100%;
+    background: #ffffff; border-radius: 16px;
+    box-shadow: 0 14px 36px rgba(0,0,0,0.40), 0 0 0 1px rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; overflow: hidden;
   }}
   .p-body-grid {{
-    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px;
+    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px;
   }}
-  .p-feats-pc {{ display: none; font-size: 0.94rem; color: #334155; line-height: 1.65; margin-bottom: 12px; }}
+  .p-feats-pc {{ display: none; font-size: 1.02rem; color: #334155; line-height: 1.7; margin-bottom: 14px; }}
 
-  /* 🖥️ PC大画面（幅860px以上）：見開き雑誌風2カラムで大きく迫力表示！ */
+  /* 🖥️ PC大画面（860px以上）：PowerPoint 16:9 全画面スライドショー級に表示！ */
   @media (min-width: 860px) {{
-    .stage {{ padding: 12px 24px 8px 24px; }}
-    .page {{ max-width: 1140px; padding: 24px 30px !important; }}
-    .cover-page {{ padding: 48px 56px !important; }}
-    .c-title {{ font-size: 2.35rem !important; }}
-    .c-to {{ font-size: 1.35rem !important; }}
-    .c-msg {{ font-size: 1.08rem !important; max-width: 760px; }}
-    .p-body-grid {{
-      display: grid !important; grid-template-columns: 1.48fr 1fr; gap: 28px; align-items: center;
+    .stage {{ padding: 8px 18px 6px 18px; }}
+    .page {{
+      width: 97vw; max-width: 1580px; height: 100%;
+      padding: 26px 38px !important; border-radius: 20px;
     }}
-    .p-visual {{ height: 100%; max-height: 510px; margin-bottom: 0 !important; }}
-    .p-name {{ font-size: 1.55rem !important; margin-bottom: 10px !important; }}
-    .p-catch {{ font-size: 1.06rem !important; margin-bottom: 14px !important; }}
+    .cover-page {{ padding: 52px 72px !important; }}
+    .c-eyebrow {{ font-size: 0.95rem !important; }}
+    .c-to {{ font-size: 1.55rem !important; }}
+    .c-title {{ font-size: 2.75rem !important; margin-bottom: 20px !important; }}
+    .c-msg {{ font-size: 1.18rem !important; max-width: 900px; padding: 18px 22px !important; }}
+    .c-toc {{ font-size: 1.02rem !important; }}
+    .p-top {{ margin-bottom: 14px !important; }}
+    .b-num, .b-cat, .b-moq {{ font-size: 0.88rem !important; padding: 5px 14px !important; }}
+    .heart-btn {{ width: 48px !important; height: 48px !important; font-size: 1.55rem !important; }}
+    .p-body-grid {{
+      display: grid !important; grid-template-columns: 1.55fr 1fr; gap: 36px; align-items: center;
+    }}
+    .p-visual {{ height: 100%; max-height: none; margin-bottom: 0 !important; }}
+    .p-name {{ font-size: 1.9rem !important; margin-bottom: 12px !important; }}
+    .p-catch {{ font-size: 1.2rem !important; margin-bottom: 16px !important; }}
     .p-feats-pc {{ display: block !important; }}
-    .p-price {{ font-size: 1.12rem !important; padding: 12px 16px !important; }}
-    .p-price strong {{ font-size: 1.42rem !important; }}
+    .p-note {{ font-size: 0.96rem !important; padding: 10px 14px !important; }}
+    .p-price {{ font-size: 1.24rem !important; padding: 14px 18px !important; }}
+    .p-price strong {{ font-size: 1.65rem !important; }}
   }}
   .cover-page {{
     background: linear-gradient(145deg, #064e3b 0%, #0f766e 60%, #115e59 100%);
@@ -1464,56 +1554,56 @@ def build_flipbook_catalog_html(
   .c-toc {{ font-size: 0.86rem; font-weight: 700; color: #ecfdf5; margin-bottom: 24px; }}
   .c-swipe-hint {{ display: inline-block; background: rgba(255,255,255,0.18); padding: 8px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 700; }}
 
-  .item-page {{ padding: 14px 16px 16px 16px; justify-content: space-between; }}
+  .item-page {{ padding: 12px 14px 12px 14px; justify-content: space-between; }}
   .oem-theme {{ border-top: 6px solid #059669; }}
   .sp-theme {{ border-top: 6px solid #dc2626; background: #fffafa; }}
-  .p-top {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-shrink: 0; margin-bottom: 8px; }}
-  .p-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-  .b-num {{ background: #0f172a; color: #fff; font-size: 0.74rem; font-weight: 900; padding: 3px 10px; border-radius: 999px; }}
+  .p-top {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-shrink: 0; margin-bottom: 6px; }}
+  .p-badges {{ display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }}
+  .b-num {{ background: #0f172a; color: #fff; font-size: 0.72rem; font-weight: 900; padding: 2px 9px; border-radius: 999px; }}
   .b-num.green {{ background: #047857; }}
   .b-num.red {{ background: #dc2626; }}
-  .b-cat {{ background: #ecfdf5; color: #047857; font-size: 0.74rem; font-weight: 800; padding: 3px 10px; border-radius: 999px; }}
-  .b-moq {{ background: #f1f5f9; color: #475569; font-size: 0.72rem; font-weight: 700; padding: 3px 9px; border-radius: 999px; }}
+  .b-cat {{ background: #ecfdf5; color: #047857; font-size: 0.72rem; font-weight: 800; padding: 2px 9px; border-radius: 999px; }}
+  .b-moq {{ background: #f1f5f9; color: #475569; font-size: 0.70rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; }}
   .heart-btn {{
-    width: 42px; height: 42px; border-radius: 50%; border: 1.5px solid #cbd5e1;
-    background: #fff; font-size: 1.35rem; line-height: 1; cursor: pointer;
+    width: 38px; height: 38px; border-radius: 50%; border: 1.5px solid #cbd5e1;
+    background: #fff; font-size: 1.25rem; line-height: 1; cursor: pointer;
     display: flex; align-items: center; justify-content: center; flex-shrink: 0;
     transition: transform 0.15s ease, background 0.15s ease;
   }}
   .heart-btn.on {{ background: #fef2f2; border-color: #ef4444; color: #ef4444; transform: scale(1.08); }}
   .p-visual {{
-    flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center;
-    background: #f8fafc; border-radius: 12px; overflow: hidden; margin-bottom: 10px; border: 1px solid #e2e8f0;
+    flex: 1 1 auto; min-height: 120px; display: flex; align-items: center; justify-content: center;
+    background: #f8fafc; border-radius: 12px; overflow: hidden; margin-bottom: 4px; border: 1px solid #e2e8f0;
   }}
   .p-visual img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
   .p-info {{ flex-shrink: 0; }}
-  .p-name {{ margin: 0 0 5px 0; font-size: 1.12rem; font-weight: 900; color: #0f172a; line-height: 1.3; }}
-  .p-catch {{ margin: 0 0 8px 0; font-size: 0.88rem; color: #065f46; font-weight: 700; line-height: 1.45; }}
-  .p-note {{ background: #f0fdf4; border-left: 3px solid #10b981; padding: 6px 10px; font-size: 0.8rem; color: #065f46; border-radius: 4px; margin-bottom: 8px; }}
-  .p-price {{ background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 10px; padding: 8px 12px; font-size: 0.96rem; color: #92400e; text-align: center; }}
-  .p-price strong {{ font-size: 1.18rem; }}
-  .p-price span {{ font-size: 0.78rem; margin-left: 4px; }}
-  .p-price.soft {{ background: #f8fafc; border-color: #cbd5e1; color: #475569; font-size: 0.86rem; }}
+  .p-name {{ margin: 0 0 4px 0; font-size: 1.04rem; font-weight: 900; color: #0f172a; line-height: 1.25; }}
+  .p-catch {{ margin: 0 0 6px 0; font-size: 0.84rem; color: #065f46; font-weight: 700; line-height: 1.38; }}
+  .p-note {{ background: #f0fdf4; border-left: 3px solid #10b981; padding: 5px 9px; font-size: 0.78rem; color: #065f46; border-radius: 4px; margin-bottom: 6px; }}
+  .p-price {{ background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 10px; padding: 7px 10px; font-size: 0.90rem; color: #92400e; text-align: center; }}
+  .p-price strong {{ font-size: 1.12rem; }}
+  .p-price span {{ font-size: 0.74rem; margin-left: 4px; }}
+  .p-price.soft {{ background: #f8fafc; border-color: #cbd5e1; color: #475569; font-size: 0.84rem; }}
   .p-price.red-price {{ background: #fef2f2; border-color: #ef4444; color: #991b1b; }}
-  .oem-body {{ flex: 1 1 auto; overflow-y: auto; padding: 6px 2px; }}
-  .oem-ul {{ margin: 10px 0 12px 0; padding-left: 20px; line-height: 1.7; font-size: 0.92rem; color: #1e293b; }}
+  .oem-body {{ flex: 1 1 auto; overflow-y: auto; padding: 4px 2px; min-height: 0; }}
+  .oem-ul {{ margin: 8px 0 10px 0; padding-left: 20px; line-height: 1.6; font-size: 0.88rem; color: #1e293b; }}
 
-  .summary-page {{ padding: 24px 20px; justify-content: center; }}
-  .sum-ul {{ padding-left: 20px; margin: 12px 0 18px 0; line-height: 1.8; font-size: 0.94rem; color: #0f172a; max-height: 280px; overflow-y: auto; }}
-  .sum-actions {{ display: flex; flex-direction: column; gap: 10px; }}
-  .sum-btn {{ display: block; width: 100%; text-align: center; padding: 13px; border-radius: 12px; border: 1.5px solid #cbd5e1; background: #fff; color: #0f172a; font-size: 0.96rem; font-weight: 800; text-decoration: none; cursor: pointer; }}
+  .summary-page {{ padding: 20px 18px; justify-content: center; }}
+  .sum-ul {{ padding-left: 20px; margin: 10px 0 14px 0; line-height: 1.7; font-size: 0.9rem; color: #0f172a; max-height: 220px; overflow-y: auto; }}
+  .sum-actions {{ display: flex; flex-direction: column; gap: 8px; }}
+  .sum-btn {{ display: block; width: 100%; text-align: center; padding: 12px; border-radius: 12px; border: 1.5px solid #cbd5e1; background: #fff; color: #0f172a; font-size: 0.94rem; font-weight: 800; text-decoration: none; cursor: pointer; }}
   .sum-btn.primary {{ background: #059669; border-color: #059669; color: #fff; }}
-  .sum-foot {{ margin-top: 16px; text-align: center; font-size: 0.82rem; color: #64748b; }}
+  .sum-foot {{ margin-top: 12px; text-align: center; font-size: 0.8rem; color: #64748b; }}
 
   .nav-bar {{
-    height: 68px; width: 100%; background: #0f172a;
+    height: 60px; width: 100%; background: #0f172a;
     display: flex; align-items: center; justify-content: space-between;
-    padding: 0 14px; gap: 8px;
+    padding: 0 12px; gap: 8px;
   }}
   .nav-btn {{
     background: #1e293b; color: #fff; border: 1px solid #334155;
-    border-radius: 999px; height: 44px; padding: 0 18px;
-    font-size: 0.92rem; font-weight: 800; cursor: pointer; min-width: 82px;
+    border-radius: 999px; height: 40px; padding: 0 16px;
+    font-size: 0.88rem; font-weight: 800; cursor: pointer; min-width: 78px;
   }}
   .nav-btn:disabled {{ opacity: 0.35; cursor: default; }}
   .nav-center {{ display: flex; flex-direction: column; align-items: center; gap: 5px; }}
@@ -2385,40 +2475,99 @@ def _render_oem_bridge_mode() -> None:
                     st.rerun()
 
 
-@st.dialog("🖥️ 今のダッシュボードへの組み込み完成イメージ（2本柱設計）", width="large")
-def _open_dashboard_integration_dialog() -> None:
-    st.markdown(
-        """
-        ### 🏗️ 現行『売上ダッシュボード（app.py）』との最適な2本柱構成
-        メインアプリ（1GBメモリ枠）を圧迫せず、既存380件の企画データ（`saved_proposals.json`）と
-        **100%シームレスに繋がる設計**です。
-        """
-    )
-    c1, c2 = st.columns(2)
-    with c1:
-        with st.container(border=True):
-            st.markdown("#### ① メイン：売上・在庫・見積ダッシュボード（`app.py`）")
+def _render_dashboard_demo_mode() -> None:
+    """今のダッシュボードへの組み込み完成イメージ ＋ 水原ダミー企画書3点の『Before Excel vs After AI調整版』見比べ。"""
+    st.markdown("### 🖥️ 今のダッシュボード組込イメージ ＆ 提案Excel → AI調整ビフォー・アフター（水原・3点デモ）")
+
+    # 1) 既存ダッシュボードへの組み込み完成イメージ（サイドバー導線モック）
+    with st.container(border=True):
+        st.markdown("#### 1️⃣ 今の『売上ダッシュボード（app.py）』に組み込んだ時の見え方")
+        m_side, m_main = st.columns([1.15, 2.85], gap="large")
+        with m_side:
             st.markdown(
                 """
-                - 役割：**数字・在庫・見積・発注（安定＆省メモリ最優先）**
-                - サイドバー上部へ **`✦ 企画＆OEM提案カタログを開く ↗`** リンクを1本追加
-                - 既存の `saved_proposals.json`（ステータス・1/10/25/50pt・提案者）はそのまま維持
-                """
+                <div style="background:#0f172a; color:#e2e8f0; border-radius:12px; padding:14px 16px; font-size:0.86rem; line-height:1.9;">
+                  <div style="font-weight:900; color:#fff; border-bottom:1px solid #334155; padding-bottom:6px; margin-bottom:8px;">
+                    📊 売上ダッシュボード（既存）
+                  </div>
+                  <div>🤖 AI営業アシスタント</div>
+                  <div>📈 売上分析・ランキング</div>
+                  <div>🧮 簡易見積シミュレーター</div>
+                  <div>⚡ 楽楽B2B・在庫アラート</div>
+                  <div style="margin:10px 0 4px 0; background:#059669; color:#fff; font-weight:800; padding:7px 10px; border-radius:8px;">
+                    ✦ 企画カタログ＆OEMスタジオ ↗
+                  </div>
+                  <div style="font-size:0.74rem; color:#94a3b8;">※1クリックで独立スタジオを起動（メインの1GBメモリ圧迫ゼロ）</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
-    with c2:
-        with st.container(border=True):
-            st.markdown("#### ② 独立：✦ 企画＆OEM提案カタログスタジオ（`oem_puzzle_app`統合）")
+        with m_main:
             st.markdown(
                 """
-                - 最上段で **`🖼️ 企画カタログ` ｜ `🧩 OEMパズル`** の2大モード切替
-                - 会社PC朝バッチで380件Excel→軽量JPEG＆商品写真抽出済みを読み込み（**0.2秒表示**）
-                - 外付け軽量JSON 2本（`proposal_catalog_meta.json` / `catalog_sent_history.json`）で競合ゼロ
+                **🏗️ 2本柱アーキテクチャのメリット**
+                - **メイン（`app.py`）は一切重くならない**：サイドバーに直通リンク1本を置くだけ。
+                - **既存の企画データ（380件・`saved_proposals.json`）は100%そのまま継承**：進捗ステータス・`1/10/25/50pt`・提案者名をそのまま引き継ぎ、朝バッチでExcelを自動加工して0.2秒表示。
+                - **独立スタジオ（今の `oem_puzzle_app` へ合体）**：最上段で **`🖼️ 企画カタログ`** と **`🧩 OEMパズル`** をシームレスに行き来でき、両方を混ぜた **お客様向けスライド＆メールHTML** が10秒で作れます。
                 """
             )
-    st.info(
-        "💡 いま画面上部の『📥 企画書Excel/PDFお試し加工』タブから、実際にお手元の水原さんの企画書Excel/PDFを1〜3点ドロップすると、"
-        "本番バッチで加工されたあとの **ギャラリー表示＆PC/スマホ全画面スライドのリアルな仕上がり** を今すぐ確認できます！"
+
+    st.divider()
+
+    # 2) 水原さんダミー企画書3点の「Before: 社内Excel原本 vs After: AI調整カタログ版」比較
+    st.markdown("#### 2️⃣ 水原さんの提案Excel（Before）→ AIで綺麗に調整したカタログ版（After）見比べ（3点デモ）")
+    props = st.session_state["pcs_proposals"]
+    demo_ids = ["PR-2502", "PR-2501", "PR-2506"]
+    demo_items = [p for p in props if p["企画ID"] in demo_ids]
+    if not demo_items:
+        demo_items = props[:3]
+
+    sel_idx = st.radio(
+        "比較したい企画書を選択（水原起案・ダミー3点）",
+        range(len(demo_items)),
+        format_func=lambda i: f"企画書 {i + 1}：{demo_items[i]['企画名']}（{demo_items[i]['進捗']} {get_proposal_points(demo_items[i]['進捗'])}pt）",
+        horizontal=True,
     )
+    target_item = demo_items[sel_idx]
+
+    col_before, col_after = st.columns(2, gap="large")
+    with col_before:
+        st.markdown("##### 📄 Before：社内の提案Excel（そのままの状態）")
+        st.image(build_dummy_raw_excel_sheet_png(target_item, proposer="水原"), use_container_width=True)
+        st.warning(
+            "**このままの課題**：原価・中国工場名・粗利率・社内メモが混在しており、書式も作成者ごとにバラバラ。"
+            "お客様に送るたびに手作業で別シートへ作り直す必要がありました。"
+        )
+    with col_after:
+        st.markdown("##### ✨ After：AIで社外秘カット＆スタイリッシュ調整済み")
+        clean_preview = {
+            "企画ID": target_item["企画ID"],
+            "企画名": target_item["企画名"],
+            "カテゴリ": target_item["カテゴリ"],
+            "区分": target_item["区分"],
+            "MOQ目安": target_item["MOQ目安"],
+            "キャッチ": target_item["キャッチ"],
+            "特長": target_item["特長"],
+            "カラー": target_item["カラー"],
+            "背景": target_item["背景"],
+            "アイコン": target_item["アイコン"],
+            "想定上代": target_item["想定上代"],
+            "カスタム画像bytes": target_item.get("カスタム画像bytes"),
+        }
+        st.image(build_proposal_visual_png(clean_preview, width=800, height=500), use_container_width=True)
+        st.success(
+            "**AI自動調整ポイント**：①赤枠の原価・工場名・粗利・社内メモを自動検閲カット → "
+            "②埋め込み商品写真を自動抽出 → ③キャッチコピー＆特長を統一ブランドデザインへ自動整形！"
+        )
+
+    b1, b2 = st.columns(2)
+    if b1.button("📱 この3点を『PC全画面パワポ風・スマホ1ページ』スライドで今すぐめくる →", type="primary", use_container_width=True):
+        st.session_state["pcs_tray_props"] = [x["企画ID"] for x in demo_items]
+        st.session_state["pcs_mode"] = "slide"
+        st.rerun()
+    if b2.button("📥 実際の手元のExcel / PDFをドロップして試してみる →", use_container_width=True):
+        st.session_state["pcs_mode"] = "import"
+        st.rerun()
 
 
 def _render_excel_pdf_import_mode() -> None:
@@ -2496,13 +2645,29 @@ def _render_excel_pdf_import_mode() -> None:
 
 
 def _render_fullscreen_flipbook_mode() -> None:
-    """余分なUIを一切排除した『全画面・カタログめくり商談モード』（PC大画面見開き＆スマホ最適化）。"""
+    """余分なUIとTOP見切れを100%排除した『全画面・カタログめくり商談モード』（PCパワポ全画面＆スマホ1ページ最適）。"""
     st.markdown(
         """
         <style>
-        header[data-testid="stHeader"], [data-testid="stToolbar"], footer { display: none !important; }
-        .stApp { background-color: #0f172a !important; }
-        .block-container { max-width: 100% !important; padding: 0.2rem 0.6rem 0 0.6rem !important; }
+        header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"], footer { display: none !important; }
+        html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+            background-color: #0f172a !important;
+            overflow: hidden !important;
+            height: 100dvh !important;
+        }
+        .block-container, [data-testid="stMainBlockContainer"] {
+            max-width: 100% !important;
+            padding: 6px 10px 0 10px !important;
+            margin: 0 !important;
+            height: 100dvh !important;
+        }
+        [data-testid="stVerticalBlock"] { gap: 4px !important; }
+        iframe {
+            width: 100% !important;
+            height: calc(100dvh - 54px) !important;
+            border: none !important;
+            display: block !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -2528,15 +2693,15 @@ def _render_fullscreen_flipbook_mode() -> None:
         selected_special_ids=tray_sp_ids,
     )
 
-    c_back, c_title = st.columns([1.0, 5.0])
+    c_back, c_title = st.columns([0.9, 5.1])
     with c_back:
         if st.button("← 戻る", key="fb_back_btn", use_container_width=True):
             st.session_state["pcs_mode"] = "gallery"
             st.rerun()
     with c_title:
         st.markdown(
-            f"<div style='color:#cbd5e1; font-size:0.86rem; font-weight:700; padding-top:6px; text-align:right;'>"
-            f"✦ {_html.escape(cust_name)} 様 ｜ カタログ商談ビュー（社外秘ゼロ・PC見開き/スマホ両対応）</div>",
+            f"<div style='color:#e2e8f0; font-size:0.9rem; font-weight:700; padding-top:7px; text-align:right;'>"
+            f"✦ {_html.escape(cust_name)} 様 ｜ 特別ご提案カタログ</div>",
             unsafe_allow_html=True,
         )
 
@@ -2549,12 +2714,12 @@ def _render_fullscreen_flipbook_mode() -> None:
         clean_payload=clean_payload,
         reply_email=st.session_state.get("pcs_reply_email", "sato@example.co.jp"),
     )
-    st.components.v1.html(flip_html, height=760, scrolling=False)
+    st.components.v1.html(flip_html, height=820, scrolling=False)
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="PROPOSAL & OEM STUDIO v2.3（ダミー試作）",
+        page_title="PROPOSAL & OEM STUDIO v2.4（ダミー試作）",
         page_icon="✦",
         layout="wide",
     )
@@ -2571,12 +2736,12 @@ def main() -> None:
 
     _inject_studio_css()
 
-    # 上部1行バー（企画書取込・スライド商談・ダッシュボード組込・成績インサイト）
-    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.9, 1.4, 0.95, 0.9, 0.85, 1.15, 1.05, 0.9])
+    # 上部1行バー
+    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.85, 1.35, 0.85, 0.88, 0.82, 1.3, 1.0, 0.82])
     with t1:
         st.markdown(
             "<div class='studio-logo'>✦ PROPOSAL & OEM STUDIO</div>"
-            "<div class='studio-sub'>企画カタログ × OEM × 企画書AI加工 v2.3</div>",
+            "<div class='studio-sub'>企画カタログ × OEM × AI加工 v2.4</div>",
             unsafe_allow_html=True,
         )
     with t2:
@@ -2614,11 +2779,11 @@ def main() -> None:
             st.rerun()
     with t6:
         if st.button(
-            "📥 企画書取込",
+            "🖥️ 組込＆AI加工",
             use_container_width=True,
-            type="primary" if st.session_state["pcs_mode"] == "import" else "secondary",
+            type="primary" if st.session_state["pcs_mode"] in ("demo", "import") else "secondary",
         ):
-            st.session_state["pcs_mode"] = "import"
+            st.session_state["pcs_mode"] = "demo"
             st.rerun()
     with t7:
         if st.button("📱 スライド", use_container_width=True, type="primary"):
@@ -2628,11 +2793,6 @@ def main() -> None:
         if st.button("🏆 成績", use_container_width=True):
             _open_insights_dialog()
 
-    ic1, ic2 = st.columns([5, 1.5])
-    with ic2:
-        if st.button("🖥️ 既存ダッシュボード組込イメージ", use_container_width=True):
-            _open_dashboard_integration_dialog()
-
     st.divider()
     mode = st.session_state["pcs_mode"]
     if mode == "gallery":
@@ -2641,6 +2801,8 @@ def main() -> None:
         _render_speed_triage_mode()
     elif mode == "oem":
         _render_oem_bridge_mode()
+    elif mode == "demo":
+        _render_dashboard_demo_mode()
     else:
         _render_excel_pdf_import_mode()
 
