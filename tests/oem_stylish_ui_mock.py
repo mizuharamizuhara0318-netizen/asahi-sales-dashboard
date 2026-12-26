@@ -113,6 +113,7 @@ DEFAULT_PRESET_SETS = [
     {
         "id": "SET-4000",
         "name": "B案：4,000円 オフィス標準",
+        "is_recommended": True,
         "tags": ["オフィス用", "在宅用"],
         "price": 4000,
         "price_mode": "company_stack",
@@ -460,11 +461,13 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
         c.alignment = Alignment(horizontal="center", vertical="center")
 
     overview_defs = [
+        ("おすすめ", "イチオシ", lambda ps, pm: "★ おすすめプラン" if ps.get("is_recommended") else "—"),
         ("ご提供下代", "1セット・税別", lambda ps, pm: f"¥{pm['price']:,}（{'送料込' if ps.get('shipping_included', True) else '送料別'}）"),
         ("想定数量合計", f"{metrics_list[0][1]['order_qty']:,}セット時", lambda ps, pm: f"¥{pm['order_sales_total']:,}"),
         ("包材", "パッケージ", lambda ps, pm: ps.get("pack_name", "")),
         ("構成点数", "種別 / 点数", lambda ps, pm: f"全{pm['item_kinds']}種 / {pm['total_pcs']}点"),
         ("保存目安", "最短期限品", lambda ps, pm: pm["min_shelf_short"]),
+        ("提案ポイント", "ひとこと特徴", lambda ps, pm: ps.get("memo", "") or "—"),
     ]
     for r_off, (k_lbl, sub_lbl, fn) in enumerate(overview_defs):
         rr = 5 + r_off
@@ -474,12 +477,12 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
         ws0.cell(row=rr, column=2).border = bd
         for idx_m, (ps, pm) in enumerate(metrics_list):
             c = ws0.cell(row=rr, column=3 + idx_m, value=fn(ps, pm))
-            c.font = f_price if r_off == 0 else f_body
+            c.font = f_price if r_off in (0, 1) else f_body
             c.border = bd
-            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.alignment = Alignment(horizontal="center" if r_off < 6 else "left", vertical="center", wrap_text=(r_off == 6))
 
     # 構成品差分マトリクス
-    r_mat = 12
+    r_mat = 14
     for ci, h in enumerate(["カテゴリ", "商品名"] + [ps["name"] for ps, _ in metrics_list], 1):
         c = ws0.cell(row=r_mat, column=ci, value=h)
         c.font = f_hdr
@@ -609,13 +612,15 @@ def build_followup_email_texts(metrics_list, company_obj, tone="formal"):
         top_names = "、".join(it["name"] for it in pm["items_detail"][:4])
         if len(pm["items_detail"]) > 4:
             top_names += f" ほか計{pm['item_kinds']}種"
+        rec_tag = " 【★おすすめプラン】" if ps.get("is_recommended") else ""
+        memo_line = f"\n　・ポイント　：{ps.get('memo', '').strip()}" if str(ps.get("memo", "")).strip() else ""
         block = (
-            f"■ {ps['name']}\n"
+            f"■ {ps['name']}{rec_tag}\n"
             f"　・ご提供下代：¥{pm['price']:,}（1セット・税別・{ship_lbl}）\n"
             f"　・ご想定数量：{pm['order_qty']:,}セット時 合計 ¥{pm['order_sales_total']:,}（税別）\n"
             f"　・包材／点数：{ps.get('pack_name', '')} ／ 全{pm['item_kinds']}種（{pm['total_pcs']}点）\n"
             f"　・保存目安　：{pm['min_shelf_short']}\n"
-            f"　・主な内容　：{top_names or '（構成品未設定）'}"
+            f"　・主な内容　：{top_names or '（構成品未設定）'}{memo_line}"
         )
         plan_blocks.append(block)
 
@@ -669,54 +674,113 @@ st.session_state.setdefault("mock_toast_msg", "")
 st.session_state.setdefault("mock_workspace", "set")  # "set" | "parts"
 st.session_state.setdefault("mock_mob_preview", False)
 
-# 保存済み見積（ブラウザ再読み込みしても保持される一時JSON永続化・Git管理外）
-_MOCK_SAVED_QUOTES_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_saved_quotes.json")
+# 2層永続化（① 商談・案件データ：A/B/Cまるごと保存 ／ ② 社内定番テンプレ：ひな形専用）
+_MOCK_PROPOSALS_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_proposals.json")
+_MOCK_TEMPLATES_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_templates.json")
 
 
-def _load_saved_quotes():
+def _load_json_temp(path, default):
     try:
-        if os.path.exists(_MOCK_SAVED_QUOTES_PATH):
-            with open(_MOCK_SAVED_QUOTES_PATH, "r", encoding="utf-8") as fp:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fp:
                 data = json.load(fp)
-            if isinstance(data, list):
+            if isinstance(data, type(default)):
                 return data
     except Exception:
         pass
-    return []
+    return default
 
 
-def _persist_saved_quotes(quotes_list):
+def _save_json_temp(path, obj):
     try:
-        with open(_MOCK_SAVED_QUOTES_PATH, "w", encoding="utf-8") as fp:
-            json.dump(quotes_list, fp, ensure_ascii=False, indent=2)
+        with open(path, "w", encoding="utf-8") as fp:
+            json.dump(obj, fp, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
 
-if "mock_saved_quotes" not in st.session_state:
-    st.session_state["mock_saved_quotes"] = _load_saved_quotes()
+if "mock_proposals" not in st.session_state:
+    st.session_state["mock_proposals"] = _load_json_temp(_MOCK_PROPOSALS_PATH, [])
+if "mock_set_templates" not in st.session_state:
+    saved_tpls = _load_json_temp(_MOCK_TEMPLATES_PATH, {})
+    st.session_state["mock_set_templates"] = (
+        saved_tpls.get("set")
+        if isinstance(saved_tpls.get("set"), list) and saved_tpls.get("set")
+        else [{**s, "tags": list(s["tags"]), "items": [dict(x) for x in s["items"]]} for s in DEFAULT_PRESET_SETS]
+    )
+    st.session_state["mock_bom_templates"] = (
+        saved_tpls.get("parts")
+        if isinstance(saved_tpls.get("parts"), list) and saved_tpls.get("parts")
+        else None  # DEFAULT_BOM_PLANS定義後に補完
+    )
+st.session_state.setdefault("mock_proposal_id", None)
+st.session_state.setdefault("mock_proposal_name", "ダミー物産様 防災セットご提案")
+st.session_state.setdefault("mock_saved_sig", "")
 
 
-def _save_current_quote(workspace: str, title: str, company_obj: dict, price: int, qty: int, payload: dict):
-    qid = f"Q-{datetime.now().strftime('%Y%m%d%H%M%S')}-{len(st.session_state['mock_saved_quotes']) + 1}"
-    rec = {
-        "id": qid,
-        "saved_at": datetime.now().strftime("%m/%d %H:%M"),
-        "workspace": workspace,
-        "title": title.strip() or f"{company_obj['name']} 見積",
-        "company_id": company_obj["id"],
-        "company_name": company_obj["name"],
-        "price": int(price),
-        "qty": int(qty),
-        "payload": json.loads(json.dumps(payload, ensure_ascii=False)),
+def _persist_templates():
+    _save_json_temp(
+        _MOCK_TEMPLATES_PATH,
+        {"set": st.session_state["mock_set_templates"], "parts": st.session_state["mock_bom_templates"]},
+    )
+
+
+def _compute_proposal_sig():
+    ws = st.session_state.get("mock_workspace", "set")
+    plans = st.session_state["mock_bom_plans"] if ws == "parts" else st.session_state["mock_sets"]
+    payload = {
+        "ws": ws,
+        "name": st.session_state.get("mock_proposal_name", ""),
+        "cid": st.session_state.get("mock_company_id", "STD"),
+        "oqty": int(st.session_state.get("mock_order_qty", 100)),
+        "tmgn": int(st.session_state.get("mock_target_mgn", 30)),
+        "plans": plans,
     }
-    st.session_state["mock_saved_quotes"].insert(0, rec)
-    _persist_saved_quotes(st.session_state["mock_saved_quotes"])
+    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _is_proposal_dirty():
+    return _compute_proposal_sig() != st.session_state.get("mock_saved_sig", "")
+
+
+def _save_active_proposal(as_new_name=None):
+    """現在の商談案件（A/B/C案まるごと）を保存または別名保存"""
+    ws = st.session_state.get("mock_workspace", "set")
+    cid = st.session_state.get("mock_company_id", "STD")
+    comp = COMPANY_MAP.get(cid, DUMMY_COMPANIES[0])
+    plans = st.session_state["mock_bom_plans"] if ws == "parts" else st.session_state["mock_sets"]
+    if as_new_name is not None:
+        st.session_state["mock_proposal_name"] = as_new_name.strip() or f"{comp['name']} ご提案"
+        pid = f"PROP-{datetime.now().strftime('%Y%m%d%H%M%S')}-{len(st.session_state['mock_proposals']) + 1}"
+        st.session_state["mock_proposal_id"] = pid
+    else:
+        pid = st.session_state.get("mock_proposal_id")
+        if not pid:
+            pid = f"PROP-{datetime.now().strftime('%Y%m%d%H%M%S')}-{len(st.session_state['mock_proposals']) + 1}"
+            st.session_state["mock_proposal_id"] = pid
+
+    rec = {
+        "id": pid,
+        "name": st.session_state["mock_proposal_name"],
+        "workspace": ws,
+        "company_id": cid,
+        "company_name": comp["name"],
+        "order_qty": int(st.session_state.get("mock_order_qty", 100)),
+        "target_mgn": int(st.session_state.get("mock_target_mgn", 30)),
+        "plan_count": len(plans),
+        "saved_at": datetime.now().strftime("%m/%d %H:%M"),
+        "plans": json.loads(json.dumps(plans, ensure_ascii=False)),
+    }
+    props = [p for p in st.session_state["mock_proposals"] if p["id"] != pid]
+    props.insert(0, rec)
+    st.session_state["mock_proposals"] = props
+    _save_json_temp(_MOCK_PROPOSALS_PATH, props)
+    st.session_state["mock_saved_sig"] = _compute_proposal_sig()
     return rec
 
 
-def _restore_saved_quote(rec: dict):
-    """保存済み見積を1クリックで復元（会社・ワークスペース・案データを完全再現）"""
+def _open_proposal(rec: dict):
+    """保存済み案件（A/B/C案まるごと）を復元"""
     ws = rec.get("workspace", "set")
     cid = rec.get("company_id", "STD")
     if cid in COMPANY_MAP:
@@ -724,20 +788,147 @@ def _restore_saved_quote(rec: dict):
         st.session_state["_mock_pending_company_id"] = cid
     st.session_state["mock_workspace"] = ws
     st.session_state["_mock_pending_ws"] = ws
-    payload = json.loads(json.dumps(rec.get("payload", {}), ensure_ascii=False))
+    st.session_state["mock_proposal_id"] = rec["id"]
+    st.session_state["mock_proposal_name"] = rec["name"]
+    st.session_state["mock_order_qty"] = max(1, int(rec.get("order_qty", 100)))
+    st.session_state["mock_target_mgn"] = int(rec.get("target_mgn", 30))
+    plans_cp = json.loads(json.dumps(rec.get("plans", []), ensure_ascii=False))
     if ws == "parts":
-        new_bid = f"BOM-LOAD-{len(st.session_state['mock_bom_plans']) + 1}"
-        payload["id"] = new_bid
-        st.session_state["mock_bom_plans"].append(payload)
-        _sync_active_bom(new_bid)
+        st.session_state["mock_bom_plans"] = plans_cp or [{**p, "lines": [dict(x) for x in p["lines"]]} for p in DEFAULT_BOM_PLANS]
+        _sync_active_bom(st.session_state["mock_bom_plans"][0]["id"])
     else:
-        new_sid = f"SET-LOAD-{len(st.session_state['mock_sets']) + 1}"
-        payload["id"] = new_sid
-        st.session_state["mock_sets"].append(payload)
-        st.session_state["mock_order_qty"] = max(1, int(rec.get("qty", 100)))
-        _reset_set_price_widget_keys(new_sid)
-        _sync_active_set(new_sid)
-    st.session_state["mock_toast_msg"] = f"保存済み見積「{rec['title']}」を呼び出しました"
+        st.session_state["mock_sets"] = plans_cp or [{**s, "tags": list(s["tags"]), "items": [dict(x) for x in s["items"]]} for s in DEFAULT_PRESET_SETS]
+        _reset_set_price_widget_keys(st.session_state["mock_sets"][0]["id"])
+        _sync_active_set(st.session_state["mock_sets"][0]["id"])
+    st.session_state["mock_saved_sig"] = _compute_proposal_sig()
+    st.session_state["mock_toast_msg"] = f"案件「{rec['name']}」（{len(plans_cp)}案）を開きました"
+
+
+def _create_new_blank_proposal(new_name: str, ws: str, company_obj: dict):
+    """白紙の新規案件を作成し、すぐ編集モードで開始"""
+    st.session_state["mock_proposal_id"] = None
+    st.session_state["mock_proposal_name"] = new_name.strip() or f"{company_obj['name'][:10]} 新規ご提案"
+    st.session_state["mock_workspace"] = ws
+    st.session_state["_mock_pending_ws"] = ws
+    st.session_state["mock_internal_mode"] = True
+    st.session_state["_mock_pending_internal"] = True
+    if ws == "parts":
+        blank_b = {
+            "id": "BOM-NEW-1",
+            "name": "A案：新規部材プラン",
+            "is_recommended": True,
+            "use_count": 50,
+            "price_mode": "margin_auto",
+            "sell_price": 2500,
+            "target_margin": 35,
+            "lot_qty": 500,
+            "memo": "",
+            "lines": [],
+        }
+        st.session_state["mock_bom_plans"] = [blank_b]
+        _sync_active_bom("BOM-NEW-1")
+    else:
+        blank_s = {
+            "id": "SET-NEW-1",
+            "name": "A案：新規防災セット",
+            "is_recommended": True,
+            "tags": ["オフィス用"],
+            "price": 4000,
+            "price_mode": "company_stack",
+            "price_adjust": 0,
+            "overhead_markup": False,
+            "shipping_included": True,
+            "pack_name": "A4ファイル型 備蓄BOX",
+            "pack_cost": 280,
+            "labor_cost": 150,
+            "ship_cost": 400,
+            "memo": "",
+            "items": [],
+        }
+        st.session_state["mock_sets"] = [blank_s]
+        _reset_set_price_widget_keys("SET-NEW-1")
+        _sync_active_set("SET-NEW-1")
+    st.session_state["mock_saved_sig"] = ""
+    st.session_state["mock_toast_msg"] = f"新規案件「{st.session_state['mock_proposal_name']}」を作成しました"
+
+
+def _set_recommended_exclusive(plans_list, target_id, value: bool):
+    """★イチオシ案を1案件につき1案だけ排他設定（他案の古いトグルキーも安全クリア）"""
+    for p in plans_list:
+        is_tgt = (p["id"] == target_id)
+        p["is_recommended"] = (bool(value) and is_tgt)
+        if not is_tgt:
+            st.session_state.pop(f"m_rec_{p['id']}", None)
+            st.session_state.pop(f"bom_rec_{p['id']}", None)
+
+
+def _next_plan_letter(plans_list):
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    idx = len(plans_list)
+    return f"{letters[idx]}案" if idx < len(letters) else f"案{idx + 1}"
+
+
+def _add_blank_set_plan():
+    lbl = _next_plan_letter(st.session_state["mock_sets"])
+    nid = f"SET-BLANK-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_sets']) + 1}"
+    st.session_state["mock_sets"].append({
+        "id": nid,
+        "name": f"{lbl}：新規プラン",
+        "is_recommended": False,
+        "tags": ["在宅用"],
+        "price": 4000,
+        "price_mode": "company_stack",
+        "price_adjust": 0,
+        "overhead_markup": False,
+        "shipping_included": True,
+        "pack_name": "A4ファイル型 備蓄BOX",
+        "pack_cost": 280,
+        "labor_cost": 150,
+        "ship_cost": 400,
+        "memo": "",
+        "items": [],
+    })
+    _sync_active_set(nid)
+
+
+def _add_template_set_plan(tpl: dict):
+    lbl = _next_plan_letter(st.session_state["mock_sets"])
+    nid = f"SET-TPL-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_sets']) + 1}"
+    cp = json.loads(json.dumps(tpl, ensure_ascii=False))
+    cp["id"] = nid
+    cp["name"] = f"{lbl}：{cp['name'].split('：')[-1]}"
+    cp["is_recommended"] = False
+    st.session_state["mock_sets"].append(cp)
+    _sync_active_set(nid)
+
+
+def _add_blank_bom_plan():
+    lbl = _next_plan_letter(st.session_state["mock_bom_plans"])
+    nid = f"BOM-BLANK-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_bom_plans']) + 1}"
+    st.session_state["mock_bom_plans"].append({
+        "id": nid,
+        "name": f"{lbl}：新規部材プラン",
+        "is_recommended": False,
+        "use_count": 50,
+        "price_mode": "margin_auto",
+        "sell_price": 2500,
+        "target_margin": 35,
+        "lot_qty": 500,
+        "memo": "",
+        "lines": [],
+    })
+    _sync_active_bom(nid)
+
+
+def _add_template_bom_plan(tpl: dict):
+    lbl = _next_plan_letter(st.session_state["mock_bom_plans"])
+    nid = f"BOM-TPL-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_bom_plans']) + 1}"
+    cp = json.loads(json.dumps(tpl, ensure_ascii=False))
+    cp["id"] = nid
+    cp["name"] = f"{lbl}：{cp['name'].split('：')[-1]}"
+    cp["is_recommended"] = False
+    st.session_state["mock_bom_plans"].append(cp)
+    _sync_active_bom(nid)
 
 # ==========================================================
 # 3B. 部材見積（BOM）ダミーマスター・計算・Excel・メールロジック
@@ -781,6 +972,7 @@ DEFAULT_BOM_PLANS = [
     {
         "id": "BOM-A",
         "name": "A案：防災トイレ50回 高品質",
+        "is_recommended": True,
         "use_count": 50,
         "price_mode": "margin_auto",
         "sell_price": 3600,
@@ -845,7 +1037,11 @@ if "mock_parts" not in st.session_state:
     st.session_state["mock_parts"] = [dict(p) for p in DUMMY_PARTS]
 if "mock_bom_plans" not in st.session_state:
     st.session_state["mock_bom_plans"] = [{**p, "lines": [dict(x) for x in p["lines"]]} for p in DEFAULT_BOM_PLANS]
+if st.session_state.get("mock_bom_templates") is None:
+    st.session_state["mock_bom_templates"] = [{**p, "lines": [dict(x) for x in p["lines"]]} for p in DEFAULT_BOM_PLANS]
 st.session_state.setdefault("mock_bom_active_id", "BOM-A")
+if not st.session_state.get("mock_saved_sig"):
+    st.session_state["mock_saved_sig"] = _compute_proposal_sig()
 st.session_state.setdefault("mock_bom_ver", 0)
 st.session_state.setdefault("mock_bom_picker_ver", 0)
 
@@ -1027,9 +1223,11 @@ def build_multi_bom_excel_bytes(bom_metrics_list, company_obj):
         c.alignment = Alignment(horizontal="center", vertical="center")
 
     ov = [
+        ("おすすめ", lambda po, pm: "★ おすすめプラン" if po.get("is_recommended") else "—"),
         ("ご提供下代（1個・税別）", lambda po, pm: f"¥{pm['sell_price']:,}"),
         ("1回あたり単価目安", lambda po, pm: f"約¥{pm['sell_per_use']:,.1f}（{pm['use_count']}回分）"),
         ("想定ロット合計", lambda po, pm: f"{pm['lot_qty']:,}個 計¥{pm['lot_sales_total']:,}"),
+        ("提案ポイント", lambda po, pm: po.get("memo", "") or "—"),
     ]
     for r_i, (lbl, fn) in enumerate(ov):
         rr = 4 + r_i
@@ -1037,13 +1235,13 @@ def build_multi_bom_excel_bytes(bom_metrics_list, company_obj):
         ws0.cell(row=rr, column=1).border = bd
         for idx_m, (po, pm) in enumerate(bom_metrics_list):
             c = ws0.cell(row=rr, column=2 + idx_m, value=fn(po, pm))
-            c.font = f_price if r_i == 0 else f_body
+            c.font = f_price if r_i in (0, 1) else f_body
             c.border = bd
-            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.alignment = Alignment(horizontal="center" if r_i < 4 else "left", vertical="center", wrap_text=(r_i == 4))
 
     pub_cats = [c for c in PART_CATEGORIES if c[0] not in ("labor", "logistics")]
     for r_i, (ck, clbl) in enumerate(pub_cats):
-        rr = 8 + r_i
+        rr = 10 + r_i
         ws0.cell(row=rr, column=1, value=clbl).font = f_hdr
         ws0.cell(row=rr, column=1).fill = fill_hdr
         ws0.cell(row=rr, column=1).border = bd
@@ -1078,11 +1276,13 @@ def build_bom_followup_email(bom_metrics_list, company_obj, tone="formal"):
     for po, pm in bom_metrics_list:
         pub_list = [x for x in pm["parts_detail"] if x["cat"] not in ("labor", "logistics")]
         pub_specs = " ／ ".join(f"{x['name'].split('（')[0]}×{x['qty']}" for x in pub_list[:5])
+        rec_tag = " 【★おすすめプラン】" if po.get("is_recommended") else ""
+        memo_ln = f"\n　・ポイント　：{po.get('memo', '').strip()}" if str(po.get("memo", "")).strip() else ""
         blocks.append(
-            f"■ {po['name']}（{pm['use_count']}回分）\n"
+            f"■ {po['name']}（{pm['use_count']}回分）{rec_tag}\n"
             f"　・ご提供下代：¥{pm['sell_price']:,}（1個・税別 ／ 1回あたり約¥{pm['sell_per_use']:,.1f}）\n"
             f"　・想定ロット：{pm['lot_qty']:,}個 合計 ¥{pm['lot_sales_total']:,}（税別）\n"
-            f"　・主な仕様　：{pub_specs}"
+            f"　・主な仕様　：{pub_specs}{memo_ln}"
         )
     closing = "\n\n凝固剤・処理袋・化粧箱のグレード調整や回数変更（30回／50回／100回等）もすぐ再試算可能です。\nご検討のほどよろしくお願い申し上げます。"
     return subj, lead + "\n\n" + "\n\n".join(blocks) + closing
@@ -1158,12 +1358,13 @@ def _reset_set_price_widget_keys(set_id):
 
 
 def _dup_set(base_set):
-    idx_n = len(st.session_state["mock_sets"]) + 1
-    new_id = f"SET-CUSTOM-{idx_n}"
+    lbl = _next_plan_letter(st.session_state["mock_sets"])
+    new_id = f"SET-CUSTOM-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_sets']) + 1}"
     dup = {
         **base_set,
         "id": new_id,
-        "name": f"別案{idx_n}：{base_set['name'].split('：')[-1][:12]}",
+        "name": f"{lbl}：{base_set['name'].split('：')[-1][:14]}",
+        "is_recommended": False,
         "tags": list(base_set.get("tags", [])),
         "items": [dict(x) for x in base_set.get("items", [])],
     }
@@ -1230,13 +1431,24 @@ def open_compare_modal():
             )
 
         with cols[idx_m]:
+            rec_ribbon = (
+                '<div style="background:#0f766e; color:#ffffff; font-size:10.5px; font-weight:800; padding:3px 10px; '
+                'margin:-12px -14px 8px -14px; border-radius:10px 10px 0 0; letter-spacing:0.04em;">★ おすすめプラン</div>'
+                if ps.get("is_recommended") else ""
+            )
+            memo_html = (
+                f'<div style="font-size:11px; color:#0f766e; background:#f0fdfa; border-radius:6px; padding:4px 7px; margin:5px 0 3px 0;">{_html.escape(ps.get("memo", ""))}</div>'
+                if str(ps.get("memo", "")).strip() else ""
+            )
             st.markdown(
-                f'<div style="background:#ffffff; border:2px solid {border_col}; border-radius:12px; padding:12px 14px; margin-bottom:8px;">'
+                f'<div style="background:#ffffff; border:2px solid {"#0f766e" if ps.get("is_recommended") else border_col}; border-radius:12px; padding:12px 14px; margin-bottom:8px;">'
+                f'{rec_ribbon}'
                 f'<div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">'
                 f'<span style="font-size:13px; font-weight:800; color:#0f172a;">{_html.escape(ps["name"])}</span>{diff_pill}</div>'
                 f'<div style="font-size:22px; font-weight:900; color:{"#0f172a" if is_in else "#0f766e"}; margin:4px 0; font-variant-numeric:tabular-nums;">'
                 f'¥{pm["price"]:,} <span style="font-size:11px; font-weight:600; color:#64748b;">({ship_s})</span></div>'
                 f'<div style="font-size:11.5px; color:#475569;">全{pm["item_kinds"]}種({pm["total_pcs"]}点) ・ {_html.escape(ps["pack_name"])} ・ {pm["min_shelf_short"]}</div>'
+                f'{memo_html}'
                 f'{internal_lines}'
                 f'{render_balance_pills_html(pm["covered_cats"], compact=True)}'
                 f'</div>',
@@ -1382,12 +1594,23 @@ def open_bom_compare_modal():
                 f'<div style="font-size:11px; color:#64748b;">ロット{pm["lot_qty"]:,}個 粗利 ¥{pm["lot_profit_total"]:,}</div>'
             )
         with cols[i_m]:
+            rec_rib = (
+                '<div style="background:#0f766e; color:#ffffff; font-size:10.5px; font-weight:800; padding:3px 10px; '
+                'margin:-12px -14px 8px -14px; border-radius:10px 10px 0 0; letter-spacing:0.04em;">★ おすすめプラン</div>'
+                if po.get("is_recommended") else ""
+            )
+            bm_memo = (
+                f'<div style="font-size:11px; color:#0f766e; background:#f0fdfa; border-radius:6px; padding:4px 7px; margin:4px 0;">{_html.escape(po.get("memo", ""))}</div>'
+                if str(po.get("memo", "")).strip() else ""
+            )
             st.markdown(
-                f'<div style="background:#ffffff; border:2px solid {bd_col}; border-radius:12px; padding:12px 14px; margin-bottom:8px;">'
+                f'<div style="background:#ffffff; border:2px solid {"#0f766e" if po.get("is_recommended") else bd_col}; border-radius:12px; padding:12px 14px; margin-bottom:8px;">'
+                f'{rec_rib}'
                 f'<div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">'
                 f'<span style="font-size:13px; font-weight:800; color:#0f172a;">{_html.escape(po["name"])}</span>{diff_pill}</div>'
                 f'<div style="font-size:22px; font-weight:900; color:{"#0f172a" if is_in else "#0f766e"}; margin:4px 0; font-variant-numeric:tabular-nums;">'
                 f'¥{pm["sell_price"]:,} <span style="font-size:11px; color:#64748b;">({pm["use_count"]}回・1回約¥{pm["sell_per_use"]:,.1f})</span></div>'
+                f'{bm_memo}'
                 f'{in_html}'
                 f'</div>',
                 unsafe_allow_html=True,
@@ -1463,6 +1686,10 @@ pend_mob = st.session_state.pop("_mock_pending_mob", None)
 if pend_mob is not None:
     st.session_state["mock_mob_preview"] = pend_mob
     st.session_state["mock_mob_toggle"] = pend_mob
+pend_in_mode = st.session_state.pop("_mock_pending_internal", None)
+if pend_in_mode is not None:
+    st.session_state["mock_internal_mode"] = pend_in_mode
+    st.session_state["mock_internal_toggle"] = pend_in_mode
 
 is_internal = bool(st.session_state["mock_internal_mode"])
 is_mob_preview = bool(st.session_state["mock_mob_preview"])
@@ -1552,24 +1779,30 @@ if is_mob_preview:
             st.session_state["_mock_pending_mob"] = False
             st.rerun()
 
-# 1行スリム白ヘッダー（スマホ幅プレビュー時は自動で2段のゆとり配置）
-saved_cnt = len(st.session_state["mock_saved_quotes"])
+# 1行スリム白ヘッダー（スマホ幅プレビュー時は自動で段分け配置）
+prop_cnt = len(st.session_state["mock_proposals"])
+is_dirty_now = _is_proposal_dirty()
 if is_mob_preview:
     h1, h_ws = st.columns([1.2, 1.2], vertical_alignment="center")
-    h2, h_sv = st.columns([1.5, 1.0], vertical_alignment="center")
+    h2, h_sv = st.columns([1.45, 1.05], vertical_alignment="center")
     h3, h_mob, h4 = st.columns([1.0, 0.9, 1.1], vertical_alignment="center")
 else:
-    h1, h_ws, h2, h_sv, h3, h_mob, h4 = st.columns([1.45, 1.2, 1.45, 0.9, 0.72, 0.72, 0.95], vertical_alignment="center")
+    h1, h_ws, h2, h_sv, h3, h_mob, h4 = st.columns([1.4, 1.15, 1.4, 1.15, 0.72, 0.68, 0.92], vertical_alignment="center")
 with h1:
     badge_bg = "#f1f5f9" if is_internal else "#ecfdf5"
     badge_tx = "#1e293b" if is_internal else "#065f46"
     badge_bd = "#cbd5e1" if is_internal else "#6ee7b7"
     badge_lbl = "社内編集" if is_internal else "ご提案"
+    dirty_dot = (
+        '<span style="color:#d97706; font-size:11px; font-weight:800; white-space:nowrap;">● 未保存</span>'
+        if (is_internal and is_dirty_now) else ""
+    )
     st.markdown(
-        f'<div style="display:flex; align-items:center; gap:7px; padding:2px 0;">'
+        f'<div style="display:flex; align-items:center; gap:6px; padding:2px 0;">'
         f'<span style="font-size:16px; font-weight:900; color:#0f172a; white-space:nowrap;">OEMパズル</span>'
         f'<span style="background:{badge_bg}; color:{badge_tx}; border:1px solid {badge_bd}; '
         f'padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; white-space:nowrap;">{badge_lbl}</span>'
+        f'{dirty_dot}'
         f'</div>',
         unsafe_allow_html=True,
     )
@@ -1604,50 +1837,55 @@ with h2:
     )
     st.session_state["mock_company_id"] = sel_cid
 with h_sv:
-    with st.popover(f"保存({saved_cnt})", icon=":material/save:", use_container_width=True):
+    prop_short = st.session_state["mock_proposal_name"][:9]
+    pop_lbl = f"案件({prop_cnt})" if prop_cnt > 0 else "案件を開く"
+    with st.popover(pop_lbl, icon=":material/folder_open:", use_container_width=True):
         cur_comp_hdr = COMPANY_MAP[st.session_state["mock_company_id"]]
         cur_ws_hdr = st.session_state["mock_workspace"]
-        if cur_ws_hdr == "parts":
-            cur_obj_hdr = _get_active_bom()
-            cur_m_hdr = calc_bom_metrics(cur_obj_hdr, _get_parts_map())
-            cur_p_hdr = cur_m_hdr["sell_price"]
-            cur_q_hdr = cur_m_hdr["lot_qty"]
-            def_title = f"{cur_comp_hdr['name'][:10]}｜{cur_obj_hdr['name']}"
-        else:
-            cur_obj_hdr = _get_active_set()
-            cur_m_hdr = calc_set_metrics(cur_obj_hdr, cur_comp_hdr, get_catalog_map(), target_margin=int(st.session_state["mock_target_mgn"]), order_qty=int(st.session_state["mock_order_qty"]))
-            cur_p_hdr = cur_m_hdr["price"]
-            cur_q_hdr = cur_m_hdr["order_qty"]
-            def_title = f"{cur_comp_hdr['name'][:10]}｜{cur_obj_hdr['name']}"
-
-        st.markdown("**現在の見積を保存**")
-        sv_title = st.text_input("保存名", value=def_title, key=f"hdr_sv_nm_{cur_ws_hdr}_{cur_obj_hdr['id']}_{cur_p_hdr}")
-        if st.button("この見積を保存する", icon=":material/save:", type="primary", use_container_width=True, key="hdr_sv_btn"):
-            _save_current_quote(cur_ws_hdr, sv_title, cur_comp_hdr, cur_p_hdr, cur_q_hdr, cur_obj_hdr)
-            st.session_state["mock_toast_msg"] = f"見積「{sv_title}」を保存しました！"
+        st.markdown("**現在開いている商談案件**")
+        pn_in = st.text_input("案件名", value=st.session_state["mock_proposal_name"], key="hdr_prop_name_in")
+        if pn_in.strip() and pn_in.strip() != st.session_state["mock_proposal_name"]:
+            st.session_state["mock_proposal_name"] = pn_in.strip()
+        if is_dirty_now:
+            st.warning("● 未保存の変更があります（下のボタンで保存できます）")
+        if st.button("この案件（全案まるごと）を保存", icon=":material/save:", type="primary", use_container_width=True, key="hdr_prop_save_btn"):
+            rec_s = _save_active_proposal()
+            st.session_state["mock_toast_msg"] = f"案件「{rec_s['name']}」（{rec_s['plan_count']}案）を保存しました"
             st.rerun()
 
         st.markdown("---")
-        st.markdown(f"**保存済み見積一覧（{saved_cnt}件）**")
-        if not st.session_state["mock_saved_quotes"]:
-            st.caption("まだ保存済み見積はありません。上のボタンで保存すると、再読み込みしてもここに残ります。")
+        st.markdown("**新規案件を白紙から始める**")
+        new_pn = st.text_input("新規案件名", value=f"{cur_comp_hdr['name'][:10]} 新規ご提案", key="hdr_new_prop_nm")
+        if st.button("白紙の新規案件を作成", icon=":material/note_add:", use_container_width=True, key="hdr_new_prop_btn"):
+            _create_new_blank_proposal(new_pn, cur_ws_hdr, cur_comp_hdr)
+            st.rerun()
+
+        st.markdown("---")
+        st.markdown(f"**保存済み案件一覧（{prop_cnt}件）**")
+        if not st.session_state["mock_proposals"]:
+            st.caption("まだ保存済み案件はありません。右下の「案件を保存」でA/B/C案まるごと保存されます。")
         else:
-            for q_rec in list(st.session_state["mock_saved_quotes"]):
-                ws_tag = "部材" if q_rec.get("workspace") == "parts" else "セット"
+            if is_dirty_now:
+                st.caption("⚠️ 未保存の変更があります。別案件を開く前に必要に応じて保存してください。")
+            for p_rec in list(st.session_state["mock_proposals"]):
+                ws_tag = "部材" if p_rec.get("workspace") == "parts" else "セット"
+                is_cur_p = (p_rec["id"] == st.session_state.get("mock_proposal_id"))
                 st.markdown(
-                    f"<div style='font-size:12px; font-weight:700; color:#0f172a;'>[{ws_tag}] {_html.escape(q_rec['title'])}</div>"
-                    f"<div style='font-size:11px; color:#64748b;'>¥{q_rec['price']:,} × {q_rec['qty']:,} ｜ {q_rec['saved_at']}</div>",
+                    f"<div style='font-size:12px; font-weight:700; color:#0f172a;'>{'▶ ' if is_cur_p else ''}[{ws_tag}] {_html.escape(p_rec['name'])}</div>"
+                    f"<div style='font-size:11px; color:#64748b;'>{_html.escape(p_rec['company_name'])} ・ 全{p_rec.get('plan_count', 1)}案 ・ {p_rec['saved_at']}</div>",
                     unsafe_allow_html=True,
                 )
                 qb1, qb2 = st.columns([1.4, 0.7])
                 with qb1:
-                    if st.button("呼び出す", icon=":material/folder_open:", key=f"load_q_{q_rec['id']}", use_container_width=True):
-                        _restore_saved_quote(q_rec)
+                    if st.button("開く", icon=":material/folder_open:", key=f"open_p_{p_rec['id']}", use_container_width=True):
+                        _open_proposal(p_rec)
                         st.rerun()
                 with qb2:
-                    if st.button("削除", icon=":material/delete:", key=f"del_q_{q_rec['id']}", use_container_width=True):
-                        st.session_state["mock_saved_quotes"] = [x for x in st.session_state["mock_saved_quotes"] if x["id"] != q_rec["id"]]
-                        _persist_saved_quotes(st.session_state["mock_saved_quotes"])
+                    if st.button("削除", icon=":material/delete:", key=f"del_p_{p_rec['id']}", use_container_width=True):
+                        st.session_state["mock_proposals"] = [x for x in st.session_state["mock_proposals"] if x["id"] != p_rec["id"]]
+                        _save_json_temp(_MOCK_PROPOSALS_PATH, st.session_state["mock_proposals"])
+                        if st.session_state.get("mock_proposal_id") == p_rec["id"]:
+                            st.session_state["mock_proposal_id"] = None
                         st.rerun()
 with h3:
     if st.button("見比べ", icon=":material/compare_arrows:", use_container_width=True, key="mock_open_cmp_btn"):
@@ -1738,15 +1976,25 @@ def render_cockpit_fragment():
         m = calc_set_metrics(active_set, cur_comp, cmap, target_margin=t_mgn, order_qty=o_qty)
         ship_s = "送料込" if active_set.get("shipping_included", True) else "送料別"
         comp_hdr = (
-            f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(cur_comp["name"])} 様 御提案プラン</div>'
-            if cur_comp["id"] != "STD" else ""
+            f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(cur_comp["name"])} 様 御提案プラン（{_html.escape(st.session_state["mock_proposal_name"])}）</div>'
+            if cur_comp["id"] != "STD" else f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(st.session_state["mock_proposal_name"])}</div>'
+        )
+        rec_top = (
+            '<div style="background:#0f766e; color:#ffffff; font-size:11.5px; font-weight:800; padding:4px 14px; '
+            'margin:-18px -22px 12px -22px; border-radius:11px 11px 0 0; letter-spacing:0.04em;">★ おすすめプラン</div>'
+            if active_set.get("is_recommended") else ""
         )
         tags_html = "".join(
             f'<span style="background:#f1f5f9; color:#334155; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:600; margin-right:5px;">#{_html.escape(t)}</span>'
             for t in active_set.get("tags", [])
         )
+        memo_box = (
+            f'<div style="background:#f0fdfa; border-left:3px solid #0f766e; padding:6px 10px; border-radius:6px; font-size:12.5px; color:#0f766e; font-weight:600; margin-top:8px;">{_html.escape(active_set.get("memo", ""))}</div>'
+            if str(active_set.get("memo", "")).strip() else ""
+        )
         st.markdown(
             f'<div class="saas-card" style="padding:18px 22px; margin:8px 0 14px 0; border-left:4px solid #0f766e;">'
+            f'{rec_top}'
             f'<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:12px;">'
             f'<div>'
             f'{comp_hdr}'
@@ -1757,7 +2005,7 @@ def render_cockpit_fragment():
             f'構成：<b>全{m["item_kinds"]}種（{m["total_pcs"]}点）</b> ｜ '
             f'保存目安：<b>{_html.escape(m["min_shelf_short"])}</b>'
             f'</div>'
-            f'<div style="font-size:12px; color:#64748b; margin-top:4px;">{_html.escape(active_set.get("memo", ""))}</div>'
+            f'{memo_box}'
             f'</div>'
             f'<div style="text-align:right; background:#f0fdfa; border:1px solid #99f6e4; border-radius:12px; padding:10px 18px; font-variant-numeric:tabular-nums;">'
             f'<div style="font-size:11px; font-weight:700; color:#0f766e;">ご提供下代（1セット・税別・{ship_s}）</div>'
@@ -1787,22 +2035,42 @@ def render_cockpit_fragment():
             ]
             st.dataframe(pd.DataFrame(pub_rows), use_container_width=True, hide_index=True)
         else:
-            st.info("まだ商品が入っていません。右上の「社内編集モード」をONにしてセットを組んでください。")
+            st.info("まだ商品が入っていません。「編集へ戻る」から商品を追加してください。")
 
-        dl1, dl2, dl3, _ = st.columns([1.3, 1.0, 1.15, 1.1])
+        all_pub_metrics = [
+            (ps, calc_set_metrics(ps, cur_comp, cmap, target_margin=t_mgn, order_qty=o_qty))
+            for ps in st.session_state["mock_sets"]
+        ]
+        n_all_sets = len(all_pub_metrics)
+        dl0, dl1, dl2, dl3 = st.columns([0.95, 1.05, 1.35, 1.15])
+        with dl0:
+            if st.button("編集へ戻る", icon=":material/edit:", use_container_width=True, key="pub_back_edit_btn"):
+                st.session_state["_mock_pending_internal"] = True
+                st.rerun()
         with dl1:
-            st.download_button(
-                "企画提案書Excelを保存",
-                icon=":material/download:",
-                data=build_client_proposal_excel_bytes(active_set, m, cur_comp),
-                file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-                use_container_width=True,
-            )
-        with dl2:
-            if st.button("他案と見比べる", icon=":material/compare_arrows:", use_container_width=True, key="pub_open_cmp_btn"):
+            if st.button(f"{n_all_sets}案を見比べる", icon=":material/compare_arrows:", use_container_width=True, key="pub_open_cmp_btn", disabled=(n_all_sets < 2)):
                 open_compare_modal()
+        with dl2:
+            if n_all_sets >= 2:
+                st.download_button(
+                    f"全{n_all_sets}案まとめExcelを保存",
+                    icon=":material/download:",
+                    data=build_multi_plan_excel_bytes(all_pub_metrics, cur_comp),
+                    file_name=f"OEM提案書_{st.session_state['mock_proposal_name']}_{n_all_sets}案_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
+            else:
+                st.download_button(
+                    "企画提案書Excelを保存",
+                    icon=":material/download:",
+                    data=build_client_proposal_excel_bytes(active_set, m, cur_comp),
+                    file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
         with dl3:
             with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
                 tone_pub = st.radio(
@@ -1812,10 +2080,11 @@ def render_cockpit_fragment():
                     horizontal=True,
                     key="mock_pub_mail_tone",
                 )
-                subj_p, body_p = build_followup_email_texts([(active_set, m)], cur_comp, tone=tone_pub)
-                st.caption("件名（1クリックコピー）")
+                target_mail_list = all_pub_metrics if n_all_sets >= 2 else [(active_set, m)]
+                subj_p, body_p = build_followup_email_texts(target_mail_list, cur_comp, tone=tone_pub)
+                st.caption("① 件名（1クリックコピー）")
                 st.code(subj_p, language="text")
-                st.caption("本文（1クリックコピー → 左のExcelを添付）")
+                st.caption("② 本文（1クリックコピー → 左のExcelを添付）")
                 st.code(body_p, language="text")
         return
 
@@ -2136,15 +2405,18 @@ def render_cockpit_fragment():
     # ==================== 右ペイン：作成中のセット（カート＆採算） ====================
     with right_pane:
         with st.container(border=True):
-            # 案切替ピル ＋ 価格・包材・送料 popover ＋ 複製
-            rp_t1, rp_t2, rp_t3 = st.columns([2.1, 1.15, 0.7], vertical_alignment="center")
+            # 案切替ピル ＋ 「＋ 新規案(3択)」 popover ＋ 価格・包材・送料 popover
+            rp_t1, rp_t_add, rp_t2 = st.columns([2.05, 0.72, 1.1], vertical_alignment="center")
             with rp_t1:
                 set_ids = [s["id"] for s in st.session_state["mock_sets"]]
                 sel_sid = st.segmented_control(
                     "案切替",
                     set_ids,
                     default=active_set["id"],
-                    format_func=lambda sid: next((s["name"].split("：")[0] for s in st.session_state["mock_sets"] if s["id"] == sid), sid),
+                    format_func=lambda sid: (
+                        ("★ " if next((s.get("is_recommended") for s in st.session_state["mock_sets"] if s["id"] == sid), False) else "")
+                        + next((s["name"].split("：")[0] for s in st.session_state["mock_sets"] if s["id"] == sid), sid)
+                    ),
                     label_visibility="collapsed",
                     key="mock_in_plan_seg",
                 )
@@ -2154,6 +2426,31 @@ def render_cockpit_fragment():
                 elif sel_sid != active_set["id"]:
                     _sync_active_set(sel_sid)
                     st.rerun(scope="fragment")
+            with rp_t_add:
+                with st.popover("新規案", icon=":material/add:", use_container_width=True):
+                    st.markdown("**新しい案を追加（3つの方法）**")
+                    if st.button("白紙から新しい案を作る", icon=":material/note_add:", type="primary", use_container_width=True, key=f"m_add_blank_{active_set['id']}"):
+                        _add_blank_set_plan()
+                        st.session_state["mock_toast_msg"] = "白紙の新しい案を作成しました"
+                        st.rerun(scope="fragment")
+                    if st.button("今の案を複製して別案を作る", icon=":material/content_copy:", use_container_width=True, key=f"m_dup_{active_set['id']}"):
+                        _dup_set(active_set)
+                        st.session_state["mock_toast_msg"] = "現在の案を複製して別案を作成しました"
+                        st.rerun(scope="fragment")
+                    st.markdown("---")
+                    st.caption("社内定番テンプレから追加（元の定番は壊れません）")
+                    tpls = st.session_state["mock_set_templates"]
+                    pick_tpl_idx = st.selectbox(
+                        "定番テンプレ",
+                        list(range(len(tpls))),
+                        format_func=lambda i: tpls[i]["name"],
+                        label_visibility="collapsed",
+                        key=f"m_tpl_pick_{active_set['id']}",
+                    )
+                    if st.button("この定番テンプレから案を追加", icon=":material/library_add:", use_container_width=True, key=f"m_tpl_add_{active_set['id']}"):
+                        _add_template_set_plan(tpls[pick_tpl_idx])
+                        st.session_state["mock_toast_msg"] = f"定番「{tpls[pick_tpl_idx]['name']}」から新案を追加しました"
+                        st.rerun(scope="fragment")
             with rp_t2:
                 with st.popover("価格・包材・送料", icon=":material/tune:", use_container_width=True):
                     st.markdown("**価格・諸掛・案の詳細設定**")
@@ -2236,11 +2533,6 @@ def render_cockpit_fragment():
                             st.session_state["mock_sets"] = [s for s in st.session_state["mock_sets"] if s["id"] != active_set["id"]]
                             _sync_active_set(st.session_state["mock_sets"][0]["id"])
                             st.rerun(scope="fragment")
-            with rp_t3:
-                if st.button("複製", icon=":material/content_copy:", use_container_width=True, key=f"m_dup_{active_set['id']}"):
-                    _dup_set(active_set)
-                    st.session_state["mock_toast_msg"] = "現在の案を複製して別案を作成しました"
-                    st.rerun(scope="fragment")
 
             # よく触る2項目だけスリム1行表示 ＋ 現在の諸掛要約チップ
             q1, q2, q3 = st.columns([1.0, 1.0, 1.8], vertical_alignment="center")
@@ -2322,33 +2614,74 @@ def render_cockpit_fragment():
                     st.session_state["mock_cart_ver"] += 1
                     st.rerun(scope="fragment")
 
-            # 下部ユーティリティ（Excel出力・フォローメール・見積用1行コピー）
-            ft1, ft2, ft3 = st.columns([1.2, 1.05, 1.0])
-            with ft1:
-                st.download_button(
-                    "企画提案書Excel",
-                    icon=":material/download:",
-                    data=build_client_proposal_excel_bytes(active_set, m, cur_comp),
-                    file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
+            # ★ カート直下：丁寧な提案仕上げ 1行バー（★イチオシ案排他トグル ＋ お客様向けひとこと提案コメント）
+            fin1, fin2 = st.columns([0.85, 2.35], vertical_alignment="center")
+            with fin1:
+                cur_rec = bool(active_set.get("is_recommended", False))
+                new_rec = st.toggle("★ イチオシ案", value=cur_rec, key=f"m_rec_{active_set['id']}", help="1案件につき1案だけ自動で光り、お客様画面・比較表・Excel・メールに反映されます")
+                if new_rec != cur_rec:
+                    _set_recommended_exclusive(st.session_state["mock_sets"], active_set["id"], new_rec)
+                    st.rerun(scope="fragment")
+            with fin2:
+                new_memo = st.text_input(
+                    "お客様向けひとこと提案コメント",
+                    value=str(active_set.get("memo", "")),
+                    placeholder="お客様向けひとこと（例：デスクの引き出しに収まる定番構成。初回導入におすすめです）",
+                    label_visibility="collapsed",
+                    key=f"m_memo_{active_set['id']}",
                 )
+                if new_memo != str(active_set.get("memo", "")):
+                    active_set["memo"] = new_memo
+
+            # ★ 視線の終着点：1本レール遷移バー（案件を保存 → 提案プレビューを確認 → ＋ 補助メニュー ⋯）
+            dirty_set = _is_proposal_dirty()
+            ft1, ft2, ft3 = st.columns([1.05, 1.4, 0.36], vertical_alignment="center")
+            with ft1:
+                if st.button(
+                    "案件を保存" if dirty_set else "保存済み ✓",
+                    icon=":material/save:",
+                    type="primary" if dirty_set else "secondary",
+                    use_container_width=True,
+                    key="m_bottom_save_prop",
+                ):
+                    rec_sv = _save_active_proposal()
+                    st.session_state["mock_toast_msg"] = f"案件「{rec_sv['name']}」（全{rec_sv['plan_count']}案）を保存しました"
+                    st.rerun()
             with ft2:
-                with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
-                    tone_in = st.radio(
-                        "トーン",
-                        ["formal", "followup"],
-                        format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認",
-                        horizontal=True,
-                        key="mock_in_mail_tone",
-                    )
-                    subj_i, body_i = build_followup_email_texts([(active_set, m)], cur_comp, tone=tone_in)
-                    st.caption("① 件名（右上アイコンでコピー）")
-                    st.code(subj_i, language="text")
-                    st.caption("② 本文（右上アイコンでコピー → Excel添付）")
-                    st.code(body_i, language="text")
+                if st.button(
+                    "提案プレビューを確認 →",
+                    icon=":material/slideshow:",
+                    type="primary",
+                    use_container_width=True,
+                    key="m_goto_preview_btn",
+                    help="1クリックでお客様ご提案画面へ移動し、そのまま見比べ・Excel出力・メール作成ができます（未保存でも最新内容で表示）",
+                ):
+                    st.session_state["_mock_pending_internal"] = False
+                    st.rerun()
             with ft3:
-                with st.popover("見積用1行コピー", icon=":material/content_copy:", use_container_width=True):
+                with st.popover("⋯", use_container_width=True):
+                    if st.button("価格の安い順（松竹梅）に並べ替え", icon=":material/sort:", use_container_width=True, key="m_sort_sets_btn"):
+                        st.session_state["mock_sets"].sort(
+                            key=lambda s: calc_set_metrics(s, cur_comp, cmap, target_margin=t_mgn, order_qty=o_qty)["price"]
+                        )
+                        st.session_state["mock_toast_msg"] = "価格の安い順（松竹梅）に整列しました"
+                        st.rerun(scope="fragment")
+                    if st.button("この1案を社内定番テンプレへ登録", icon=":material/bookmark_add:", use_container_width=True, key=f"m_prom_tpl_{active_set['id']}"):
+                        tpl_cp = json.loads(json.dumps(active_set, ensure_ascii=False))
+                        tpl_cp["id"] = f"TPL-{len(st.session_state['mock_set_templates']) + 1}"
+                        tpl_cp["is_recommended"] = False
+                        st.session_state["mock_set_templates"].append(tpl_cp)
+                        _persist_templates()
+                        st.session_state["mock_toast_msg"] = f"「{active_set['name']}」を社内定番テンプレへ登録しました"
+                        st.rerun(scope="fragment")
+                    st.markdown("---")
+                    as_nm = st.text_input("別名で案件を保存", value=f"{st.session_state['mock_proposal_name']}（改訂版）", key="m_save_as_nm")
+                    if st.button("別名保存を実行", icon=":material/save_as:", use_container_width=True, key="m_save_as_btn"):
+                        rec_as = _save_active_proposal(as_new_name=as_nm)
+                        st.session_state["mock_toast_msg"] = f"別名案件「{rec_as['name']}」として保存しました"
+                        st.rerun()
+                    st.markdown("---")
+                    st.caption("見積用1行コピー")
                     comp_txt = f"【{cur_comp['name']}】 " if cur_comp["id"] != "STD" else ""
                     est_line = f"{comp_txt}{active_set['name']}（全{m['item_kinds']}種・{active_set['pack_name']}） {m['order_qty']}セット @¥{m['price']:,}（{ship_tag}）"
                     st.code(est_line, language="text")
@@ -2398,17 +2731,27 @@ def render_bom_cockpit_fragment():
         plan = _get_active_bom()
         bm = calc_bom_metrics(plan, pmap)
         comp_hdr = (
-            f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(cur_comp["name"])} 様 オリジナルOEM仕様ご提案</div>'
-            if cur_comp["id"] != "STD" else '<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">オリジナルOEM仕様ご提案（ダミー部材試算）</div>'
+            f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(cur_comp["name"])} 様 オリジナルOEM仕様ご提案（{_html.escape(st.session_state["mock_proposal_name"])}）</div>'
+            if cur_comp["id"] != "STD" else f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(st.session_state["mock_proposal_name"])}</div>'
+        )
+        rec_b_top = (
+            '<div style="background:#0f766e; color:#ffffff; font-size:11.5px; font-weight:800; padding:4px 14px; '
+            'margin:-18px -22px 12px -22px; border-radius:11px 11px 0 0; letter-spacing:0.04em;">★ おすすめプラン</div>'
+            if plan.get("is_recommended") else ""
+        )
+        bm_memo_box = (
+            f'<div style="background:#f0fdfa; border-left:3px solid #0f766e; padding:6px 10px; border-radius:6px; font-size:12.5px; color:#0f766e; font-weight:600; margin-top:8px;">{_html.escape(plan.get("memo", ""))}</div>'
+            if str(plan.get("memo", "")).strip() else ""
         )
         st.markdown(
             f'<div class="saas-card" style="padding:18px 22px; margin:8px 0 14px 0; border-left:4px solid #0f766e;">'
+            f'{rec_b_top}'
             f'<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:12px;">'
             f'<div>'
             f'{comp_hdr}'
             f'<div style="font-size:21px; font-weight:900; color:#0f172a;">{_html.escape(plan["name"])}</div>'
             f'<div style="margin-top:8px; font-size:12.5px; color:#475569;">回数仕様：<b>{bm["use_count"]}回分</b> ｜ 想定製造ロット：<b>{bm["lot_qty"]:,}個</b></div>'
-            f'<div style="font-size:12px; color:#64748b; margin-top:4px;">{_html.escape(plan.get("memo", ""))}</div>'
+            f'{bm_memo_box}'
             f'</div>'
             f'<div style="text-align:right; background:#f0fdfa; border:1px solid #99f6e4; border-radius:12px; padding:10px 18px; font-variant-numeric:tabular-nums;">'
             f'<div style="font-size:11px; font-weight:700; color:#0f766e;">ご提供下代（1個・税別）</div>'
@@ -2428,28 +2771,47 @@ def render_bom_cockpit_fragment():
                 use_container_width=True,
                 hide_index=True,
             )
+        else:
+            st.info("まだ部材が入っていません。「編集へ戻る」から部材を追加してください。")
 
-        b1, b2, b3, _ = st.columns([1.3, 1.0, 1.15, 1.1])
+        all_bom_m = [(po, calc_bom_metrics(po, pmap)) for po in st.session_state["mock_bom_plans"]]
+        n_boms = len(all_bom_m)
+        b0, b1, b2, b3 = st.columns([0.95, 1.05, 1.35, 1.15])
+        with b0:
+            if st.button("編集へ戻る", icon=":material/edit:", use_container_width=True, key="bom_pub_back_btn"):
+                st.session_state["_mock_pending_internal"] = True
+                st.rerun()
         with b1:
-            st.download_button(
-                "仕様提案書Excelを保存",
-                icon=":material/download:",
-                data=build_bom_excel_bytes(plan, bm, cur_comp),
-                file_name=f"OEM部材仕様書_{plan['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-                use_container_width=True,
-            )
-        with b2:
-            if st.button("他案と見比べる", icon=":material/compare_arrows:", use_container_width=True, key="bom_pub_cmp_btn"):
+            if st.button(f"{n_boms}案を見比べる", icon=":material/compare_arrows:", use_container_width=True, key="bom_pub_cmp_btn", disabled=(n_boms < 2)):
                 open_bom_compare_modal()
+        with b2:
+            if n_boms >= 2:
+                st.download_button(
+                    f"全{n_boms}案まとめ仕様Excel",
+                    icon=":material/download:",
+                    data=build_multi_bom_excel_bytes(all_bom_m, cur_comp),
+                    file_name=f"OEM部材仕様書_{st.session_state['mock_proposal_name']}_{n_boms}案_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
+            else:
+                st.download_button(
+                    "仕様提案書Excelを保存",
+                    icon=":material/download:",
+                    data=build_bom_excel_bytes(plan, bm, cur_comp),
+                    file_name=f"OEM部材仕様書_{plan['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
         with b3:
             with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
                 tp = st.radio("トーン", ["formal", "followup"], format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認", horizontal=True, key="bom_pub_mtone")
-                sb, bb = build_bom_followup_email([(plan, bm)], cur_comp, tone=tp)
-                st.caption("件名（1クリックコピー）")
+                sb, bb = build_bom_followup_email(all_bom_m if n_boms >= 2 else [(plan, bm)], cur_comp, tone=tp)
+                st.caption("① 件名（1クリックコピー）")
                 st.code(sb, language="text")
-                st.caption("本文（1クリックコピー）")
+                st.caption("② 本文（1クリックコピー）")
                 st.code(bb, language="text")
         return
 
@@ -2618,14 +2980,17 @@ def render_bom_cockpit_fragment():
     # ==================== 右ペイン：作成中の部材見積カート ====================
     with right_p:
         with st.container(border=True):
-            rt1, rt2, rt3 = st.columns([2.1, 1.15, 0.7], vertical_alignment="center")
+            rt1, rt_add, rt2 = st.columns([2.05, 0.72, 1.1], vertical_alignment="center")
             with rt1:
                 pids = [p["id"] for p in st.session_state["mock_bom_plans"]]
                 sel_pid = st.segmented_control(
                     "部材案",
                     pids,
                     default=plan["id"],
-                    format_func=lambda pid: next((p["name"].split("：")[0] for p in st.session_state["mock_bom_plans"] if p["id"] == pid), pid),
+                    format_func=lambda pid: (
+                        ("★ " if next((p.get("is_recommended") for p in st.session_state["mock_bom_plans"] if p["id"] == pid), False) else "")
+                        + next((p["name"].split("：")[0] for p in st.session_state["mock_bom_plans"] if p["id"] == pid), pid)
+                    ),
                     label_visibility="collapsed",
                     key="mock_bom_in_seg",
                 )
@@ -2635,6 +3000,40 @@ def render_bom_cockpit_fragment():
                 elif sel_pid != plan["id"]:
                     _sync_active_bom(sel_pid)
                     st.rerun(scope="fragment")
+            with rt_add:
+                with st.popover("新規案", icon=":material/add:", use_container_width=True):
+                    st.markdown("**新しい部材案を追加（3つの方法）**")
+                    if st.button("白紙から新しい案を作る", icon=":material/note_add:", type="primary", use_container_width=True, key=f"bom_add_blank_{plan['id']}"):
+                        _add_blank_bom_plan()
+                        st.session_state["mock_toast_msg"] = "白紙の新しい部材案を作成しました"
+                        st.rerun(scope="fragment")
+                    if st.button("今の案を複製して別案を作る", icon=":material/content_copy:", use_container_width=True, key=f"bom_dup_{plan['id']}"):
+                        lbl = _next_plan_letter(st.session_state["mock_bom_plans"])
+                        nid = f"BOM-CUSTOM-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_bom_plans']) + 1}"
+                        st.session_state["mock_bom_plans"].append({
+                            **plan,
+                            "id": nid,
+                            "name": f"{lbl}：{plan['name'].split('：')[-1][:14]}",
+                            "is_recommended": False,
+                            "lines": [dict(x) for x in plan["lines"]],
+                        })
+                        _sync_active_bom(nid)
+                        st.session_state["mock_toast_msg"] = "部材案を複製しました"
+                        st.rerun(scope="fragment")
+                    st.markdown("---")
+                    st.caption("社内定番テンプレから追加")
+                    btpls = st.session_state["mock_bom_templates"]
+                    pick_bt_idx = st.selectbox(
+                        "定番部材テンプレ",
+                        list(range(len(btpls))),
+                        format_func=lambda i: btpls[i]["name"],
+                        label_visibility="collapsed",
+                        key=f"bom_tpl_pick_{plan['id']}",
+                    )
+                    if st.button("この定番テンプレから案を追加", icon=":material/library_add:", use_container_width=True, key=f"bom_tpl_add_{plan['id']}"):
+                        _add_template_bom_plan(btpls[pick_bt_idx])
+                        st.session_state["mock_toast_msg"] = f"定番「{btpls[pick_bt_idx]['name']}」から新案を追加しました"
+                        st.rerun(scope="fragment")
             with rt2:
                 with st.popover("価格・ロット設定", icon=":material/tune:", use_container_width=True):
                     b_chg = False
@@ -2666,19 +3065,6 @@ def render_bom_cockpit_fragment():
                             st.session_state["mock_bom_plans"] = [p for p in st.session_state["mock_bom_plans"] if p["id"] != plan["id"]]
                             _sync_active_bom(st.session_state["mock_bom_plans"][0]["id"])
                             st.rerun(scope="fragment")
-            with rt3:
-                if st.button("複製", icon=":material/content_copy:", use_container_width=True, key=f"bom_dup_{plan['id']}"):
-                    n_i = len(st.session_state["mock_bom_plans"]) + 1
-                    nid = f"BOM-CUSTOM-{n_i}"
-                    st.session_state["mock_bom_plans"].append({
-                        **plan,
-                        "id": nid,
-                        "name": f"別案{n_i}：{plan['name'].split('：')[-1][:12]}",
-                        "lines": [dict(x) for x in plan["lines"]],
-                    })
-                    _sync_active_bom(nid)
-                    st.session_state["mock_toast_msg"] = "部材案を複製しました"
-                    st.rerun(scope="fragment")
 
             # よく触る2項目（目標粗利 or 希望下代、ロット数）
             q1, q2, q3 = st.columns([1.0, 1.0, 1.5], vertical_alignment="center")
@@ -2759,27 +3145,71 @@ def render_bom_cockpit_fragment():
                     st.session_state["mock_bom_ver"] += 1
                     st.rerun(scope="fragment")
 
-            # 下部ユーティリティ（仕様提案書Excel・フォローメール・見積1行コピー）
-            bf1, bf2, bf3 = st.columns([1.2, 1.05, 1.0])
-            with bf1:
-                st.download_button(
-                    "仕様提案書Excel",
-                    icon=":material/download:",
-                    data=build_bom_excel_bytes(plan, bm, cur_comp),
-                    file_name=f"OEM部材仕様書_{plan['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
+            # ★ カート直下：丁寧な提案仕上げ 1行バー（★イチオシ案排他トグル ＋ お客様向けひとこと提案コメント）
+            bfin1, bfin2 = st.columns([0.85, 2.35], vertical_alignment="center")
+            with bfin1:
+                cur_brec = bool(plan.get("is_recommended", False))
+                new_brec = st.toggle("★ イチオシ案", value=cur_brec, key=f"bom_rec_{plan['id']}")
+                if new_brec != cur_brec:
+                    _set_recommended_exclusive(st.session_state["mock_bom_plans"], plan["id"], new_brec)
+                    st.rerun(scope="fragment")
+            with bfin2:
+                new_bmemo = st.text_input(
+                    "お客様向けひとこと提案コメント",
+                    value=str(plan.get("memo", "")),
+                    placeholder="お客様向けひとこと（例：国産10年凝固剤採用。法人備蓄の本命仕様です）",
+                    label_visibility="collapsed",
+                    key=f"bom_memo_{plan['id']}",
                 )
+                if new_bmemo != str(plan.get("memo", "")):
+                    plan["memo"] = new_bmemo
+
+            # ★ 視線の終着点：1本レール遷移バー（案件を保存 → 提案プレビューを確認 → ＋ 補助メニュー ⋯）
+            dirty_bom = _is_proposal_dirty()
+            bf1, bf2, bf3 = st.columns([1.05, 1.4, 0.36], vertical_alignment="center")
+            with bf1:
+                if st.button(
+                    "案件を保存" if dirty_bom else "保存済み ✓",
+                    icon=":material/save:",
+                    type="primary" if dirty_bom else "secondary",
+                    use_container_width=True,
+                    key="bom_bottom_save_prop",
+                ):
+                    rec_bsv = _save_active_proposal()
+                    st.session_state["mock_toast_msg"] = f"部材案件「{rec_bsv['name']}」（全{rec_bsv['plan_count']}案）を保存しました"
+                    st.rerun()
             with bf2:
-                with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
-                    ti = st.radio("トーン", ["formal", "followup"], format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認", horizontal=True, key="bom_in_mtone")
-                    sb, bb = build_bom_followup_email([(plan, bm)], cur_comp, tone=ti)
-                    st.caption("① 件名（1クリックコピー）")
-                    st.code(sb, language="text")
-                    st.caption("② 本文（1クリックコピー）")
-                    st.code(bb, language="text")
+                if st.button(
+                    "提案プレビューを確認 →",
+                    icon=":material/slideshow:",
+                    type="primary",
+                    use_container_width=True,
+                    key="bom_goto_preview_btn",
+                ):
+                    st.session_state["_mock_pending_internal"] = False
+                    st.rerun()
             with bf3:
-                with st.popover("見積用1行コピー", icon=":material/content_copy:", use_container_width=True):
+                with st.popover("⋯", use_container_width=True):
+                    if st.button("価格の安い順（松竹梅）に並べ替え", icon=":material/sort:", use_container_width=True, key="bom_sort_btn"):
+                        st.session_state["mock_bom_plans"].sort(key=lambda po: calc_bom_metrics(po, pmap)["sell_price"])
+                        st.session_state["mock_toast_msg"] = "価格の安い順（松竹梅）に整列しました"
+                        st.rerun(scope="fragment")
+                    if st.button("この1案を社内定番テンプレへ登録", icon=":material/bookmark_add:", use_container_width=True, key=f"bom_prom_tpl_{plan['id']}"):
+                        bt_cp = json.loads(json.dumps(plan, ensure_ascii=False))
+                        bt_cp["id"] = f"BTPL-{len(st.session_state['mock_bom_templates']) + 1}"
+                        bt_cp["is_recommended"] = False
+                        st.session_state["mock_bom_templates"].append(bt_cp)
+                        _persist_templates()
+                        st.session_state["mock_toast_msg"] = f"「{plan['name']}」を社内定番テンプレへ登録しました"
+                        st.rerun(scope="fragment")
+                    st.markdown("---")
+                    b_as_nm = st.text_input("別名で案件を保存", value=f"{st.session_state['mock_proposal_name']}（改訂版）", key="bom_save_as_nm")
+                    if st.button("別名保存を実行", icon=":material/save_as:", use_container_width=True, key="bom_save_as_btn"):
+                        rec_bas = _save_active_proposal(as_new_name=b_as_nm)
+                        st.session_state["mock_toast_msg"] = f"別名案件「{rec_bas['name']}」として保存しました"
+                        st.rerun()
+                    st.markdown("---")
+                    st.caption("見積用1行コピー")
                     comp_txt = f"【{cur_comp['name']}】 " if cur_comp["id"] != "STD" else ""
                     st.code(f"{comp_txt}{plan['name']}（{bm['use_count']}回分） {bm['lot_qty']:,}個 @¥{bm['sell_price']:,}", language="text")
 
