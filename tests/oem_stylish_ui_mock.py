@@ -55,8 +55,10 @@ DUMMY_CATALOG = [
     {"sku": "DMY-HY02", "name": "非常用簡易トイレ（30回分）", "cat": "hygiene", "cost": 1050, "std_price": 1850, "stock": 290, "has_expiry": True, "shelf_life_months": 120, "tax_rate": 10, "is_core": True, "note": "家族3日分・凝固剤10年保存"},
     {"sku": "DMY-HY03", "name": "超大判ウェットボディシート（20枚）", "cat": "hygiene", "cost": 180, "std_price": 340, "stock": 540, "has_expiry": True, "shelf_life_months": 60, "tax_rate": 10, "is_core": True, "note": "断水時の入浴代わり・5年保存"},
     {"sku": "DMY-HY04", "name": "携帯マスク＆口腔ケアシート", "cat": "hygiene", "cost": 150, "std_price": 290, "stock": 700, "has_expiry": True, "shelf_life_months": 36, "tax_rate": 10, "is_core": True, "note": "避難所の感染症・乾燥対策"},
+    {"sku": "DMY-HY05", "name": "高機能防臭処理袋（30枚・多層フィルム）", "cat": "hygiene", "cost": 360, "std_price": 680, "stock": 520, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "7層防臭構造・臭気透過試験済"},
     {"sku": "DMY-WM01", "name": "静音アルミ防寒ブランケット", "cat": "warmth", "cost": 190, "std_price": 360, "stock": 920, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "カサカサ音軽減・体温保持"},
-    {"sku": "DMY-WM02", "name": "コンパクト防災エアマット", "cat": "warmth", "cost": 680, "std_price": 1200, "stock": 180, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "避難所の硬い床・底冷え対策"},
+    {"sku": "DMY-WM02", "name": "コンパクト防災エアマット", "cat": "warmth", "cost": 680, "std_price": 1200, "stock": 180, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "避難所の硬い床・底冷え対策（耐荷重120kg）"},
+    {"sku": "DMY-WM05", "name": "高耐久エアマット（耐荷重200kg・防炎）", "cat": "warmth", "cost": 920, "std_price": 1650, "stock": 240, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "入札対応モデル・耐荷重200kg・防炎静音仕様"},
     {"sku": "DMY-WM03", "name": "携帯エアー枕＆アイマスク耳栓", "cat": "warmth", "cost": 220, "std_price": 420, "stock": 410, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "避難所・車中泊の睡眠改善"},
     {"sku": "DMY-WM04", "name": "目隠し兼用フード付ポンチョ", "cat": "warmth", "cost": 240, "std_price": 450, "stock": 480, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "着替え・トイレ時の目隠しにも"},
     {"sku": "DMY-SC01", "name": "大音量90dB 防犯ブザー（LED付）", "cat": "security", "cost": 310, "std_price": 580, "stock": 430, "has_expiry": False, "shelf_life_months": None, "tax_rate": 10, "is_core": True, "note": "女性・避難時の防犯＆救助要請"},
@@ -111,12 +113,14 @@ STATUS_STYLE = {
 
 DEFAULT_PROPOSAL_META = {
     "channel": "direct",  # "direct"（法人直販：ご提供単価） | "wholesale"（卸・代理店：ご提供下代＋参考上代）
+    "proposal_type": "normal",  # "normal"（通常法人） | "tender"（入札・仕様指定）
     "status": "作成中",
     "contact_name": "総務部 ご担当者様",
     "purpose": "従業員の帰宅困難対策（オフィス備蓄）",
     "delivery_due": "ご発注後 約2〜3週間",
     "budget_cap": "1名あたり税込5,000円以内",
     "hearing_memo": "デスク引き出し・共有書庫へ保管予定。まずA/B/Cの3案で社内稟議へかけたい。",
+    "req_memo": "",
     "valid_days": 30,
     "show_volume_tiers": False,
     "allow_branding": True,
@@ -124,6 +128,94 @@ DEFAULT_PROPOSAL_META = {
     "delivery_note": "原則1箇所一括納品（北海道・沖縄・離島・複数拠点分納は別途御見積）",
     "payment_terms": "貴社規定条件に準ずる（初回お取引時は別途ご相談）",
 }
+
+# ==========================================================
+# 1-B. 仕様・試験データ辞書（主力3カテゴリ特化：防災トイレ・防臭袋・エアマット）
+# ==========================================================
+SPEC_CATEGORIES = [
+    ("toilet", "防災トイレ"),
+    ("odor_bag", "防臭袋"),
+    ("air_mat", "エアマット"),
+]
+SPEC_CAT_LABEL = {k: v for k, v in SPEC_CATEGORIES}
+
+SPEC_FIELD_DEFS = {
+    "toilet": [
+        ("shelf_years", "保存年数（10年/15年）"),
+        ("antibacterial", "抗菌試験"),
+        ("deodorant", "消臭試験"),
+        ("absorption", "凝固時間・吸水量"),
+        ("bag_shield", "汚物袋の遮光・厚み"),
+    ],
+    "odor_bag": [
+        ("odor_test", "臭気透過試験"),
+        ("material_layer", "素材構造（多層フィルム）"),
+        ("bag_size", "サイズ・容量"),
+        ("temp_range", "耐熱・耐冷温度"),
+    ],
+    "air_mat": [
+        ("load_kg", "耐荷重（kg）"),
+        ("size_thick", "膨張後サイズ・厚み"),
+        ("inflate_way", "空気入れ方式"),
+        ("flame_insul", "防炎・断熱性能"),
+        ("quietness", "静音性"),
+    ],
+}
+SPEC_FIELD_LABEL = {fk: fl for fields in SPEC_FIELD_DEFS.values() for fk, fl in fields}
+
+SPEC_JUDGES = ["◎", "△", "✕", "？"]
+SPEC_JUDGE_STYLE = {
+    "◎": ("対応", "#ecfdf5", "#065f46", "#6ee7b7"),
+    "△": ("条件付", "#fffbeb", "#b45309", "#fcd34d"),
+    "✕": ("非対応", "#fef2f2", "#b91c1c", "#fecaca"),
+    "？": ("未確認", "#f1f5f9", "#475569", "#cbd5e1"),
+}
+
+# 左棚カテゴリ選択時の1タップ要件絞り込みチップ定義
+SHELF_REQ_CHIPS = {
+    "hygiene": [
+        ("antibacterial", "抗菌試験◎"),
+        ("deodorant", "消臭試験◎"),
+        ("odor_test", "臭気透過試験◎"),
+        ("shelf_years", "10年保存◎"),
+    ],
+    "warmth": [
+        ("load_kg", "耐荷重150kg以上◎"),
+        ("flame_insul", "防炎・断熱◎"),
+        ("quietness", "静音性◎"),
+    ],
+}
+
+DEFAULT_SPEC_EVIDENCE = [
+    # --- 防災トイレ（DMY-HY01：10回分）---
+    {"id": "EV-01", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "shelf_years", "field_label": "保存年数（10年/15年）", "judge": "◎", "value": "10年保存（アルミ包材・加速劣化試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-shelf10/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-02", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "antibacterial", "field_label": "抗菌試験", "judge": "◎", "value": "JIS Z 2801準拠 抗菌活性値4.2（大腸菌・黄色ブドウ球菌99.9%抑制／ボーケン）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-antibac/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-03", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "deodorant", "field_label": "消臭試験", "judge": "◎", "value": "アンモニア98.5%減少・硫化水素94%減少（検知管法／日本食品分析センター）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-deod/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-04", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "absorption", "field_label": "凝固時間・吸水量", "judge": "◎", "value": "500mlを約30秒で完全凝固（最大吸水量600ml）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-absorb/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-05", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "bag_shield", "field_label": "汚物袋の遮光・厚み", "judge": "◎", "value": "黒色遮光ポリ袋 0.04mm厚（透け防止仕様）", "pdf_url": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    # --- 防災トイレ（DMY-HY02：30回分 ※抗菌試験を意図的に「？未確認」にして社内確認文テスト可能に）---
+    {"id": "EV-06", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "shelf_years", "field_label": "保存年数（10年/15年）", "judge": "◎", "value": "10年保存（アルミ蒸着袋）", "pdf_url": "https://drive.google.com/file/d/dummy-hy02-shelf10/view", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-07", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "antibacterial", "field_label": "抗菌試験", "judge": "？", "value": "仕入先へ最新JIS試験成績書の有無を確認中", "pdf_url": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
+    {"id": "EV-08", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "deodorant", "field_label": "消臭試験", "judge": "◎", "value": "アンモニア96.0%減少（第三方試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-hy02-deod/view", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-09", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "absorption", "field_label": "凝固時間・吸水量", "judge": "△", "value": "450mlを約45秒で凝固（500ml仕様指定時は要確認）", "pdf_url": "", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
+    # --- 防臭袋（DMY-HY05）---
+    {"id": "EV-10", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "odor_test", "field_label": "臭気透過試験", "judge": "◎", "value": "アンモニア・メチルメルカプタン24時間後 透過率0.1%未満（カケンテストセンター）", "pdf_url": "https://drive.google.com/file/d/dummy-hy05-odor/view", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
+    {"id": "EV-11", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "material_layer", "field_label": "素材構造（多層フィルム）", "judge": "◎", "value": "EVOHバリア層含む7層共押出フィルム（厚み0.045mm）", "pdf_url": "https://drive.google.com/file/d/dummy-hy05-spec/view", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
+    {"id": "EV-12", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "bag_size", "field_label": "サイズ・容量", "judge": "◎", "value": "幅230×長さ380mm（マチ付・Mサイズ）", "pdf_url": "", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
+    {"id": "EV-13", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "temp_range", "field_label": "耐熱・耐冷温度", "judge": "？", "value": "耐冷-30℃表記あり／耐熱上限はメーカー確認待ち", "pdf_url": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
+    # --- エアマット（DMY-WM02：コンパクト120kg ※耐荷重150kg指定では△/✕、防炎は？）---
+    {"id": "EV-14", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "load_kg", "field_label": "耐荷重（kg）", "judge": "△", "value": "静止耐荷重120kg（150kg指定案件では高耐久モデル推奨）", "pdf_url": "https://drive.google.com/file/d/dummy-wm02-load/view", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-15", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "size_thick", "field_label": "膨張後サイズ・厚み", "judge": "◎", "value": "長さ190×幅58×厚み5.0cm", "pdf_url": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-16", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "inflate_way", "field_label": "空気入れ方式", "judge": "◎", "value": "付属ストロー膨張（逆止弁付・約90秒）", "pdf_url": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-17", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "flame_insul", "field_label": "防炎・断熱性能", "judge": "？", "value": "断熱試験あり／防炎試験成績書の有無は未確認", "pdf_url": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
+    {"id": "EV-18", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "quietness", "field_label": "静音性", "judge": "△", "value": "標準PEフィルム（寝返り音ややあり）", "pdf_url": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    # --- エアマット（DMY-WM05：高耐久200kg・防炎）---
+    {"id": "EV-19", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "load_kg", "field_label": "耐荷重（kg）", "judge": "◎", "value": "静止耐荷重200kg合格（第三者圧縮強度試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-load200/view", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-20", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "size_thick", "field_label": "膨張後サイズ・厚み", "judge": "◎", "value": "長さ195×幅62×厚み6.5cm（底冷え遮断厚型）", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-spec/view", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-21", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "inflate_way", "field_label": "空気入れ方式", "judge": "◎", "value": "足踏み内蔵ポンプ式（衛生仕様・約60秒）", "pdf_url": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-22", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "flame_insul", "field_label": "防炎・断熱性能", "judge": "◎", "value": "防炎性能試験合格（日本防炎協会基準準拠）・R値3.2断熱", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-flame/view", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-23", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "quietness", "field_label": "静音性", "judge": "◎", "value": "低騒音TPU加工（避難所向け静音設計）", "pdf_url": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+]
 
 USAGE_TAGS_ALL = ["オフィス用", "在宅用", "車載用", "女性向け", "ノベルティ"]
 
@@ -525,6 +617,16 @@ def build_client_proposal_excel_bytes(set_obj, metrics, company_obj):
             c.border = bd
             c.alignment = Alignment(horizontal="center" if ci in (1, 2, 4, 6) else "left", vertical="center")
 
+    ev_ok = _collect_plan_evidences(metrics["items_detail"])
+    if ev_ok:
+        r_ev = 8 + len(metrics["items_detail"])
+        ws.merge_cells(start_row=r_ev, start_column=1, end_row=r_ev, end_column=6)
+        ev_summary = " ／ ".join(f"{e['product_name']}：{e['field_label']}({e['value'][:24]})" for e in ev_ok[:6])
+        c_ev = ws.cell(row=r_ev, column=1, value=f"※各種試験成績書のご提出が可能です：{ev_summary}")
+        c_ev.font = Font(name="Yu Gothic", size=9, bold=True, color="0F766E")
+        c_ev.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[r_ev].height = 28
+
     for col_l, w in [("A", 6), ("B", 14), ("C", 34), ("D", 8), ("E", 34), ("F", 16)]:
         ws.column_dimensions[col_l].width = w
     out = io.BytesIO()
@@ -668,6 +770,15 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
                 c.font = f_body
                 c.border = bd
                 c.alignment = Alignment(horizontal="center" if ci in (1, 2, 4, 6) else "left", vertical="center")
+        ev_ok_m = _collect_plan_evidences(pm["items_detail"])
+        if ev_ok_m:
+            r_ev = 7 + len(pm["items_detail"])
+            ws.merge_cells(start_row=r_ev, start_column=1, end_row=r_ev, end_column=6)
+            ev_s = " ／ ".join(f"{e['product_name']}：{e['field_label']}({e['value'][:22]})" for e in ev_ok_m[:6])
+            c_ev = ws.cell(row=r_ev, column=1, value=f"※各種試験成績書のご提出が可能です：{ev_s}")
+            c_ev.font = Font(name="Yu Gothic", size=9, bold=True, color="0F766E")
+            c_ev.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            ws.row_dimensions[r_ev].height = 28
         for col_l, w in [("A", 6), ("B", 14), ("C", 34), ("D", 8), ("E", 34), ("F", 16)]:
             ws.column_dimensions[col_l].width = w
 
@@ -878,6 +989,21 @@ def build_a4_proposal_html(pmeta: dict, metrics_list: list, company_obj: dict) -
         else "長期保管可能な雑貨中心のため、定期的な入れ替え負担を大幅に軽減できます。"
     )
 
+    ev_ok_a4 = _collect_plan_evidences(rec_m["items_detail"])
+    if ev_ok_a4:
+        ev_li = "".join(
+            f"<li><b>{_html.escape(e['product_name'])}</b>〔{_html.escape(e['field_label'])}〕：{_html.escape(e['value'])}"
+            f"{'（試験成績書PDF提出可）' if e.get('pdf_url') else ''}</li>"
+            for e in ev_ok_a4[:8]
+        )
+        ev_block_html = (
+            '<div style="margin-top:10px; padding:8px 12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; font-size:10.5px; color:#1e293b;">'
+            '<b>■ 各種試験成績書・仕様エビデンス（ご提出可能項目）</b>'
+            f'<ul style="margin:4px 0 0 0; padding-left:16px; line-height:1.5;">{ev_li}</ul></div>'
+        )
+    else:
+        ev_block_html = ""
+
     return f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -990,6 +1116,7 @@ def build_a4_proposal_html(pmeta: dict, metrics_list: list, company_obj: dict) -
     <b>■ ご提案ポイント・ヒアリング整理</b><br>
     {_html.escape(rec_s.get("memo", "") or "ご予算・用途に合わせて最適化いたしました。")} ／ {_html.escape(pmeta.get("hearing_memo", ""))}
   </div>
+  {ev_block_html}
 </div>
 </body>
 </html>"""
@@ -1039,6 +1166,7 @@ st.session_state.setdefault("mock_mob_preview", False)
 # 2層永続化（① 商談・案件データ：A/B/Cまるごと保存 ／ ② 社内定番テンプレ：ひな形専用）
 _MOCK_PROPOSALS_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_proposals.json")
 _MOCK_TEMPLATES_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_templates.json")
+_MOCK_SPEC_EV_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_spec_evidence.json")
 
 
 def _load_json_temp(path, default):
@@ -1061,9 +1189,235 @@ def _save_json_temp(path, obj):
         pass
 
 
+def _get_spec_evidence_list():
+    if "mock_spec_evidence" not in st.session_state:
+        loaded_ev = _load_json_temp(_MOCK_SPEC_EV_PATH, [])
+        st.session_state["mock_spec_evidence"] = (
+            loaded_ev if loaded_ev else json.loads(json.dumps(DEFAULT_SPEC_EVIDENCE, ensure_ascii=False))
+        )
+    return st.session_state["mock_spec_evidence"]
+
+
+def _save_spec_evidence_list(ev_list):
+    st.session_state["mock_spec_evidence"] = ev_list
+    _save_json_temp(_MOCK_SPEC_EV_PATH, ev_list)
+
+
+def _collect_plan_evidences(items_detail, include_unknown=False):
+    """カート内商品に紐づく試験エビデンスを抽出（既定は ◎対応 のみ、社内確認用には ？未確認 も取得可）"""
+    skus = {it["sku"] for it in (items_detail or []) if isinstance(it, dict) and it.get("sku")}
+    if not skus:
+        return []
+    ev_all = _get_spec_evidence_list()
+    out = []
+    for e in ev_all:
+        if e.get("sku") not in skus:
+            continue
+        jdg = e.get("judge", "？")
+        if jdg == "◎" or (include_unknown and jdg == "？"):
+            out.append(e)
+    return out
+
+
+# 入札要件キーワード辞書（仕様書テキストから自動検出するルール）
+TENDER_REQ_RULES = [
+    ("antibacterial", "抗菌試験", "toilet", ["抗菌", "除菌", "jis z 2801", "抗菌試験"]),
+    ("deodorant", "消臭試験", "toilet", ["消臭", "アンモニア", "消臭試験"]),
+    ("shelf_years", "10年保存", "toilet", ["10年", "１０年", "15年", "１５年", "長期保存", "保存年数"]),
+    ("absorption", "凝固・吸水量", "toilet", ["凝固", "吸水", "500ml", "５００ｍｌ"]),
+    ("bag_shield", "汚物袋遮光・厚み", "toilet", ["遮光", "透け", "汚物袋", "0.04"]),
+    ("odor_test", "臭気透過試験", "odor_bag", ["臭気", "防臭袋", "臭気透過", "におい漏れ", "臭い漏れ"]),
+    ("material_layer", "多層フィルム素材", "odor_bag", ["多層", "evoh", "フィルム"]),
+    ("temp_range", "耐熱・耐冷温度", "odor_bag", ["耐熱", "耐冷"]),
+    ("load_kg", "耐荷重150kg以上", "air_mat", ["耐荷重", "150kg", "１５０", "200kg", "２００", "エアマット", "エアーマット"]),
+    ("flame_insul", "防炎・断熱性能", "air_mat", ["防炎", "難燃", "断熱"]),
+    ("quietness", "静音性", "air_mat", ["静音", "低騒音", "音が出ない", "カサカサ"]),
+]
+
+
+def _match_tender_requirements(spec_text: str, catalog_all: list, evidence_list: list):
+    """仕様書メール・要件テキストから対象要件を抽出し、候補商品×要件の ◎/△/✕/？ 適合表と社内確認文を生成"""
+    low = str(spec_text or "").lower()
+    detected = []
+    for fk, flbl, scat, kws in TENDER_REQ_RULES:
+        if any(kw in low for kw in kws):
+            detected.append((fk, flbl, scat))
+    # キーワードにヒットしなければ主要5要件をデフォルトで照合
+    if not detected:
+        detected = [
+            ("antibacterial", "抗菌試験", "toilet"),
+            ("deodorant", "消臭試験", "toilet"),
+            ("odor_test", "臭気透過試験", "odor_bag"),
+            ("load_kg", "耐荷重150kg以上", "air_mat"),
+            ("flame_insul", "防炎・断熱性能", "air_mat"),
+        ]
+
+    target_cats = {scat for _, _, scat in detected}
+    # SKUごとの spec_cat & field_key マップを構築
+    ev_by_sku = {}
+    sku_cats = {}
+    for e in evidence_list:
+        sk = e.get("sku")
+        if not sk:
+            continue
+        sku_cats[sk] = e.get("spec_cat", "")
+        ev_by_sku.setdefault(sk, {})[e.get("field_key")] = e
+
+    # 耐荷重数値指定（例：150kg以上）の数値チェック
+    m_kg = re.search(r"(\d{2,3})\s*kg", low)
+    req_kg = int(m_kg.group(1)) if m_kg else 150
+
+    cmap = {it["sku"]: it for it in catalog_all}
+    rows = []
+    unknown_items = []
+    for sk, scat in sku_cats.items():
+        if scat not in target_cats:
+            continue
+        c_item = cmap.get(sk)
+        if not c_item:
+            continue
+        fmap = ev_by_sku.get(sk, {})
+        rel_reqs = [(fk, flbl) for fk, flbl, sc in detected if sc == scat]
+        score = 0
+        ok_cnt = 0
+        unk_cnt = 0
+        cells = {}
+        for fk, flbl in rel_reqs:
+            ev = fmap.get(fk)
+            if not ev:
+                jdg = "？"
+                val = "DB未登録"
+            else:
+                jdg = ev.get("judge", "？")
+                val = ev.get("value", "")
+                if fk == "load_kg" and jdg in ("◎", "△"):
+                    m_vkg = re.search(r"(\d{2,3})\s*kg", str(val).lower())
+                    if m_vkg and int(m_vkg.group(1)) < req_kg:
+                        jdg = "✕"
+            cells[flbl] = jdg
+            if jdg == "◎":
+                score += 3
+                ok_cnt += 1
+            elif jdg == "△":
+                score += 1
+            elif jdg == "？":
+                unk_cnt += 1
+                unknown_items.append({"sku": sk, "name": c_item["name"], "field": flbl, "note": val})
+            else:
+                score -= 2
+        rows.append({
+            "sku": sk,
+            "spec_cat": SPEC_CAT_LABEL.get(scat, scat),
+            "name": c_item["name"],
+            "cost": c_item["cost"],
+            "score": score,
+            "ok_cnt": ok_cnt,
+            "req_cnt": len(rel_reqs),
+            "unk_cnt": unk_cnt,
+            "cells": cells,
+        })
+
+    rows.sort(key=lambda r: (-r["score"], -r["ok_cnt"], r["cost"]))
+
+    # ？未確認だけの社内確認メッセージ自動生成
+    ask_msg = ""
+    if unknown_items:
+        # 件名・冒頭に社名が入っていれば拾う
+        m_co = re.search(r"([^\s、。・\n]{2,12}様)", str(spec_text or ""))
+        co_pref = f"{m_co.group(1)}の入札・仕様確認案件につきまして、" if m_co else "法人入札・仕様確認案件につきまして、"
+        bullets = "\n".join(
+            f"・{u['name']}（{u['sku']}）：【{u['field']}】の試験データ・成績書PDFの有無"
+            + (f"（現状メモ：{u['note']}）" if u["note"] and u["note"] != "DB未登録" else "")
+            for u in unknown_items
+        )
+        ask_msg = (
+            f"お疲れ様です。\n"
+            f"{co_pref}社内の仕様・試験DBで未確認となっている下記 {len(unknown_items)}点 の有無をご確認いただけますでしょうか？\n\n"
+            f"{bullets}\n\n"
+            f"お手数ですが、対応可否と試験成績書（PDF）があればご共有いただけますと幸いです。\n"
+            f"確認できた内容はそのままダッシュボードの「仕様・試験DB」へ登録しておきます。よろしくお願いいたします。"
+        )
+    return {
+        "detected": detected,
+        "rows": rows,
+        "unknown_items": unknown_items,
+        "ask_msg": ask_msg,
+    }
+
+
 def _build_seed_proposals():
-    """初回表示用のダミー過去提案＆テスト案件3件（社内アーカイブの見え方確認用）"""
+    """初回表示用のダミー過去提案＆テスト案件4件（通常法人＋サイボウ様入札案件サンプル）"""
     return [
+        {
+            "id": "PROP-SEED-4",
+            "name": "サイボウ様 災害備蓄品入札案件（抗菌・耐荷重指定）",
+            "workspace": "set",
+            "company_id": "COMP-C",
+            "company_name": "サンプル防災サービス株式会社",
+            "order_qty": 300,
+            "target_mgn": 30,
+            "plan_count": 2,
+            "saved_at": "12/25 17:20",
+            "meta": {
+                **DEFAULT_PROPOSAL_META,
+                "channel": "direct",
+                "proposal_type": "tender",
+                "status": "提案済",
+                "contact_name": "総務・入札担当 サイボウ様",
+                "purpose": "自治体・施設・マンション向け備蓄",
+                "delivery_due": "2月中旬 指定倉庫一括納品",
+                "budget_cap": "1セット税別5,000円以内",
+                "hearing_memo": "入札仕様書に合わせて抗菌・消臭試験◎トイレ＋7層防臭袋＋耐荷重200kg防炎エアマットで構成。",
+                "req_memo": "【入札必須要件】①防災トイレ：抗菌試験(JIS)＋消臭試験＋10年保存必須、②防臭袋：臭気透過試験あり、③エアマット：耐荷重150kg以上・防炎（120kgコンパクトマットは見送り→高耐久200kg採用）",
+            },
+            "plans": [
+                {
+                    "id": "SET-TENDER-A",
+                    "name": "A案：サイボウ様入札 必須要件フル適合",
+                    "is_recommended": True,
+                    "tags": ["オフィス用", "在宅用"],
+                    "price": 4800,
+                    "price_mode": "company_stack",
+                    "price_adjust": 0,
+                    "overhead_markup": False,
+                    "shipping_included": True,
+                    "pack_name": "撥水防災リュック",
+                    "pack_cost": 580,
+                    "labor_cost": 200,
+                    "ship_cost": 450,
+                    "memo": "抗菌・消臭トイレ＋臭気透過試験済防臭袋＋耐荷重200kg防炎エアマットの全試験書提出可モデル",
+                    "items": [
+                        {"sku": "DMY-HY01", "qty": 1},
+                        {"sku": "DMY-HY05", "qty": 1},
+                        {"sku": "DMY-WM05", "qty": 1},
+                        {"sku": "DMY-LT02", "qty": 1},
+                        {"sku": "DMY-FD01", "qty": 1},
+                    ],
+                },
+                {
+                    "id": "SET-TENDER-B",
+                    "name": "B案：A4BOX省スペース代替案",
+                    "is_recommended": False,
+                    "tags": ["オフィス用"],
+                    "price": 4200,
+                    "price_mode": "company_stack",
+                    "price_adjust": 0,
+                    "overhead_markup": False,
+                    "shipping_included": True,
+                    "pack_name": "A4ファイル型 備蓄BOX",
+                    "pack_cost": 280,
+                    "labor_cost": 150,
+                    "ship_cost": 400,
+                    "memo": "書庫保管優先時のコストダウン代替案（必須試験エビデンス維持）",
+                    "items": [
+                        {"sku": "DMY-HY01", "qty": 1},
+                        {"sku": "DMY-HY05", "qty": 1},
+                        {"sku": "DMY-WM05", "qty": 1},
+                        {"sku": "DMY-LT01", "qty": 1},
+                    ],
+                },
+            ],
+        },
         {
             "id": "PROP-SEED-1",
             "name": "ダミー物産様 本社オフィス備蓄（300名）",
@@ -1074,7 +1428,7 @@ def _build_seed_proposals():
             "target_mgn": 30,
             "plan_count": 3,
             "saved_at": "12/20 15:30",
-            "meta": {**DEFAULT_PROPOSAL_META, "channel": "direct", "status": "成約", "contact_name": "総務部 佐藤様", "purpose": "従業員の帰宅困難対策（オフィス備蓄）", "delivery_due": "1月中旬 一括納品", "budget_cap": "税込130万円以内", "hearing_memo": "A4書庫に収まるB案（4,000円）で稟議通過・成約！次回5年後の更新案内予定。"},
+            "meta": {**DEFAULT_PROPOSAL_META, "channel": "direct", "proposal_type": "normal", "status": "成約", "contact_name": "総務部 佐藤様", "purpose": "従業員の帰宅困難対策（オフィス備蓄）", "delivery_due": "1月中旬 一括納品", "budget_cap": "税込130万円以内", "hearing_memo": "A4書庫に収まるB案（4,000円）で稟議通過・成約！次回5年後の更新案内予定。", "req_memo": "デスク引き出し＆A4書庫収納必須。食料は5年保存希望。"},
             "plans": json.loads(json.dumps(DEFAULT_PRESET_SETS, ensure_ascii=False)),
         },
         {
@@ -1087,7 +1441,7 @@ def _build_seed_proposals():
             "target_mgn": 32,
             "plan_count": 2,
             "saved_at": "12/23 11:15",
-            "meta": {**DEFAULT_PROPOSAL_META, "channel": "wholesale", "status": "提案済", "contact_name": "営業企画 鈴木様", "purpose": "顧客配布・周年記念ノベルティ", "delivery_due": "2月末納品希望", "budget_cap": "下代3,000円前後", "hearing_memo": "卸案件のため参考上代付きで2案提出済。年明けに先方回答待ち。"},
+            "meta": {**DEFAULT_PROPOSAL_META, "channel": "wholesale", "proposal_type": "normal", "status": "提案済", "contact_name": "営業企画 鈴木様", "purpose": "顧客配布・周年記念ノベルティ", "delivery_due": "2月末納品希望", "budget_cap": "下代3,000円前後", "hearing_memo": "卸案件のため参考上代付きで2案提出済。年明けに先方回答待ち。", "req_memo": "名入れ帯オプション検討中。"},
             "plans": json.loads(json.dumps(DEFAULT_PRESET_SETS[:2], ensure_ascii=False)),
         },
         {
@@ -1100,7 +1454,7 @@ def _build_seed_proposals():
             "target_mgn": 35,
             "plan_count": 3,
             "saved_at": "12/24 16:40",
-            "meta": {**DEFAULT_PROPOSAL_META, "channel": "wholesale", "status": "見送り", "contact_name": "商品部 田中様", "purpose": "その他・オリジナルOEM企画", "delivery_due": "ご発注後 約4週間", "budget_cap": "1個下代2,500円目標", "hearing_memo": "凝固剤Aでは予算オーバーで見送り。凝固剤B＋白無地箱でリベンジ再提案候補。"},
+            "meta": {**DEFAULT_PROPOSAL_META, "channel": "wholesale", "proposal_type": "tender", "status": "見送り", "contact_name": "商品部 田中様", "purpose": "その他・オリジナルOEM企画", "delivery_due": "ご発注後 約4週間", "budget_cap": "1個下代2,500円目標", "hearing_memo": "凝固剤Aでは予算オーバーで見送り。凝固剤B＋白無地箱でリベンジ再提案候補。", "req_memo": "見送り理由：凝固剤A指定だと予算2,500円を300円超過。凝固剤Bの抗菌試験書が取れれば再提案可能。"},
             "plans": [],  # DEFAULT_BOM_PLANS定義後に補完
         },
     ]
@@ -1136,7 +1490,7 @@ def _persist_templates():
 
 def _compute_proposal_sig():
     ws = st.session_state.get("mock_workspace", "set")
-    if ws == "archive":
+    if ws in ("archive", "spec_db"):
         return st.session_state.get("mock_saved_sig", "")
     plans = st.session_state["mock_bom_plans"] if ws == "parts" else st.session_state["mock_sets"]
     payload = {
@@ -1152,7 +1506,7 @@ def _compute_proposal_sig():
 
 
 def _is_proposal_dirty():
-    if st.session_state.get("mock_workspace") == "archive":
+    if st.session_state.get("mock_workspace") in ("archive", "spec_db"):
         return False
     return _compute_proposal_sig() != st.session_state.get("mock_saved_sig", "")
 
@@ -1160,7 +1514,7 @@ def _is_proposal_dirty():
 def _save_active_proposal(as_new_name=None):
     """現在の商談案件（A/B/C案まるごと＋カルテ＋取引条件）を保存または別名保存"""
     ws = st.session_state.get("mock_workspace", "set")
-    if ws == "archive":
+    if ws in ("archive", "spec_db"):
         ws = "set"
     cid = st.session_state.get("mock_company_id", "STD")
     comp = COMPANY_MAP.get(cid, DUMMY_COMPANIES[0])
@@ -2215,21 +2569,28 @@ if is_mob_preview:
 # 1行スリム白ヘッダー（スマホ幅プレビュー時は自動で段分け配置）
 prop_cnt = len(st.session_state["mock_proposals"])
 is_dirty_now = _is_proposal_dirty()
-is_archive_ws = (st.session_state["mock_workspace"] == "archive")
+cur_ws_now = st.session_state["mock_workspace"]
+is_archive_ws = (cur_ws_now == "archive")
+is_spec_ws = (cur_ws_now == "spec_db")
+is_tool_ws = is_archive_ws or is_spec_ws
 if is_mob_preview:
-    h1, h_ws = st.columns([1.0, 1.5], vertical_alignment="center")
+    h1, h_ws = st.columns([0.9, 1.6], vertical_alignment="center")
     h2, h_sv = st.columns([1.35, 1.15], vertical_alignment="center")
     h3, h_mob, h4 = st.columns([1.0, 0.9, 1.1], vertical_alignment="center")
 else:
-    h1, h_ws, h2, h_sv, h3, h_mob, h4 = st.columns([1.22, 1.62, 1.32, 1.15, 0.68, 0.65, 0.86], vertical_alignment="center")
+    h1, h_ws, h2, h_sv, h3, h_mob, h4 = st.columns([1.1, 2.05, 1.25, 1.08, 0.64, 0.62, 0.82], vertical_alignment="center")
 with h1:
-    badge_bg = "#eff6ff" if is_archive_ws else ("#f1f5f9" if is_internal else "#ecfdf5")
-    badge_tx = "#1d4ed8" if is_archive_ws else ("#1e293b" if is_internal else "#065f46")
-    badge_bd = "#bfdbfe" if is_archive_ws else ("#cbd5e1" if is_internal else "#6ee7b7")
-    badge_lbl = "一覧" if is_archive_ws else ("社内編集" if is_internal else "ご提案")
+    if is_spec_ws:
+        badge_bg, badge_tx, badge_bd, badge_lbl = "#f5f3ff", "#6d28d9", "#ddd6fe", "仕様DB"
+    elif is_archive_ws:
+        badge_bg, badge_tx, badge_bd, badge_lbl = "#eff6ff", "#1d4ed8", "#bfdbfe", "一覧"
+    elif is_internal:
+        badge_bg, badge_tx, badge_bd, badge_lbl = "#f1f5f9", "#1e293b", "#cbd5e1", "社内編集"
+    else:
+        badge_bg, badge_tx, badge_bd, badge_lbl = "#ecfdf5", "#065f46", "#6ee7b7", "ご提案"
     dirty_dot = (
         '<span style="color:#d97706; font-size:11px; font-weight:800; white-space:nowrap;">● 未保存</span>'
-        if (is_internal and is_dirty_now and not is_archive_ws) else ""
+        if (is_internal and is_dirty_now and not is_tool_ws) else ""
     )
     st.markdown(
         f'<div style="display:flex; align-items:center; gap:6px; padding:2px 0;">'
@@ -2243,16 +2604,19 @@ with h1:
 with h_ws:
     ws_sel = st.segmented_control(
         "モード",
-        ["set", "parts", "archive"],
-        default=st.session_state["mock_workspace"],
-        format_func=lambda v: "セット" if v == "set" else ("部材BOM" if v == "parts" else f"案件一覧({prop_cnt})"),
+        ["set", "parts", "archive", "spec_db"],
+        default=cur_ws_now,
+        format_func=lambda v: (
+            "セット" if v == "set"
+            else ("部材BOM" if v == "parts" else (f"案件一覧({prop_cnt})" if v == "archive" else "仕様・試験DB"))
+        ),
         label_visibility="collapsed",
         key="mock_ws_seg",
     )
     if ws_sel is None:
-        st.session_state["_mock_pending_ws"] = st.session_state["mock_workspace"]
+        st.session_state["_mock_pending_ws"] = cur_ws_now
         st.rerun()
-    elif ws_sel != st.session_state["mock_workspace"]:
+    elif ws_sel != cur_ws_now:
         st.session_state["mock_workspace"] = ws_sel
         st.rerun()
 with h2:
@@ -2273,28 +2637,36 @@ with h2:
 with h_sv:
     pmeta_hdr = {**DEFAULT_PROPOSAL_META, **st.session_state.get("mock_proposal_meta", {})}
     st.session_state["mock_proposal_meta"] = pmeta_hdr
-    ch_short = "直販" if pmeta_hdr["channel"] == "direct" else "卸"
+    ch_short = "入札" if pmeta_hdr.get("proposal_type") == "tender" else ("直販" if pmeta_hdr["channel"] == "direct" else "卸")
     pop_lbl = f"案件カルテ({ch_short})"
     with st.popover(pop_lbl, icon=":material/assignment:", use_container_width=True):
         cur_comp_hdr = COMPANY_MAP[st.session_state["mock_company_id"]]
-        cur_ws_hdr = "parts" if st.session_state["mock_workspace"] == "parts" else "set"
+        cur_ws_hdr = "parts" if cur_ws_now == "parts" else "set"
         tk1, tk2 = st.tabs(["案件カルテ・条件", "保存・新規作成"])
         with tk1:
             pn_in = st.text_input("案件名", value=st.session_state["mock_proposal_name"], key="hdr_prop_name_in")
             if pn_in.strip() and pn_in.strip() != st.session_state["mock_proposal_name"]:
                 st.session_state["mock_proposal_name"] = pn_in.strip()
-            kc1, kc2 = st.columns(2)
+            kc0, kc1, kc2 = st.columns([1.0, 1.0, 0.85])
+            with kc0:
+                pt_val = st.radio(
+                    "案件区分",
+                    ["normal", "tender"],
+                    index=0 if pmeta_hdr.get("proposal_type", "normal") == "normal" else 1,
+                    format_func=lambda v: "通常法人" if v == "normal" else "入札・仕様指定",
+                    key="hdr_meta_ptype",
+                )
             with kc1:
                 ch_val = st.radio(
-                    "商流区分（価格表記を自動切替）",
+                    "商流区分",
                     ["direct", "wholesale"],
                     index=0 if pmeta_hdr["channel"] == "direct" else 1,
-                    format_func=lambda v: "法人直販（ご提供単価）" if v == "direct" else "卸・代理店（下代＋参考上代）",
+                    format_func=lambda v: "法人直販（単価）" if v == "direct" else "卸（下代＋上代）",
                     key="hdr_meta_channel",
                 )
             with kc2:
                 st_idx = STATUS_OPTIONS.index(pmeta_hdr["status"]) if pmeta_hdr["status"] in STATUS_OPTIONS else 0
-                st_val = st.selectbox("案件ステータス", STATUS_OPTIONS, index=st_idx, key="hdr_meta_status")
+                st_val = st.selectbox("ステータス", STATUS_OPTIONS, index=st_idx, key="hdr_meta_status")
             kp1, kp2 = st.columns(2)
             with kp1:
                 ct_val = st.text_input("先方担当者名", value=pmeta_hdr["contact_name"], key="hdr_meta_contact")
@@ -2303,7 +2675,8 @@ with h_sv:
             purp_idx = PURPOSE_OPTIONS.index(pmeta_hdr["purpose"]) if pmeta_hdr["purpose"] in PURPOSE_OPTIONS else 0
             purp_val = st.selectbox("導入目的（提案書・稟議書へ自動記載）", PURPOSE_OPTIONS, index=purp_idx, key="hdr_meta_purpose")
             bg_val = st.text_input("先方予算上限・目安", value=pmeta_hdr["budget_cap"], placeholder="例：税込100万円以内 / 1人4,000円", key="hdr_meta_budget")
-            hm_val = st.text_area("商談メモ・要件（3行程度）", value=pmeta_hdr["hearing_memo"], height=72, placeholder="例：A4書庫に収めたい／5年後の更新コストを抑えたい", key="hdr_meta_memo")
+            req_val = st.text_area("先方必須要件・見送り理由メモ（案件一覧で検索ヒット）", value=pmeta_hdr.get("req_memo", ""), height=62, placeholder="例：抗菌・消臭試験書必須／耐荷重150kg以上（120kgは見送り）", key="hdr_meta_req")
+            hm_val = st.text_area("商談メモ（提案書にも反映可）", value=pmeta_hdr["hearing_memo"], height=62, placeholder="例：A4書庫に収めたい／5年後の更新コストを抑えたい", key="hdr_meta_memo")
 
             with st.expander("標準取引条件・A4提案書オプション（デフォルト自動適用）", expanded=False):
                 vd_val = st.number_input("御見積有効期限（日）", min_value=7, max_value=180, value=int(pmeta_hdr["valid_days"]), step=1, key="hdr_meta_vdays")
@@ -2314,26 +2687,29 @@ with h_sv:
 
             new_meta = {
                 "channel": ch_val,
+                "proposal_type": pt_val,
                 "status": st_val,
                 "contact_name": ct_val.strip() or "ご担当者様",
                 "purpose": purp_val,
                 "delivery_due": du_val.strip() or "ご発注後 約2〜3週間",
                 "budget_cap": bg_val.strip(),
                 "hearing_memo": hm_val.strip(),
+                "req_memo": req_val.strip(),
                 "valid_days": int(vd_val),
                 "delivery_note": dn_val.strip() or DEFAULT_PROPOSAL_META["delivery_note"],
                 "show_volume_tiers": bool(vt_val),
                 "allow_branding": bool(ab_val),
                 "allow_sample": bool(as_val),
+                "payment_terms": pmeta_hdr.get("payment_terms", DEFAULT_PROPOSAL_META["payment_terms"]),
             }
             if new_meta != pmeta_hdr:
                 st.session_state["mock_proposal_meta"] = new_meta
                 st.rerun()
 
         with tk2:
-            if is_dirty_now and not is_archive_ws:
+            if is_dirty_now and not is_tool_ws:
                 st.warning("● 未保存の変更があります（下のボタンで保存できます）")
-            if st.button("この案件（全案＋カルテ）を保存", icon=":material/save:", type="primary", use_container_width=True, key="hdr_prop_save_btn", disabled=is_archive_ws):
+            if st.button("この案件（全案＋カルテ）を保存", icon=":material/save:", type="primary", use_container_width=True, key="hdr_prop_save_btn", disabled=is_tool_ws):
                 rec_s = _save_active_proposal()
                 st.session_state["mock_toast_msg"] = f"案件「{rec_s['name']}」（{rec_s['plan_count']}案）を保存しました"
                 st.rerun()
@@ -2366,8 +2742,8 @@ with h_sv:
                 _create_new_blank_proposal(new_pn, pick_new_ws, pick_new_comp, channel=pick_new_ch)
                 st.rerun()
 with h3:
-    if st.button("見比べ", icon=":material/compare_arrows:", use_container_width=True, key="mock_open_cmp_btn", disabled=is_archive_ws):
-        if st.session_state["mock_workspace"] == "parts":
+    if st.button("見比べ", icon=":material/compare_arrows:", use_container_width=True, key="mock_open_cmp_btn", disabled=is_tool_ws):
+        if cur_ws_now == "parts":
             open_bom_compare_modal()
         else:
             open_compare_modal()
@@ -2386,7 +2762,7 @@ with h4:
         "社内編集",
         value=is_internal,
         key="mock_internal_toggle",
-        disabled=is_archive_ws,
+        disabled=is_tool_ws,
         help="商談でお客様に見せる時はOFF（緑ライン）にしてください。",
     )
     if new_in != is_internal:
@@ -2618,9 +2994,18 @@ def render_cockpit_fragment():
                     use_container_width=True,
                 )
         with dl3:
+            target_mail_list = all_pub_metrics if n_all_sets >= 2 else [(active_set, m)]
+            all_plan_items = []
+            seen_skus_ev = set()
+            for _, pm_i in target_mail_list:
+                for it_i in pm_i["items_detail"]:
+                    if it_i["sku"] not in seen_skus_ev:
+                        seen_skus_ev.add(it_i["sku"])
+                        all_plan_items.append(it_i)
+            ev_pdfs = [e for e in _collect_plan_evidences(all_plan_items) if e.get("pdf_url")]
+            ev_unks = [e for e in _collect_plan_evidences(all_plan_items, include_unknown=True) if e.get("judge") == "？"]
             with st.popover("メール＆稟議", icon=":material/mail:", use_container_width=True):
-                tm1, tm2 = st.tabs(["フォローメール", "社内稟議ドラフト"])
-                target_mail_list = all_pub_metrics if n_all_sets >= 2 else [(active_set, m)]
+                tm1, tm2, tm3 = st.tabs(["フォローメール", "社内稟議ドラフト", f"添付PDF一覧({len(ev_pdfs)})"])
                 with tm1:
                     tone_pub = st.radio(
                         "メールのトーン",
@@ -2632,12 +3017,29 @@ def render_cockpit_fragment():
                     subj_p, body_p = build_followup_email_texts(target_mail_list, cur_comp, tone=tone_pub)
                     st.caption("① 件名（1クリックコピー）")
                     st.code(subj_p, language="text")
-                    st.caption("② 本文（1クリックコピー → A4提案書PDF・Excelを添付）")
+                    st.caption("② 本文（1クリックコピー → A4提案書PDF・Excel・試験書PDFを添付）")
                     st.code(body_p, language="text")
                 with tm2:
                     st.caption("先方の総務・購買担当者がそのまま社内稟議へコピペできる起案書ドラフトです。")
                     ringi_txt = build_ringi_draft_text(pmeta_full, target_mail_list, cur_comp)
                     st.code(ringi_txt, language="text")
+                with tm3:
+                    st.caption("【社内提出準備用】カート内商品に紐づく試験成績書PDFを自動抽出しています（添付漏れ防止）。")
+                    if ev_pdfs:
+                        for ep in ev_pdfs:
+                            st.markdown(
+                                f"- **{ep['product_name']}** 〔{ep['field_label']}〕：{ep['value']}  \n"
+                                f"  📎 `{ep['pdf_url']}`"
+                            )
+                        pdf_copy_txt = "\n".join(
+                            f"・{ep['product_name']}【{ep['field_label']}】{ep['pdf_url']}" for ep in ev_pdfs
+                        )
+                        st.caption("添付チェックリスト（コピー用）")
+                        st.code(pdf_copy_txt, language="text")
+                    else:
+                        st.info("現在の構成品にPDF紐付け済みの試験データ（◎対応）はありません。")
+                    if ev_unks:
+                        st.warning(f"⚠️ 構成品の中に「？未確認」の仕様が {len(ev_unks)}件 あります（仕様・試験DBで確認できます）。")
         return
 
     # ------------------------------------------------------
@@ -2722,7 +3124,7 @@ def render_cockpit_fragment():
                     "追加方法",
                     ["search", "natural"],
                     default=st.session_state["mock_picker_mode"],
-                    format_func=lambda v: "検索棚" if v == "search" else "文章入力",
+                    format_func=lambda v: "検索棚" if v == "search" else "文章・入札",
                     label_visibility="collapsed",
                     key="mock_picker_mode_seg",
                 )
@@ -2829,16 +3231,40 @@ def render_cockpit_fragment():
                     st.session_state["_mock_pending_cat"] = "all"
                     st.rerun(scope="fragment")
 
+                # ★ カテゴリ選択時のみ静かに出現する「試験要件1タップ絞り込みチップ」
+                req_chips_sel = []
+                if sel_cat in SHELF_REQ_CHIPS:
+                    chip_defs = SHELF_REQ_CHIPS[sel_cat]
+                    chip_map = {fk: fl for fk, fl in chip_defs}
+                    req_chips_sel = st.pills(
+                        "試験要件で絞る",
+                        [fk for fk, _ in chip_defs],
+                        format_func=lambda fk: chip_map[fk],
+                        selection_mode="multi",
+                        label_visibility="collapsed",
+                        key=f"mock_req_chips_{sel_cat}",
+                    ) or []
+
+                ev_all_shelf = _get_spec_evidence_list()
+                ev_ok_map = {}
+                for ev_i in ev_all_shelf:
+                    if ev_i.get("judge") == "◎":
+                        ev_ok_map.setdefault(ev_i["sku"], set()).add(ev_i["field_key"])
+
                 q_tokens = [tok.lower() for tok in free_q.replace("　", " ").split() if tok.strip()]
                 filtered = []
                 for it in catalog_all:
                     if sel_cat != "all" and it["cat"] != sel_cat:
                         continue
                     # 検索窓が空なら「防災主力品」だけを表示し、文字入力時のみ全商品横断（本番数千品番対応設計）
-                    if not q_tokens and not only_special_price and not it.get("is_core", True):
+                    if not q_tokens and not only_special_price and not req_chips_sel and not it.get("is_core", True):
                         continue
                     if only_special_price and it["sku"] not in cur_comp.get("special_prices", {}):
                         continue
+                    if req_chips_sel:
+                        sku_oks = ev_ok_map.get(it["sku"], set())
+                        if not all(rk in sku_oks for rk in req_chips_sel):
+                            continue
                     if only_fit_budget:
                         if is_fixed_mode:
                             if remain_cost < 0 or it["cost"] > remain_cost:
@@ -2867,7 +3293,10 @@ def render_cockpit_fragment():
                     for it in filtered:
                         u_sell, p_basis = get_company_unit_price(it, cur_comp)
                         in_q = in_qty_map.get(it["sku"], 0)
+                        ev_cnt = len(ev_ok_map.get(it["sku"], set()))
                         nm_disp = f"{it['name']} [入{in_q}]" if in_q > 0 else it["name"]
+                        if ev_cnt > 0:
+                            nm_disp = f"{nm_disp} [試験◎{ev_cnt}]"
                         basis_disp = f"★特値(標¥{it['std_price']})" if p_basis == "特値" else p_basis
                         picker_rows.append({
                             "選択": False,
@@ -2881,7 +3310,7 @@ def render_cockpit_fragment():
                         })
 
                     # ★ st.form で包むことで、複数チェック＆個数入力中はリランゼロ・通信ゼロ！
-                    sig_raw = f"{st.session_state['mock_picker_ver']}|{st.session_state['mock_cart_ver']}|{cur_comp['id']}|{sel_cat}|{free_q}|{only_fit_budget}|{only_special_price}|{remain_cost}|{len(picker_rows)}"
+                    sig_raw = f"{st.session_state['mock_picker_ver']}|{st.session_state['mock_cart_ver']}|{cur_comp['id']}|{sel_cat}|{'+'.join(sorted(req_chips_sel))}|{free_q}|{only_fit_budget}|{only_special_price}|{remain_cost}|{len(picker_rows)}"
                     sig_hash = hashlib.md5(sig_raw.encode("utf-8")).hexdigest()[:8]
                     with st.form(f"mock_picker_form_{sig_hash}", border=False):
                         st.caption(f"表示 {len(picker_rows)}件（チェック中は画面リロードしません → 下のボタンで一括追加）")
@@ -2921,38 +3350,136 @@ def render_cockpit_fragment():
                                 st.session_state["mock_toast_msg"] = f"{len(picked_recs)}品をカートへ追加しました"
                                 st.rerun(scope="fragment")
             else:
-                st.caption("メールや依頼メモをそのまま貼り付けると、予算・セット数・商品をまとめて反映します。")
-                with st.form("mock_nat_form", border=False):
-                    nat_txt = st.text_area(
-                        "依頼文",
-                        placeholder="例：予算4000円 200セット 懐中電灯、簡易トイレ、ブランケット、保存水、アルファ米",
-                        height=110,
-                        label_visibility="collapsed",
-                        key="mock_nat_ta",
-                    )
-                    nb1, nb2 = st.columns(2)
-                    with nb1:
-                        do_add = st.form_submit_button("今の案へ追加", icon=":material/add:", type="primary", use_container_width=True)
-                    with nb2:
-                        do_rep = st.form_submit_button("今の案を上書き", icon=":material/auto_awesome:", use_container_width=True)
-                    if do_add or do_rep:
-                        res = parse_mock_natural_text(nat_txt, catalog_all)
-                        if not (res["budget"] or res["order_qty"] or res["items"]):
-                            st.warning("キーワード・予算・セット数を読み取れませんでした。")
-                        else:
-                            if res["order_qty"]:
-                                st.session_state["mock_order_qty"] = res["order_qty"]
-                            if res["budget"]:
-                                active_set["price_mode"] = "fixed_budget"
-                                active_set["price"] = res["budget"]
-                            if do_rep and res["items"]:
-                                active_set["items"] = []
-                            for it_p in res["items"]:
-                                _add_sku_to_set(active_set, it_p["sku"], it_p["qty"])
-                            _reset_set_price_widget_keys(active_set["id"])
-                            st.session_state["mock_cart_ver"] += 1
-                            st.session_state["mock_toast_msg"] = f"文章から {len(res['items'])}品 を反映しました"
+                nat_sub = st.radio(
+                    "入力モード",
+                    ["tender_check", "quick_set"],
+                    format_func=lambda v: "入札要件チェック（◎△✕？）" if v == "tender_check" else "文章で一発セット",
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    key="mock_nat_sub_mode",
+                )
+                if nat_sub == "quick_set":
+                    st.caption("メールや依頼メモをそのまま貼り付けると、予算・セット数・商品をまとめて反映します。")
+                    with st.form("mock_nat_form", border=False):
+                        nat_txt = st.text_area(
+                            "依頼文",
+                            placeholder="例：予算4000円 200セット 懐中電灯、簡易トイレ、ブランケット、保存水、アルファ米",
+                            height=110,
+                            label_visibility="collapsed",
+                            key="mock_nat_ta",
+                        )
+                        nb1, nb2 = st.columns(2)
+                        with nb1:
+                            do_add = st.form_submit_button("今の案へ追加", icon=":material/add:", type="primary", use_container_width=True)
+                        with nb2:
+                            do_rep = st.form_submit_button("今の案を上書き", icon=":material/auto_awesome:", use_container_width=True)
+                        if do_add or do_rep:
+                            res = parse_mock_natural_text(nat_txt, catalog_all)
+                            if not (res["budget"] or res["order_qty"] or res["items"]):
+                                st.warning("キーワード・予算・セット数を読み取れませんでした。")
+                            else:
+                                if res["order_qty"]:
+                                    st.session_state["mock_order_qty"] = res["order_qty"]
+                                if res["budget"]:
+                                    active_set["price_mode"] = "fixed_budget"
+                                    active_set["price"] = res["budget"]
+                                if do_rep and res["items"]:
+                                    active_set["items"] = []
+                                for it_p in res["items"]:
+                                    _add_sku_to_set(active_set, it_p["sku"], it_p["qty"])
+                                _reset_set_price_widget_keys(active_set["id"])
+                                st.session_state["mock_cart_ver"] += 1
+                                st.session_state["mock_toast_msg"] = f"文章から {len(res['items'])}品 を反映しました"
+                                st.rerun(scope="fragment")
+                else:
+                    # ★ 仕様書コピペ → 適合マトリクス（◎△✕？）→ ？未確認だけの社内確認メッセージ1本化
+                    pend_t_txt = st.session_state.pop("_mock_pending_tender_txt", None)
+                    if pend_t_txt is not None:
+                        st.session_state["mock_tender_ta"] = pend_t_txt
+                    tc_h1, tc_h2 = st.columns([1.3, 1.0], vertical_alignment="center")
+                    with tc_h1:
+                        st.caption("仕様書メールを貼ると候補商品との ◎/△/✕/？ 適合表を自動生成します。")
+                    with tc_h2:
+                        if st.button("サイボウ様サンプルを流し込む", icon=":material/science:", use_container_width=True, key="mock_tender_sample_btn"):
+                            st.session_state["_mock_pending_tender_txt"] = (
+                                "サイボウ様 入札仕様要件：\n"
+                                "・防災トイレは抗菌試験・消臭試験あり、10年保存必須\n"
+                                "・防臭袋は臭気透過試験あり（多層フィルム）\n"
+                                "・エアマットは耐荷重150kg以上、防炎性能あり"
+                            )
+                            st.session_state["mock_tender_run"] = True
                             st.rerun(scope="fragment")
+
+                    t_txt = st.text_area(
+                        "仕様要件テキスト",
+                        placeholder="例：トイレは抗菌・消臭試験あり10年保存、防臭袋は臭気試験あり、エアマットは耐荷重150kg以上",
+                        height=95,
+                        label_visibility="collapsed",
+                        key="mock_tender_ta",
+                    )
+                    if st.button("仕様・試験DBと照合する", icon=":material/fact_check:", type="primary", use_container_width=True, key="mock_tender_check_go"):
+                        st.session_state["mock_tender_run"] = True
+
+                    if st.session_state.get("mock_tender_run") and str(t_txt or "").strip():
+                        tres = _match_tender_requirements(t_txt, catalog_all, _get_spec_evidence_list())
+                        req_pills_html = "".join(
+                            f'<span style="background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; margin-right:4px;">{_html.escape(fl)}</span>'
+                            for _, fl, _ in tres["detected"]
+                        )
+                        st.markdown(f'<div style="margin:4px 0 8px 0;">検出要件：{req_pills_html}</div>', unsafe_allow_html=True)
+
+                        if tres["rows"]:
+                            all_req_cols = [fl for _, fl, _ in tres["detected"]]
+                            t_rows = []
+                            for r_t in tres["rows"]:
+                                row_d = {
+                                    "選択": (r_t["ok_cnt"] == r_t["req_cnt"] and r_t["req_cnt"] > 0),
+                                    "数": 1,
+                                    "sku": r_t["sku"],
+                                    "区分": r_t["spec_cat"],
+                                    "商品名": r_t["name"],
+                                    "適合": f"{r_t['ok_cnt']}/{r_t['req_cnt']}◎",
+                                }
+                                for rc in all_req_cols:
+                                    row_d[rc] = r_t["cells"].get(rc, "—")
+                                t_rows.append(row_d)
+
+                            tsig = hashlib.md5((t_txt + str(st.session_state["mock_cart_ver"])).encode("utf-8")).hexdigest()[:8]
+                            with st.form(f"mock_tender_add_form_{tsig}", border=False):
+                                ed_t = st.data_editor(
+                                    pd.DataFrame(t_rows),
+                                    column_order=["選択", "数", "区分", "商品名", "適合"] + all_req_cols,
+                                    disabled=["区分", "商品名", "適合"] + all_req_cols,
+                                    column_config={
+                                        "選択": st.column_config.CheckboxColumn("✓", width="small"),
+                                        "数": st.column_config.NumberColumn("数", min_value=1, max_value=50, step=1, width="small"),
+                                        "商品名": st.column_config.TextColumn("候補商品", width="medium"),
+                                    },
+                                    hide_index=True,
+                                    use_container_width=True,
+                                    key=f"mock_tender_ed_{tsig}",
+                                )
+                                if st.form_submit_button("適合品をカートへ一括追加", icon=":material/add_shopping_cart:", type="primary", use_container_width=True):
+                                    picks_t = [r for r in ed_t.to_dict("records") if r.get("選択")]
+                                    if not picks_t:
+                                        st.warning("追加したい候補にチェックを入れてください。")
+                                    else:
+                                        for r in picks_t:
+                                            _add_sku_to_set(active_set, r["sku"], int(r.get("数") or 1))
+                                        st.session_state["mock_cart_ver"] += 1
+                                        st.session_state["mock_toast_msg"] = f"入札適合品 {len(picks_t)}品をカートへ追加しました"
+                                        st.rerun(scope="fragment")
+
+                        # ？未確認がある場合のみ「担当者への確認メッセージ」を自動生成
+                        if tres["unknown_items"]:
+                            st.warning(f"「？未確認」が {len(tres['unknown_items'])}件 あります（既知の項目は自動除外済）")
+                            st.caption("担当者への確認メッセージ（右上のコピーボタンで1クリックコピー）")
+                            st.code(tres["ask_msg"], language="text")
+                            if st.button("分かった結果を「仕様・試験DB」へ登録する →", icon=":material/verified:", use_container_width=True, key="mock_tender_goto_db"):
+                                st.session_state["_mock_pending_ws"] = "spec_db"
+                                st.rerun()
+                        else:
+                            st.success("検出した要件はすべて確認済みです（？未確認なし）")
 
     # ==================== 右ペイン：作成中のセット（カート＆採算） ====================
     with right_pane:
@@ -3877,15 +4404,18 @@ def render_archive_workspace():
     with af2:
         ws_filter = st.selectbox(
             "種別",
-            ["ALL", "set", "parts"],
-            format_func=lambda v: "全種別" if v == "ALL" else ("防災セット" if v == "set" else "部材BOM"),
+            ["ALL", "tender", "set", "parts"],
+            format_func=lambda v: (
+                "全種別" if v == "ALL"
+                else ("入札・仕様指定のみ" if v == "tender" else ("防災セット" if v == "set" else "部材BOM"))
+            ),
             label_visibility="collapsed",
             key="arch_ws_sel",
         )
     with af3:
         kw_arch = st.text_input(
             "案件検索",
-            placeholder="社名・案件名・担当者・メモで検索...",
+            placeholder="社名・サイボウ・抗菌・必須要件・メモで検索...",
             label_visibility="collapsed",
             key="arch_kw_in",
         )
@@ -3897,7 +4427,7 @@ def render_archive_workspace():
                 for ms in missing_seeds:
                     if ms["id"] == "PROP-SEED-3" and not ms["plans"]:
                         ms["plans"] = json.loads(json.dumps(DEFAULT_BOM_PLANS, ensure_ascii=False))
-                    st.session_state["mock_proposals"].append(ms)
+                    st.session_state["mock_proposals"].insert(0, ms)
                 _save_json_temp(_MOCK_PROPOSALS_PATH, st.session_state["mock_proposals"])
                 st.session_state["mock_toast_msg"] = f"サンプル過去案件を{len(missing_seeds)}件追加しました"
                 st.rerun(scope="fragment")
@@ -3922,7 +4452,10 @@ def render_archive_workspace():
         meta = {**DEFAULT_PROPOSAL_META, **rec.get("meta", {})}
         if st_filter != "ALL" and meta["status"] != st_filter:
             continue
-        if ws_filter != "ALL" and rec.get("workspace", "set") != ws_filter:
+        if ws_filter == "tender":
+            if meta.get("proposal_type") != "tender":
+                continue
+        elif ws_filter != "ALL" and rec.get("workspace", "set") != ws_filter:
             continue
         if kw_l:
             hay = " ".join([
@@ -3931,6 +4464,7 @@ def render_archive_workspace():
                 str(meta.get("contact_name", "")),
                 str(meta.get("purpose", "")),
                 str(meta.get("hearing_memo", "")),
+                str(meta.get("req_memo", "")),
                 str(meta.get("budget_cap", "")),
             ]).lower()
             if kw_l not in hay:
@@ -3982,6 +4516,15 @@ def render_archive_workspace():
             f'📝 {_html.escape(meta["hearing_memo"])}</div>'
             if meta.get("hearing_memo") else ""
         )
+        req_html_r = (
+            f'<div style="background:#fff7ed; border-left:3px solid #ea580c; padding:5px 10px; border-radius:5px; font-size:12px; color:#9a3412; margin-top:5px;">'
+            f'📌 <b>必須要件・見送り理由：</b>{_html.escape(meta["req_memo"])}</div>'
+            if meta.get("req_memo") else ""
+        )
+        tender_badge = (
+            '<span style="background:#ffedd5; color:#c2410c; border:1px solid #fdba74; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:800;">入札・仕様指定</span>'
+            if meta.get("proposal_type") == "tender" else ""
+        )
         budget_chip = f' ｜ 予算：<b>{_html.escape(meta["budget_cap"])}</b>' if meta.get("budget_cap") else ""
         is_active_prop = (rec["id"] == st.session_state.get("mock_proposal_id"))
         card_border = "2px solid #2563eb" if is_active_prop else "1px solid #e2e8f0"
@@ -3991,6 +4534,7 @@ def render_archive_workspace():
             f'<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">'
             f'<div style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">'
             f'<span style="background:{sbg}; color:{stx}; border:1px solid {sbd}; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:800;">{_html.escape(st_lbl)}</span>'
+            f'{tender_badge}'
             f'<span style="background:{ws_bg}; color:{ws_tx}; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;">{ws_badge}</span>'
             f'<span style="background:#f1f5f9; color:#475569; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;">{ch_lbl}</span>'
             f'<span style="font-size:15px; font-weight:900; color:#0f172a;">{_html.escape(rec["name"])}</span>'
@@ -4002,6 +4546,7 @@ def render_archive_workspace():
             f'目的：<b>{_html.escape(meta["purpose"])}</b> ｜ 納期：{_html.escape(meta["delivery_due"])}{budget_chip}'
             f'</div>'
             f'<div style="font-size:12.5px; color:#0f172a; margin-top:4px; font-variant-numeric:tabular-nums;">{summary_line}</div>'
+            f'{req_html_r}'
             f'{memo_html_r}'
             f'</div>',
             unsafe_allow_html=True,
@@ -4064,7 +4609,235 @@ def render_archive_workspace():
         st.markdown('<div style="height:6px;"></div>', unsafe_allow_html=True)
 
 
-if st.session_state["mock_workspace"] == "archive":
+# ==========================================================
+# 9. 仕様・試験データDB（防災トイレ・防臭袋・エアマット特化／30秒追記・横断検索）
+# ==========================================================
+@st.fragment
+def render_spec_db_workspace():
+    if st.session_state.get("mock_toast_msg"):
+        st.toast(st.session_state["mock_toast_msg"], icon=":material/check_circle:")
+        st.session_state["mock_toast_msg"] = ""
+
+    ev_list = _get_spec_evidence_list()
+    cnt_tot = len(ev_list)
+    cnt_ok = sum(1 for e in ev_list if e.get("judge") == "◎")
+    cnt_pdf = sum(1 for e in ev_list if e.get("judge") == "◎" and str(e.get("pdf_url", "")).strip())
+    cnt_cond = sum(1 for e in ev_list if e.get("judge") in ("△", "✕"))
+    cnt_unk = sum(1 for e in ev_list if e.get("judge") == "？")
+
+    st.markdown(
+        f"""
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <div class="kpi-lbl">登録仕様・試験データ</div>
+            <div class="kpi-val">{cnt_tot} 件</div>
+            <div class="kpi-sub">主力3カテゴリ（トイレ・防臭袋・エアマット）</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-lbl">◎ 対応済（うちPDF紐付）</div>
+            <div class="kpi-val" style="color:#065f46;">{cnt_ok} 件 <span style="font-size:13px; color:#0f766e;">（PDF {cnt_pdf}件）</span></div>
+            <div class="kpi-sub">A4提案書・Excel・添付リストへ自動連動</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-lbl">△ 条件付 ／ ✕ 非対応</div>
+            <div class="kpi-val" style="color:#b45309;">{cnt_cond} 件</div>
+            <div class="kpi-sub">入札要件チェックで自動警告・代替品案内</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-lbl">？ 未確認（要確認）</div>
+            <div class="kpi-val" style="color:#dc2626;">{cnt_unk} 件</div>
+            <div class="kpi-sub">確認できたら下の表から30秒で上書き保存</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    sf1, sf2, sf3, sf4 = st.columns([1.25, 1.1, 1.35, 0.95], vertical_alignment="center")
+    with sf1:
+        sc_filter = st.segmented_control(
+            "試験カテゴリ",
+            ["ALL"] + [k for k, _ in SPEC_CATEGORIES],
+            default="ALL",
+            format_func=lambda v: "すべて" if v == "ALL" else SPEC_CAT_LABEL[v],
+            label_visibility="collapsed",
+            key="spec_cat_seg",
+        )
+        if sc_filter is None:
+            sc_filter = "ALL"
+    with sf2:
+        jdg_filter = st.segmented_control(
+            "判定フィルタ",
+            ["ALL"] + SPEC_JUDGES,
+            default="ALL",
+            format_func=lambda v: "全判定" if v == "ALL" else ("？未確認" if v == "？" else v),
+            label_visibility="collapsed",
+            key="spec_jdg_seg",
+        )
+        if jdg_filter is None:
+            jdg_filter = "ALL"
+    with sf3:
+        kw_spec = st.text_input(
+            "仕様検索",
+            placeholder="商品名・品番・抗菌・消臭・耐荷重・試験機関で検索...",
+            label_visibility="collapsed",
+            key="spec_kw_in",
+        )
+    with sf4:
+        with st.popover("30秒で追記・登録", icon=":material/add_circle:", use_container_width=True):
+            st.markdown("**分かった試験データを30秒で記録**")
+            cat_all_db = get_all_catalog()
+            sku_opts = [it["sku"] for it in cat_all_db]
+            add_sku = st.selectbox(
+                "対象商品",
+                sku_opts,
+                format_func=lambda s: f"{s}：{next((x['name'] for x in cat_all_db if x['sku'] == s), s)}",
+                key="spec_add_sku",
+            )
+            add_scat = st.selectbox(
+                "仕様カテゴリ",
+                [k for k, _ in SPEC_CATEGORIES],
+                format_func=lambda k: SPEC_CAT_LABEL[k],
+                key="spec_add_scat",
+            )
+            f_defs = SPEC_FIELD_DEFS[add_scat]
+            add_fk = st.selectbox(
+                "試験・仕様項目",
+                [fk for fk, _ in f_defs],
+                format_func=lambda fk: SPEC_FIELD_LABEL[fk],
+                key=f"spec_add_fk_{add_scat}",
+            )
+            add_jdg = st.radio(
+                "判定",
+                SPEC_JUDGES,
+                format_func=lambda j: f"{j} {SPEC_JUDGE_STYLE[j][0]}",
+                horizontal=True,
+                key="spec_add_jdg",
+            )
+            add_val = st.text_input("根拠・数値（試験機関・結果など）", placeholder="例：JIS Z 2801準拠 抗菌活性値4.0（ボーケン）", key="spec_add_val")
+            add_pdf = st.text_input("原本PDFリンク（GoogleドライブURL等）", placeholder="https://drive.google.com/file/d/...", key="spec_add_pdf")
+            add_by = st.text_input("確認者", value="営業担当", key="spec_add_by")
+            if st.button("仕様・試験DBへ保存（上書き可）", icon=":material/save:", type="primary", use_container_width=True, key="spec_add_save_btn"):
+                p_nm = next((x["name"] for x in cat_all_db if x["sku"] == add_sku), add_sku)
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                new_rec = {
+                    "id": f"EV-{datetime.now().strftime('%H%M%S')}-{len(ev_list) + 1}",
+                    "sku": add_sku,
+                    "product_name": p_nm,
+                    "spec_cat": add_scat,
+                    "field_key": add_fk,
+                    "field_label": SPEC_FIELD_LABEL[add_fk],
+                    "judge": add_jdg,
+                    "value": add_val.strip() or "（根拠未記入）",
+                    "pdf_url": add_pdf.strip(),
+                    "updated_at": today_str,
+                    "updated_by": add_by.strip() or "営業担当",
+                }
+                # 同一 SKU × field_key が既にあれば上書き更新（二重登録を防止）
+                replaced = False
+                for i_e, ex in enumerate(ev_list):
+                    if ex.get("sku") == add_sku and ex.get("field_key") == add_fk:
+                        new_rec["id"] = ex["id"]
+                        ev_list[i_e] = new_rec
+                        replaced = True
+                        break
+                if not replaced:
+                    ev_list.insert(0, new_rec)
+                _save_spec_evidence_list(ev_list)
+                st.session_state["mock_toast_msg"] = f"「{p_nm}」の【{SPEC_FIELD_LABEL[add_fk]}】を{('更新' if replaced else '登録')}しました"
+                st.rerun(scope="fragment")
+
+    kw_sl = kw_spec.strip().lower()
+    filt_ev = []
+    for e in ev_list:
+        if sc_filter != "ALL" and e.get("spec_cat") != sc_filter:
+            continue
+        if jdg_filter != "ALL" and e.get("judge") != jdg_filter:
+            continue
+        if kw_sl:
+            hay = " ".join([
+                str(e.get("sku", "")),
+                str(e.get("product_name", "")),
+                str(e.get("field_label", "")),
+                str(e.get("value", "")),
+                str(e.get("updated_by", "")),
+            ]).lower()
+            if kw_sl not in hay:
+                continue
+        filt_ev.append(e)
+
+    if not filt_ev:
+        st.info("条件に合う試験データがありません。フィルタを緩めるか「30秒で追記・登録」から追加してください。")
+        return
+
+    st.caption(f"表示 {len(filt_ev)}件（表の「判定」「根拠・数値」「原本PDFリンク」「確認者」を直接書き換えて下のボタンで一括保存できます）")
+    ed_rows = [
+        {
+            "id": e["id"],
+            "カテゴリ": SPEC_CAT_LABEL.get(e.get("spec_cat", ""), ""),
+            "品番": e["sku"],
+            "商品名": e["product_name"],
+            "試験・仕様項目": e["field_label"],
+            "判定": e["judge"],
+            "根拠・数値": e["value"],
+            "原本PDFリンク": e.get("pdf_url", ""),
+            "確認日": e.get("updated_at", ""),
+            "確認者": e.get("updated_by", ""),
+        }
+        for e in filt_ev
+    ]
+    sig_sp = hashlib.md5(f"{sc_filter}|{jdg_filter}|{kw_spec}|{len(ed_rows)}|{ev_list[0].get('updated_at','') if ev_list else ''}".encode("utf-8")).hexdigest()[:8]
+    with st.form(f"spec_db_edit_form_{sig_sp}", border=False):
+        ed_sp_df = st.data_editor(
+            pd.DataFrame(ed_rows),
+            column_order=["カテゴリ", "品番", "商品名", "試験・仕様項目", "判定", "根拠・数値", "原本PDFリンク", "確認日", "確認者"],
+            disabled=["カテゴリ", "品番", "商品名", "試験・仕様項目", "確認日"],
+            column_config={
+                "判定": st.column_config.SelectboxColumn("判定", options=SPEC_JUDGES, width="small", required=True),
+                "根拠・数値": st.column_config.TextColumn("根拠・数値（試験機関・結果）", width="large"),
+                "原本PDFリンク": st.column_config.LinkColumn("原本PDFリンク", width="medium"),
+                "確認者": st.column_config.TextColumn("確認者", width="small"),
+            },
+            hide_index=True,
+            use_container_width=True,
+            height=410,
+            key=f"spec_db_ed_{sig_sp}",
+        )
+        sb1, sb2 = st.columns([1.2, 2.0], vertical_alignment="center")
+        with sb1:
+            do_save_sp = st.form_submit_button("表の編集内容をDBへ保存", icon=":material/save:", type="primary", use_container_width=True)
+        with sb2:
+            st.caption("※「？未確認」を「◎」へ書き換えて保存すると、セット組みの絞り込み・A4提案書・添付PDF一覧へ即座に反映されます。")
+        if do_save_sp:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            by_id = {e["id"]: e for e in ev_list}
+            upd_cnt = 0
+            for rec_e in ed_sp_df.to_dict("records"):
+                tgt_e = by_id.get(rec_e["id"])
+                if not tgt_e:
+                    continue
+                nj = str(rec_e.get("判定") or "？")
+                nv = str(rec_e.get("根拠・数値") or "").strip()
+                npdf = str(rec_e.get("原本PDFリンク") or "").strip()
+                nby = str(rec_e.get("確認者") or "").strip()
+                if (nj, nv, npdf, nby) != (tgt_e["judge"], tgt_e["value"], tgt_e.get("pdf_url", ""), tgt_e.get("updated_by", "")):
+                    tgt_e["judge"] = nj
+                    tgt_e["value"] = nv
+                    tgt_e["pdf_url"] = npdf
+                    tgt_e["updated_by"] = nby
+                    tgt_e["updated_at"] = today_str
+                    upd_cnt += 1
+            if upd_cnt > 0:
+                _save_spec_evidence_list(ev_list)
+                st.session_state["mock_toast_msg"] = f"仕様・試験DBを {upd_cnt}件 更新しました"
+                st.rerun(scope="fragment")
+            else:
+                st.info("変更されたセルはありませんでした。")
+
+
+if st.session_state["mock_workspace"] == "spec_db":
+    render_spec_db_workspace()
+elif st.session_state["mock_workspace"] == "archive":
     render_archive_workspace()
 elif st.session_state["mock_workspace"] == "parts":
     render_bom_cockpit_fragment()
