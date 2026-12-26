@@ -556,6 +556,75 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
     return out.getvalue()
 
 
+def build_followup_email_texts(metrics_list, company_obj, tone="formal"):
+    """件名・本文のワンクリックコピー用テキストを生成（原価・粗利・個別単価は一切含めない）"""
+    comp_nm = company_obj["name"] if company_obj["id"] != "STD" else "〇〇株式会社"
+    n_plans = len(metrics_list)
+    is_multi = (n_plans >= 2)
+    o_qty = metrics_list[0][1]["order_qty"] if metrics_list else 100
+
+    if is_multi:
+        if tone == "followup":
+            subject = f"【お礼・ご提案】オリジナル防災セット {n_plans}案ご比較資料の送付（{comp_nm} 様）"
+            lead = (
+                f"{comp_nm}\nご担当者様\n\n"
+                "いつも大変お世話になっております。\n"
+                "本日はお忙しい中、お打ち合わせのお時間をいただき誠にありがとうございました。\n\n"
+                f"お話しいたしましたオリジナル防災セットにつきまして、ご予算・用途に合わせて比較いただける {n_plans}案 を取りまとめました。\n"
+                "詳細は添付の比較提案書Excel（一覧＋各案明細）もあわせてご確認ください。"
+            )
+        else:
+            subject = f"【ご提案】オリジナル防災セット {n_plans}案比較ご提案書のご案内（{comp_nm} 様）"
+            lead = (
+                f"{comp_nm}\nご担当者様\n\n"
+                "いつも大変お世話になっております。\n"
+                f"オリジナル防災セットのご企画につきまして、ご予算帯別に比較いただける {n_plans}案 をご提案申し上げます。\n"
+                "各案の構成品一覧・差分は添付のExcelファイルへまとめております。"
+            )
+    else:
+        ps0, pm0 = metrics_list[0]
+        if tone == "followup":
+            subject = f"【お礼・ご提案】{ps0['name']} ご提案資料の送付（{comp_nm} 様）"
+            lead = (
+                f"{comp_nm}\nご担当者様\n\n"
+                "いつも大変お世話になっております。\n"
+                "本日はお打ち合わせのお時間をいただき誠にありがとうございました。\n\n"
+                "話題に上がりました防災セットの構成・ご提供下代を下記の通りまとめましたので、添付の企画提案書Excelとあわせてご確認ください。"
+            )
+        else:
+            subject = f"【ご提案】{ps0['name']} ご企画提案書のご案内（{comp_nm} 様）"
+            lead = (
+                f"{comp_nm}\nご担当者様\n\n"
+                "いつも大変お世話になっております。\n"
+                "オリジナル防災セットのご提案書を作成いたしましたのでお送り申し上げます。\n"
+                "詳細は添付の企画提案書Excelもあわせてご確認ください。"
+            )
+
+    plan_blocks = []
+    for idx_m, (ps, pm) in enumerate(metrics_list, 1):
+        ship_lbl = "送料込" if ps.get("shipping_included", True) else "送料別"
+        top_names = "、".join(it["name"] for it in pm["items_detail"][:4])
+        if len(pm["items_detail"]) > 4:
+            top_names += f" ほか計{pm['item_kinds']}種"
+        block = (
+            f"■ {ps['name']}\n"
+            f"　・ご提供下代：¥{pm['price']:,}（1セット・税別・{ship_lbl}）\n"
+            f"　・ご想定数量：{pm['order_qty']:,}セット時 合計 ¥{pm['order_sales_total']:,}（税別）\n"
+            f"　・包材／点数：{ps.get('pack_name', '')} ／ 全{pm['item_kinds']}種（{pm['total_pcs']}点）\n"
+            f"　・保存目安　：{pm['min_shelf_short']}\n"
+            f"　・主な内容　：{top_names or '（構成品未設定）'}"
+        )
+        plan_blocks.append(block)
+
+    closing = (
+        "\n\nご予算に合わせた中身の入れ替えや包材変更、数量違いでの再試算もすぐに対応可能です。\n"
+        "ご確認のうえ、気になる点やご希望がございましたらお気軽にお申し付けください。\n\n"
+        "引き続きよろしくお願い申し上げます。"
+    )
+    body = lead + "\n\n" + "\n\n".join(plan_blocks) + closing
+    return subject, body
+
+
 def render_balance_pills_html(covered_cats, compact=False):
     pills = []
     pad = "2px 7px" if compact else "3px 9px"
@@ -739,6 +808,21 @@ def open_compare_modal():
             use_container_width=True,
             key="mock_dlg_multi_xlsx",
         )
+    # 比較中〇案のフォローメール作成（文字切れゼロ・環境依存ゼロの1クリックコピー方式）
+    with st.expander(f"比較中 {len(metrics_list)}案のフォローメール文面を作成（コピー用）", icon=":material/mail:", expanded=False):
+        tone_dlg = st.radio(
+            "メールのトーン",
+            ["formal", "followup"],
+            format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・スピード確認",
+            horizontal=True,
+            key="mock_dlg_mail_tone",
+        )
+        subj_dlg, body_dlg = build_followup_email_texts(metrics_list, cur_comp, tone=tone_dlg)
+        st.caption("① 件名（右上のコピーアイコンで1クリックコピー）")
+        st.code(subj_dlg, language="text")
+        st.caption("② 本文（右上のコピーアイコンで1クリックコピー → 上のまとめExcelを添付して送信）")
+        st.code(body_dlg, language="text")
+
     used_skus = []
     for ps, _ in metrics_list:
         for it in ps["items"]:
@@ -1031,7 +1115,7 @@ def render_cockpit_fragment():
         else:
             st.info("まだ商品が入っていません。右上の「社内編集モード」をONにしてセットを組んでください。")
 
-        dl1, dl2, _ = st.columns([1.4, 1.0, 2.0])
+        dl1, dl2, dl3, _ = st.columns([1.3, 1.0, 1.15, 1.1])
         with dl1:
             st.download_button(
                 "企画提案書Excelを保存",
@@ -1045,6 +1129,20 @@ def render_cockpit_fragment():
         with dl2:
             if st.button("他案と見比べる", icon=":material/compare_arrows:", use_container_width=True, key="pub_open_cmp_btn"):
                 open_compare_modal()
+        with dl3:
+            with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
+                tone_pub = st.radio(
+                    "メールのトーン",
+                    ["formal", "followup"],
+                    format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認",
+                    horizontal=True,
+                    key="mock_pub_mail_tone",
+                )
+                subj_p, body_p = build_followup_email_texts([(active_set, m)], cur_comp, tone=tone_pub)
+                st.caption("件名（1クリックコピー）")
+                st.code(subj_p, language="text")
+                st.caption("本文（1クリックコピー → 左のExcelを添付）")
+                st.code(body_p, language="text")
         return
 
     # ------------------------------------------------------
@@ -1503,11 +1601,11 @@ def render_cockpit_fragment():
                     st.session_state["mock_cart_ver"] += 1
                     st.rerun(scope="fragment")
 
-            # 下部ユーティリティ（Excel出力・見積用1行コピー）
-            ft1, ft2 = st.columns([1.2, 1.0])
+            # 下部ユーティリティ（Excel出力・フォローメール・見積用1行コピー）
+            ft1, ft2, ft3 = st.columns([1.2, 1.05, 1.0])
             with ft1:
                 st.download_button(
-                    "企画提案書Excel（原価除外）",
+                    "企画提案書Excel",
                     icon=":material/download:",
                     data=build_client_proposal_excel_bytes(active_set, m, cur_comp),
                     file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
@@ -1515,6 +1613,20 @@ def render_cockpit_fragment():
                     use_container_width=True,
                 )
             with ft2:
+                with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
+                    tone_in = st.radio(
+                        "トーン",
+                        ["formal", "followup"],
+                        format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認",
+                        horizontal=True,
+                        key="mock_in_mail_tone",
+                    )
+                    subj_i, body_i = build_followup_email_texts([(active_set, m)], cur_comp, tone=tone_in)
+                    st.caption("① 件名（右上アイコンでコピー）")
+                    st.code(subj_i, language="text")
+                    st.caption("② 本文（右上アイコンでコピー → Excel添付）")
+                    st.code(body_i, language="text")
+            with ft3:
                 with st.popover("見積用1行コピー", icon=":material/content_copy:", use_container_width=True):
                     comp_txt = f"【{cur_comp['name']}】 " if cur_comp["id"] != "STD" else ""
                     est_line = f"{comp_txt}{active_set['name']}（全{m['item_kinds']}種・{active_set['pack_name']}） {m['order_qty']}セット @¥{m['price']:,}（{ship_tag}）"
