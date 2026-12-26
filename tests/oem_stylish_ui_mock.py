@@ -16,7 +16,10 @@ from datetime import datetime
 import hashlib
 import html as _html
 import io
+import json
+import os
 import re
+import tempfile
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -664,6 +667,77 @@ st.session_state.setdefault("mock_cart_ver", 0)
 st.session_state.setdefault("mock_picker_mode", "search")  # "search" | "natural"
 st.session_state.setdefault("mock_toast_msg", "")
 st.session_state.setdefault("mock_workspace", "set")  # "set" | "parts"
+st.session_state.setdefault("mock_mob_preview", False)
+
+# 保存済み見積（ブラウザ再読み込みしても保持される一時JSON永続化・Git管理外）
+_MOCK_SAVED_QUOTES_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_saved_quotes.json")
+
+
+def _load_saved_quotes():
+    try:
+        if os.path.exists(_MOCK_SAVED_QUOTES_PATH):
+            with open(_MOCK_SAVED_QUOTES_PATH, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def _persist_saved_quotes(quotes_list):
+    try:
+        with open(_MOCK_SAVED_QUOTES_PATH, "w", encoding="utf-8") as fp:
+            json.dump(quotes_list, fp, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+if "mock_saved_quotes" not in st.session_state:
+    st.session_state["mock_saved_quotes"] = _load_saved_quotes()
+
+
+def _save_current_quote(workspace: str, title: str, company_obj: dict, price: int, qty: int, payload: dict):
+    qid = f"Q-{datetime.now().strftime('%Y%m%d%H%M%S')}-{len(st.session_state['mock_saved_quotes']) + 1}"
+    rec = {
+        "id": qid,
+        "saved_at": datetime.now().strftime("%m/%d %H:%M"),
+        "workspace": workspace,
+        "title": title.strip() or f"{company_obj['name']} 見積",
+        "company_id": company_obj["id"],
+        "company_name": company_obj["name"],
+        "price": int(price),
+        "qty": int(qty),
+        "payload": json.loads(json.dumps(payload, ensure_ascii=False)),
+    }
+    st.session_state["mock_saved_quotes"].insert(0, rec)
+    _persist_saved_quotes(st.session_state["mock_saved_quotes"])
+    return rec
+
+
+def _restore_saved_quote(rec: dict):
+    """保存済み見積を1クリックで復元（会社・ワークスペース・案データを完全再現）"""
+    ws = rec.get("workspace", "set")
+    cid = rec.get("company_id", "STD")
+    if cid in COMPANY_MAP:
+        st.session_state["mock_company_id"] = cid
+        st.session_state["_mock_pending_company_id"] = cid
+    st.session_state["mock_workspace"] = ws
+    st.session_state["_mock_pending_ws"] = ws
+    payload = json.loads(json.dumps(rec.get("payload", {}), ensure_ascii=False))
+    if ws == "parts":
+        new_bid = f"BOM-LOAD-{len(st.session_state['mock_bom_plans']) + 1}"
+        payload["id"] = new_bid
+        st.session_state["mock_bom_plans"].append(payload)
+        _sync_active_bom(new_bid)
+    else:
+        new_sid = f"SET-LOAD-{len(st.session_state['mock_sets']) + 1}"
+        payload["id"] = new_sid
+        st.session_state["mock_sets"].append(payload)
+        st.session_state["mock_order_qty"] = max(1, int(rec.get("qty", 100)))
+        _reset_set_price_widget_keys(new_sid)
+        _sync_active_set(new_sid)
+    st.session_state["mock_toast_msg"] = f"保存済み見積「{rec['title']}」を呼び出しました"
 
 # ==========================================================
 # 3B. 部材見積（BOM）ダミーマスター・計算・Excel・メールロジック
@@ -1377,25 +1451,47 @@ def open_bom_compare_modal():
 # ==========================================================
 # 5. SaaS クリーンCSS ＆ 3pxトップライン＋白ヘッダー（ナビ本体）
 # ==========================================================
+pend_ws = st.session_state.pop("_mock_pending_ws", None)
+if pend_ws is not None:
+    st.session_state["mock_workspace"] = pend_ws
+    st.session_state["mock_ws_seg"] = pend_ws
+pend_cid = st.session_state.pop("_mock_pending_company_id", None)
+if pend_cid is not None:
+    st.session_state["mock_company_id"] = pend_cid
+    st.session_state["mock_company_sel"] = pend_cid
+pend_mob = st.session_state.pop("_mock_pending_mob", None)
+if pend_mob is not None:
+    st.session_state["mock_mob_preview"] = pend_mob
+    st.session_state["mock_mob_toggle"] = pend_mob
+
 is_internal = bool(st.session_state["mock_internal_mode"])
+is_mob_preview = bool(st.session_state["mock_mob_preview"])
 top_line_color = "#1e293b" if is_internal else "#0f766e"
+container_max_w = "430px" if is_mob_preview else "100%"
+container_extra_css = (
+    "margin: 0 auto !important; border-left: 1px solid #cbd5e1; border-right: 1px solid #cbd5e1; box-shadow: 0 0 24px rgba(15,23,42,0.08);"
+    if is_mob_preview else ""
+)
+kpi_cols_css = "repeat(2, minmax(0, 1fr))" if is_mob_preview else "repeat(4, minmax(0, 1fr))"
 
 st.markdown(
     f"""
     <style>
-        .stApp {{ background-color: #f8fafc; }}
+        .stApp {{ background-color: {"#e2e8f0" if is_mob_preview else "#f8fafc"}; }}
         header[data-testid="stHeader"] {{
             background: rgba(248, 250, 252, 0.85) !important;
             height: 2.6rem !important;
         }}
         .block-container,
         [data-testid="stMainBlockContainer"] {{
-            max-width: 100% !important;
+            max-width: {container_max_w} !important;
             width: 100% !important;
+            background-color: #f8fafc;
             padding-top: 3.1rem !important;
-            padding-left: 1.5rem !important;
-            padding-right: 1.5rem !important;
+            padding-left: {"0.85rem" if is_mob_preview else "1.5rem"} !important;
+            padding-right: {"0.85rem" if is_mob_preview else "1.5rem"} !important;
             padding-bottom: 2.0rem !important;
+            {container_extra_css}
         }}
         .top-accent-line {{
             height: 4px;
@@ -1411,7 +1507,7 @@ st.markdown(
         }}
         .kpi-strip {{
             display: grid;
-            grid-template-columns: repeat(4, minmax(0, 1fr));
+            grid-template-columns: {kpi_cols_css};
             background: #ffffff;
             border: 1px solid #e2e8f0;
             border-radius: 12px;
@@ -1422,11 +1518,12 @@ st.markdown(
         .kpi-cell {{
             padding: 11px 15px;
             border-right: 1px solid #e2e8f0;
+            {"border-bottom: 1px solid #e2e8f0;" if is_mob_preview else ""}
             font-variant-numeric: tabular-nums;
         }}
         .kpi-cell:last-child {{ border-right: none; }}
         .kpi-lbl {{ font-size: 11px; font-weight: 700; color: #64748b; letter-spacing: 0.02em; }}
-        .kpi-val {{ font-size: 21px; font-weight: 800; color: #0f172a; line-height: 1.25; margin-top: 2px; }}
+        .kpi-val {{ font-size: {"18px" if is_mob_preview else "21px"}; font-weight: 800; color: #0f172a; line-height: 1.25; margin-top: 2px; }}
         .kpi-sub {{ font-size: 11px; color: #64748b; margin-top: 3px; }}
         @media (max-width: 900px) {{
             .kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
@@ -1446,23 +1543,33 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 1行スリム白ヘッダー（タイトル・ワークスペース切替・会社選択・見比べ・モード切替）
-pend_ws = st.session_state.pop("_mock_pending_ws", None)
-if pend_ws is not None:
-    st.session_state["mock_workspace"] = pend_ws
-    st.session_state["mock_ws_seg"] = pend_ws
+if is_mob_preview:
+    mb1, mb2 = st.columns([1.8, 1.0], vertical_alignment="center")
+    with mb1:
+        st.caption("スマホ幅プレビュー中（iPhone 390〜430px相当）")
+    with mb2:
+        if st.button("PC幅へ戻す", icon=":material/desktop_windows:", type="primary", use_container_width=True, key="mock_exit_mob_btn"):
+            st.session_state["_mock_pending_mob"] = False
+            st.rerun()
 
-h1, h_ws, h2, h3, h4 = st.columns([1.85, 1.35, 1.55, 0.85, 1.1], vertical_alignment="center")
+# 1行スリム白ヘッダー（スマホ幅プレビュー時は自動で2段のゆとり配置）
+saved_cnt = len(st.session_state["mock_saved_quotes"])
+if is_mob_preview:
+    h1, h_ws = st.columns([1.2, 1.2], vertical_alignment="center")
+    h2, h_sv = st.columns([1.5, 1.0], vertical_alignment="center")
+    h3, h_mob, h4 = st.columns([1.0, 0.9, 1.1], vertical_alignment="center")
+else:
+    h1, h_ws, h2, h_sv, h3, h_mob, h4 = st.columns([1.45, 1.2, 1.45, 0.9, 0.72, 0.72, 0.95], vertical_alignment="center")
 with h1:
     badge_bg = "#f1f5f9" if is_internal else "#ecfdf5"
     badge_tx = "#1e293b" if is_internal else "#065f46"
     badge_bd = "#cbd5e1" if is_internal else "#6ee7b7"
-    badge_lbl = "社内編集モード" if is_internal else "ご提案モード"
+    badge_lbl = "社内編集" if is_internal else "ご提案"
     st.markdown(
-        f'<div style="display:flex; align-items:center; gap:8px; padding:2px 0;">'
-        f'<span style="font-size:17px; font-weight:900; color:#0f172a; letter-spacing:-0.01em;">OEMパズル</span>'
+        f'<div style="display:flex; align-items:center; gap:7px; padding:2px 0;">'
+        f'<span style="font-size:16px; font-weight:900; color:#0f172a; white-space:nowrap;">OEMパズル</span>'
         f'<span style="background:{badge_bg}; color:{badge_tx}; border:1px solid {badge_bd}; '
-        f'padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700;">{badge_lbl}</span>'
+        f'padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; white-space:nowrap;">{badge_lbl}</span>'
         f'</div>',
         unsafe_allow_html=True,
     )
@@ -1471,7 +1578,7 @@ with h_ws:
         "モード",
         ["set", "parts"],
         default=st.session_state["mock_workspace"],
-        format_func=lambda v: "セット組み" if v == "set" else "部材見積(BOM)",
+        format_func=lambda v: "セット" if v == "set" else "部材BOM",
         label_visibility="collapsed",
         key="mock_ws_seg",
     )
@@ -1496,15 +1603,71 @@ with h2:
         key="mock_company_sel",
     )
     st.session_state["mock_company_id"] = sel_cid
+with h_sv:
+    with st.popover(f"保存({saved_cnt})", icon=":material/save:", use_container_width=True):
+        cur_comp_hdr = COMPANY_MAP[st.session_state["mock_company_id"]]
+        cur_ws_hdr = st.session_state["mock_workspace"]
+        if cur_ws_hdr == "parts":
+            cur_obj_hdr = _get_active_bom()
+            cur_m_hdr = calc_bom_metrics(cur_obj_hdr, _get_parts_map())
+            cur_p_hdr = cur_m_hdr["sell_price"]
+            cur_q_hdr = cur_m_hdr["lot_qty"]
+            def_title = f"{cur_comp_hdr['name'][:10]}｜{cur_obj_hdr['name']}"
+        else:
+            cur_obj_hdr = _get_active_set()
+            cur_m_hdr = calc_set_metrics(cur_obj_hdr, cur_comp_hdr, get_catalog_map(), target_margin=int(st.session_state["mock_target_mgn"]), order_qty=int(st.session_state["mock_order_qty"]))
+            cur_p_hdr = cur_m_hdr["price"]
+            cur_q_hdr = cur_m_hdr["order_qty"]
+            def_title = f"{cur_comp_hdr['name'][:10]}｜{cur_obj_hdr['name']}"
+
+        st.markdown("**現在の見積を保存**")
+        sv_title = st.text_input("保存名", value=def_title, key=f"hdr_sv_nm_{cur_ws_hdr}_{cur_obj_hdr['id']}_{cur_p_hdr}")
+        if st.button("この見積を保存する", icon=":material/save:", type="primary", use_container_width=True, key="hdr_sv_btn"):
+            _save_current_quote(cur_ws_hdr, sv_title, cur_comp_hdr, cur_p_hdr, cur_q_hdr, cur_obj_hdr)
+            st.session_state["mock_toast_msg"] = f"見積「{sv_title}」を保存しました！"
+            st.rerun()
+
+        st.markdown("---")
+        st.markdown(f"**保存済み見積一覧（{saved_cnt}件）**")
+        if not st.session_state["mock_saved_quotes"]:
+            st.caption("まだ保存済み見積はありません。上のボタンで保存すると、再読み込みしてもここに残ります。")
+        else:
+            for q_rec in list(st.session_state["mock_saved_quotes"]):
+                ws_tag = "部材" if q_rec.get("workspace") == "parts" else "セット"
+                st.markdown(
+                    f"<div style='font-size:12px; font-weight:700; color:#0f172a;'>[{ws_tag}] {_html.escape(q_rec['title'])}</div>"
+                    f"<div style='font-size:11px; color:#64748b;'>¥{q_rec['price']:,} × {q_rec['qty']:,} ｜ {q_rec['saved_at']}</div>",
+                    unsafe_allow_html=True,
+                )
+                qb1, qb2 = st.columns([1.4, 0.7])
+                with qb1:
+                    if st.button("呼び出す", icon=":material/folder_open:", key=f"load_q_{q_rec['id']}", use_container_width=True):
+                        _restore_saved_quote(q_rec)
+                        st.rerun()
+                with qb2:
+                    if st.button("削除", icon=":material/delete:", key=f"del_q_{q_rec['id']}", use_container_width=True):
+                        st.session_state["mock_saved_quotes"] = [x for x in st.session_state["mock_saved_quotes"] if x["id"] != q_rec["id"]]
+                        _persist_saved_quotes(st.session_state["mock_saved_quotes"])
+                        st.rerun()
 with h3:
     if st.button("見比べ", icon=":material/compare_arrows:", use_container_width=True, key="mock_open_cmp_btn"):
         if st.session_state["mock_workspace"] == "parts":
             open_bom_compare_modal()
         else:
             open_compare_modal()
+with h_mob:
+    new_mob = st.toggle(
+        "スマホ",
+        value=is_mob_preview,
+        key="mock_mob_toggle",
+        help="iPhone幅（約390〜430px）での見え方をPC上で確認できます。",
+    )
+    if new_mob != is_mob_preview:
+        st.session_state["mock_mob_preview"] = new_mob
+        st.rerun()
 with h4:
     new_in = st.toggle(
-        "社内編集モード",
+        "社内編集",
         value=is_internal,
         key="mock_internal_toggle",
         help="商談でお客様に見せる時はOFF（緑ライン）にしてください。",
@@ -1720,12 +1883,17 @@ def render_cockpit_fragment():
     )
 
     # ② 左右2ペイン・コックピット（左：44% 商品を選ぶ棚 ／ 右：56% 作成中のセット）
-    left_pane, right_pane = st.columns([0.44, 0.56], gap="medium")
+    if st.session_state.get("mock_mob_preview"):
+        right_pane = st.container()
+        left_pane = st.container()
+    else:
+        left_pane, right_pane = st.columns([0.44, 0.56], gap="medium")
 
     # ==================== 左ペイン：商品を選ぶ棚 ====================
     with left_pane:
         with st.container(border=True):
-            lp_h1, lp_h2, lp_h3 = st.columns([1.4, 1.35, 0.85], vertical_alignment="center")
+            sp_count = len(cur_comp.get("special_prices", {}))
+            lp_h1, lp_h2, lp_h3, lp_h4 = st.columns([1.1, 1.15, 0.9, 0.72], vertical_alignment="center")
             with lp_h1:
                 st.markdown('<div class="pane-title">商品を選ぶ棚</div>', unsafe_allow_html=True)
             with lp_h2:
@@ -1733,7 +1901,7 @@ def render_cockpit_fragment():
                     "追加方法",
                     ["search", "natural"],
                     default=st.session_state["mock_picker_mode"],
-                    format_func=lambda v: "検索して選ぶ" if v == "search" else "文章で一発",
+                    format_func=lambda v: "検索棚" if v == "search" else "文章入力",
                     label_visibility="collapsed",
                     key="mock_picker_mode_seg",
                 )
@@ -1744,6 +1912,26 @@ def render_cockpit_fragment():
                     st.session_state["mock_picker_mode"] = pm_seg
                     st.rerun(scope="fragment")
             with lp_h3:
+                with st.popover(f"登録単価({sp_count})", icon=":material/sell:", use_container_width=True):
+                    st.markdown(f"**{cur_comp['name']} の登録価格一覧**")
+                    st.caption(f"適用条件：{cur_comp['rank']}（個別特値 {sp_count}品）")
+                    reg_rows = []
+                    for it_r in catalog_all:
+                        us_r, pb_r = get_company_unit_price(it_r, cur_comp)
+                        mgn_r = round((us_r - it_r["cost"]) / us_r * 100.0, 1) if us_r > 0 else 0.0
+                        reg_rows.append({
+                            "区分": "★特値" if pb_r == "特値" else pb_r,
+                            "品番": it_r["sku"],
+                            "商品名": it_r["name"],
+                            "標準単価": it_r["std_price"],
+                            "会社登録売価": us_r,
+                            "原価": it_r["cost"],
+                            "粗利率": f"{mgn_r:.1f}%",
+                        })
+                    # 特値がある商品を先頭へ並べる
+                    reg_rows.sort(key=lambda r: (0 if r["区分"] == "★特値" else 1, r["品番"]))
+                    st.dataframe(pd.DataFrame(reg_rows), use_container_width=True, hide_index=True, height=340)
+            with lp_h4:
                 with st.popover("仮商品", icon=":material/add_circle:", use_container_width=True):
                     st.markdown("**マスタ未登録の仮商品を追加**")
                     t_nm = st.text_input("仮商品名", placeholder="例：5年保存パン（缶入）", key="m_tmp_nm")
@@ -1773,25 +1961,40 @@ def render_cockpit_fragment():
                             st.rerun(scope="fragment")
 
             if st.session_state["mock_picker_mode"] == "search":
-                s_col1, s_col2 = st.columns([1.45, 1.15], vertical_alignment="center")
+                # 選択会社の登録価格条件をひと目で表示
+                st.markdown(
+                    f'<div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:5px 10px; margin-bottom:6px; font-size:11.5px; color:#334155;">'
+                    f'適用単価：<b>{_html.escape(cur_comp["name"])}</b>（{_html.escape(cur_comp["rank"])}・特値 <b>{sp_count}品</b>）'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                s_col1, s_col2, s_col3 = st.columns([1.3, 0.95, 0.72], vertical_alignment="center")
                 with s_col1:
                     free_q = st.text_input(
                         "商品検索",
-                        placeholder="品番・商品名で全商品検索（空欄＝主力品）",
+                        placeholder="品番・商品名で検索（空欄＝主力品）",
                         label_visibility="collapsed",
                         key="mock_free_q",
                     )
                 with s_col2:
                     is_fixed_mode = (active_set.get("price_mode", "company_stack") == "fixed_budget")
                     if is_fixed_mode:
-                        budget_lbl = f"原価¥{remain_cost:,}以下のみ" if remain_cost >= 0 else f"予算超過中(¥{abs(remain_cost):,})"
+                        budget_lbl = f"原価¥{remain_cost:,}以下" if remain_cost >= 0 else f"超過¥{abs(remain_cost):,}"
                     else:
-                        budget_lbl = f"原価¥{remain_cost:,}以下(参考)" if remain_cost >= 0 else "目標粗利クリア品のみ"
+                        budget_lbl = f"原価¥{remain_cost:,}以下" if remain_cost >= 0 else "目標粗利品"
                     only_fit_budget = st.toggle(
                         budget_lbl,
                         value=False,
                         key="mock_only_fit_budget",
-                        help="予算固定モードでは残り原価枠に収まる商品だけへ絞り込み、会社単価自動算出モードでは目標粗利率を割らない商品（または残り枠内）で絞り込みます。",
+                        help="残り原価枠（または目標粗利）に収まる商品だけへ絞り込みます。",
+                    )
+                with s_col3:
+                    only_special_price = st.toggle(
+                        "★特値のみ",
+                        value=False,
+                        disabled=(sp_count == 0),
+                        key="mock_only_special_price",
+                        help="選択中の会社に個別特値が登録されている商品だけを表示します。",
                     )
                 sel_cat = st.segmented_control(
                     "カテゴリ",
@@ -1811,7 +2014,9 @@ def render_cockpit_fragment():
                     if sel_cat != "all" and it["cat"] != sel_cat:
                         continue
                     # 検索窓が空なら「防災主力品」だけを表示し、文字入力時のみ全商品横断（本番数千品番対応設計）
-                    if not q_tokens and not it.get("is_core", True):
+                    if not q_tokens and not only_special_price and not it.get("is_core", True):
+                        continue
+                    if only_special_price and it["sku"] not in cur_comp.get("special_prices", {}):
                         continue
                     if only_fit_budget:
                         if is_fixed_mode:
@@ -1835,37 +2040,40 @@ def render_cockpit_fragment():
                 in_qty_map = {x["sku"]: int(x["qty"]) for x in active_set["items"]}
 
                 if not filtered:
-                    st.info("条件に一致する商品がありません。残り原価枠トグルやキーワードを緩めてみてください。")
+                    st.info("条件に一致する商品がありません。フィルタやキーワードを緩めてみてください。")
                 else:
                     picker_rows = []
                     for it in filtered:
                         u_sell, p_basis = get_company_unit_price(it, cur_comp)
                         in_q = in_qty_map.get(it["sku"], 0)
                         nm_disp = f"{it['name']} [入{in_q}]" if in_q > 0 else it["name"]
+                        basis_disp = f"★特値(標¥{it['std_price']})" if p_basis == "特値" else p_basis
                         picker_rows.append({
                             "選択": False,
                             "個数": 1,
                             "sku": it["sku"],
                             "商品名": nm_disp,
-                            "売価": u_sell,
+                            "登録売価": u_sell,
+                            "区分": basis_disp,
                             "原価": it["cost"],
                             "在庫": "別途" if it.get("stock") is None else f"{it['stock']:,}",
                         })
 
                     # ★ st.form で包むことで、複数チェック＆個数入力中はリランゼロ・通信ゼロ！
-                    sig_raw = f"{st.session_state['mock_picker_ver']}|{st.session_state['mock_cart_ver']}|{cur_comp['id']}|{sel_cat}|{free_q}|{only_fit_budget}|{remain_cost}|{len(picker_rows)}"
+                    sig_raw = f"{st.session_state['mock_picker_ver']}|{st.session_state['mock_cart_ver']}|{cur_comp['id']}|{sel_cat}|{free_q}|{only_fit_budget}|{only_special_price}|{remain_cost}|{len(picker_rows)}"
                     sig_hash = hashlib.md5(sig_raw.encode("utf-8")).hexdigest()[:8]
                     with st.form(f"mock_picker_form_{sig_hash}", border=False):
                         st.caption(f"表示 {len(picker_rows)}件（チェック中は画面リロードしません → 下のボタンで一括追加）")
                         ed_pick = st.data_editor(
                             pd.DataFrame(picker_rows),
-                            column_order=["選択", "個数", "商品名", "売価", "原価", "在庫"],
-                            disabled=["商品名", "売価", "原価", "在庫"],
+                            column_order=["選択", "個数", "商品名", "登録売価", "区分", "原価", "在庫"],
+                            disabled=["商品名", "登録売価", "区分", "原価", "在庫"],
                             column_config={
                                 "選択": st.column_config.CheckboxColumn("✓", width="small"),
                                 "個数": st.column_config.NumberColumn("数", min_value=1, max_value=50, step=1, width="small"),
                                 "商品名": st.column_config.TextColumn("商品名", width="large"),
-                                "売価": st.column_config.NumberColumn("売価", format="¥%d", width="small"),
+                                "登録売価": st.column_config.NumberColumn("登録売価", format="¥%d", width="small"),
+                                "区分": st.column_config.TextColumn("価格区分", width="small"),
                                 "原価": st.column_config.NumberColumn("原価", format="¥%d", width="small"),
                                 "在庫": st.column_config.TextColumn("在庫", width="small"),
                             },
@@ -2072,7 +2280,8 @@ def render_cockpit_fragment():
                         "区分": it["cat_label"].split(" ")[0],
                         "商品名": it["name"],
                         "数量": int(it["qty"]),
-                        "単価": f"¥{it['unit_sell']:,}" + (" (特)" if it["price_basis"] == "特値" else ""),
+                        "登録単価": int(it["unit_sell"]),
+                        "価格区分": "★特値" if it["price_basis"] == "特値" else it["price_basis"],
                         "売価計": int(it["sub_sell"]),
                         "粗利": int(it["sub_profit"]),
                         "在庫": "別途" if it.get("stock") is None else f"{it['stock']:,}",
@@ -2081,13 +2290,14 @@ def render_cockpit_fragment():
                 ]
                 ed_cart = st.data_editor(
                     pd.DataFrame(cart_rows),
-                    column_order=["区分", "商品名", "数量", "単価", "売価計", "粗利", "在庫"],
-                    disabled=["区分", "商品名", "単価", "売価計", "粗利", "在庫"],
+                    column_order=["区分", "商品名", "数量", "登録単価", "価格区分", "売価計", "粗利", "在庫"],
+                    disabled=["区分", "商品名", "登録単価", "価格区分", "売価計", "粗利", "在庫"],
                     column_config={
                         "区分": st.column_config.TextColumn("", width="small"),
                         "商品名": st.column_config.TextColumn("商品名", width="large"),
                         "数量": st.column_config.NumberColumn("数量", min_value=0, max_value=99, step=1, width="small", help="0にするとセットから自動削除されます"),
-                        "単価": st.column_config.TextColumn("単価", width="small"),
+                        "登録単価": st.column_config.NumberColumn("登録単価", format="¥%d", width="small"),
+                        "価格区分": st.column_config.TextColumn("区分", width="small"),
                         "売価計": st.column_config.NumberColumn("売価計", format="¥%d", width="small"),
                         "粗利": st.column_config.NumberColumn("粗利", format="¥%d", width="small"),
                         "在庫": st.column_config.TextColumn("在庫", width="small"),
@@ -2279,7 +2489,11 @@ def render_bom_cockpit_fragment():
         unsafe_allow_html=True,
     )
 
-    left_p, right_p = st.columns([0.45, 0.55], gap="medium")
+    if st.session_state.get("mock_mob_preview"):
+        right_p = st.container()
+        left_p = st.container()
+    else:
+        left_p, right_p = st.columns([0.45, 0.55], gap="medium")
 
     # ==================== 左ペイン：回数切替・A/B差し替え・部材追加 ====================
     with left_p:
