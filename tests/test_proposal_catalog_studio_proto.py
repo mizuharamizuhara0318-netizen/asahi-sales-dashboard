@@ -3,7 +3,11 @@
 tests/proposal_catalog_studio_proto.py (v2) のダミーデータ専用自動テスト。
 実データ・認証情報は一切使用しない。
 """
+import base64
+import io
 import unittest
+
+from PIL import Image
 
 from tests import proposal_catalog_studio_proto as studio
 
@@ -17,6 +21,17 @@ class TestProposalCatalogStudioProtoV2(unittest.TestCase):
         b64_str, jpg_len = studio.compress_image_to_jpeg_b64(raw_png, max_width=1200, quality=82)
         self.assertGreater(len(b64_str), 1000)
         self.assertLess(jpg_len, 250_000)
+
+        # 透過PNG（RGBA）が黒塗りではなく白背景へ合成されることを確認
+        rgba_img = Image.new("RGBA", (60, 60), (0, 0, 0, 0))
+        buf = io.BytesIO()
+        rgba_img.save(buf, format="PNG")
+        b64_white, _ = studio.compress_image_to_jpeg_b64(buf.getvalue())
+        decoded = Image.open(io.BytesIO(base64.b64decode(b64_white))).convert("RGB")
+        r, g, b = decoded.getpixel((5, 5))
+        self.assertGreater(r, 240)
+        self.assertGreater(g, 240)
+        self.assertGreater(b, 240)
 
     def test_clean_3chapter_payload_physically_strips_internal_fields(self) -> None:
         payload = studio.build_clean_hybrid_catalog_payload(
@@ -73,11 +88,33 @@ class TestProposalCatalogStudioProtoV2(unittest.TestCase):
         self.assertIn("mailto:", html_doc)
         self.assertIn("updateReplyBar()", html_doc)
         self.assertIn("sato@example.co.jp", html_doc)
-        # 社内本音・原価・粗利が1文字も混入しないことを保証
+        # v2.1 スライドCSS（scroll-snap / 100dvh / safe-area）＆ Outlook向け \r\n 確認
+        self.assertIn("scroll-snap-type: x mandatory", html_doc)
+        self.assertIn("100dvh", html_doc)
+        self.assertIn("safe-area-inset-bottom", html_doc)
+        self.assertIn('const NL = "\\r\\n";', html_doc)
+        # 2MBセーフティ自動再圧縮（上限を小さく渡して軽量化発動を検証）
+        _, smaller_bytes = studio.build_hybrid_catalog_html(
+            customer_name="北関東コープ生活協同組合",
+            buyer_name="商品部 バイヤー",
+            sales_rep="営業 佐藤",
+            catalog_title="春の新企画＆防災セットご提案",
+            greeting="いつもお世話になっております。",
+            clean_payload=payload,
+            reply_email="sato@example.co.jp",
+            size_limit_bytes=10_000,
+        )
+        self.assertLess(smaller_bytes, size_bytes)
+        # 既存ポイント体系の検証＆HTMLへの社外秘混入ゼロ保証
+        self.assertEqual(studio.get_proposal_points("ヒット商品化"), 50)
+        self.assertEqual(studio.get_proposal_points("採用・商品化"), 25)
+        self.assertEqual(studio.get_proposal_points("営業預かり"), 10)
+        self.assertEqual(studio.get_proposal_points("起案中"), 1)
         self.assertNotIn("粗利40%超", html_doc)
         self.assertNotIn("既存金型流用で初期費用ゼロ", html_doc)
         self.assertNotIn("想定原価", html_doc)
         self.assertNotIn("社内メモ", html_doc)
+        self.assertNotIn("ヒット商品化", html_doc)
         self.assertLess(size_bytes, 1_500_000)
 
     def test_customer_match_sent_history_and_15sec_pitch(self) -> None:

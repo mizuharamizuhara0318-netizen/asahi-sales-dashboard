@@ -26,7 +26,29 @@ from PIL import Image, ImageDraw, ImageFont
 # =========================================================================
 DEPT_OPTIONS = ["共通", "1課", "2課"]
 CHANNEL_OPTIONS = ["Amazon・EC", "生協", "量販", "法人・防災"]
-PROGRESS_OPTIONS = ["企画化済", "提案中", "サンプル準備", "仕様調整中", "保留・改良中", "見送り"]
+# 既存 views/proposals_view.py と完全一致するステータス＆ポイント体系
+PROGRESS_OPTIONS = [
+    "起案中",
+    "市場調査中",
+    "原価・仕様検討",
+    "サンプル確認",
+    "営業預かり",
+    "上長確認",
+    "採用・商品化",
+    "ヒット商品化",
+    "見送り",
+]
+PROPOSAL_POINT_MAP = {
+    "起案中": 1,
+    "見送り": 1,
+    "市場調査中": 10,
+    "原価・仕様検討": 10,
+    "サンプル確認": 10,
+    "営業預かり": 10,
+    "上長確認": 10,
+    "採用・商品化": 25,
+    "ヒット商品化": 50,
+}
 ACTION_OPTIONS = [
     "🔥 優先提案",
     "🔧 改良・原価見直し",
@@ -115,7 +137,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
     proposals = [
         {
             "企画ID": "PR-2501", "企画名": "ペット同伴避難コンパクト防災7点セット", "提案年月": "2025-09",
-            "提案者": "佐藤", "進捗": "提案中", "推しポイント": "粗利40%超・法人1社でリピート好調の横展開鉄板",
+            "提案者": "佐藤", "進捗": "採用・商品化", "原本社外OK": False, "推しポイント": "粗利40%超・法人1社でリピート好調の横展開鉄板",
             "カテゴリ": "防災セット", "区分": "未発売企画", "MOQ目安": "300セット〜",
             "部署": "1課", "販路": ["生協", "法人・防災"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 1480, "標準下代": 2480, "想定上代": 4980, "ピックアップ回数": 7, "最終提案日": "2026-12-20", "更新経過日": 6,
@@ -126,7 +148,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2502", "企画名": "冷蔵庫にピタッ！停電自動点灯マグネットライト", "提案年月": "2025-11",
-            "提案者": "鈴木", "進捗": "企画化済", "推しポイント": "既存金型流用で初期費用ゼロ・粗利47%の稼ぎ頭",
+            "提案者": "鈴木", "進捗": "ヒット商品化", "原本社外OK": True, "推しポイント": "既存金型流用で初期費用ゼロ・粗利47%の稼ぎ頭",
             "カテゴリ": "防災ライト", "区分": "定番派生", "MOQ目安": "即納可（定番）",
             "部署": "1課", "販路": ["生協", "量販"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 390, "標準下代": 740, "想定上代": 1580, "ピックアップ回数": 9, "最終提案日": "2026-12-24", "更新経過日": 2,
@@ -137,7 +159,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2503", "企画名": "車中泊・渋滞立ち往生レスキューBOX（座席下9cm）", "提案年月": "2025-10",
-            "提案者": "高橋", "進捗": "保留・改良中", "推しポイント": "部材B切替で原価-55円、下代1,400円切り圏内",
+            "提案者": "高橋", "進捗": "原価・仕様検討", "原本社外OK": False, "推しポイント": "部材B切替で原価-55円、下代1,400円切り圏内",
             "カテゴリ": "車載防災", "区分": "未発売企画", "MOQ目安": "500個〜",
             "部署": "2課", "販路": ["Amazon・EC", "量販"], "動き": "🔧 改良・原価見直し", "再浮上月": None,
             "想定原価": 840, "標準下代": 1450, "想定上代": 2980, "ピックアップ回数": 4, "最終提案日": "2026-10-12", "更新経過日": 75,
@@ -148,7 +170,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2504", "企画名": "くすみカラー「本棚に飾れる」おしゃれ防災缶", "提案年月": "2026-01",
-            "提案者": "田中", "進捗": "サンプル準備", "推しポイント": "中身すべて定番在庫・帯変更だけで3月新生活狙い",
+            "提案者": "田中", "進捗": "サンプル確認", "原本社外OK": False, "推しポイント": "中身すべて定番在庫・帯変更だけで3月新生活狙い",
             "カテゴリ": "防災セット", "区分": "未発売企画", "MOQ目安": "200缶〜",
             "部署": "2課", "販路": ["Amazon・EC", "量販", "生協"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 680, "標準下代": 1280, "想定上代": 2680, "ピックアップ回数": 6, "最終提案日": "2026-12-22", "更新経過日": 4,
@@ -159,7 +181,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2505", "企画名": "大文字・押しやすい 介護＆見守りキーホルダーライト", "提案年月": "2025-08",
-            "提案者": "佐藤", "進捗": "企画化済", "推しポイント": "通販初回300個即完・粗利54%のシニア向け鉄板",
+            "提案者": "佐藤", "進捗": "採用・商品化", "原本社外OK": True, "推しポイント": "通販初回300個即完・粗利54%のシニア向け鉄板",
             "カテゴリ": "介護・安全", "区分": "定番派生", "MOQ目安": "即納可（定番）",
             "部署": "1課", "販路": ["生協", "法人・防災"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 220, "標準下代": 480, "想定上代": 1080, "ピックアップ回数": 5, "最終提案日": "2026-12-10", "更新経過日": 16,
@@ -170,7 +192,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2506", "企画名": "紐カッター内蔵 省スペース段ボールストッカー", "提案年月": "2026-02",
-            "提案者": "鈴木", "進捗": "提案中", "推しポイント": "既存工場相乗りで小ロットOK・SNSバズ要素あり",
+            "提案者": "鈴木", "進捗": "営業預かり", "原本社外OK": False, "推しポイント": "既存工場相乗りで小ロットOK・SNSバズ要素あり",
             "カテゴリ": "収納雑貨", "区分": "未発売企画", "MOQ目安": "300台〜",
             "部署": "共通", "販路": ["Amazon・EC", "生協", "量販"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 560, "標準下代": 980, "想定上代": 2180, "ピックアップ回数": 8, "最終提案日": "2026-12-25", "更新経過日": 1,
@@ -181,7 +203,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2507", "企画名": "置くだけ3秒 冷蔵庫の鮮度キープ抗菌トレー", "提案年月": "2025-06",
-            "提案者": "高橋", "進捗": "仕様調整中", "推しポイント": "梅雨〜夏前の食中毒対策で5月商戦に毎年刺さる",
+            "提案者": "高橋", "進捗": "市場調査中", "原本社外OK": False, "推しポイント": "梅雨〜夏前の食中毒対策で5月商戦に毎年刺さる",
             "カテゴリ": "キッチン雑貨", "区分": "未発売企画", "MOQ目安": "1000枚〜",
             "部署": "1課", "販路": ["生協", "量販"], "動き": "⏸️ 季節待ち", "再浮上月": 5,
             "想定原価": 195, "標準下代": 390, "想定上代": 880, "ピックアップ回数": 2, "最終提案日": "2026-10-15", "更新経過日": 72,
@@ -192,7 +214,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2508", "企画名": "ソーラー＆USB両対応 折りたたみランタンMini", "提案年月": "2025-12",
-            "提案者": "田中", "進捗": "サンプル準備", "推しポイント": "厚さ2.5cmでAmazon小型FBA枠・利益率◎",
+            "提案者": "田中", "進捗": "上長確認", "原本社外OK": False, "推しポイント": "厚さ2.5cmでAmazon小型FBA枠・利益率◎",
             "カテゴリ": "防災ライト", "区分": "未発売企画", "MOQ目安": "500個〜",
             "部署": "2課", "販路": ["Amazon・EC", "法人・防災"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 590, "標準下代": 1120, "想定上代": 2480, "ピックアップ回数": 6, "最終提案日": "2026-12-19", "更新経過日": 7,
@@ -203,7 +225,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2509", "企画名": "静音タイプ 非常用トイレ凝固剤50回スリムBOX", "提案年月": "2026-03",
-            "提案者": "佐藤", "進捗": "企画化済", "推しポイント": "A4本棚サイズで法人オフィス備蓄の決定版",
+            "提案者": "佐藤", "進捗": "ヒット商品化", "原本社外OK": True, "推しポイント": "A4本棚サイズで法人オフィス備蓄の決定版",
             "カテゴリ": "防災トイレ", "区分": "定番派生", "MOQ目安": "即納可（定番）",
             "部署": "共通", "販路": ["法人・防災", "生協", "Amazon・EC"], "動き": "🔥 優先提案", "再浮上月": None,
             "想定原価": 920, "標準下代": 1580, "想定上代": 3280, "ピックアップ回数": 11, "最終提案日": "2026-12-26", "更新経過日": 0,
@@ -214,7 +236,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2510", "企画名": "ネック冷却＆カイロ 2WAYオールシーズンリング", "提案年月": "2025-05",
-            "提案者": "田中", "進捗": "保留・改良中", "推しポイント": "4月猛暑商戦向け・PSE認証クリアで即展開可",
+            "提案者": "田中", "進捗": "原価・仕様検討", "原本社外OK": False, "推しポイント": "4月猛暑商戦向け・PSE認証クリアで即展開可",
             "カテゴリ": "季節家電", "区分": "未発売企画", "MOQ目安": "1000個〜",
             "部署": "2課", "販路": ["量販", "Amazon・EC"], "動き": "⏸️ 季節待ち", "再浮上月": 4,
             "想定原価": 780, "標準下代": 1380, "想定上代": 2980, "ピックアップ回数": 1, "最終提案日": "2026-08-05", "更新経過日": 143,
@@ -225,7 +247,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2511", "企画名": "子ども用 ランドセル側面ワンタッチ防犯ブザー", "提案年月": "2025-11",
-            "提案者": "鈴木", "進捗": "仕様調整中", "推しポイント": "新入学シーズン定番・ピン抜け防止で差別化",
+            "提案者": "鈴木", "進捗": "サンプル確認", "原本社外OK": False, "推しポイント": "新入学シーズン定番・ピン抜け防止で差別化",
             "カテゴリ": "防犯・安全", "区分": "未発売企画", "MOQ目安": "500個〜",
             "部署": "1課", "販路": ["量販", "生協"], "動き": "🔧 改良・原価見直し", "再浮上月": None,
             "想定原価": 260, "標準下代": 520, "想定上代": 1180, "ピックアップ回数": 3, "最終提案日": "2026-10-18", "更新経過日": 69,
@@ -236,7 +258,7 @@ def generate_dummy_studio_data() -> dict[str, Any]:
         },
         {
             "企画ID": "PR-2512", "企画名": "旧型アロマ卓上ミスト加湿器（花柄限定）", "提案年月": "2024-10",
-            "提案者": "高橋", "進捗": "見送り", "推しポイント": "後継USBモデルへ移行済み（通常非表示）",
+            "提案者": "高橋", "進捗": "見送り", "原本社外OK": False, "推しポイント": "後継USBモデルへ移行済み（通常非表示）",
             "カテゴリ": "季節家電", "区分": "アーカイブ", "MOQ目安": "生産終了",
             "部署": "2課", "販路": ["量販"], "動き": "🗃️ 見送り", "再浮上月": None,
             "想定原価": 620, "標準下代": 980, "想定上代": 1980, "ピックアップ回数": 0, "最終提案日": "-", "更新経過日": 180,
@@ -478,8 +500,18 @@ def build_proposal_visual_png(item: dict[str, Any], width: int = 640, height: in
 
 
 def compress_image_to_jpeg_b64(img_bytes: bytes, max_width: int = 1200, quality: int = 82) -> tuple[str, int]:
-    """HTMLメール添付軽量化のため幅1200px・JPEG画質82へ圧縮してBase64返却。"""
-    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    """
+    HTMLメール添付軽量化のため幅 max_width 以下・JPEG へ圧縮してBase64返却。
+    透過PNG（RGBA / LA / 透過パレットP）は白キャンバスへ合成して黒塗り事故を完全防止する。
+    """
+    im = Image.open(io.BytesIO(img_bytes))
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        im_rgba = im.convert("RGBA")
+        bg.paste(im_rgba, mask=im_rgba.split()[3])
+        im = bg
+    else:
+        im = im.convert("RGB")
     if im.width > max_width:
         new_h = int(round(im.height * (max_width / im.width)))
         im = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
@@ -487,6 +519,11 @@ def compress_image_to_jpeg_b64(img_bytes: bytes, max_width: int = 1200, quality:
     im.save(out, format="JPEG", quality=quality, optimize=True)
     raw = out.getvalue()
     return base64.b64encode(raw).decode("ascii"), len(raw)
+
+
+def get_proposal_points(status: str) -> int:
+    """既存 views/proposals_view.py と完全一致するポイント（1/10/25/50pt）を返す。"""
+    return int(PROPOSAL_POINT_MAP.get(str(status), 1))
 
 
 def calc_oem_set_summary(oem_set: dict[str, Any], customer_rate: float = 1.0) -> dict[str, Any]:
@@ -597,10 +634,14 @@ def build_hybrid_catalog_html(
     greeting: str,
     clean_payload: dict[str, list[dict[str, Any]]],
     reply_email: str = "sales@example.co.jp",
+    size_limit_bytes: int = 2_000_000,
 ) -> tuple[str, int]:
     """
-    3章ハイブリッドHTMLカタログ（Chapter 1 企画 ／ Chapter 2 OEMセット ／ Chapter 3 シークレット特価）
-    ＋ サーバー不要の双方向『1タップ mailto: 返信マシン』JS内蔵。
+    3章ハイブリッドHTMLカタログ（プログレッシブ『📖 縦スクロール ⇄ 📱 ページめくりスライド』切替付）
+    ・初期表示は縦スクロール（iPhoneメール/LINE等のJS無効簡易ビューアでも全ページ閲覧100%保証）
+    ・Safari/Chromeでは上部ボタンで CSS scroll-snap-type: x mandatory ＋ 100dvh ＋ safe-area スライドへ切替
+    ・2MB超過時は max_width=960, quality=75 へ自動1段再圧縮（メール添付セーフティ）
+    ・mailto: 改行は Outlook でも崩れない \r\n 統一
     """
     esc = _html.escape
     today = datetime.now().strftime("%Y年%m月%d日")
@@ -608,205 +649,284 @@ def build_hybrid_catalog_html(
     clean_oems = clean_payload.get("oem_sets", [])
     clean_specials = clean_payload.get("specials", [])
 
-    ch1_blocks: list[str] = []
-    for idx, item in enumerate(clean_props, 1):
-        raw_png = build_proposal_visual_png(item, width=960, height=600)
-        b64_jpg, _ = compress_image_to_jpeg_b64(raw_png, max_width=1200, quality=82)
-        if "ご提案下代" in item:
-            p_html = f"<div class='price'>御社ご提案下代：<strong>¥{int(item['ご提案下代']):,}</strong>（税別）<span> ／ 参考上代 ¥{int(item.get('想定上代', 0)):,}</span></div>"
-        elif "想定上代" in item:
-            p_html = f"<div class='price'>参考上代イメージ：<strong>¥{int(item['想定上代']):,}</strong>（税別）</div>"
-        else:
-            p_html = "<div class='price'>価格：ご要望ロットに応じて個別お見積りいたします</div>"
+    def _render_with_quality(img_max_w: int, img_q: int) -> str:
+        slides_html: list[str] = []
 
-        note_html = (
-            f"<div class='rep-note'>💬 担当より：{esc(item['営業コメント'])}</div>"
-            if item.get("営業コメント")
-            else ""
-        )
-        chk_val = esc(f"[{item['企画ID']}] {item['企画名']}")
-        ch1_blocks.append(
+        # スライド0：表紙
+        slides_html.append(
             f"""
-            <article class="card">
-              <div class="card-meta">
-                <span class="num">No.{idx:02d}</span>
-                <span class="pill">{esc(item['カテゴリ'])}</span>
-                <span class="pill soft">{esc(item['区分'])} ｜ {esc(item['MOQ目安'])}</span>
-                <span class="code">#{esc(item['企画ID'])}</span>
-              </div>
-              <h3>{esc(item['企画名'])}</h3>
-              <div class="grid-2">
-                <img class="sheet-img" src="data:image/jpeg;base64,{b64_jpg}" alt="{esc(item['企画名'])}" />
-                <div class="info">
-                  <p class="catch">「{esc(item['キャッチ'])}」</p>
-                  <p class="feats"><strong>主な特長：</strong>{esc(item['特長'])}</p>
-                  {note_html}
-                  {p_html}
-                  <label class="reply-pick">
-                    <input type="checkbox" class="pick-chk" value="{chk_val}" onchange="updateReplyBar()" />
-                    <span>気になる・サンプル／お見積を相談したい</span>
-                  </label>
+            <section class="slide-page">
+              <header class="cover">
+                <div class="eyebrow">SPECIAL PROPOSAL BOOK ｜ 発行日：{today} ｜ 担当：{esc(sales_rep)}</div>
+                <h1>{esc(catalog_title)}</h1>
+                <div class="to">{esc(customer_name)}　{esc(buyer_name)} 様</div>
+                <div class="msg">{esc(greeting)}</div>
+                <div class="cover-toc">
+                  収録内容：企画ピックアップ {len(clean_props)}点
+                  {" ／ オリジナルセット " + str(len(clean_oems)) + "案" if clean_oems else ""}
+                  {" ／ 限定シークレット特価 " + str(len(clean_specials)) + "品" if clean_specials else ""}
                 </div>
-              </div>
-            </article>
+              </header>
+            </section>
             """
         )
 
-    ch2_blocks: list[str] = []
-    for o in clean_oems:
-        items_li = "".join(f"<li>{esc(x)}</li>" for x in o["構成リスト"])
-        if "一式ご提案下代" in o:
-            op_html = f"<div class='price'>一式ご提案下代：<strong>¥{int(o['一式ご提案下代']):,}</strong>（税別）<span> ／ 想定上代 ¥{int(o.get('想定上代', 0)):,}</span></div>"
-        elif "想定上代" in o:
-            op_html = f"<div class='price'>参考上代イメージ：<strong>¥{int(o['想定上代']):,}</strong>（税別）</div>"
-        else:
-            op_html = "<div class='price'>一式価格：ご希望セット数に合わせて個別お見積り</div>"
-        chk_val = esc(f"[{o['セットID']}] {o['セット名']}")
-        ch2_blocks.append(
-            f"""
-            <article class="oem-card">
-              <div class="card-meta">
-                <span class="num green">{esc(o['セットID'])}</span>
-                <span class="pill">オリジナルセット案（計{o['点数合計']}点構成）</span>
-                <span class="code">想定ロット：{o['セット数量目安']}セット〜</span>
-              </div>
-              <h3>{esc(o['セット名'])}</h3>
-              <p class="catch">{esc(o['コンセプト'])}</p>
-              <ul class="oem-list">{items_li}</ul>
-              <p class="storage">📦 保管サイズ目安：{esc(o['保管目安'])}</p>
-              {op_html}
-              <label class="reply-pick">
-                <input type="checkbox" class="pick-chk" value="{chk_val}" onchange="updateReplyBar()" />
-                <span>このセット案で相談・カスタマイズしたい</span>
-              </label>
-            </article>
-            """
+        # Chapter 1：各企画を1ページ（スクロール時は自然な縦並び、スライド時は1枚1画面）
+        for idx, item in enumerate(clean_props, 1):
+            raw_png = build_proposal_visual_png(item, width=960, height=600)
+            b64_jpg, _ = compress_image_to_jpeg_b64(raw_png, max_width=img_max_w, quality=img_q)
+            if "ご提案下代" in item:
+                p_html = f"<div class='price'>御社ご提案下代：<strong>¥{int(item['ご提案下代']):,}</strong>（税別）<span> ／ 参考上代 ¥{int(item.get('想定上代', 0)):,}</span></div>"
+            elif "想定上代" in item:
+                p_html = f"<div class='price'>参考上代イメージ：<strong>¥{int(item['想定上代']):,}</strong>（税別）</div>"
+            else:
+                p_html = "<div class='price'>価格：ご要望ロットに応じて個別お見積りいたします</div>"
+
+            note_html = (
+                f"<div class='rep-note'>💬 担当より：{esc(item['営業コメント'])}</div>"
+                if item.get("営業コメント")
+                else ""
+            )
+            chk_val = esc(f"[{item['企画ID']}] {item['企画名']}")
+            slides_html.append(
+                f"""
+                <section class="slide-page">
+                  <article class="card">
+                    <div class="ch-head">CHAPTER 01 ｜ おすすめ企画ピックアップ</div>
+                    <div class="card-meta">
+                      <span class="num">No.{idx:02d}</span>
+                      <span class="pill">{esc(item['カテゴリ'])}</span>
+                      <span class="pill soft">{esc(item['区分'])} ｜ {esc(item['MOQ目安'])}</span>
+                      <span class="code">#{esc(item['企画ID'])}</span>
+                    </div>
+                    <h3>{esc(item['企画名'])}</h3>
+                    <div class="grid-2">
+                      <img class="sheet-img" src="data:image/jpeg;base64,{b64_jpg}" alt="{esc(item['企画名'])}" />
+                      <div class="info">
+                        <p class="catch">「{esc(item['キャッチ'])}」</p>
+                        <p class="feats"><strong>主な特長：</strong>{esc(item['特長'])}</p>
+                        {note_html}
+                        {p_html}
+                        <label class="reply-pick">
+                          <input type="checkbox" class="pick-chk" value="{chk_val}" onchange="updateReplyBar()" />
+                          <span>気になる・サンプル／お見積を相談したい</span>
+                        </label>
+                      </div>
+                    </div>
+                  </article>
+                </section>
+                """
+            )
+
+        # Chapter 2：OEMオリジナルセット案
+        for o in clean_oems:
+            items_li = "".join(f"<li>{esc(x)}</li>" for x in o["構成リスト"])
+            if "一式ご提案下代" in o:
+                op_html = f"<div class='price'>一式ご提案下代：<strong>¥{int(o['一式ご提案下代']):,}</strong>（税別）<span> ／ 想定上代 ¥{int(o.get('想定上代', 0)):,}</span></div>"
+            elif "想定上代" in o:
+                op_html = f"<div class='price'>参考上代イメージ：<strong>¥{int(o['想定上代']):,}</strong>（税別）</div>"
+            else:
+                op_html = "<div class='price'>一式価格：ご希望セット数に合わせて個別お見積り</div>"
+            chk_val = esc(f"[{o['セットID']}] {o['セット名']}")
+            slides_html.append(
+                f"""
+                <section class="slide-page">
+                  <article class="oem-card">
+                    <div class="ch-head">CHAPTER 02 ｜ 御社専用 オリジナルセットご提案</div>
+                    <div class="card-meta">
+                      <span class="num green">{esc(o['セットID'])}</span>
+                      <span class="pill">オリジナルセット案（計{o['点数合計']}点構成）</span>
+                      <span class="code">想定ロット：{o['セット数量目安']}セット〜</span>
+                    </div>
+                    <h3>{esc(o['セット名'])}</h3>
+                    <p class="catch">{esc(o['コンセプト'])}</p>
+                    <ul class="oem-list">{items_li}</ul>
+                    <p class="storage">📦 保管サイズ目安：{esc(o['保管目安'])}</p>
+                    {op_html}
+                    <label class="reply-pick">
+                      <input type="checkbox" class="pick-chk" value="{chk_val}" onchange="updateReplyBar()" />
+                      <span>このセット案で相談・カスタマイズしたい</span>
+                    </label>
+                  </article>
+                </section>
+                """
+            )
+
+        # Chapter 3：シークレット特価枠
+        for sp in clean_specials:
+            chk_val = esc(f"[{sp['特価ID']}] {sp['商品名']}（特価¥{int(sp['特価下代']):,}）")
+            slides_html.append(
+                f"""
+                <section class="slide-page">
+                  <article class="sp-card">
+                    <div class="ch-head red-head">CHAPTER 03 ｜ 今回限り・数量限定シークレット特価</div>
+                    <div class="card-meta">
+                      <span class="num red">在庫限り特価</span>
+                      <span class="code">#{esc(sp['特価ID'])}</span>
+                    </div>
+                    <h3>{esc(sp['商品名'])}</h3>
+                    <p class="feats">{esc(sp['コメント'])}</p>
+                    <div class="sp-price">特別ご奉仕下代：<strong>¥{int(sp['特価下代']):,}</strong>（税別）<span> ／ 参考上代 ¥{int(sp['参考上代']):,} ／ 在庫目安 約{int(sp['在庫目安']):,}個</span></div>
+                    <label class="reply-pick">
+                      <input type="checkbox" class="pick-chk" value="{chk_val}" onchange="updateReplyBar()" />
+                      <span>この特価枠について問い合わせる</span>
+                    </label>
+                  </article>
+                </section>
+                """
+            )
+
+        js_cfg = json.dumps(
+            {
+                "email": reply_email,
+                "customer": customer_name,
+                "buyer": buyer_name,
+                "salesRep": sales_rep,
+                "title": catalog_title,
+            },
+            ensure_ascii=False,
         )
+        total_pages = len(slides_html)
 
-    ch3_blocks: list[str] = []
-    for sp in clean_specials:
-        chk_val = esc(f"[{sp['特価ID']}] {sp['商品名']}（特価¥{int(sp['特価下代']):,}）")
-        ch3_blocks.append(
-            f"""
-            <article class="sp-card">
-              <div class="card-meta">
-                <span class="num red">在庫限り特価</span>
-                <span class="code">#{esc(sp['特価ID'])}</span>
-              </div>
-              <h3>{esc(sp['商品名'])}</h3>
-              <p class="feats">{esc(sp['コメント'])}</p>
-              <div class="sp-price">特別ご奉仕下代：<strong>¥{int(sp['特価下代']):,}</strong>（税別）<span> ／ 参考上代 ¥{int(sp['参考上代']):,} ／ 在庫目安 約{int(sp['在庫目安']):,}個</span></div>
-              <label class="reply-pick">
-                <input type="checkbox" class="pick-chk" value="{chk_val}" onchange="updateReplyBar()" />
-                <span>この特価枠について問い合わせる</span>
-              </label>
-            </article>
-            """
-        )
-
-    ch1_section = (
-        f"<section class='chapter'><div class='ch-head'>CHAPTER 01</div><h2>厳選・おすすめ企画ピックアップ（{len(clean_props)}点）</h2>{''.join(ch1_blocks)}</section>"
-        if clean_props else ""
-    )
-    ch2_section = (
-        f"<section class='chapter'><div class='ch-head'>CHAPTER 02</div><h2>御社専用 オリジナルセットご提案（{len(clean_oems)}案比較）</h2><div class='oem-grid'>{''.join(ch2_blocks)}</div></section>"
-        if clean_oems else ""
-    )
-    ch3_section = (
-        f"<section class='chapter'><div class='ch-head red-head'>CHAPTER 03 ｜ LIMITED OFFER</div><h2>今回限り・数量限定 シークレット特価のご案内（{len(clean_specials)}点）</h2><div class='oem-grid'>{''.join(ch3_blocks)}</div></section>"
-        if clean_specials else ""
-    )
-
-    js_cfg = json.dumps(
-        {
-            "email": reply_email,
-            "customer": customer_name,
-            "buyer": buyer_name,
-            "salesRep": sales_rep,
-            "title": catalog_title,
-        },
-        ensure_ascii=False,
-    )
-
-    html_doc = f"""<!DOCTYPE html>
+        return f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{esc(catalog_title)} - {esc(customer_name)}様</title>
 <style>
-  body {{ font-family: "Yu Gothic UI", "Meiryo", "Hiragino Kaku Gothic ProN", sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 28px 16px 110px 16px; }}
-  .wrap {{ max-width: 980px; margin: 0 auto; }}
-  .cover {{ background: linear-gradient(125deg, #065f46 0%, #0f766e 60%, #115e59 100%); color: #fff; border-radius: 16px; padding: 32px 36px; margin-bottom: 28px; box-shadow: 0 12px 30px rgba(6,95,70,0.18); }}
-  .cover .eyebrow {{ font-size: 0.84rem; letter-spacing: 0.14em; color: #a7f3d0; font-weight: 700; margin-bottom: 8px; }}
-  .cover h1 {{ margin: 0 0 10px 0; font-size: 1.95rem; }}
-  .cover .to {{ font-size: 1.15rem; font-weight: 700; margin-bottom: 14px; color: #ecfdf5; }}
-  .cover .msg {{ background: rgba(255,255,255,0.12); padding: 14px 18px; border-radius: 10px; line-height: 1.7; white-space: pre-wrap; font-size: 0.96rem; }}
-  .chapter {{ margin-bottom: 30px; }}
-  .ch-head {{ font-size: 0.78rem; font-weight: 900; letter-spacing: 0.18em; color: #047857; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: "Yu Gothic UI", "Meiryo", "Hiragino Kaku Gothic ProN", sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 66px 14px calc(108px + env(safe-area-inset-bottom, 0px)) 14px; }}
+  .mode-bar {{ position: fixed; top: 0; left: 0; right: 0; height: 52px; background: rgba(255,255,255,0.95); backdrop-filter: blur(8px); border-bottom: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: center; padding: 0 14px; z-index: 98; }}
+  .mode-brand {{ font-size: 0.84rem; font-weight: 900; color: #065f46; letter-spacing: 0.04em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 48%; }}
+  .mode-btns {{ display: flex; align-items: center; gap: 6px; }}
+  .mbtn {{ border: 1.5px solid #cbd5e1; background: #fff; color: #334155; border-radius: 999px; padding: 6px 12px; font-size: 0.8rem; font-weight: 800; cursor: pointer; }}
+  .mbtn.active {{ background: #065f46; color: #fff; border-color: #065f46; }}
+  .slide-nav {{ display: none; align-items: center; gap: 6px; }}
+  .page-pill {{ font-size: 0.82rem; font-weight: 800; color: #0f172a; min-width: 48px; text-align: center; }}
+  .deck {{ max-width: 960px; margin: 0 auto; }}
+  .slide-page {{ margin-bottom: 18px; page-break-inside: avoid; }}
+
+  /* 📱 スライドモード（JS有効時のみ body.slide-mode 付与でプログレッシブ起動） */
+  body.slide-mode {{ padding: 52px 0 calc(84px + env(safe-area-inset-bottom, 0px)) 0; overflow: hidden; height: 100dvh; }}
+  body.slide-mode .slide-nav {{ display: flex; }}
+  body.slide-mode .deck {{
+    max-width: none; width: 100vw; height: calc(100dvh - 136px - env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    scroll-snap-type: x mandatory; scroll-behavior: smooth; -webkit-overflow-scrolling: touch;
+  }}
+  body.slide-mode .slide-page {{
+    flex: 0 0 100vw; width: 100vw; height: 100%; overflow-y: auto;
+    scroll-snap-align: start; scroll-snap-stop: always;
+    margin: 0; padding: 14px 16px 24px 16px;
+    display: flex; justify-content: center; align-items: flex-start;
+  }}
+  body.slide-mode .slide-page > * {{ width: 100%; max-width: 900px; }}
+
+  .cover {{ background: linear-gradient(125deg, #065f46 0%, #0f766e 60%, #115e59 100%); color: #fff; border-radius: 16px; padding: 28px 30px; box-shadow: 0 12px 30px rgba(6,95,70,0.18); }}
+  .cover .eyebrow {{ font-size: 0.82rem; letter-spacing: 0.12em; color: #a7f3d0; font-weight: 700; margin-bottom: 8px; }}
+  .cover h1 {{ margin: 0 0 10px 0; font-size: 1.75rem; line-height: 1.3; }}
+  .cover .to {{ font-size: 1.1rem; font-weight: 700; margin-bottom: 12px; color: #ecfdf5; }}
+  .cover .msg {{ background: rgba(255,255,255,0.12); padding: 14px 16px; border-radius: 10px; line-height: 1.65; white-space: pre-wrap; font-size: 0.94rem; }}
+  .cover-toc {{ margin-top: 14px; font-size: 0.86rem; color: #d1fae5; font-weight: 700; }}
+  .ch-head {{ font-size: 0.74rem; font-weight: 900; letter-spacing: 0.14em; color: #047857; margin-bottom: 8px; }}
   .red-head {{ color: #b91c1c; }}
-  .chapter > h2 {{ margin: 4px 0 16px 0; font-size: 1.4rem; border-bottom: 2px solid #047857; padding-bottom: 6px; }}
-  .card, .oem-card, .sp-card {{ background: #fff; border-radius: 14px; padding: 20px 24px; margin-bottom: 18px; border: 1px solid #e2e8f0; box-shadow: 0 4px 16px rgba(15,23,42,0.04); page-break-inside: avoid; }}
+  .card, .oem-card, .sp-card {{ background: #fff; border-radius: 14px; padding: 18px 20px; border: 1px solid #e2e8f0; box-shadow: 0 4px 16px rgba(15,23,42,0.04); }}
   .oem-card {{ border: 1.5px solid #a7f3d0; }}
   .sp-card {{ border: 1.5px solid #fecaca; background: #fffafa; }}
-  .card-meta {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }}
-  .num {{ background: #0f172a; color: #fff; font-size: 0.78rem; font-weight: 800; padding: 2px 10px; border-radius: 999px; }}
+  .card-meta {{ display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }}
+  .num {{ background: #0f172a; color: #fff; font-size: 0.76rem; font-weight: 800; padding: 2px 10px; border-radius: 999px; }}
   .num.green {{ background: #047857; }}
   .num.red {{ background: #dc2626; }}
-  .pill {{ background: #ecfdf5; color: #047857; font-size: 0.78rem; font-weight: 700; padding: 2px 10px; border-radius: 999px; }}
+  .pill {{ background: #ecfdf5; color: #047857; font-size: 0.76rem; font-weight: 700; padding: 2px 10px; border-radius: 999px; }}
   .pill.soft {{ background: #f1f5f9; color: #334155; }}
-  .code {{ color: #64748b; font-size: 0.8rem; font-weight: 600; }}
-  h3 {{ margin: 4px 0 12px 0; font-size: 1.22rem; }}
-  .grid-2 {{ display: grid; grid-template-columns: 1.25fr 1fr; gap: 20px; align-items: start; }}
+  .code {{ color: #64748b; font-size: 0.78rem; font-weight: 600; }}
+  h3 {{ margin: 4px 0 10px 0; font-size: 1.18rem; }}
+  .grid-2 {{ display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; align-items: start; }}
   .sheet-img {{ width: 100%; border-radius: 10px; border: 1px solid #e2e8f0; display: block; }}
-  .catch {{ color: #065f46; font-weight: 700; margin: 0 0 10px 0; line-height: 1.5; }}
-  .feats {{ font-size: 0.9rem; color: #334155; line-height: 1.65; margin: 0 0 12px 0; }}
-  .rep-note {{ background: #f0fdf4; border-left: 4px solid #10b981; padding: 8px 12px; font-size: 0.88rem; color: #065f46; margin-bottom: 12px; border-radius: 4px; }}
-  .price {{ background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 8px; padding: 10px 12px; font-size: 0.94rem; color: #92400e; margin-bottom: 12px; }}
-  .sp-price {{ background: #fef2f2; border: 1.5px solid #ef4444; border-radius: 8px; padding: 10px 12px; font-size: 0.96rem; color: #991b1b; margin-bottom: 12px; }}
-  .oem-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }}
-  .oem-list {{ margin: 8px 0 12px 0; padding-left: 20px; line-height: 1.65; font-size: 0.92rem; color: #1e293b; }}
-  .storage {{ font-size: 0.88rem; color: #475569; margin: 0 0 12px 0; }}
-  .reply-pick {{ display: flex; align-items: center; gap: 8px; background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; cursor: pointer; font-weight: 700; font-size: 0.9rem; color: #0f172a; }}
+  .catch {{ color: #065f46; font-weight: 700; margin: 0 0 8px 0; line-height: 1.5; }}
+  .feats {{ font-size: 0.88rem; color: #334155; line-height: 1.6; margin: 0 0 10px 0; }}
+  .rep-note {{ background: #f0fdf4; border-left: 4px solid #10b981; padding: 8px 12px; font-size: 0.86rem; color: #065f46; margin-bottom: 10px; border-radius: 4px; }}
+  .price {{ background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 8px; padding: 9px 12px; font-size: 0.92rem; color: #92400e; margin-bottom: 10px; }}
+  .sp-price {{ background: #fef2f2; border: 1.5px solid #ef4444; border-radius: 8px; padding: 9px 12px; font-size: 0.94rem; color: #991b1b; margin-bottom: 10px; }}
+  .oem-list {{ margin: 8px 0 10px 0; padding-left: 20px; line-height: 1.6; font-size: 0.9rem; color: #1e293b; }}
+  .storage {{ font-size: 0.86rem; color: #475569; margin: 0 0 10px 0; }}
+  .reply-pick {{ display: flex; align-items: center; gap: 8px; background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; cursor: pointer; font-weight: 700; font-size: 0.88rem; color: #0f172a; }}
   .reply-pick:hover {{ border-color: #059669; background: #ecfdf5; }}
-  .reply-bar {{ position: fixed; left: 0; right: 0; bottom: 0; background: #0f172a; color: #fff; padding: 14px 20px; box-shadow: 0 -6px 24px rgba(15,23,42,0.22); display: flex; justify-content: center; align-items: center; gap: 14px; flex-wrap: wrap; z-index: 99; }}
-  .reply-btn {{ background: #10b981; color: #fff; border: none; border-radius: 999px; padding: 11px 22px; font-size: 0.96rem; font-weight: 800; cursor: pointer; text-decoration: none; }}
-  .reply-btn:hover {{ background: #059669; }}
-  .copy-btn {{ background: #334155; color: #fff; border: 1px solid #64748b; border-radius: 999px; padding: 10px 18px; font-size: 0.88rem; font-weight: 700; cursor: pointer; }}
-  @media (max-width: 720px) {{ .grid-2 {{ grid-template-columns: 1fr; }} }}
-  @media print {{ body {{ background: #fff; padding: 0; }} .reply-bar, .reply-pick {{ display: none !important; }} }}
+  .reply-bar {{ position: fixed; left: 0; right: 0; bottom: 0; background: #0f172a; color: #fff; padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)) 16px; box-shadow: 0 -6px 24px rgba(15,23,42,0.22); display: flex; justify-content: center; align-items: center; gap: 10px; flex-wrap: wrap; z-index: 99; }}
+  .reply-btn {{ background: #10b981; color: #fff; border: none; border-radius: 999px; padding: 10px 18px; font-size: 0.9rem; font-weight: 800; cursor: pointer; text-decoration: none; }}
+  .copy-btn {{ background: #334155; color: #fff; border: 1px solid #64748b; border-radius: 999px; padding: 9px 14px; font-size: 0.84rem; font-weight: 700; cursor: pointer; }}
+  @media (max-width: 720px) {{ .grid-2 {{ grid-template-columns: 1fr; }} .cover h1 {{ font-size: 1.4rem; }} }}
+  @media print {{
+    body, body.slide-mode {{ background: #fff; padding: 0; overflow: visible; height: auto; }}
+    body.slide-mode .deck {{ display: block; width: auto; height: auto; overflow: visible; scroll-snap-type: none; }}
+    body.slide-mode .slide-page {{ display: block; width: auto; height: auto; padding: 0; margin-bottom: 16px; }}
+    .mode-bar, .reply-bar, .reply-pick {{ display: none !important; }}
+  }}
 </style>
 </head>
 <body>
-  <div class="wrap">
-    <header class="cover">
-      <div class="eyebrow">SPECIAL PROPOSAL BOOK ｜ 発行日：{today} ｜ 担当：{esc(sales_rep)}</div>
-      <h1>{esc(catalog_title)}</h1>
-      <div class="to">{esc(customer_name)}　{esc(buyer_name)} 様</div>
-      <div class="msg">{esc(greeting)}</div>
-    </header>
-    {ch1_section}
-    {ch2_section}
-    {ch3_section}
+  <div class="mode-bar">
+    <div class="mode-brand">✦ {esc(customer_name)} 様</div>
+    <div class="mode-btns">
+      <div class="slide-nav">
+        <button class="mbtn" type="button" onclick="stepSlide(-1)">◀</button>
+        <span id="pageIndicator" class="page-pill">1 / {total_pages}</span>
+        <button class="mbtn" type="button" onclick="stepSlide(1)">▶</button>
+      </div>
+      <button id="btnScroll" class="mbtn active" type="button" onclick="setViewMode(false)">📖 縦一覧</button>
+      <button id="btnSlide" class="mbtn" type="button" onclick="setViewMode(true)">📱 スライド</button>
+    </div>
   </div>
+  <main id="deck" class="deck">
+    {"".join(slides_html)}
+  </main>
   <div class="reply-bar">
-    <span id="pickCount">気になる企画にチェックを入れて、そのまま1タップで返信できます（選択中：0件）</span>
-    <a id="mailtoLink" class="reply-btn" href="mailto:{esc(reply_email)}">✉️ この内容で担当へ返信する</a>
-    <button class="copy-btn" type="button" onclick="copyReplyText()">📋 返信文をコピー</button>
+    <span id="pickCount" style="font-size:0.84rem;">チェックして1タップ返信（選択中：0件）</span>
+    <a id="mailtoLink" class="reply-btn" href="mailto:{esc(reply_email)}">✉️ 担当へ返信</a>
+    <button class="copy-btn" type="button" onclick="copyReplyText()">📋 コピー</button>
   </div>
   <script>
     const CFG = {js_cfg};
+    const TOTAL_PAGES = {total_pages};
+    const deckEl = document.getElementById("deck");
+
+    function setViewMode(isSlide) {{
+      document.body.classList.toggle("slide-mode", isSlide);
+      document.getElementById("btnSlide").classList.toggle("active", isSlide);
+      document.getElementById("btnScroll").classList.toggle("active", !isSlide);
+      if (isSlide) {{ updatePageIndicator(); }}
+    }}
+    function updatePageIndicator() {{
+      const w = Math.max(1, deckEl.clientWidth);
+      const cur = Math.min(TOTAL_PAGES, Math.max(1, Math.round(deckEl.scrollLeft / w) + 1));
+      document.getElementById("pageIndicator").textContent = cur + " / " + TOTAL_PAGES;
+    }}
+    function stepSlide(delta) {{
+      const w = Math.max(1, deckEl.clientWidth);
+      deckEl.scrollBy({{ left: delta * w, behavior: "smooth" }});
+    }}
+    deckEl.addEventListener("scroll", () => {{
+      if (document.body.classList.contains("slide-mode")) {{ updatePageIndicator(); }}
+    }}, {{ passive: true }});
+    document.addEventListener("keydown", (e) => {{
+      if (!document.body.classList.contains("slide-mode")) return;
+      if (e.key === "ArrowRight") stepSlide(1);
+      if (e.key === "ArrowLeft") stepSlide(-1);
+    }});
+
     function buildBody(items) {{
-      const lines = items.length ? items.map((x, i) => (i + 1) + ". " + x).join("\\n") : "（全般的にお話を聞きたいです）";
-      return CFG.salesRep + " 様\\n\\n" +
-        "ご提案カタログ『" + CFG.title + "』を拝見しました。\\n" +
-        "以下の企画について、サンプル・詳細お見積りをご相談希望です。\\n\\n" +
-        lines + "\\n\\n" +
-        "よろしくお願いいたします。\\n" + CFG.customer + " " + CFG.buyer;
+      const NL = "\\r\\n";
+      const lines = items.length ? items.map((x, i) => (i + 1) + ". " + x).join(NL) : "（全般的にお話を聞きたいです）";
+      return CFG.salesRep + " 様" + NL + NL +
+        "ご提案カタログ『" + CFG.title + "』を拝見しました。" + NL +
+        "以下の企画について、サンプル・詳細お見積りをご相談希望です。" + NL + NL +
+        lines + NL + NL +
+        "よろしくお願いいたします。" + NL + CFG.customer + " " + CFG.buyer;
     }}
     function updateReplyBar() {{
       const checked = Array.from(document.querySelectorAll(".pick-chk:checked")).map(el => el.value);
-      document.getElementById("pickCount").textContent = "気になる企画にチェックを入れて1タップ返信（選択中：" + checked.length + "件）";
+      document.getElementById("pickCount").textContent = "選択中：" + checked.length + "件";
       const subj = "【ご返信・サンプル/見積相談】" + CFG.title + "（" + checked.length + "件希望）";
       const body = buildBody(checked);
       document.getElementById("mailtoLink").href =
@@ -826,7 +946,14 @@ def build_hybrid_catalog_html(
 </body>
 </html>
 """
-    return html_doc, len(html_doc.encode("utf-8"))
+
+    html_doc = _render_with_quality(1200, 82)
+    size_bytes = len(html_doc.encode("utf-8"))
+    # 2MB超過セーフティ：自動で1段軽量圧縮（幅960px・品質75）
+    if size_bytes > size_limit_bytes:
+        html_doc = _render_with_quality(960, 75)
+        size_bytes = len(html_doc.encode("utf-8"))
+    return html_doc, size_bytes
 
 
 def build_digest_summary_png(
@@ -1017,16 +1144,18 @@ def _open_insights_dialog() -> None:
     props: list[dict[str, Any]] = st.session_state["pcs_proposals"]
     history: list[dict[str, Any]] = st.session_state["pcs_sent_history"]
 
-    st.markdown("#### 🏅 提案者別ヒットランキング（営業にお客様提案された回数）")
+    st.markdown("#### 🏅 提案者別ヒットランキング（既存提案ポイント 1/10/25/50pt × 営業ピックアップ数）")
     df_p = pd.DataFrame(props)
+    df_p["獲得ポイント"] = df_p["進捗"].map(get_proposal_points)
     mvp_df = (
         df_p.groupby("提案者", as_index=False)
         .agg(
             企画数=("企画ID", "count"),
+            累計獲得ポイント=("獲得ポイント", "sum"),
             累計お客様提案ピックアップ数=("ピックアップ回数", "sum"),
             優先提案件数=("動き", lambda s: int((s == "🔥 優先提案").sum())),
         )
-        .sort_values("累計お客様提案ピックアップ数", ascending=False)
+        .sort_values(["累計獲得ポイント", "累計お客様提案ピックアップ数"], ascending=False)
     )
     st.dataframe(mvp_df, use_container_width=True, hide_index=True)
 
@@ -1071,9 +1200,10 @@ def _open_proposal_detail_dialog(pid: str) -> None:
     with c_img:
         st.image(build_proposal_visual_png(item, width=800, height=500), use_container_width=True)
         margin = round((item["標準下代"] - item["想定原価"]) / max(1, item["標準下代"]) * 100.0, 1)
+        pt_val = get_proposal_points(item["進捗"])
         st.info(
             f"💰 社内採算：原価 **¥{item['想定原価']:,}** → 標準下代 **¥{item['標準下代']:,}**（粗利率 **{margin}%**）\n\n"
-            f"👤 提案者：**{item['提案者']}** ｜ 進捗：**{item['進捗']}** ｜ ピックアップ：**{item['ピックアップ回数']}回**"
+            f"👤 提案者：**{item['提案者']}** ｜ 進捗：**{item['進捗']}（{pt_val}pt）** ｜ ピックアップ：**{item['ピックアップ回数']}回**"
         )
         st.markdown(f"**🎤 {cust_name} 向け「15秒ひとことピッチ」（他課の企画でも即語れる3行トーク）**")
         st.code(build_15sec_pitch(item, cust_name, cust_info), language=None)
@@ -1126,6 +1256,11 @@ def _open_proposal_detail_dialog(pid: str) -> None:
         else:
             new_reopen_m = None
         new_memo = st.text_area("社内方針・改良メモ（社外秘）", value=item["社内メモ"], height=64, key=f"dlg_memo_{pid}")
+        new_ext_ok = st.checkbox(
+            "✅ 原本シート社外OK（原価・仕入先の記載なしを確認済 → 原本そのまま出力可）",
+            value=bool(item.get("原本社外OK", False)),
+            key=f"dlg_extok_{pid}",
+        )
 
         bc1, bc2 = st.columns(2)
         if bc1.button("💾 保存する", type="primary", use_container_width=True):
@@ -1137,6 +1272,7 @@ def _open_proposal_detail_dialog(pid: str) -> None:
             item["動き"] = new_action
             item["再浮上月"] = new_reopen_m
             item["社内メモ"] = new_memo
+            item["原本社外OK"] = new_ext_ok
             item["更新経過日"] = 0
             st.toast(f"『{item['企画名']}』を更新しました！")
             st.rerun()
@@ -1326,6 +1462,9 @@ def _render_gallery_and_tray() -> None:
             with st.expander("✉️ ③ そのまま送れるメール文面", expanded=False):
                 st.code(mail_subj, language=None)
                 st.code(mail_body, language=None)
+            with st.expander("📱 ④ その場でスライドめくり試遊（商談プレビュー）", expanded=False):
+                st.caption("右上の「📱 スライド」ボタンを押すと、横スワイプ＆◀▶でページめくりを確認できます！")
+                st.components.v1.html(html_doc, height=560, scrolling=True)
 
     # ================================================================
     # 右ペイン（70%）：3列ビジュアルギャラリー（引き算＋社内3要素）
@@ -1409,6 +1548,7 @@ def _render_gallery_and_tray() -> None:
                     if sent_dt:
                         top_chips.append(f"<span class='mini-badge badge-sent'>✓ {_html.escape(sent_dt)} 提案済</span>")
 
+                    pt_num = get_proposal_points(item["進捗"])
                     with gcols[c_idx]:
                         with st.container(border=True):
                             st.image(build_proposal_visual_png(item, width=420, height=262), use_container_width=True)
@@ -1416,7 +1556,7 @@ def _render_gallery_and_tray() -> None:
                                 f"""
                                 <div class="card-title-1line" title="{_html.escape(item['企画名'])}">{_html.escape(item['企画名'])}</div>
                                 <div style="margin-bottom:2px;">
-                                  <span class="mini-badge badge-prog">{_html.escape(item['進捗'])}</span>
+                                  <span class="mini-badge badge-prog">{_html.escape(item['進捗'])} {pt_num}pt</span>
                                   {"".join(top_chips)}
                                   <span class="by-owner">by {_html.escape(item['提案者'])}</span>
                                 </div>
