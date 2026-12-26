@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import tempfile
+import unicodedata
 import zipfile
 
 import openpyxl
@@ -519,8 +520,8 @@ def calc_set_metrics(set_obj, company_obj, catalog_map, target_margin=30, order_
 
 
 def parse_mock_natural_text(text, catalog_all):
-    """試作用の簡易自然文パーサ（予算・セット数・キーワードから一発抽出）"""
-    txt = str(text or "").strip()
+    """試作用の簡易自然文パーサ（全角NFKC正規化＋予算・セット数・キーワードから一発抽出）"""
+    txt = unicodedata.normalize("NFKC", str(text or "")).strip()
     budget = None
     order_qty = None
     m_b = re.search(r"(?:予算)?\s*([1-9][0-9,]{2,5})\s*円", txt)
@@ -556,11 +557,12 @@ def _apply_excel_a4_landscape(ws):
     ws.page_setup.fitToHeight = 0
 
 
-def build_client_proposal_excel_bytes(set_obj, metrics, company_obj):
+def build_client_proposal_excel_bytes(set_obj, metrics, company_obj, channel="direct"):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "OEM企画提案書"
     _apply_excel_a4_landscape(ws)
+    plbl = _get_price_label(channel)
     f_title = Font(name="Yu Gothic", size=15, bold=True, color="FFFFFF")
     f_hdr = Font(name="Yu Gothic", size=10, bold=True, color="0F172A")
     f_body = Font(name="Yu Gothic", size=10, color="1E293B")
@@ -579,7 +581,7 @@ def build_client_proposal_excel_bytes(set_obj, metrics, company_obj):
     ws.row_dimensions[1].height = 30
 
     ship_lbl = "送料込" if set_obj.get("shipping_included", True) else "送料別"
-    ws["A3"] = "ご提供下代（1セット・税別）"
+    ws["A3"] = f"{plbl}（1セット・税別）"
     ws["A3"].font = f_hdr
     ws.merge_cells("A3:B3")
     ws["C3"] = f"¥{metrics['price']:,} （{ship_lbl}）"
@@ -636,8 +638,9 @@ def build_client_proposal_excel_bytes(set_obj, metrics, company_obj):
     return out.getvalue()
 
 
-def build_multi_plan_excel_bytes(metrics_list, company_obj):
+def build_multi_plan_excel_bytes(metrics_list, company_obj, channel="direct"):
     """A/B/C複数案まとめ1ブックExcel（表紙：横並び比較一覧シート ＋ 各案詳細シート／原価・個別単価完全カット）"""
+    plbl = _get_price_label(channel)
     wb = openpyxl.Workbook()
     f_title = Font(name="Yu Gothic", size=14, bold=True, color="FFFFFF")
     f_hdr = Font(name="Yu Gothic", size=10, bold=True, color="0F172A")
@@ -679,7 +682,7 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
 
     overview_defs = [
         ("おすすめ", "イチオシ", lambda ps, pm: "★ おすすめプラン" if ps.get("is_recommended") else "—"),
-        ("ご提供下代", "1セット・税別", lambda ps, pm: f"¥{pm['price']:,}（{'送料込' if ps.get('shipping_included', True) else '送料別'}）"),
+        (plbl, "1セット・税別", lambda ps, pm: f"¥{pm['price']:,}（{'送料込' if ps.get('shipping_included', True) else '送料別'}）"),
         ("想定数量合計", f"{metrics_list[0][1]['order_qty']:,}セット時", lambda ps, pm: f"¥{pm['order_sales_total']:,}"),
         ("包材", "パッケージ", lambda ps, pm: ps.get("pack_name", "")),
         ("構成点数", "種別 / 点数", lambda ps, pm: f"全{pm['item_kinds']}種 / {pm['total_pcs']}点"),
@@ -748,7 +751,7 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
         ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
         ws.row_dimensions[1].height = 28
         ship_lbl = "送料込" if ps.get("shipping_included", True) else "送料別"
-        ws["A3"] = "ご提供下代（1セット・税別）"
+        ws["A3"] = f"{plbl}（1セット・税別）"
         ws["A3"].font = f_hdr
         ws.merge_cells("A3:B3")
         ws["C3"] = f"¥{pm['price']:,}（{ship_lbl}）"
@@ -789,8 +792,9 @@ def build_multi_plan_excel_bytes(metrics_list, company_obj):
     return out.getvalue()
 
 
-def build_followup_email_texts(metrics_list, company_obj, tone="formal"):
+def build_followup_email_texts(metrics_list, company_obj, tone="formal", channel="direct"):
     """件名・本文のワンクリックコピー用テキストを生成（原価・粗利・個別単価は一切含めない）"""
+    plbl = _get_price_label(channel)
     comp_nm = company_obj["name"] if company_obj["id"] != "STD" else "〇〇株式会社"
     n_plans = len(metrics_list)
     is_multi = (n_plans >= 2)
@@ -822,7 +826,7 @@ def build_followup_email_texts(metrics_list, company_obj, tone="formal"):
                 f"{comp_nm}\nご担当者様\n\n"
                 "いつも大変お世話になっております。\n"
                 "本日はお打ち合わせのお時間をいただき誠にありがとうございました。\n\n"
-                "話題に上がりました防災セットの構成・ご提供下代を下記の通りまとめましたので、添付の企画提案書Excelとあわせてご確認ください。"
+                f"話題に上がりました防災セットの構成・{plbl}を下記の通りまとめましたので、添付の企画提案書Excelとあわせてご確認ください。"
             )
         else:
             subject = f"【ご提案】{ps0['name']} ご企画提案書のご案内（{comp_nm} 様）"
@@ -843,7 +847,7 @@ def build_followup_email_texts(metrics_list, company_obj, tone="formal"):
         memo_line = f"\n　・ポイント　：{ps.get('memo', '').strip()}" if str(ps.get("memo", "")).strip() else ""
         block = (
             f"■ {ps['name']}{rec_tag}\n"
-            f"　・ご提供下代：¥{pm['price']:,}（1セット・税別・{ship_lbl}）\n"
+            f"　・{plbl}：¥{pm['price']:,}（1セット・税別・{ship_lbl}）\n"
             f"　・ご想定数量：{pm['order_qty']:,}セット時 合計 ¥{pm['order_sales_total']:,}（税別）\n"
             f"　・包材／点数：{ps.get('pack_name', '')} ／ 全{pm['item_kinds']}種（{pm['total_pcs']}点）\n"
             f"　・保存目安　：{pm['min_shelf_short']}\n"
@@ -1160,6 +1164,8 @@ st.session_state.setdefault("mock_target_mgn", 30)
 st.session_state.setdefault("mock_order_qty", 100)
 st.session_state.setdefault("mock_picker_ver", 0)
 st.session_state.setdefault("mock_cart_ver", 0)
+st.session_state.setdefault("mock_prop_ver", 0)
+st.session_state.setdefault("mock_spec_ver", 0)
 st.session_state.setdefault("mock_picker_mode", "search")  # "search" | "natural"
 st.session_state.setdefault("mock_toast_msg", "")
 st.session_state.setdefault("mock_workspace", "set")  # "set" | "parts"
@@ -1297,7 +1303,21 @@ def _get_spec_evidence_list():
 def _save_spec_evidence_list(ev_list):
     normed = [_normalize_evidence_rec(e) for e in ev_list]
     st.session_state["mock_spec_evidence"] = normed
+    st.session_state["mock_spec_ver"] = int(st.session_state.get("mock_spec_ver", 0)) + 1
     _save_json_temp(_MOCK_SPEC_EV_PATH, normed)
+
+
+def _bump_proposal_version():
+    """案件切替・新規作成時に前案件のウィジェット残留キーを一括クリアし、上書き戻りを完全防止"""
+    st.session_state["mock_prop_ver"] = int(st.session_state.get("mock_prop_ver", 0)) + 1
+    clear_prefixes = (
+        "hdr_prop_name_in", "hdr_meta_", "m_pack_", "m_labor_", "m_ship_",
+        "m_memo_", "m_pm_", "m_bp_", "m_adj_", "m_oh_", "m_ship_inc_",
+        "m_rec_", "bom_rec_", "bom_memo_",
+    )
+    for k in list(st.session_state.keys()):
+        if k in ("m_tmgn_in", "m_oq_in") or any(k.startswith(p) for p in clear_prefixes):
+            st.session_state.pop(k, None)
 
 
 def _collect_plan_evidences(items_detail, include_unknown=False, only_shareable=True):
@@ -1346,6 +1366,7 @@ def _render_locked_proposal_banner(key_prefix: str):
                 st.session_state["mock_proposal_id"] = None
                 st.session_state["mock_proposal_name"] = f"{st.session_state['mock_proposal_name']}（改訂）"
                 st.session_state["mock_proposal_meta"]["status"] = "作成中"
+                _bump_proposal_version()
                 st.session_state["mock_saved_sig"] = ""
                 st.session_state["mock_toast_msg"] = "別案件（作成中）として複製しました"
             st.rerun()
@@ -1369,7 +1390,8 @@ TENDER_REQ_RULES = [
 
 def _match_tender_requirements(spec_text: str, catalog_all: list, evidence_list: list):
     """仕様書メール・要件テキストから対象要件を抽出し、候補商品×要件の ◎/△/✕/？ 適合表と社内確認文を生成"""
-    low = str(spec_text or "").lower()
+    norm_text = unicodedata.normalize("NFKC", str(spec_text or ""))
+    low = norm_text.lower()
     detected = []
     for fk, flbl, scat, kws in TENDER_REQ_RULES:
         if any(kw in low for kw in kws):
@@ -1722,6 +1744,7 @@ def _open_proposal(rec: dict, as_clone: bool = False):
         _reset_set_price_widget_keys(st.session_state["mock_sets"][0]["id"])
         _sync_active_set(st.session_state["mock_sets"][0]["id"])
     st.session_state["mock_saved_sig"] = "" if as_clone else _compute_proposal_sig()
+    _bump_proposal_version()
     st.session_state["mock_toast_msg"] = f"案件「{st.session_state['mock_proposal_name']}」を{'流用コピー' if as_clone else '開き'}ました"
 
 
@@ -1772,6 +1795,7 @@ def _create_new_blank_proposal(new_name: str, ws: str, company_obj: dict, channe
         _reset_set_price_widget_keys("SET-NEW-1")
         _sync_active_set("SET-NEW-1")
     st.session_state["mock_saved_sig"] = ""
+    _bump_proposal_version()
     st.session_state["mock_toast_msg"] = f"新規案件「{st.session_state['mock_proposal_name']}」を作成しました"
 
 
@@ -2389,6 +2413,7 @@ def open_compare_modal():
                     st.rerun()
 
     # 上部ユーティリティ行：違いのみ表示 ＋ 比較中〇案まとめ1ブックExcel出力
+    cur_ch_dlg = st.session_state.get("mock_proposal_meta", {}).get("channel", "direct")
     dc1, dc2 = st.columns([1.4, 1.2], vertical_alignment="center")
     with dc1:
         only_diff = st.checkbox("違いがある商品だけ表示", value=False, key="mock_dlg_only_diff")
@@ -2396,7 +2421,7 @@ def open_compare_modal():
         st.download_button(
             f"比較中 {len(metrics_list)}案まとめExcelを保存",
             icon=":material/download:",
-            data=build_multi_plan_excel_bytes(metrics_list, cur_comp),
+            data=build_multi_plan_excel_bytes(metrics_list, cur_comp, channel=cur_ch_dlg),
             file_name=f"OEM複数案比較提案書_{len(metrics_list)}案_{datetime.now().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary",
@@ -2412,7 +2437,7 @@ def open_compare_modal():
             horizontal=True,
             key="mock_dlg_mail_tone",
         )
-        subj_dlg, body_dlg = build_followup_email_texts(metrics_list, cur_comp, tone=tone_dlg)
+        subj_dlg, body_dlg = build_followup_email_texts(metrics_list, cur_comp, tone=tone_dlg, channel=cur_ch_dlg)
         st.caption("① 件名（右上のコピーアイコンで1クリックコピー）")
         st.code(subj_dlg, language="text")
         st.caption("② 本文（右上のコピーアイコンで1クリックコピー → 上のまとめExcelを添付して送信）")
@@ -2786,7 +2811,8 @@ with h_sv:
         cur_ws_hdr = "parts" if cur_ws_now == "parts" else "set"
         tk1, tk2 = st.tabs(["案件カルテ・条件", "保存・新規作成"])
         with tk1:
-            pn_in = st.text_input("案件名", value=st.session_state["mock_proposal_name"], key="hdr_prop_name_in")
+            pver = int(st.session_state.get("mock_prop_ver", 0))
+            pn_in = st.text_input("案件名", value=st.session_state["mock_proposal_name"], key=f"hdr_prop_name_in_{pver}")
             if pn_in.strip() and pn_in.strip() != st.session_state["mock_proposal_name"]:
                 st.session_state["mock_proposal_name"] = pn_in.strip()
             kc0, kc1, kc2 = st.columns([1.0, 1.0, 0.85])
@@ -2796,7 +2822,7 @@ with h_sv:
                     ["normal", "tender"],
                     index=0 if pmeta_hdr.get("proposal_type", "normal") == "normal" else 1,
                     format_func=lambda v: "通常法人" if v == "normal" else "入札・仕様指定",
-                    key="hdr_meta_ptype",
+                    key=f"hdr_meta_ptype_{pver}",
                 )
             with kc1:
                 ch_val = st.radio(
@@ -2804,28 +2830,28 @@ with h_sv:
                     ["direct", "wholesale"],
                     index=0 if pmeta_hdr["channel"] == "direct" else 1,
                     format_func=lambda v: "法人直販（単価）" if v == "direct" else "卸（下代＋上代）",
-                    key="hdr_meta_channel",
+                    key=f"hdr_meta_channel_{pver}",
                 )
             with kc2:
                 st_idx = STATUS_OPTIONS.index(pmeta_hdr["status"]) if pmeta_hdr["status"] in STATUS_OPTIONS else 0
-                st_val = st.selectbox("ステータス", STATUS_OPTIONS, index=st_idx, key="hdr_meta_status")
+                st_val = st.selectbox("ステータス", STATUS_OPTIONS, index=st_idx, key=f"hdr_meta_status_{pver}")
             kp1, kp2 = st.columns(2)
             with kp1:
-                ct_val = st.text_input("先方担当者名", value=pmeta_hdr["contact_name"], key="hdr_meta_contact")
+                ct_val = st.text_input("先方担当者名", value=pmeta_hdr["contact_name"], key=f"hdr_meta_contact_{pver}")
             with kp2:
-                du_val = st.text_input("希望納期", value=pmeta_hdr["delivery_due"], key="hdr_meta_due")
+                du_val = st.text_input("希望納期", value=pmeta_hdr["delivery_due"], key=f"hdr_meta_due_{pver}")
             purp_idx = PURPOSE_OPTIONS.index(pmeta_hdr["purpose"]) if pmeta_hdr["purpose"] in PURPOSE_OPTIONS else 0
-            purp_val = st.selectbox("導入目的（提案書・稟議書へ自動記載）", PURPOSE_OPTIONS, index=purp_idx, key="hdr_meta_purpose")
-            bg_val = st.text_input("先方予算上限・目安", value=pmeta_hdr["budget_cap"], placeholder="例：税込100万円以内 / 1人4,000円", key="hdr_meta_budget")
-            req_val = st.text_area("先方必須要件・見送り理由メモ（案件一覧で検索ヒット）", value=pmeta_hdr.get("req_memo", ""), height=62, placeholder="例：抗菌・消臭試験書必須／耐荷重150kg以上（120kgは見送り）", key="hdr_meta_req")
-            hm_val = st.text_area("商談メモ（提案書にも反映可）", value=pmeta_hdr["hearing_memo"], height=62, placeholder="例：A4書庫に収めたい／5年後の更新コストを抑えたい", key="hdr_meta_memo")
+            purp_val = st.selectbox("導入目的（提案書・稟議書へ自動記載）", PURPOSE_OPTIONS, index=purp_idx, key=f"hdr_meta_purpose_{pver}")
+            bg_val = st.text_input("先方予算上限・目安", value=pmeta_hdr["budget_cap"], placeholder="例：税込100万円以内 / 1人4,000円", key=f"hdr_meta_budget_{pver}")
+            req_val = st.text_area("先方必須要件・見送り理由メモ（案件一覧で検索ヒット）", value=pmeta_hdr.get("req_memo", ""), height=62, placeholder="例：抗菌・消臭試験書必須／耐荷重150kg以上（120kgは見送り）", key=f"hdr_meta_req_{pver}")
+            hm_val = st.text_area("商談メモ（提案書にも反映可）", value=pmeta_hdr["hearing_memo"], height=62, placeholder="例：A4書庫に収めたい／5年後の更新コストを抑えたい", key=f"hdr_meta_memo_{pver}")
 
             with st.expander("標準取引条件・A4提案書オプション（デフォルト自動適用）", expanded=False):
-                vd_val = st.number_input("御見積有効期限（日）", min_value=7, max_value=180, value=int(pmeta_hdr["valid_days"]), step=1, key="hdr_meta_vdays")
-                dn_val = st.text_input("納品・送料条件注記", value=pmeta_hdr["delivery_note"], key="hdr_meta_dnote")
-                vt_val = st.checkbox("A4提案書にロット別3段階単価表（100/300/500等）を載せる", value=bool(pmeta_hdr["show_volume_tiers"]), key="hdr_meta_vtiers")
-                ab_val = st.checkbox("名入れ・オリジナル帯対応可の注記を載せる", value=bool(pmeta_hdr["allow_branding"]), key="hdr_meta_brand")
-                as_val = st.checkbox("事前サンプル貸出可の注記を載せる", value=bool(pmeta_hdr["allow_sample"]), key="hdr_meta_sample")
+                vd_val = st.number_input("御見積有効期限（日）", min_value=7, max_value=180, value=int(pmeta_hdr["valid_days"]), step=1, key=f"hdr_meta_vdays_{pver}")
+                dn_val = st.text_input("納品・送料条件注記", value=pmeta_hdr["delivery_note"], key=f"hdr_meta_dnote_{pver}")
+                vt_val = st.checkbox("A4提案書にロット別3段階単価表（100/300/500等）を載せる", value=bool(pmeta_hdr["show_volume_tiers"]), key=f"hdr_meta_vtiers_{pver}")
+                ab_val = st.checkbox("名入れ・オリジナル帯対応可の注記を載せる", value=bool(pmeta_hdr["allow_branding"]), key=f"hdr_meta_brand_{pver}")
+                as_val = st.checkbox("事前サンプル貸出可の注記を載せる", value=bool(pmeta_hdr["allow_sample"]), key=f"hdr_meta_sample_{pver}")
 
             new_meta = {
                 "channel": ch_val,
@@ -2954,14 +2980,20 @@ def render_cockpit_fragment():
     # ------------------------------------------------------
     if not is_in:
         set_ids = [s["id"] for s in st.session_state["mock_sets"]]
-        sel_sid = st.segmented_control(
-            "ご提案プラン",
-            set_ids,
-            default=active_set["id"],
-            format_func=lambda sid: next((s["name"] for s in st.session_state["mock_sets"] if s["id"] == sid), sid),
-            label_visibility="collapsed",
-            key="mock_pub_plan_seg",
-        )
+        pt_top1, pt_top2 = st.columns([3.2, 0.85], vertical_alignment="center")
+        with pt_top1:
+            sel_sid = st.segmented_control(
+                "ご提案プラン",
+                set_ids,
+                default=active_set["id"],
+                format_func=lambda sid: next((s["name"] for s in st.session_state["mock_sets"] if s["id"] == sid), sid),
+                label_visibility="collapsed",
+                key="mock_pub_plan_seg",
+            )
+        with pt_top2:
+            if st.button("内容を編集する", icon=":material/edit:", use_container_width=True, key="pub_top_edit_btn"):
+                st.session_state["_mock_pending_internal"] = True
+                st.rerun()
         if sel_sid is None:
             _sync_active_set(active_set["id"])
             st.rerun(scope="fragment")
@@ -3106,11 +3138,12 @@ def render_cockpit_fragment():
             if st.button(f"{n_all_sets}案を見比べる", icon=":material/compare_arrows:", use_container_width=True, key="pub_open_cmp_btn", disabled=(n_all_sets < 2)):
                 open_compare_modal()
         with dl_pdf:
+            safe_pname_dl = _sanitize_fname_token(st.session_state["mock_proposal_name"])
             st.download_button(
                 "A4提案書 (PDF印刷用)",
                 icon=":material/picture_as_pdf:",
                 data=a4_html_bytes,
-                file_name=f"A4企画提案書_{st.session_state['mock_proposal_name']}_{datetime.now().strftime('%Y%m%d')}.html",
+                file_name=f"A4企画提案書_{safe_pname_dl}_{datetime.now().strftime('%Y%m%d')}.html",
                 mime="text/html",
                 type="primary",
                 use_container_width=True,
@@ -3121,8 +3154,8 @@ def render_cockpit_fragment():
                 st.download_button(
                     f"全{n_all_sets}案Excel",
                     icon=":material/download:",
-                    data=build_multi_plan_excel_bytes(all_pub_metrics, cur_comp),
-                    file_name=f"OEM提案書_{st.session_state['mock_proposal_name']}_{n_all_sets}案_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    data=build_multi_plan_excel_bytes(all_pub_metrics, cur_comp, channel=ch),
+                    file_name=f"OEM提案書_{safe_pname_dl}_{n_all_sets}案_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                 )
@@ -3130,8 +3163,8 @@ def render_cockpit_fragment():
                 st.download_button(
                     "企画提案書Excel",
                     icon=":material/download:",
-                    data=build_client_proposal_excel_bytes(active_set, m, cur_comp),
-                    file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    data=build_client_proposal_excel_bytes(active_set, m, cur_comp, channel=ch),
+                    file_name=f"OEM提案書_{_sanitize_fname_token(active_set['name'])}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                 )
@@ -3168,7 +3201,7 @@ def render_cockpit_fragment():
                         horizontal=True,
                         key="mock_pub_mail_tone",
                     )
-                    subj_p, body_p = build_followup_email_texts(target_mail_list, cur_comp, tone=tone_pub)
+                    subj_p, body_p = build_followup_email_texts(target_mail_list, cur_comp, tone=tone_pub, channel=ch)
                     st.caption("① 件名（1クリックコピー）")
                     st.code(subj_p, language="text")
                     st.caption("② 本文（1クリックコピー → 提出一式ZIPまたはA4提案書・Excelを添付）")
@@ -3202,11 +3235,15 @@ def render_cockpit_fragment():
                     else:
                         st.info("現在の構成品に社外提出OKの試験書ファイルはありません（A4提案書＋ExcelのみでZIP生成可能です）。")
 
-                    # ★ 遅延2ステップZIP生成（画面表示時は生成せず、ボタンを押した瞬間だけメモリ上でZIP作成！）
+                    # ★ 遅延2ステップZIP生成（会社・数量・カルテ・PDF差し替えまで完全ハッシュ連動！）
                     st.markdown("---")
+                    ev_sig_part = "|".join(
+                        f"{e['id']}:{e.get('updated_at','')}:{e.get('file_name','')}:{e.get('external_share_ok')}:{e.get('needs_recheck')}"
+                        for e in ev_share_ok
+                    )
                     zip_sig = hashlib.md5(
-                        f"{st.session_state['mock_proposal_name']}|{len(all_pub_metrics)}|{len(ev_share_ok)}|{st.session_state['mock_cart_ver']}".encode("utf-8")
-                    ).hexdigest()[:8]
+                        f"{_compute_proposal_sig()}|{st.session_state.get('mock_spec_ver', 0)}|{ev_sig_part}".encode("utf-8")
+                    ).hexdigest()[:10]
                     if st.button(
                         f"📦 提出一式ZIPを作成（A4提案書＋Excel＋社外OK試験書 {len(ev_share_ok)}件）",
                         type="primary",
@@ -3214,8 +3251,8 @@ def render_cockpit_fragment():
                         key=f"pub_build_zip_{zip_sig}",
                     ):
                         xl_bytes = (
-                            build_multi_plan_excel_bytes(all_pub_metrics, cur_comp)
-                            if n_all_sets >= 2 else build_client_proposal_excel_bytes(active_set, m, cur_comp)
+                            build_multi_plan_excel_bytes(all_pub_metrics, cur_comp, channel=ch)
+                            if n_all_sets >= 2 else build_client_proposal_excel_bytes(active_set, m, cur_comp, channel=ch)
                         )
                         xl_fn = f"比較提案書_{n_all_sets}案.xlsx" if n_all_sets >= 2 else "企画提案書.xlsx"
                         zbytes = _build_submission_zip_bytes(
@@ -3447,7 +3484,7 @@ def render_cockpit_fragment():
                 ev_all_shelf = _get_spec_evidence_list()
                 ev_ok_map = {}
                 for ev_i in ev_all_shelf:
-                    if ev_i.get("judge") == "◎":
+                    if ev_i.get("judge") == "◎" and not ev_i.get("needs_recheck", False):
                         ev_ok_map.setdefault(ev_i["sku"], set()).add(ev_i["field_key"])
 
                 q_tokens = [tok.lower() for tok in free_q.replace("　", " ").split() if tok.strip()]
@@ -4767,12 +4804,13 @@ def render_archive_workspace():
                 _open_proposal(rec, as_clone=True)
                 st.rerun()
         with ac3:
+            safe_r_nm = _sanitize_fname_token(rec["name"])
             if a4_bytes_r is not None:
                 st.download_button(
                     "A4提案書HTML",
                     icon=":material/picture_as_pdf:",
                     data=a4_bytes_r,
-                    file_name=f"A4企画提案書_{rec['name']}_{datetime.now().strftime('%Y%m%d')}.html",
+                    file_name=f"A4企画提案書_{safe_r_nm}_{datetime.now().strftime('%Y%m%d')}.html",
                     mime="text/html",
                     use_container_width=True,
                     key=f"arch_a4_{rec['id']}",
@@ -4783,7 +4821,7 @@ def render_archive_workspace():
                     "部材仕様Excel",
                     icon=":material/download:",
                     data=build_multi_bom_excel_bytes(bm_dl_list, comp_r),
-                    file_name=f"OEM部材仕様_{rec['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    file_name=f"OEM部材仕様_{safe_r_nm}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                     key=f"arch_bxl_{rec['id']}",
@@ -4800,6 +4838,9 @@ def render_archive_workspace():
             if new_st_r != st_lbl:
                 rec.setdefault("meta", dict(DEFAULT_PROPOSAL_META))["status"] = new_st_r
                 _save_json_temp(_MOCK_PROPOSALS_PATH, st.session_state["mock_proposals"])
+                if rec["id"] == st.session_state.get("mock_proposal_id"):
+                    st.session_state["mock_proposal_meta"]["status"] = new_st_r
+                    _bump_proposal_version()
                 st.session_state["mock_toast_msg"] = f"「{rec['name']}」を【{new_st_r}】へ更新しました"
                 st.rerun(scope="fragment")
         with ac5:
@@ -5041,7 +5082,7 @@ def render_spec_db_workspace():
         }
         for e in filt_ev
     ]
-    sig_sp = hashlib.md5(f"{sc_filter}|{jdg_filter}|{kw_spec}|{len(ed_rows)}|{sum(1 for x in ev_list if x.get('needs_recheck'))}|{sum(1 for x in ev_list if x.get('external_share_ok'))}".encode("utf-8")).hexdigest()[:8]
+    sig_sp = hashlib.md5(f"{st.session_state.get('mock_spec_ver', 0)}|{sc_filter}|{jdg_filter}|{kw_spec}|{len(ed_rows)}".encode("utf-8")).hexdigest()[:8]
     with st.form(f"spec_db_edit_form_{sig_sp}", border=False):
         ed_sp_df = st.data_editor(
             pd.DataFrame(ed_rows),
