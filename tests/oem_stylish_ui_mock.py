@@ -663,6 +663,386 @@ st.session_state.setdefault("mock_picker_ver", 0)
 st.session_state.setdefault("mock_cart_ver", 0)
 st.session_state.setdefault("mock_picker_mode", "search")  # "search" | "natural"
 st.session_state.setdefault("mock_toast_msg", "")
+st.session_state.setdefault("mock_workspace", "set")  # "set" | "parts"
+
+# ==========================================================
+# 3B. 部材見積（BOM）ダミーマスター・計算・Excel・メールロジック
+# ==========================================================
+PART_CATEGORIES = [
+    ("coagulant", "凝固剤"),
+    ("bag", "処理袋"),
+    ("odor_bag", "防臭外袋"),
+    ("glove", "手袋"),
+    ("box", "化粧箱"),
+    ("manual", "取説"),
+    ("label", "シール"),
+    ("labor", "加工工賃"),
+    ("logistics", "物流費"),
+]
+PART_CAT_META = dict(PART_CATEGORIES)
+SCALE_LABELS = {"per_use": "回数連動", "per_10": "10回毎", "fixed": "固定"}
+
+DUMMY_PARTS = [
+    {"id": "P-CG-A", "cat": "coagulant", "name": "凝固剤A（国産・10年高品質）", "unit_cost": 22.0, "unit": "袋", "scale_mode": "per_use", "spec": "抗菌消臭・10年長期保存"},
+    {"id": "P-CG-B", "cat": "coagulant", "name": "凝固剤B（標準・10年保存）", "unit_cost": 16.0, "unit": "袋", "scale_mode": "per_use", "spec": "標準吸水・10年保存"},
+    {"id": "P-CG-C", "cat": "coagulant", "name": "凝固剤C（コスパ・7年保存）", "unit_cost": 12.0, "unit": "袋", "scale_mode": "per_use", "spec": "低単価・7年保存"},
+    {"id": "P-BG-A", "cat": "bag", "name": "処理袋A（厚手0.04mm黒）", "unit_cost": 12.0, "unit": "枚", "scale_mode": "per_use", "spec": "破れにくい厚手・透け防止黒"},
+    {"id": "P-BG-B", "cat": "bag", "name": "処理袋B（標準0.03mm黒）", "unit_cost": 8.5, "unit": "枚", "scale_mode": "per_use", "spec": "標準仕様・黒色ポリ袋"},
+    {"id": "P-BG-C", "cat": "bag", "name": "処理袋C（薄手0.025mm）", "unit_cost": 6.5, "unit": "枚", "scale_mode": "per_use", "spec": "コスト重視仕様"},
+    {"id": "P-OD-A", "cat": "odor_bag", "name": "防臭外袋A（高機能防臭）", "unit_cost": 24.0, "unit": "枚", "scale_mode": "per_10", "spec": "10回分をまとめて強力防臭"},
+    {"id": "P-OD-B", "cat": "odor_bag", "name": "防臭外袋B（標準防臭）", "unit_cost": 14.0, "unit": "枚", "scale_mode": "per_10", "spec": "標準防臭チャック袋"},
+    {"id": "P-GL-A", "cat": "glove", "name": "使い捨てポリ手袋（10双）", "unit_cost": 35.0, "unit": "組", "scale_mode": "fixed", "spec": "衛生用ディスポ手袋"},
+    {"id": "P-BX-A", "cat": "box", "name": "フルカラー化粧箱（A4備蓄型）", "unit_cost": 145.0, "unit": "箱", "scale_mode": "fixed", "spec": "本棚収納OK・オリジナル印刷対応"},
+    {"id": "P-BX-B", "cat": "box", "name": "2色印刷クラフト化粧箱", "unit_cost": 95.0, "unit": "箱", "scale_mode": "fixed", "spec": "法人向けシンプルデザイン"},
+    {"id": "P-BX-C", "cat": "box", "name": "白無地ダンボール箱", "unit_cost": 65.0, "unit": "箱", "scale_mode": "fixed", "spec": "コスト重視・ラベル貼付向け"},
+    {"id": "P-MN-A", "cat": "manual", "name": "カラーイラスト取扱説明書", "unit_cost": 18.0, "unit": "枚", "scale_mode": "fixed", "spec": "図解入りで迷わず使える"},
+    {"id": "P-MN-B", "cat": "manual", "name": "モノクロ取扱説明書", "unit_cost": 7.0, "unit": "枚", "scale_mode": "fixed", "spec": "簡易モノクロ印刷"},
+    {"id": "P-LB-A", "cat": "label", "name": "JAN・名入れシール", "unit_cost": 9.0, "unit": "枚", "scale_mode": "fixed", "spec": "JAN・社名表記ラベル"},
+    {"id": "P-LB-50", "cat": "labor", "name": "セット封入工賃（50回相当）", "unit_cost": 130.0, "unit": "式", "scale_mode": "fixed", "spec": "袋詰め・検品・箱入作業"},
+    {"id": "P-LB-100", "cat": "labor", "name": "セット封入工賃（100回相当）", "unit_cost": 190.0, "unit": "式", "scale_mode": "fixed", "spec": "大口封入・検品作業"},
+    {"id": "P-LG-A", "cat": "logistics", "name": "国内検品・納品物流費", "unit_cost": 110.0, "unit": "式", "scale_mode": "fixed", "spec": "倉庫検品・出荷送料按分"},
+]
+
+DEFAULT_BOM_PLANS = [
+    {
+        "id": "BOM-A",
+        "name": "A案：防災トイレ50回 高品質",
+        "use_count": 50,
+        "price_mode": "margin_auto",
+        "sell_price": 3600,
+        "target_margin": 35,
+        "lot_qty": 500,
+        "memo": "国産10年凝固剤＋厚手処理袋＋A4カラー箱のプレミアム仕様",
+        "lines": [
+            {"part_id": "P-CG-A", "qty_override": None},
+            {"part_id": "P-BG-A", "qty_override": None},
+            {"part_id": "P-OD-A", "qty_override": None},
+            {"part_id": "P-GL-A", "qty_override": None},
+            {"part_id": "P-BX-A", "qty_override": None},
+            {"part_id": "P-MN-A", "qty_override": None},
+            {"part_id": "P-LB-A", "qty_override": None},
+            {"part_id": "P-LB-50", "qty_override": None},
+            {"part_id": "P-LG-A", "qty_override": None},
+        ],
+    },
+    {
+        "id": "BOM-B",
+        "name": "B案：防災トイレ50回 コスパ",
+        "use_count": 50,
+        "price_mode": "margin_auto",
+        "sell_price": 2650,
+        "target_margin": 35,
+        "lot_qty": 500,
+        "memo": "標準10年凝固剤＋白無地箱で価格競争力を高めた定番OEM仕様",
+        "lines": [
+            {"part_id": "P-CG-B", "qty_override": None},
+            {"part_id": "P-BG-B", "qty_override": None},
+            {"part_id": "P-OD-B", "qty_override": None},
+            {"part_id": "P-BX-C", "qty_override": None},
+            {"part_id": "P-MN-B", "qty_override": None},
+            {"part_id": "P-LB-A", "qty_override": None},
+            {"part_id": "P-LB-50", "qty_override": None},
+            {"part_id": "P-LG-A", "qty_override": None},
+        ],
+    },
+    {
+        "id": "BOM-C",
+        "name": "C案：防災トイレ100回 法人備蓄",
+        "use_count": 100,
+        "price_mode": "margin_auto",
+        "sell_price": 4600,
+        "target_margin": 35,
+        "lot_qty": 300,
+        "memo": "オフィス・自治体向けの大容量100回備蓄モデル",
+        "lines": [
+            {"part_id": "P-CG-B", "qty_override": None},
+            {"part_id": "P-BG-B", "qty_override": None},
+            {"part_id": "P-OD-B", "qty_override": None},
+            {"part_id": "P-BX-B", "qty_override": None},
+            {"part_id": "P-MN-A", "qty_override": None},
+            {"part_id": "P-LB-A", "qty_override": None},
+            {"part_id": "P-LB-100", "qty_override": None},
+            {"part_id": "P-LG-A", "qty_override": None},
+        ],
+    },
+]
+
+if "mock_parts" not in st.session_state:
+    st.session_state["mock_parts"] = [dict(p) for p in DUMMY_PARTS]
+if "mock_bom_plans" not in st.session_state:
+    st.session_state["mock_bom_plans"] = [{**p, "lines": [dict(x) for x in p["lines"]]} for p in DEFAULT_BOM_PLANS]
+st.session_state.setdefault("mock_bom_active_id", "BOM-A")
+st.session_state.setdefault("mock_bom_ver", 0)
+st.session_state.setdefault("mock_bom_picker_ver", 0)
+
+
+def _get_parts_map():
+    return {p["id"]: p for p in st.session_state["mock_parts"]}
+
+
+def _get_active_bom():
+    for p in st.session_state["mock_bom_plans"]:
+        if p["id"] == st.session_state["mock_bom_active_id"]:
+            return p
+    st.session_state["mock_bom_active_id"] = st.session_state["mock_bom_plans"][0]["id"]
+    return st.session_state["mock_bom_plans"][0]
+
+
+def _sync_active_bom(new_bid):
+    st.session_state["mock_bom_active_id"] = new_bid
+    st.session_state["_mock_pending_bom_id"] = new_bid
+    st.session_state["mock_bom_ver"] += 1
+
+
+def _resolve_part_qty(part_info, use_count, qty_override):
+    if qty_override is not None:
+        return max(0, int(qty_override)), True
+    sm = part_info.get("scale_mode", "fixed")
+    if sm == "per_use":
+        return max(1, int(use_count)), False
+    if sm == "per_10":
+        return max(1, int((int(use_count) + 9) // 10)), False
+    return 1, False
+
+
+def calc_bom_metrics(plan_obj, parts_map):
+    uses = max(1, int(plan_obj.get("use_count", 50) or 50))
+    lot = max(1, int(plan_obj.get("lot_qty", 500) or 500))
+    t_mgn = min(80, max(5, int(plan_obj.get("target_margin", 35) or 35)))
+    details = []
+    unit_cost_total = 0.0
+    for idx_l, ln in enumerate(plan_obj.get("lines", [])):
+        pinfo = parts_map.get(ln["part_id"])
+        if not pinfo:
+            continue
+        q, is_ov = _resolve_part_qty(pinfo, uses, ln.get("qty_override"))
+        sub = round(float(pinfo["unit_cost"]) * q, 1)
+        unit_cost_total += sub
+        details.append({
+            **pinfo,
+            "line_idx": idx_l,
+            "part_id": pinfo["id"],
+            "cat_label": PART_CAT_META.get(pinfo["cat"], "その他"),
+            "qty": q,
+            "is_override": is_ov,
+            "sub_cost": sub,
+        })
+    unit_cost_total = round(unit_cost_total, 1)
+    unit_cost_int = int(round(unit_cost_total))
+    rec_sell = int(round((unit_cost_total / (1.0 - t_mgn / 100.0)) / 10.0) * 10) if unit_cost_total > 0 else 0
+    pmode = plan_obj.get("price_mode", "margin_auto")
+    sell_price = rec_sell if pmode == "margin_auto" else int(plan_obj.get("sell_price", rec_sell) or 0)
+    profit = sell_price - unit_cost_total
+    profit_int = int(round(profit))
+    mgn_pct = round(profit / sell_price * 100.0, 1) if sell_price > 0 else 0.0
+    return {
+        "parts_detail": details,
+        "use_count": uses,
+        "lot_qty": lot,
+        "target_margin": t_mgn,
+        "unit_cost_total": unit_cost_total,
+        "unit_cost_int": unit_cost_int,
+        "cost_per_use": round(unit_cost_total / uses, 1),
+        "recommended_sell_price": rec_sell,
+        "sell_price": sell_price,
+        "sell_per_use": round(sell_price / uses, 1),
+        "profit_int": profit_int,
+        "margin_pct": mgn_pct,
+        "lot_sales_total": sell_price * lot,
+        "lot_cost_total": int(round(unit_cost_total * lot)),
+        "lot_profit_total": int(round(profit * lot)),
+    }
+
+
+def simulate_bom_swap_delta(plan_obj, parts_map, line_idx, new_part_id):
+    cur_m = calc_bom_metrics(plan_obj, parts_map)
+    alt_lines = [dict(x) for x in plan_obj.get("lines", [])]
+    if 0 <= line_idx < len(alt_lines):
+        alt_lines[line_idx]["part_id"] = new_part_id
+        alt_lines[line_idx]["qty_override"] = None
+    alt_m = calc_bom_metrics({**plan_obj, "lines": alt_lines}, parts_map)
+    return round(alt_m["unit_cost_total"] - cur_m["unit_cost_total"], 1)
+
+
+def build_bom_excel_bytes(plan_obj, bm, company_obj):
+    """部材見積・社外提出用仕様提案書Excel（部材仕入単価・原価・工賃・物流費完全カット）"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "OEM部材仕様書"
+    f_title = Font(name="Yu Gothic", size=14, bold=True, color="FFFFFF")
+    f_hdr = Font(name="Yu Gothic", size=10, bold=True, color="0F172A")
+    f_body = Font(name="Yu Gothic", size=10, color="1E293B")
+    f_price = Font(name="Yu Gothic", size=13, bold=True, color="0F766E")
+    fill_top = PatternFill("solid", fgColor="0F766E")
+    fill_hdr = PatternFill("solid", fgColor="F1F5F9")
+    thin = Side(style="thin", color="CBD5E1")
+    bd = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.merge_cells("A1:E1")
+    pref = f"{company_obj['name']} 様向け " if company_obj["id"] != "STD" else ""
+    ws["A1"] = f"{pref}オリジナルOEM 仕様ご提案書（{plan_obj['name']}）"
+    ws["A1"].font = f_title
+    ws["A1"].fill = fill_top
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 30
+
+    ws["A3"] = "ご提供下代（1個・税別）"
+    ws["A3"].font = f_hdr
+    ws["B3"] = f"¥{bm['sell_price']:,}（1回あたり 約¥{bm['sell_per_use']:,.1f}）"
+    ws["B3"].font = f_price
+    ws.merge_cells("B3:C3")
+    ws["D3"] = "想定ロット"
+    ws["D3"].font = f_hdr
+    ws["E3"] = f"{bm['lot_qty']:,}個（合計 ¥{bm['lot_sales_total']:,}）"
+    ws["E3"].font = f_body
+
+    for ci, h in enumerate(["No.", "区分", "採用仕様", "入数", "特徴・仕様"], 1):
+        c = ws.cell(row=5, column=ci, value=h)
+        c.font = f_hdr
+        c.fill = fill_hdr
+        c.border = bd
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    pub_parts = [x for x in bm["parts_detail"] if x["cat"] not in ("labor", "logistics")]
+    for idx, pt in enumerate(pub_parts, 1):
+        rr = 5 + idx
+        for ci, v in enumerate([idx, pt["cat_label"], pt["name"], f"{pt['qty']:,}{pt['unit']}", pt["spec"]], 1):
+            c = ws.cell(row=rr, column=ci, value=v)
+            c.font = f_body
+            c.border = bd
+            c.alignment = Alignment(horizontal="center" if ci in (1, 2, 4) else "left", vertical="center")
+
+    for col_l, w in [("A", 6), ("B", 14), ("C", 34), ("D", 12), ("E", 36)]:
+        ws.column_dimensions[col_l].width = w
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def build_multi_bom_excel_bytes(bom_metrics_list, company_obj):
+    """部材A/B/C複数案まとめ1ブックExcel（原価・仕入単価・工賃・物流費完全カット）"""
+    wb = openpyxl.Workbook()
+    f_title = Font(name="Yu Gothic", size=14, bold=True, color="FFFFFF")
+    f_hdr = Font(name="Yu Gothic", size=10, bold=True, color="0F172A")
+    f_body = Font(name="Yu Gothic", size=10, color="1E293B")
+    f_price = Font(name="Yu Gothic", size=12, bold=True, color="0F766E")
+    fill_top = PatternFill("solid", fgColor="0F766E")
+    fill_hdr = PatternFill("solid", fgColor="F1F5F9")
+    thin = Side(style="thin", color="CBD5E1")
+    bd = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws0 = wb.active
+    ws0.title = "仕様比較一覧"
+    last_col = max(4, 1 + len(bom_metrics_list))
+    ws0.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
+    pref = f"{company_obj['name']} 様向け " if company_obj["id"] != "STD" else ""
+    ws0.cell(row=1, column=1, value=f"{pref}オリジナルOEM 仕様比較ご提案書（全{len(bom_metrics_list)}案）")
+    ws0.cell(row=1, column=1).font = f_title
+    ws0.cell(row=1, column=1).fill = fill_top
+    ws0.cell(row=1, column=1).alignment = Alignment(horizontal="center", vertical="center")
+    ws0.row_dimensions[1].height = 30
+
+    ws0.cell(row=3, column=1, value="項目").font = f_hdr
+    ws0.cell(row=3, column=1).fill = fill_hdr
+    ws0.cell(row=3, column=1).border = bd
+    for idx_m, (po, _pm) in enumerate(bom_metrics_list):
+        c = ws0.cell(row=3, column=2 + idx_m, value=po["name"])
+        c.font = f_hdr
+        c.fill = fill_hdr
+        c.border = bd
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    ov = [
+        ("ご提供下代（1個・税別）", lambda po, pm: f"¥{pm['sell_price']:,}"),
+        ("1回あたり単価目安", lambda po, pm: f"約¥{pm['sell_per_use']:,.1f}（{pm['use_count']}回分）"),
+        ("想定ロット合計", lambda po, pm: f"{pm['lot_qty']:,}個 計¥{pm['lot_sales_total']:,}"),
+    ]
+    for r_i, (lbl, fn) in enumerate(ov):
+        rr = 4 + r_i
+        ws0.cell(row=rr, column=1, value=lbl).font = f_hdr
+        ws0.cell(row=rr, column=1).border = bd
+        for idx_m, (po, pm) in enumerate(bom_metrics_list):
+            c = ws0.cell(row=rr, column=2 + idx_m, value=fn(po, pm))
+            c.font = f_price if r_i == 0 else f_body
+            c.border = bd
+            c.alignment = Alignment(horizontal="center", vertical="center")
+
+    pub_cats = [c for c in PART_CATEGORIES if c[0] not in ("labor", "logistics")]
+    for r_i, (ck, clbl) in enumerate(pub_cats):
+        rr = 8 + r_i
+        ws0.cell(row=rr, column=1, value=clbl).font = f_hdr
+        ws0.cell(row=rr, column=1).fill = fill_hdr
+        ws0.cell(row=rr, column=1).border = bd
+        for idx_m, (_po, pm) in enumerate(bom_metrics_list):
+            hits = [x for x in pm["parts_detail"] if x["cat"] == ck]
+            txt = " ＋ ".join(f"{x['name']} ×{x['qty']}" for x in hits) if hits else "—"
+            c = ws0.cell(row=rr, column=2 + idx_m, value=txt)
+            c.font = f_body
+            c.border = bd
+
+    ws0.column_dimensions["A"].width = 22
+    for idx_m in range(len(bom_metrics_list)):
+        ws0.column_dimensions[openpyxl.utils.get_column_letter(2 + idx_m)].width = 30
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def build_bom_followup_email(bom_metrics_list, company_obj, tone="formal"):
+    """部材見積用フォローメール生成（原価・工賃・物流費完全除外）"""
+    comp_nm = company_obj["name"] if company_obj["id"] != "STD" else "〇〇株式会社"
+    is_multi = len(bom_metrics_list) >= 2
+    if tone == "followup":
+        subj = f"【お礼・OEM仕様ご提案】オリジナル防災トイレ {'比較' + str(len(bom_metrics_list)) + '案' if is_multi else bom_metrics_list[0][0]['name']} のご案内（{comp_nm} 様）"
+        lead = f"{comp_nm}\nご担当者様\n\nいつも大変お世話になっております。\n本日はお打ち合わせのお時間をいただき誠にありがとうございました。\n\nご相談いただきましたオリジナル仕様につきまして、下記の通りお見積・仕様案をまとめました。添付Excelもあわせてご確認ください。"
+    else:
+        subj = f"【OEM仕様ご提案】オリジナル防災トイレ {'比較' + str(len(bom_metrics_list)) + '案' if is_multi else bom_metrics_list[0][0]['name']} ご提案書（{comp_nm} 様）"
+        lead = f"{comp_nm}\nご担当者様\n\nいつも大変お世話になっております。\nご要望に合わせて部材構成を最適化したオリジナルOEM仕様をご提案申し上げます。詳細は添付Excelもご確認ください。"
+
+    blocks = []
+    for po, pm in bom_metrics_list:
+        pub_list = [x for x in pm["parts_detail"] if x["cat"] not in ("labor", "logistics")]
+        pub_specs = " ／ ".join(f"{x['name'].split('（')[0]}×{x['qty']}" for x in pub_list[:5])
+        blocks.append(
+            f"■ {po['name']}（{pm['use_count']}回分）\n"
+            f"　・ご提供下代：¥{pm['sell_price']:,}（1個・税別 ／ 1回あたり約¥{pm['sell_per_use']:,.1f}）\n"
+            f"　・想定ロット：{pm['lot_qty']:,}個 合計 ¥{pm['lot_sales_total']:,}（税別）\n"
+            f"　・主な仕様　：{pub_specs}"
+        )
+    closing = "\n\n凝固剤・処理袋・化粧箱のグレード調整や回数変更（30回／50回／100回等）もすぐ再試算可能です。\nご検討のほどよろしくお願い申し上げます。"
+    return subj, lead + "\n\n" + "\n\n".join(blocks) + closing
+
+
+def _register_bom_to_set_catalog(plan_obj, bm, also_add_to_set=False):
+    sku = f"BOM-{plan_obj['id']}"
+    new_it = {
+        "sku": sku,
+        "name": f"{plan_obj['name']}（部材自作）",
+        "cat": "hygiene",
+        "cost": int(bm["unit_cost_int"]),
+        "std_price": int(bm["sell_price"]),
+        "stock": None,
+        "has_expiry": True,
+        "shelf_life_months": 120,
+        "tax_rate": 10,
+        "is_core": True,
+        "is_temp": True,
+        "note": f"部材BOM試算（{bm['use_count']}回分・別途製造手配）",
+    }
+    clist = st.session_state["mock_custom_catalog"]
+    replaced = False
+    for i, ex in enumerate(clist):
+        if ex["sku"] == sku:
+            clist[i] = new_it
+            replaced = True
+            break
+    if not replaced:
+        clist.append(new_it)
+    if also_add_to_set:
+        _add_sku_to_set(_get_active_set(), sku, 1)
+        st.session_state["mock_cart_ver"] += 1
+    return new_it
 
 
 def _get_active_set():
@@ -886,6 +1266,114 @@ def open_compare_modal():
         st.dataframe(pub_df, use_container_width=True, hide_index=True)
 
 
+@st.dialog("部材見積 A案・B案・C案 見比べ", width="large")
+def open_bom_compare_modal():
+    is_in = bool(st.session_state["mock_internal_mode"])
+    cur_comp = COMPANY_MAP[st.session_state["mock_company_id"]]
+    pmap = _get_parts_map()
+    all_plans = st.session_state["mock_bom_plans"]
+
+    pick_ids = st.multiselect(
+        "比較する部材案を選択（2〜4案）",
+        [p["id"] for p in all_plans],
+        default=[p["id"] for p in all_plans[:3]],
+        format_func=lambda pid: next((p["name"] for p in all_plans if p["id"] == pid), pid),
+        key="mock_bom_dlg_pick",
+    )
+    picked = [p for p in all_plans if p["id"] in pick_ids]
+    if len(picked) < 2:
+        st.info("比較したい部材案を2つ以上選んでください。")
+        return
+
+    bm_list = [(po, calc_bom_metrics(po, pmap)) for po in picked]
+    base_bm = bm_list[0][1]
+    cols = st.columns(len(bm_list))
+    for i_m, (po, pm) in enumerate(bm_list):
+        ds = pm["sell_price"] - base_bm["sell_price"]
+        dc = round(pm["unit_cost_total"] - base_bm["unit_cost_total"], 1)
+        diff_pill = (
+            '<span style="background:#f1f5f9; color:#334155; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;">基準案</span>'
+            if i_m == 0
+            else f'<span style="background:{"#fef2f2" if ds > 0 else "#ecfdf5"}; color:{"#b91c1c" if ds > 0 else "#065f46"}; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;">基準比 {"+" if ds > 0 else ""}¥{ds:,}</span>'
+        )
+        is_act = (po["id"] == st.session_state["mock_bom_active_id"])
+        bd_col = "#2563eb" if (is_act and is_in) else ("#0f766e" if is_act else "#e2e8f0")
+        in_html = ""
+        if is_in:
+            mc = "#15803d" if pm["margin_pct"] >= pm["target_margin"] else "#dc2626"
+            in_html = (
+                f'<div style="font-size:12px; color:#475569; margin-top:4px; font-variant-numeric:tabular-nums;">'
+                f'1個原価 ¥{pm["unit_cost_total"]:,.1f}（基準比 {"+" if dc > 0 else ""}¥{dc:,.1f}）</div>'
+                f'<div style="font-size:12.5px; font-weight:800; color:{mc};">粗利 ¥{pm["profit_int"]:,}（{pm["margin_pct"]:.1f}%）</div>'
+                f'<div style="font-size:11px; color:#64748b;">ロット{pm["lot_qty"]:,}個 粗利 ¥{pm["lot_profit_total"]:,}</div>'
+            )
+        with cols[i_m]:
+            st.markdown(
+                f'<div style="background:#ffffff; border:2px solid {bd_col}; border-radius:12px; padding:12px 14px; margin-bottom:8px;">'
+                f'<div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">'
+                f'<span style="font-size:13px; font-weight:800; color:#0f172a;">{_html.escape(po["name"])}</span>{diff_pill}</div>'
+                f'<div style="font-size:22px; font-weight:900; color:{"#0f172a" if is_in else "#0f766e"}; margin:4px 0; font-variant-numeric:tabular-nums;">'
+                f'¥{pm["sell_price"]:,} <span style="font-size:11px; color:#64748b;">({pm["use_count"]}回・1回約¥{pm["sell_per_use"]:,.1f})</span></div>'
+                f'{in_html}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            if is_in:
+                if st.button("この案を編集", icon=":material/edit:", key=f"bom_dlg_ed_{po['id']}", type="primary" if is_act else "secondary", use_container_width=True):
+                    _sync_active_bom(po["id"])
+                    st.rerun()
+
+    dc1, dc2 = st.columns([1.4, 1.2], vertical_alignment="center")
+    with dc1:
+        only_diff_b = st.checkbox("違いがある部材区分だけ表示", value=False, key="mock_bom_dlg_diff")
+    with dc2:
+        st.download_button(
+            f"比較中 {len(bm_list)}案まとめ仕様Excelを保存",
+            icon=":material/download:",
+            data=build_multi_bom_excel_bytes(bm_list, cur_comp),
+            file_name=f"OEM部材仕様比較_{len(bm_list)}案_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+            key="mock_bom_dlg_xlsx",
+        )
+
+    with st.expander(f"比較中 {len(bm_list)}案のフォローメール文面を作成（コピー用）", icon=":material/mail:", expanded=False):
+        tb = st.radio(
+            "メールのトーン",
+            ["formal", "followup"],
+            format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・スピード確認",
+            horizontal=True,
+            key="mock_bom_dlg_mtone",
+        )
+        sb, bb = build_bom_followup_email(bm_list, cur_comp, tone=tb)
+        st.caption("① 件名（1クリックコピー）")
+        st.code(sb, language="text")
+        st.caption("② 本文（1クリックコピー → 上のまとめExcel添付）")
+        st.code(bb, language="text")
+
+    cats_show = PART_CATEGORIES if is_in else [c for c in PART_CATEGORIES if c[0] not in ("labor", "logistics")]
+    rows = []
+    for ck, clbl in cats_show:
+        r = {"部材区分": clbl}
+        vals = []
+        for po, pm in bm_list:
+            hits = [x for x in pm["parts_detail"] if x["cat"] == ck]
+            if is_in:
+                txt = " ＋ ".join(f"{x['name'].split('（')[0]} ¥{x['unit_cost']:g}×{x['qty']}=¥{x['sub_cost']:,.0f}" for x in hits) if hits else "—"
+            else:
+                txt = " ＋ ".join(f"{x['name']} ×{x['qty']}" for x in hits) if hits else "—"
+            vals.append(txt)
+            r[po["name"][:14]] = txt
+        if only_diff_b and len(set(vals)) <= 1:
+            continue
+        rows.append(r)
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("選択した案の採用部材はすべて同じです。")
+
+
 # ==========================================================
 # 5. SaaS クリーンCSS ＆ 3pxトップライン＋白ヘッダー（ナビ本体）
 # ==========================================================
@@ -958,21 +1446,41 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 1行スリム白ヘッダー（会社選択・モード切替・見比べモーダル）
-h1, h2, h3, h4 = st.columns([2.2, 1.8, 0.9, 1.15], vertical_alignment="center")
+# 1行スリム白ヘッダー（タイトル・ワークスペース切替・会社選択・見比べ・モード切替）
+pend_ws = st.session_state.pop("_mock_pending_ws", None)
+if pend_ws is not None:
+    st.session_state["mock_workspace"] = pend_ws
+    st.session_state["mock_ws_seg"] = pend_ws
+
+h1, h_ws, h2, h3, h4 = st.columns([1.85, 1.35, 1.55, 0.85, 1.1], vertical_alignment="center")
 with h1:
     badge_bg = "#f1f5f9" if is_internal else "#ecfdf5"
     badge_tx = "#1e293b" if is_internal else "#065f46"
     badge_bd = "#cbd5e1" if is_internal else "#6ee7b7"
     badge_lbl = "社内編集モード" if is_internal else "ご提案モード"
     st.markdown(
-        f'<div style="display:flex; align-items:center; gap:10px; padding:2px 0;">'
-        f'<span style="font-size:18px; font-weight:900; color:#0f172a; letter-spacing:-0.01em;">OEM 防災セットパズル</span>'
+        f'<div style="display:flex; align-items:center; gap:8px; padding:2px 0;">'
+        f'<span style="font-size:17px; font-weight:900; color:#0f172a; letter-spacing:-0.01em;">OEMパズル</span>'
         f'<span style="background:{badge_bg}; color:{badge_tx}; border:1px solid {badge_bd}; '
-        f'padding:2px 10px; border-radius:999px; font-size:11.5px; font-weight:700;">{badge_lbl}</span>'
+        f'padding:2px 9px; border-radius:999px; font-size:11px; font-weight:700;">{badge_lbl}</span>'
         f'</div>',
         unsafe_allow_html=True,
     )
+with h_ws:
+    ws_sel = st.segmented_control(
+        "モード",
+        ["set", "parts"],
+        default=st.session_state["mock_workspace"],
+        format_func=lambda v: "セット組み" if v == "set" else "部材見積(BOM)",
+        label_visibility="collapsed",
+        key="mock_ws_seg",
+    )
+    if ws_sel is None:
+        st.session_state["_mock_pending_ws"] = st.session_state["mock_workspace"]
+        st.rerun()
+    elif ws_sel != st.session_state["mock_workspace"]:
+        st.session_state["mock_workspace"] = ws_sel
+        st.rerun()
 with h2:
     comp_ids = [c["id"] for c in DUMMY_COMPANIES]
     c_idx = comp_ids.index(st.session_state["mock_company_id"]) if st.session_state["mock_company_id"] in comp_ids else 0
@@ -990,7 +1498,10 @@ with h2:
     st.session_state["mock_company_id"] = sel_cid
 with h3:
     if st.button("見比べ", icon=":material/compare_arrows:", use_container_width=True, key="mock_open_cmp_btn"):
-        open_compare_modal()
+        if st.session_state["mock_workspace"] == "parts":
+            open_bom_compare_modal()
+        else:
+            open_compare_modal()
 with h4:
     new_in = st.toggle(
         "社内編集モード",
@@ -1633,4 +2144,433 @@ def render_cockpit_fragment():
                     st.code(est_line, language="text")
 
 
-render_cockpit_fragment()
+# ==========================================================
+# 7. 部材見積（BOM組み合わせ）コックピット（同じ白いKPIバー＋左右2ペイン！）
+# ==========================================================
+@st.fragment
+def render_bom_cockpit_fragment():
+    pend_bid = st.session_state.pop("_mock_pending_bom_id", None)
+    if pend_bid is not None:
+        st.session_state["mock_bom_active_id"] = pend_bid
+        st.session_state["mock_bom_in_seg"] = pend_bid
+        st.session_state["mock_bom_pub_seg"] = pend_bid
+
+    is_in = bool(st.session_state["mock_internal_mode"])
+    cur_comp = COMPANY_MAP[st.session_state["mock_company_id"]]
+    parts_list = st.session_state["mock_parts"]
+    pmap = _get_parts_map()
+    plan = _get_active_bom()
+
+    if st.session_state.get("mock_toast_msg"):
+        st.toast(st.session_state["mock_toast_msg"], icon=":material/check_circle:")
+        st.session_state["mock_toast_msg"] = ""
+
+    # ------------------------------------------------------
+    # A. 部材見積：お客様ご提案モード（仕入単価・原価・工賃・物流費完全カット）
+    # ------------------------------------------------------
+    if not is_in:
+        pids = [p["id"] for p in st.session_state["mock_bom_plans"]]
+        sel_pid = st.segmented_control(
+            "ご提案仕様",
+            pids,
+            default=plan["id"],
+            format_func=lambda pid: next((p["name"] for p in st.session_state["mock_bom_plans"] if p["id"] == pid), pid),
+            label_visibility="collapsed",
+            key="mock_bom_pub_seg",
+        )
+        if sel_pid is None:
+            _sync_active_bom(plan["id"])
+            st.rerun(scope="fragment")
+        elif sel_pid != plan["id"]:
+            _sync_active_bom(sel_pid)
+            st.rerun(scope="fragment")
+
+        plan = _get_active_bom()
+        bm = calc_bom_metrics(plan, pmap)
+        comp_hdr = (
+            f'<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">{_html.escape(cur_comp["name"])} 様 オリジナルOEM仕様ご提案</div>'
+            if cur_comp["id"] != "STD" else '<div style="font-size:12px; font-weight:700; color:#0f766e; margin-bottom:2px;">オリジナルOEM仕様ご提案（ダミー部材試算）</div>'
+        )
+        st.markdown(
+            f'<div class="saas-card" style="padding:18px 22px; margin:8px 0 14px 0; border-left:4px solid #0f766e;">'
+            f'<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:12px;">'
+            f'<div>'
+            f'{comp_hdr}'
+            f'<div style="font-size:21px; font-weight:900; color:#0f172a;">{_html.escape(plan["name"])}</div>'
+            f'<div style="margin-top:8px; font-size:12.5px; color:#475569;">回数仕様：<b>{bm["use_count"]}回分</b> ｜ 想定製造ロット：<b>{bm["lot_qty"]:,}個</b></div>'
+            f'<div style="font-size:12px; color:#64748b; margin-top:4px;">{_html.escape(plan.get("memo", ""))}</div>'
+            f'</div>'
+            f'<div style="text-align:right; background:#f0fdfa; border:1px solid #99f6e4; border-radius:12px; padding:10px 18px; font-variant-numeric:tabular-nums;">'
+            f'<div style="font-size:11px; font-weight:700; color:#0f766e;">ご提供下代（1個・税別）</div>'
+            f'<div style="font-size:28px; font-weight:900; color:#0f766e; line-height:1.2;">¥{bm["sell_price"]:,}</div>'
+            f'<div style="font-size:11.5px; color:#115e59; margin-top:2px;">1回あたり 約¥{bm["sell_per_use"]:,.1f} ／ {bm["lot_qty"]:,}個計 ¥{bm["lot_sales_total"]:,}</div>'
+            f'</div></div></div>',
+            unsafe_allow_html=True,
+        )
+
+        pub_parts = [x for x in bm["parts_detail"] if x["cat"] not in ("labor", "logistics")]
+        if pub_parts:
+            st.dataframe(
+                pd.DataFrame([
+                    {"No.": i, "区分": pt["cat_label"], "採用仕様": pt["name"], "入数": f"{pt['qty']:,}{pt['unit']}", "特徴・仕様": pt["spec"]}
+                    for i, pt in enumerate(pub_parts, 1)
+                ]),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        b1, b2, b3, _ = st.columns([1.3, 1.0, 1.15, 1.1])
+        with b1:
+            st.download_button(
+                "仕様提案書Excelを保存",
+                icon=":material/download:",
+                data=build_bom_excel_bytes(plan, bm, cur_comp),
+                file_name=f"OEM部材仕様書_{plan['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                use_container_width=True,
+            )
+        with b2:
+            if st.button("他案と見比べる", icon=":material/compare_arrows:", use_container_width=True, key="bom_pub_cmp_btn"):
+                open_bom_compare_modal()
+        with b3:
+            with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
+                tp = st.radio("トーン", ["formal", "followup"], format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認", horizontal=True, key="bom_pub_mtone")
+                sb, bb = build_bom_followup_email([(plan, bm)], cur_comp, tone=tp)
+                st.caption("件名（1クリックコピー）")
+                st.code(sb, language="text")
+                st.caption("本文（1クリックコピー）")
+                st.code(bb, language="text")
+        return
+
+    # ------------------------------------------------------
+    # B. 部材見積：社内編集モード（1枚の白いKPIバー ＋ 左右2ペイン）
+    # ------------------------------------------------------
+    bm = calc_bom_metrics(plan, pmap)
+    mgn_ok = bm["margin_pct"] >= bm["target_margin"]
+    mgn_col = "#15803d" if mgn_ok else "#dc2626"
+    prog_pct = min(100, max(0, int(round((bm["margin_pct"] / max(bm["target_margin"], 1)) * 100))))
+
+    st.markdown(
+        f'<div class="kpi-strip">'
+        f'<div class="kpi-cell">'
+        f'<div class="kpi-lbl">1個 部材総原価（{bm["use_count"]}回分）</div>'
+        f'<div class="kpi-val">¥{bm["unit_cost_total"]:,.1f}</div>'
+        f'<div class="kpi-sub">1回あたり原価 ¥{bm["cost_per_use"]:,.1f}</div>'
+        f'</div>'
+        f'<div class="kpi-cell">'
+        f'<div class="kpi-lbl">1個 想定下代（税別）</div>'
+        f'<div class="kpi-val">¥{bm["sell_price"]:,}</div>'
+        f'<div class="kpi-sub">1回売価 ¥{bm["sell_per_use"]:,.1f}（推奨 ¥{bm["recommended_sell_price"]:,}）</div>'
+        f'</div>'
+        f'<div class="kpi-cell">'
+        f'<div class="kpi-lbl">1個 粗利 ／ 粗利率（目標 {bm["target_margin"]}%）</div>'
+        f'<div class="kpi-val" style="color:{mgn_col};">¥{bm["profit_int"]:,} <span style="font-size:15px;">({bm["margin_pct"]:.1f}%)</span></div>'
+        f'<div style="height:4px; background:#e2e8f0; border-radius:999px; overflow:hidden; margin:5px 0 3px 0;">'
+        f'<div style="width:{prog_pct}%; height:100%; background:{mgn_col}; border-radius:999px;"></div></div>'
+        f'<div class="kpi-sub" style="color:{mgn_col}; font-weight:600;">{"目標粗利クリア" if mgn_ok else "目標未達（部材差し替えor値上げ）"}</div>'
+        f'</div>'
+        f'<div class="kpi-cell">'
+        f'<div class="kpi-lbl">製造ロット {bm["lot_qty"]:,}個 合計採算</div>'
+        f'<div class="kpi-val" style="font-size:17px;">売上 ¥{bm["lot_sales_total"]:,} <span style="font-size:12px; color:#64748b;">/ 粗利 ¥{bm["lot_profit_total"]:,}</span></div>'
+        f'<div class="kpi-sub">ロット原価合計 ¥{bm["lot_cost_total"]:,}</div>'
+        f'</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    left_p, right_p = st.columns([0.45, 0.55], gap="medium")
+
+    # ==================== 左ペイン：回数切替・A/B差し替え・部材追加 ====================
+    with left_p:
+        with st.container(border=True):
+            lh1, lh2 = st.columns([1.8, 1.0], vertical_alignment="center")
+            with lh1:
+                st.markdown('<div class="pane-title">回数連動 ＆ 部材A/B差し替え</div>', unsafe_allow_html=True)
+            with lh2:
+                with st.popover("部材単価編集", icon=":material/edit_note:", use_container_width=True):
+                    st.caption("仕入見積に合わせてダミー単価を直接書き換えできます")
+                    ed_pm = st.data_editor(
+                        pd.DataFrame(parts_list),
+                        column_order=["cat", "name", "unit_cost", "scale_mode"],
+                        disabled=["cat", "scale_mode"],
+                        column_config={
+                            "cat": st.column_config.TextColumn("区分", width="small"),
+                            "name": st.column_config.TextColumn("部材名", width="large"),
+                            "unit_cost": st.column_config.NumberColumn("単価", min_value=0.0, max_value=10000.0, step=0.5, format="¥%.1f"),
+                            "scale_mode": st.column_config.TextColumn("連動", width="small"),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        key="mock_bom_pm_editor",
+                    )
+                    if st.button("単価変更を反映", icon=":material/check:", type="primary", use_container_width=True, key="mock_bom_pm_apply"):
+                        for idx_r, rr in enumerate(ed_pm.to_dict("records")):
+                            if idx_r < len(st.session_state["mock_parts"]):
+                                st.session_state["mock_parts"][idx_r]["name"] = str(rr["name"])
+                                st.session_state["mock_parts"][idx_r]["unit_cost"] = float(rr["unit_cost"] or 0.0)
+                        st.session_state["mock_bom_ver"] += 1
+                        st.session_state["mock_toast_msg"] = "部材単価を更新しました"
+                        st.rerun(scope="fragment")
+
+            # ワンクリック回数切替
+            u_cols = st.columns(4)
+            for ui, uval in enumerate((10, 30, 50, 100)):
+                with u_cols[ui]:
+                    if st.button(
+                        f"{uval}回分",
+                        key=f"bom_u_{plan['id']}_{uval}",
+                        type="primary" if int(plan["use_count"]) == uval else "secondary",
+                        use_container_width=True,
+                    ):
+                        plan["use_count"] = uval
+                        st.session_state["mock_bom_ver"] += 1
+                        st.rerun(scope="fragment")
+
+            # A/Bワンクリック差し替え（1個原価差額プレビュー付き！）
+            st.caption("主要部材のグレード差し替え（1個あたりの原価差額を即表示）")
+            swap_rendered = False
+            for pt in bm["parts_detail"]:
+                cands = [p for p in parts_list if p["cat"] == pt["cat"]]
+                if len(cands) < 2:
+                    continue
+                swap_rendered = True
+                cand_ids = [p["id"] for p in cands]
+                c_idx = cand_ids.index(pt["part_id"]) if pt["part_id"] in cand_ids else 0
+
+                def _fmt_sw(cid, _li=pt["line_idx"], _cur=pt["part_id"]):
+                    cp = pmap[cid]
+                    if cid == _cur:
+                        return f"{cp['name']} (¥{cp['unit_cost']:g})"
+                    d = simulate_bom_swap_delta(plan, pmap, _li, cid)
+                    return f"{cp['name']} ({'+' if d > 0 else ''}¥{d:,.0f}/個)"
+
+                new_pid = st.selectbox(
+                    pt["cat_label"],
+                    cand_ids,
+                    index=c_idx,
+                    format_func=_fmt_sw,
+                    key=f"bom_sw_{plan['id']}_{pt['line_idx']}_{pt['part_id']}_{plan['use_count']}_{st.session_state['mock_bom_ver']}",
+                )
+                if new_pid != pt["part_id"]:
+                    plan["lines"][pt["line_idx"]]["part_id"] = new_pid
+                    plan["lines"][pt["line_idx"]]["qty_override"] = None
+                    st.session_state["mock_bom_ver"] += 1
+                    st.rerun(scope="fragment")
+            if not swap_rendered:
+                st.caption("（現在入っている部材に代替候補はありません）")
+
+            # その他の部材を st.form チェック表でまとめて追加（リランゼロ！）
+            with st.expander("部材を追加（チェックして一括追加）", icon=":material/add:", expanded=False):
+                cur_pids = {ln["part_id"] for ln in plan["lines"]}
+                add_rows = [
+                    {
+                        "選択": False,
+                        "pid": p["id"],
+                        "区分": PART_CAT_META.get(p["cat"], "他"),
+                        "部材名": p["name"] + (" [採用中]" if p["id"] in cur_pids else ""),
+                        "単価": p["unit_cost"],
+                        "連動": SCALE_LABELS.get(p["scale_mode"], "固定"),
+                    }
+                    for p in parts_list
+                ]
+                with st.form(f"bom_add_form_{st.session_state['mock_bom_picker_ver']}_{plan['id']}", border=False):
+                    ed_add = st.data_editor(
+                        pd.DataFrame(add_rows),
+                        column_order=["選択", "区分", "部材名", "単価", "連動"],
+                        disabled=["区分", "部材名", "単価", "連動"],
+                        column_config={
+                            "選択": st.column_config.CheckboxColumn("✓", width="small"),
+                            "区分": st.column_config.TextColumn("区分", width="small"),
+                            "部材名": st.column_config.TextColumn("部材名", width="large"),
+                            "単価": st.column_config.NumberColumn("単価", format="¥%.1f", width="small"),
+                            "連動": st.column_config.TextColumn("連動", width="small"),
+                        },
+                        hide_index=True,
+                        use_container_width=True,
+                        height=240,
+                        key=f"bom_add_ed_{st.session_state['mock_bom_picker_ver']}_{plan['id']}",
+                    )
+                    if st.form_submit_button("チェックした部材を一括追加", icon=":material/add:", type="primary", use_container_width=True):
+                        sel_recs = [r for r in ed_add.to_dict("records") if r.get("選択")]
+                        if sel_recs:
+                            for r in sel_recs:
+                                plan["lines"].append({"part_id": r["pid"], "qty_override": None})
+                            st.session_state["mock_bom_picker_ver"] += 1
+                            st.session_state["mock_bom_ver"] += 1
+                            st.session_state["mock_toast_msg"] = f"{len(sel_recs)}件の部材を追加しました"
+                            st.rerun(scope="fragment")
+
+    # ==================== 右ペイン：作成中の部材見積カート ====================
+    with right_p:
+        with st.container(border=True):
+            rt1, rt2, rt3 = st.columns([2.1, 1.15, 0.7], vertical_alignment="center")
+            with rt1:
+                pids = [p["id"] for p in st.session_state["mock_bom_plans"]]
+                sel_pid = st.segmented_control(
+                    "部材案",
+                    pids,
+                    default=plan["id"],
+                    format_func=lambda pid: next((p["name"].split("：")[0] for p in st.session_state["mock_bom_plans"] if p["id"] == pid), pid),
+                    label_visibility="collapsed",
+                    key="mock_bom_in_seg",
+                )
+                if sel_pid is None:
+                    _sync_active_bom(plan["id"])
+                    st.rerun(scope="fragment")
+                elif sel_pid != plan["id"]:
+                    _sync_active_bom(sel_pid)
+                    st.rerun(scope="fragment")
+            with rt2:
+                with st.popover("価格・ロット設定", icon=":material/tune:", use_container_width=True):
+                    b_chg = False
+                    bnm = st.text_input("案名", value=plan["name"], key=f"bom_nm_{plan['id']}")
+                    if bnm.strip() and bnm.strip() != plan["name"]:
+                        plan["name"] = bnm.strip()
+                        b_chg = True
+                    bpm = st.radio(
+                        "下代の決め方",
+                        ["margin_auto", "fixed"],
+                        index=0 if plan.get("price_mode", "margin_auto") == "margin_auto" else 1,
+                        format_func=lambda v: "目標粗利から自動逆算" if v == "margin_auto" else "希望下代を固定",
+                        horizontal=True,
+                        key=f"bom_pm_{plan['id']}",
+                    )
+                    if bpm != plan.get("price_mode"):
+                        plan["price_mode"] = bpm
+                        b_chg = True
+                    new_u = int(st.number_input("回数(回分)", 1, 500, int(plan["use_count"]), 10, key=f"bom_u_in_{plan['id']}"))
+                    if new_u != int(plan["use_count"]):
+                        plan["use_count"] = new_u
+                        b_chg = True
+                    if b_chg:
+                        st.session_state["mock_bom_ver"] += 1
+                        st.rerun(scope="fragment")
+                    if len(st.session_state["mock_bom_plans"]) > 1:
+                        st.markdown("---")
+                        if st.button("この案を削除", icon=":material/delete:", use_container_width=True, key=f"bom_del_p_{plan['id']}"):
+                            st.session_state["mock_bom_plans"] = [p for p in st.session_state["mock_bom_plans"] if p["id"] != plan["id"]]
+                            _sync_active_bom(st.session_state["mock_bom_plans"][0]["id"])
+                            st.rerun(scope="fragment")
+            with rt3:
+                if st.button("複製", icon=":material/content_copy:", use_container_width=True, key=f"bom_dup_{plan['id']}"):
+                    n_i = len(st.session_state["mock_bom_plans"]) + 1
+                    nid = f"BOM-CUSTOM-{n_i}"
+                    st.session_state["mock_bom_plans"].append({
+                        **plan,
+                        "id": nid,
+                        "name": f"別案{n_i}：{plan['name'].split('：')[-1][:12]}",
+                        "lines": [dict(x) for x in plan["lines"]],
+                    })
+                    _sync_active_bom(nid)
+                    st.session_state["mock_toast_msg"] = "部材案を複製しました"
+                    st.rerun(scope="fragment")
+
+            # よく触る2項目（目標粗利 or 希望下代、ロット数）
+            q1, q2, q3 = st.columns([1.0, 1.0, 1.5], vertical_alignment="center")
+            with q1:
+                if plan.get("price_mode", "margin_auto") == "fixed":
+                    nsp = int(st.number_input("希望下代(円)", 100, 50000, max(100, int(plan.get("sell_price", bm["sell_price"]))), 50, key=f"bom_sp_{plan['id']}"))
+                    if nsp != int(plan.get("sell_price", 0)):
+                        plan["sell_price"] = nsp
+                        st.rerun(scope="fragment")
+                else:
+                    ntm = int(st.number_input("目標粗利(%)", 5, 75, int(plan.get("target_margin", 35)), 5, key=f"bom_tm_{plan['id']}"))
+                    if ntm != int(plan.get("target_margin", 35)):
+                        plan["target_margin"] = ntm
+                        st.rerun(scope="fragment")
+            with q2:
+                nl = int(st.number_input("製造ロット(個)", 10, 100000, int(plan.get("lot_qty", 500)), 100, key=f"bom_lot_{plan['id']}"))
+                if nl != int(plan.get("lot_qty", 500)):
+                    plan["lot_qty"] = nl
+                    st.rerun(scope="fragment")
+            with q3:
+                if st.button("セット組みへ投入", icon=":material/move_to_inbox:", type="primary", use_container_width=True, key=f"bom_to_set_{plan['id']}", help="この部材見積を自作商品として防災セット組みパズルへ1個追加して移動します"):
+                    _register_bom_to_set_catalog(plan, bm, also_add_to_set=True)
+                    st.session_state["_mock_pending_ws"] = "set"
+                    st.session_state["mock_toast_msg"] = f"「{plan['name']}」を防災セットへ追加しました！"
+                    st.rerun()
+
+            # 採用部材カート表（数量直接編集・0で自動削除！）
+            st.caption(f"採用部材：{len(bm['parts_detail'])}点｜数量を直接編集（0にすると自動削除されます）")
+            if not bm["parts_detail"]:
+                st.info("部材が入っていません。左の「部材を追加」から選んでください。")
+            else:
+                b_rows = [
+                    {
+                        "line_idx": pt["line_idx"],
+                        "区分": pt["cat_label"],
+                        "部材名": pt["name"],
+                        "単価": float(pt["unit_cost"]),
+                        "数量": int(pt["qty"]),
+                        "小計": float(pt["sub_cost"]),
+                        "連動": "手動" if pt["is_override"] else SCALE_LABELS.get(pt["scale_mode"], "固定"),
+                    }
+                    for pt in bm["parts_detail"]
+                ]
+                ed_bcart = st.data_editor(
+                    pd.DataFrame(b_rows),
+                    column_order=["区分", "部材名", "単価", "数量", "小計", "連動"],
+                    disabled=["区分", "部材名", "単価", "小計", "連動"],
+                    column_config={
+                        "区分": st.column_config.TextColumn("区分", width="small"),
+                        "部材名": st.column_config.TextColumn("部材名", width="large"),
+                        "単価": st.column_config.NumberColumn("単価", format="¥%.1f", width="small"),
+                        "数量": st.column_config.NumberColumn("数量", min_value=0, max_value=1000, step=1, width="small"),
+                        "小計": st.column_config.NumberColumn("小計", format="¥%.1f", width="small"),
+                        "連動": st.column_config.TextColumn("連動", width="small"),
+                    },
+                    hide_index=True,
+                    use_container_width=True,
+                    height=330,
+                    key=f"mock_bom_cart_{plan['id']}_{plan['use_count']}_{st.session_state['mock_bom_ver']}",
+                )
+                b_changed = False
+                new_lines = []
+                for rec in ed_bcart.to_dict("records"):
+                    li = int(rec["line_idx"])
+                    orig_ln = plan["lines"][li]
+                    orig_pt = next((p for p in bm["parts_detail"] if p["line_idx"] == li), None)
+                    nq = max(0, int(rec.get("数量") or 0))
+                    if nq == 0:
+                        b_changed = True
+                        continue
+                    if orig_pt is not None and nq != int(orig_pt["qty"]):
+                        b_changed = True
+                        new_lines.append({"part_id": orig_ln["part_id"], "qty_override": nq})
+                    else:
+                        new_lines.append(orig_ln)
+                if b_changed:
+                    plan["lines"] = new_lines
+                    st.session_state["mock_bom_ver"] += 1
+                    st.rerun(scope="fragment")
+
+            # 下部ユーティリティ（仕様提案書Excel・フォローメール・見積1行コピー）
+            bf1, bf2, bf3 = st.columns([1.2, 1.05, 1.0])
+            with bf1:
+                st.download_button(
+                    "仕様提案書Excel",
+                    icon=":material/download:",
+                    data=build_bom_excel_bytes(plan, bm, cur_comp),
+                    file_name=f"OEM部材仕様書_{plan['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            with bf2:
+                with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
+                    ti = st.radio("トーン", ["formal", "followup"], format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認", horizontal=True, key="bom_in_mtone")
+                    sb, bb = build_bom_followup_email([(plan, bm)], cur_comp, tone=ti)
+                    st.caption("① 件名（1クリックコピー）")
+                    st.code(sb, language="text")
+                    st.caption("② 本文（1クリックコピー）")
+                    st.code(bb, language="text")
+            with bf3:
+                with st.popover("見積用1行コピー", icon=":material/content_copy:", use_container_width=True):
+                    comp_txt = f"【{cur_comp['name']}】 " if cur_comp["id"] != "STD" else ""
+                    st.code(f"{comp_txt}{plan['name']}（{bm['use_count']}回分） {bm['lot_qty']:,}個 @¥{bm['sell_price']:,}", language="text")
+
+
+if st.session_state["mock_workspace"] == "parts":
+    render_bom_cockpit_fragment()
+else:
+    render_cockpit_fragment()
