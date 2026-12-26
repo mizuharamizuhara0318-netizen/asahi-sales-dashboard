@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import re
 from datetime import datetime
 from typing import Any
 
@@ -449,11 +450,34 @@ def build_proposal_visual_png(item: dict[str, Any], width: int = 640, height: in
     draw.rectangle([*sc(0, 0), *sc(220, 46)], fill=theme)
     draw.text(sc(16, 13), f"{item.get('カテゴリ', '')}", font=f_tag, fill="#ffffff")
 
+    # 左ビジュアルボックス（抽出実物商品写真があれば白背景で美しく自動合成！）
     draw.rounded_rectangle([*sc(22, 68), *sc(198, 256)], radius=int(14 * sx), fill="#ffffff", outline=theme, width=max(2, int(3 * sx)))
-    draw.rounded_rectangle([*sc(36, 86), *sc(184, 198)], radius=int(10 * sx), fill=bg)
-    draw.text(sc(58, 124), str(item.get("アイコン", "NEW")), font=f_icon, fill=theme)
-    draw.text(sc(42, 212), "企画提案シート", font=f_tag, fill=theme)
-    draw.text(sc(42, 232), f"#{item.get('企画ID', '')}", font=f_body, fill="#64748b")
+    custom_img_bytes = item.get("カスタム画像bytes")
+    pasted_custom = False
+    if custom_img_bytes:
+        try:
+            cim = Image.open(io.BytesIO(custom_img_bytes))
+            if cim.mode in ("RGBA", "LA") or (cim.mode == "P" and "transparency" in cim.info):
+                cbg = Image.new("RGB", cim.size, (255, 255, 255))
+                cim_rgba = cim.convert("RGBA")
+                cbg.paste(cim_rgba, mask=cim_rgba.split()[3])
+                cim = cbg
+            else:
+                cim = cim.convert("RGB")
+            box_w = max(20, int(round(160 * sx)))
+            box_h = max(20, int(round(172 * sy)))
+            cim.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+            px = int(round(22 * sx)) + (int(round(176 * sx)) - cim.width) // 2
+            py = int(round(68 * sy)) + (int(round(188 * sy)) - cim.height) // 2
+            img.paste(cim, (px, py))
+            pasted_custom = True
+        except Exception:
+            pasted_custom = False
+    if not pasted_custom:
+        draw.rounded_rectangle([*sc(36, 86), *sc(184, 198)], radius=int(10 * sx), fill=bg)
+        draw.text(sc(58, 124), str(item.get("アイコン", "NEW")), font=f_icon, fill=theme)
+        draw.text(sc(42, 212), "企画提案シート", font=f_tag, fill=theme)
+        draw.text(sc(42, 232), f"#{item.get('企画ID', '')}", font=f_body, fill="#64748b")
 
     draw.rounded_rectangle([*sc(22, 276), *sc(198, 376)], radius=int(10 * sx), fill="#ffffff", outline="#e2e8f0", width=1)
     draw.text(sc(34, 290), str(item.get("区分", "先行企画")), font=f_tag, fill=theme)
@@ -526,6 +550,238 @@ def get_proposal_points(status: str) -> int:
     return int(PROPOSAL_POINT_MAP.get(str(status), 1))
 
 
+# =========================================================================
+# 3.5 企画書 Excel / PDF 抽出 ＆ AI風クリーン加工エンジン（社外秘自動検閲）
+# =========================================================================
+INTERNAL_SECRET_PATTERNS = [
+    "原価", "仕入", "粗利", "利益率", "工場", "メーカー名", "中国工場", "見積単価",
+    "FOB", "CIF", "EXW", "下代率", "掛率", "社内", "稟議", "歩留", "不良率", "金型代",
+]
+
+CATEGORY_KEYWORDS = [
+    ("防災トイレ", ["トイレ", "凝固剤", "防臭", "排泄"]),
+    ("防災ライト", ["ライト", "ランタン", "LED", "停電", "懐中電灯", "ソーラー"]),
+    ("防災セット", ["防災セット", "避難", "非常持出", "備蓄", "防災缶", "ブランケット"]),
+    ("防犯・安全", ["防犯", "ホイッスル", "ブザー", "安全", "反射"]),
+    ("介護・安全", ["介護", "シニア", "高齢者", "補助", "見守り", "ドアノブ"]),
+    ("収納雑貨", ["ストッカー", "収納", "段ボール", "ダンボール", "ラック", "整理"]),
+    ("季節家電", ["扇風機", "加湿", "冷却", "カイロ", "温冷", "ひんやり"]),
+    ("キッチン雑貨", ["キッチン", "冷蔵", "鮮度", "抗菌", "料理", "調理"]),
+]
+
+
+def _is_secret_line(text: str) -> bool:
+    low = str(text or "").strip()
+    if not low:
+        return True
+    return any(pat.lower() in low.lower() for pat in INTERNAL_SECRET_PATTERNS)
+
+
+def _ai_polish_proposal_fields(
+    filename: str,
+    raw_lines: list[str],
+    extracted_img_bytes: bytes | None,
+    proposer: str = "水原",
+    seq_no: int = 1,
+) -> tuple[dict[str, Any], list[str]]:
+    """
+    企画書Excel/PDFから抽出した生テキストを、社外秘検閲＋AI風キャッチ・特長・販路自動整形する。
+    戻り値: (スタジオ用企画dict, 自動カットした社外秘ログ)
+    """
+    redacted_logs: list[str] = []
+    clean_lines: list[str] = []
+    detected_retail = 1980
+    detected_cost = 580
+    detected_wholesale = 1080
+    detected_title = ""
+
+    base_name = os.path.splitext(os.path.basename(filename))[0]
+    base_name = re.sub(r"^(商品提案[_\-\s]*|提案書[_\-\s]*|\d{6,8}[_\-\s]*)", "", base_name).strip()
+
+    for ln in raw_lines:
+        s = re.sub(r"\s+", " ", str(ln or "")).strip()
+        if len(s) < 2:
+            continue
+        # 上代候補の拾い上げ
+        m_ret = re.search(r"(?:参考上代|上代|売価|希望小売)[^0-9]{0,6}([0-9,]{3,6})", s)
+        if m_ret:
+            try:
+                v = int(m_ret.group(1).replace(",", ""))
+                if 100 <= v <= 100_000:
+                    detected_retail = v
+            except Exception:
+                pass
+        # 原価は社内管理用に内部のみ取り込み、社外テキストからは必ず検閲除外
+        if _is_secret_line(s):
+            m_cost = re.search(r"(?:原価|仕入)[^0-9]{0,6}([0-9,]{2,6})", s)
+            if m_cost:
+                try:
+                    vc = int(m_cost.group(1).replace(",", ""))
+                    if 10 <= vc <= 50_000:
+                        detected_cost = vc
+                        detected_wholesale = int(round(vc / 0.55 / 10) * 10)
+                except Exception:
+                    pass
+            redacted_logs.append(s[:40])
+            continue
+
+        # タイトル候補（見出しラベル付き or 先頭付近のちょうど良い長さの行）
+        m_title = re.search(r"(?:商品名|企画名|品名|タイトル)[：:\s]+(.+)", s)
+        if m_title and not detected_title:
+            detected_title = m_title.group(1).strip()[:32]
+            continue
+        if not detected_title and 5 <= len(s) <= 28 and not re.match(r"^[\d¥円/,\.\-\s]+$", s):
+            detected_title = s
+            continue
+
+        if s not in clean_lines and len(s) <= 60:
+            clean_lines.append(s)
+
+    title = detected_title or base_name or f"新規企画アイテム #{seq_no}"
+
+    # カテゴリ・販路の自動推論
+    joined_all = f"{title} {' '.join(clean_lines)}"
+    category = "生活便利"
+    for cat_name, kws in CATEGORY_KEYWORDS:
+        if any(k in joined_all for k in kws):
+            category = cat_name
+            break
+
+    channels: list[str] = []
+    if any(k in joined_all for k in ["生協", "コープ", "シニア", "介護", "キッチン", "防災"]):
+        channels.append("生協")
+    if any(k in joined_all for k in ["Amazon", "EC", "通販", "コンパクト", "スリム", "防災"]):
+        channels.append("Amazon・EC")
+    if any(k in joined_all for k in ["量販", "ホームセンター", "ドラッグ", "エンド", "売場"]):
+        channels.append("量販")
+    if any(k in joined_all for k in ["法人", "備蓄", "防災", "オフィス", "自治体"]):
+        channels.append("法人・防災")
+    if not channels:
+        channels = ["生協", "量販"]
+
+    # キャッチコピー＆特長4点の自動整形
+    if clean_lines:
+        catch = clean_lines[0][:44]
+        feats_src = clean_lines[1:5] if len(clean_lines) > 1 else clean_lines[:4]
+    else:
+        catch = f"売り場でパッと伝わる、{category}ジャンルの注目先行企画。"
+        feats_src = [f"{category}ニーズに対応", "わかりやすい日本語パッケージ想定", "サンプル確認・仕様調整可"]
+
+    feats_str = "／".join(re.sub(r"^[・●◆■\-\d\.\)\s]+", "", f)[:24] for f in feats_src if f.strip())
+    if not feats_str:
+        feats_str = f"{category}向け注目企画／仕様・パッケージ調整可"
+
+    theme_map = {
+        "防災セット": ("#0f766e", "#ecfdf5", "BOUSAI"),
+        "防災ライト": ("#1d4ed8", "#eff6ff", "LIGHT"),
+        "防災トイレ": ("#334155", "#f8fafc", "TOILET"),
+        "防犯・安全": ("#db2777", "#fdf2f8", "SAFE"),
+        "介護・安全": ("#047857", "#ecfdf5", "CARE"),
+        "収納雑貨": ("#0369a1", "#f0f9ff", "HOME"),
+        "季節家電": ("#0284c7", "#f0f9ff", "SEASON"),
+        "キッチン雑貨": ("#0d9488", "#f0fdfa", "KITCH"),
+    }
+    color_hex, bg_hex, icon_txt = theme_map.get(category, ("#047857", "#ecfdf5", "NEW"))
+
+    item: dict[str, Any] = {
+        "企画ID": f"IMP-{datetime.now().strftime('%m%d')}-{seq_no:02d}",
+        "企画名": title,
+        "提案年月": datetime.now().strftime("%Y-%m"),
+        "提案者": proposer,
+        "進捗": "提案中" if "提案中" in PROGRESS_OPTIONS else "営業預かり",
+        "原本社外OK": False,
+        "推しポイント": f"企画書『{os.path.basename(filename)[:14]}』から自動加工・{channels[0]}向け",
+        "カテゴリ": category,
+        "区分": "企画書取込",
+        "MOQ目安": "応相談（サンプル可）",
+        "部署": "共通",
+        "販路": channels[:3],
+        "動き": "🔥 優先提案",
+        "再浮上月": None,
+        "想定原価": detected_cost,
+        "標準下代": detected_wholesale,
+        "想定上代": detected_retail,
+        "ピックアップ回数": 1,
+        "最終提案日": datetime.now().strftime("%Y-%m-%d"),
+        "更新経過日": 0,
+        "社内メモ": f"元ファイル：{os.path.basename(filename)}（社外秘ワード {len(redacted_logs)}件を自動カット済）",
+        "キャッチ": catch,
+        "特長": feats_str,
+        "カラー": color_hex,
+        "背景": bg_hex,
+        "アイコン": icon_txt,
+        "カスタム画像bytes": extracted_img_bytes,
+        "原本プレビューPNG": extracted_img_bytes,
+    }
+    return item, redacted_logs
+
+
+def extract_proposal_from_excel_bytes(
+    filename: str, file_bytes: bytes, proposer: str = "水原", seq_no: int = 1
+) -> tuple[dict[str, Any], list[str]]:
+    """openpyxl で企画書Excelから最大面積の商品写真とセルテキストを抽出し、AI風クリーン加工する。"""
+    raw_lines: list[str] = []
+    best_img_bytes: bytes | None = None
+    best_area = 0
+
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+        ws = wb.active
+        # 1) テキスト抽出（上45行・左20列を走査）
+        for row in ws.iter_rows(min_row=1, max_row=45, min_col=1, max_col=20, values_only=True):
+            vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+            if not vals:
+                continue
+            # 「見出し: 値」が横並びの場合は結合して文脈保持
+            if len(vals) == 2 and len(vals[0]) <= 10:
+                raw_lines.append(f"{vals[0]}: {vals[1]}")
+            else:
+                raw_lines.extend(vals)
+
+        # 2) 画像抽出（ロゴ等の極小画像を除外し最大面積の商品写真を自動取得）
+        for img_obj in getattr(ws, "_images", []):
+            try:
+                raw_b = img_obj._data()
+                pil_im = Image.open(io.BytesIO(raw_b))
+                area = pil_im.width * pil_im.height
+                if pil_im.width >= 80 and pil_im.height >= 80 and area > best_area:
+                    best_area = area
+                    best_img_bytes = raw_b
+            except Exception:
+                continue
+    except Exception as exc:
+        raw_lines.append(f"Excel読込メモ: {exc}")
+
+    return _ai_polish_proposal_fields(filename, raw_lines, best_img_bytes, proposer=proposer, seq_no=seq_no)
+
+
+def extract_proposal_from_pdf_bytes(
+    filename: str, file_bytes: bytes, proposer: str = "水原", seq_no: int = 1
+) -> tuple[dict[str, Any], list[str]]:
+    """PDF企画書から1ページ画像（PyMuPDF導入時）およびテキストを抽出し、AI風クリーン加工する。"""
+    raw_lines: list[str] = []
+    page_png: bytes | None = None
+
+    try:
+        import fitz  # PyMuPDF
+
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        if len(doc) > 0:
+            page = doc[0]
+            pix = page.get_pixmap(dpi=140)
+            page_png = pix.tobytes("png")
+            txt = page.get_text("text") or ""
+            raw_lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        doc.close()
+    except Exception:
+        # PyMuPDF 未導入環境でもフォールバックでファイル名からクリーン枠生成
+        raw_lines = []
+
+    return _ai_polish_proposal_fields(filename, raw_lines, page_png, proposer=proposer, seq_no=seq_no)
+
+
 def calc_oem_set_summary(oem_set: dict[str, Any], customer_rate: float = 1.0) -> dict[str, Any]:
     item_cost = sum(int(x["原価"]) * int(x["個数"]) for x in oem_set["構成品"])
     item_sell = sum(int(round(int(x["下代"]) * customer_rate)) * int(x["個数"]) for x in oem_set["構成品"])
@@ -575,6 +831,7 @@ def build_clean_hybrid_catalog_payload(
             "カラー": str(p["カラー"]),
             "背景": str(p["背景"]),
             "アイコン": str(p["アイコン"]),
+            "カスタム画像bytes": p.get("カスタム画像bytes"),
             "営業コメント": str(prop_comments.get(pid, "")).strip(),
         }
         if price_mode in ("retail_only", "with_wholesale"):
@@ -1029,14 +1286,17 @@ def build_flipbook_catalog_html(
                 </div>
                 <button type="button" class="heart-btn" data-label="{heart_label}" onclick="toggleHeart(this)" aria-label="気になる">♡</button>
               </div>
-              <div class="p-visual">
-                <img src="data:image/jpeg;base64,{b64_jpg}" alt="{esc(item['企画名'])}" draggable="false" />
-              </div>
-              <div class="p-info">
-                <h2 class="p-name">{esc(item['企画名'])}</h2>
-                <p class="p-catch">「{esc(item['キャッチ'])}」</p>
-                {note_line}
-                {p_chip}
+              <div class="p-body-grid">
+                <div class="p-visual">
+                  <img src="data:image/jpeg;base64,{b64_jpg}" alt="{esc(item['企画名'])}" draggable="false" />
+                </div>
+                <div class="p-info">
+                  <h2 class="p-name">{esc(item['企画名'])}</h2>
+                  <p class="p-catch">「{esc(item['キャッチ'])}」</p>
+                  <div class="p-feats-pc"><strong>主な特長：</strong>{esc(item['特長'])}</div>
+                  {note_line}
+                  {p_chip}
+                </div>
               </div>
             </div>
             """
@@ -1147,9 +1407,9 @@ def build_flipbook_catalog_html(
     overflow: hidden; user-select: none;
   }}
   .stage {{
-    width: 100%; height: calc(100% - 68px);
-    display: flex; align-items: center; justify-content: center;
-    padding: 10px 10px 4px 10px; position: relative; overflow: hidden;
+    width: 100%; height: calc(100% - 66px);
+    display: flex; align-items: stretch; justify-content: center;
+    padding: 8px 12px 6px 12px; position: relative; overflow: hidden;
     perspective: 1400px;
   }}
   .track {{
@@ -1160,15 +1420,38 @@ def build_flipbook_catalog_html(
   .track.dragging {{ transition: none; }}
   .slide-slot {{
     flex: 0 0 100%; width: 100%; height: 100%;
-    display: flex; align-items: center; justify-content: center;
-    padding: 0 4px;
+    display: flex; align-items: stretch; justify-content: center;
+    padding: 2px 6px;
   }}
   .page {{
-    width: 100%; max-width: 560px; height: 100%; max-height: 670px;
+    width: 100%; max-width: 560px; height: 100%;
     background: #ffffff; border-radius: 18px;
     box-shadow: 0 18px 44px rgba(0,0,0,0.42), 0 0 0 1px rgba(255,255,255,0.08);
-    display: flex; flex-direction: column; overflow: hidden;
+    display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden;
     transition: transform 0.32s ease, opacity 0.32s ease;
+  }}
+  .p-body-grid {{
+    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px;
+  }}
+  .p-feats-pc {{ display: none; font-size: 0.94rem; color: #334155; line-height: 1.65; margin-bottom: 12px; }}
+
+  /* 🖥️ PC大画面（幅860px以上）：見開き雑誌風2カラムで大きく迫力表示！ */
+  @media (min-width: 860px) {{
+    .stage {{ padding: 12px 24px 8px 24px; }}
+    .page {{ max-width: 1140px; padding: 24px 30px !important; }}
+    .cover-page {{ padding: 48px 56px !important; }}
+    .c-title {{ font-size: 2.35rem !important; }}
+    .c-to {{ font-size: 1.35rem !important; }}
+    .c-msg {{ font-size: 1.08rem !important; max-width: 760px; }}
+    .p-body-grid {{
+      display: grid !important; grid-template-columns: 1.48fr 1fr; gap: 28px; align-items: center;
+    }}
+    .p-visual {{ height: 100%; max-height: 510px; margin-bottom: 0 !important; }}
+    .p-name {{ font-size: 1.55rem !important; margin-bottom: 10px !important; }}
+    .p-catch {{ font-size: 1.06rem !important; margin-bottom: 14px !important; }}
+    .p-feats-pc {{ display: block !important; }}
+    .p-price {{ font-size: 1.12rem !important; padding: 12px 16px !important; }}
+    .p-price strong {{ font-size: 1.42rem !important; }}
   }}
   .cover-page {{
     background: linear-gradient(145deg, #064e3b 0%, #0f766e 60%, #115e59 100%);
@@ -2102,14 +2385,124 @@ def _render_oem_bridge_mode() -> None:
                     st.rerun()
 
 
+@st.dialog("🖥️ 今のダッシュボードへの組み込み完成イメージ（2本柱設計）", width="large")
+def _open_dashboard_integration_dialog() -> None:
+    st.markdown(
+        """
+        ### 🏗️ 現行『売上ダッシュボード（app.py）』との最適な2本柱構成
+        メインアプリ（1GBメモリ枠）を圧迫せず、既存380件の企画データ（`saved_proposals.json`）と
+        **100%シームレスに繋がる設計**です。
+        """
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        with st.container(border=True):
+            st.markdown("#### ① メイン：売上・在庫・見積ダッシュボード（`app.py`）")
+            st.markdown(
+                """
+                - 役割：**数字・在庫・見積・発注（安定＆省メモリ最優先）**
+                - サイドバー上部へ **`✦ 企画＆OEM提案カタログを開く ↗`** リンクを1本追加
+                - 既存の `saved_proposals.json`（ステータス・1/10/25/50pt・提案者）はそのまま維持
+                """
+            )
+    with c2:
+        with st.container(border=True):
+            st.markdown("#### ② 独立：✦ 企画＆OEM提案カタログスタジオ（`oem_puzzle_app`統合）")
+            st.markdown(
+                """
+                - 最上段で **`🖼️ 企画カタログ` ｜ `🧩 OEMパズル`** の2大モード切替
+                - 会社PC朝バッチで380件Excel→軽量JPEG＆商品写真抽出済みを読み込み（**0.2秒表示**）
+                - 外付け軽量JSON 2本（`proposal_catalog_meta.json` / `catalog_sent_history.json`）で競合ゼロ
+                """
+            )
+    st.info(
+        "💡 いま画面上部の『📥 企画書Excel/PDFお試し加工』タブから、実際にお手元の水原さんの企画書Excel/PDFを1〜3点ドロップすると、"
+        "本番バッチで加工されたあとの **ギャラリー表示＆PC/スマホ全画面スライドのリアルな仕上がり** を今すぐ確認できます！"
+    )
+
+
+def _render_excel_pdf_import_mode() -> None:
+    """実物の企画書Excel/PDFをメモリ上だけでAI風クリーン加工し、そのままスライド確認できる試遊モード。"""
+    st.markdown("### 📥 企画書Excel / PDF お試しAI加工 ＆ カタログ変換プレビュー")
+    st.caption(
+        "お手元の企画書ファイル（.xlsx / .pdf）を1〜3点ドロップすると、**保存やGitコミットを一切行わずメモリ上だけで** "
+        "商品写真抽出・原価/仕入先ワード自動カット・キャッチ＆販路タグ整形を実行し、そのままカタログ＆スライドへ投入して見た目を確認できます！"
+    )
+
+    c_up, c_opt = st.columns([2.5, 1.2])
+    with c_up:
+        uploaded_files = st.file_uploader(
+            "水原さんの企画書Excel（.xlsx）またはPDF（.pdf）を1〜3点選択",
+            type=["xlsx", "pdf"],
+            accept_multiple_files=True,
+            key="pcs_uploader",
+        )
+    with c_opt:
+        proposer_name = st.text_input("提案者名", value="水原")
+        auto_add_tray = st.checkbox("変換後すぐ左トレイ＆スライドへ追加", value=True)
+
+    if uploaded_files and st.button("✨ AI風クリーン加工してカタログへ反映する", type="primary"):
+        imported_logs: list[tuple[str, dict[str, Any], list[str]]] = []
+        base_seq = len(st.session_state["pcs_proposals"]) + 1
+        for i, uf in enumerate(uploaded_files[:5], 1):
+            raw_b = uf.getvalue()
+            if uf.name.lower().endswith(".xlsx"):
+                new_item, redacted = extract_proposal_from_excel_bytes(
+                    uf.name, raw_b, proposer=proposer_name, seq_no=base_seq + i
+                )
+            else:
+                new_item, redacted = extract_proposal_from_pdf_bytes(
+                    uf.name, raw_b, proposer=proposer_name, seq_no=base_seq + i
+                )
+            # 先頭へ追加してすぐ目立つようにする
+            st.session_state["pcs_proposals"].insert(0, new_item)
+            if auto_add_tray and new_item["企画ID"] not in st.session_state["pcs_tray_props"]:
+                st.session_state["pcs_tray_props"].insert(0, new_item["企画ID"])
+            imported_logs.append((uf.name, new_item, redacted))
+        st.session_state["pcs_last_imported"] = imported_logs
+        st.toast(f"{len(imported_logs)}点の企画書をクリーン加工してカタログへ追加しました！")
+
+    last_imp = st.session_state.get("pcs_last_imported", [])
+    if last_imp:
+        st.divider()
+        st.markdown("#### ✨ 変換ビフォー・アフター確認（そのままスライド商談で確認OK！）")
+        ac1, ac2 = st.columns(2)
+        if ac1.button("📱 取り込んだ企画を『全画面ページめくりスライド』で見る →", type="primary", use_container_width=True):
+            st.session_state["pcs_mode"] = "slide"
+            st.rerun()
+        if ac2.button("🛍️ ギャラリー画面で並びを確認する", use_container_width=True):
+            st.session_state["pcs_mode"] = "gallery"
+            st.rerun()
+
+        for fname, item, redacted in last_imp:
+            with st.container(border=True):
+                rc1, rc2 = st.columns([1.15, 1.35])
+                with rc1:
+                    st.markdown(f"**📄 元ファイル：`{fname}`**")
+                    st.markdown(
+                        f"- 自動生成タイトル：**{item['企画名']}**\n"
+                        f"- 推論カテゴリ：`{item['カテゴリ']}` ／ 販路：`{', '.join(item['販路'])}`\n"
+                        f"- 自動抽出画像：{'✅ 商品写真を抽出済' if item.get('カスタム画像bytes') else 'ℹ️ 画像なし（統一デザイン枠を自動適用）'}\n"
+                        f"- 社外秘自動カット：**{len(redacted)}件**（原価・仕入・粗利・工場等の行を除去）"
+                    )
+                    if redacted:
+                        with st.expander(f"🛡️ 自動カットされた社外秘行（{len(redacted)}件）"):
+                            for r in redacted[:10]:
+                                st.caption(f"・{r}")
+                with rc2:
+                    st.image(build_proposal_visual_png(item, width=800, height=500), use_container_width=True)
+    else:
+        st.info("👆 ここに手元の `.xlsx` または `.pdf` をドラッグ＆ドロップして「✨ AI風クリーン加工」を押すと、右側に仕上がりが即表示されます！")
+
+
 def _render_fullscreen_flipbook_mode() -> None:
-    """余分なUIを一切排除した『全画面・カタログめくり商談モード』（スマホ操作性最優先）。"""
+    """余分なUIを一切排除した『全画面・カタログめくり商談モード』（PC大画面見開き＆スマホ最適化）。"""
     st.markdown(
         """
         <style>
         header[data-testid="stHeader"], [data-testid="stToolbar"], footer { display: none !important; }
         .stApp { background-color: #0f172a !important; }
-        .block-container { max-width: 100% !important; padding: 0.35rem 0.5rem 0 0.5rem !important; }
+        .block-container { max-width: 100% !important; padding: 0.2rem 0.6rem 0 0.6rem !important; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -2135,15 +2528,15 @@ def _render_fullscreen_flipbook_mode() -> None:
         selected_special_ids=tray_sp_ids,
     )
 
-    c_back, c_title = st.columns([1.2, 4.0])
+    c_back, c_title = st.columns([1.0, 5.0])
     with c_back:
         if st.button("← 戻る", key="fb_back_btn", use_container_width=True):
             st.session_state["pcs_mode"] = "gallery"
             st.rerun()
     with c_title:
         st.markdown(
-            f"<div style='color:#cbd5e1; font-size:0.86rem; font-weight:700; padding-top:8px; text-align:right;'>"
-            f"✦ {_html.escape(cust_name)} 様 ｜ カタログ商談ビュー（社外秘ゼロ）</div>",
+            f"<div style='color:#cbd5e1; font-size:0.86rem; font-weight:700; padding-top:6px; text-align:right;'>"
+            f"✦ {_html.escape(cust_name)} 様 ｜ カタログ商談ビュー（社外秘ゼロ・PC見開き/スマホ両対応）</div>",
             unsafe_allow_html=True,
         )
 
@@ -2156,12 +2549,12 @@ def _render_fullscreen_flipbook_mode() -> None:
         clean_payload=clean_payload,
         reply_email=st.session_state.get("pcs_reply_email", "sato@example.co.jp"),
     )
-    st.components.v1.html(flip_html, height=740, scrolling=False)
+    st.components.v1.html(flip_html, height=760, scrolling=False)
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="PROPOSAL & OEM STUDIO v2（ダミー試作）",
+        page_title="PROPOSAL & OEM STUDIO v2.3（ダミー試作）",
         page_icon="✦",
         layout="wide",
     )
@@ -2178,12 +2571,12 @@ def main() -> None:
 
     _inject_studio_css()
 
-    # 上部1行バー（右上に📱スライド商談 ＆ 小さな🏆インサイト隔離ボタン）
-    t1, t2, t3, t4, t5, t6, t7 = st.columns([2.0, 1.5, 1.05, 1.05, 1.0, 1.1, 0.9])
+    # 上部1行バー（企画書取込・スライド商談・ダッシュボード組込・成績インサイト）
+    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.9, 1.4, 0.95, 0.9, 0.85, 1.15, 1.05, 0.9])
     with t1:
         st.markdown(
             "<div class='studio-logo'>✦ PROPOSAL & OEM STUDIO</div>"
-            "<div class='studio-sub'>企画カタログ × OEMセット × スライド商談 v2.2</div>",
+            "<div class='studio-sub'>企画カタログ × OEM × 企画書AI加工 v2.3</div>",
             unsafe_allow_html=True,
         )
     with t2:
@@ -2197,7 +2590,7 @@ def main() -> None:
         )
     with t3:
         if st.button(
-            "🛍️ ギャラリー",
+            "🛍️ 棚",
             use_container_width=True,
             type="primary" if st.session_state["pcs_mode"] == "gallery" else "secondary",
         ):
@@ -2220,12 +2613,25 @@ def main() -> None:
             st.session_state["pcs_mode"] = "oem"
             st.rerun()
     with t6:
-        if st.button("📱 スライド商談", use_container_width=True, type="primary"):
-            st.session_state["pcs_mode"] = "slide"
+        if st.button(
+            "📥 企画書取込",
+            use_container_width=True,
+            type="primary" if st.session_state["pcs_mode"] == "import" else "secondary",
+        ):
+            st.session_state["pcs_mode"] = "import"
             st.rerun()
     with t7:
+        if st.button("📱 スライド", use_container_width=True, type="primary"):
+            st.session_state["pcs_mode"] = "slide"
+            st.rerun()
+    with t8:
         if st.button("🏆 成績", use_container_width=True):
             _open_insights_dialog()
+
+    ic1, ic2 = st.columns([5, 1.5])
+    with ic2:
+        if st.button("🖥️ 既存ダッシュボード組込イメージ", use_container_width=True):
+            _open_dashboard_integration_dialog()
 
     st.divider()
     mode = st.session_state["pcs_mode"]
@@ -2233,8 +2639,10 @@ def main() -> None:
         _render_gallery_and_tray()
     elif mode == "speed":
         _render_speed_triage_mode()
-    else:
+    elif mode == "oem":
         _render_oem_bridge_mode()
+    else:
+        _render_excel_pdf_import_mode()
 
 
 if __name__ == "__main__":

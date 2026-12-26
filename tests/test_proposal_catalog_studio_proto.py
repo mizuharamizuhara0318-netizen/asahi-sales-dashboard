@@ -188,12 +188,58 @@ class TestProposalCatalogStudioProtoV2(unittest.TestCase):
         )
         self.assertIn("touchstart", fb_html)
         self.assertIn("toggleHeart", fb_html)
+        self.assertIn("max-width: 1140px", fb_html)
         self.assertIn("PR-2501", fb_html)
         self.assertIn("OEM-A", fb_html)
         self.assertIn("SPC-502", fb_html)
         self.assertNotIn("粗利40%超", fb_html)
         self.assertNotIn("想定原価", fb_html)
         self.assertNotIn("社内メモ", fb_html)
+
+    def test_excel_extractor_extracts_image_and_redacts_secrets(self) -> None:
+        import openpyxl
+        from openpyxl.drawing.image import Image as XLImage
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"] = "商品名"
+        ws["B1"] = "停電時自動点灯 防災LEDセンサーライト"
+        ws["A2"] = "参考上代"
+        ws["B2"] = "1,980円"
+        ws["A3"] = "想定原価"
+        ws["B3"] = "420円（中国工場A見積）"
+        ws["A4"] = "社内粗利率"
+        ws["B4"] = "48%確保予定"
+        ws["A5"] = "停電した瞬間にパッと自動点灯して足元を照らします"
+        ws["A6"] = "・乾電池式でコンセント不要"
+        ws["A7"] = "・生協シニア層にも使いやすい大型スイッチ"
+
+        # ダミー商品写真（120x120）をExcelへ埋め込み
+        pic = Image.new("RGB", (120, 120), (30, 120, 90))
+        pic_buf = io.BytesIO()
+        pic.save(pic_buf, format="PNG")
+        pic_buf.seek(0)
+        ws.add_image(XLImage(pic_buf), "D2")
+
+        xl_buf = io.BytesIO()
+        wb.save(xl_buf)
+
+        item, redacted = studio.extract_proposal_from_excel_bytes(
+            "202612_商品提案_防災ライト.xlsx", xl_buf.getvalue(), proposer="水原", seq_no=99
+        )
+        self.assertEqual(item["提案者"], "水原")
+        self.assertIn("防災LEDセンサーライト", item["企画名"])
+        self.assertEqual(item["想定上代"], 1980)
+        self.assertIsNotNone(item["カスタム画像bytes"])
+        self.assertGreaterEqual(len(redacted), 2)
+        # 社外向けテキストに原価・工場名・粗利が1文字も混入しないこと
+        external_blob = f"{item['企画名']} {item['キャッチ']} {item['特長']}"
+        self.assertNotIn("中国工場", external_blob)
+        self.assertNotIn("420円", external_blob)
+        self.assertNotIn("粗利", external_blob)
+        # そのままビジュアルPNG化できること
+        out_png = studio.build_proposal_visual_png(item, width=640, height=400)
+        self.assertTrue(out_png.startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 if __name__ == "__main__":
