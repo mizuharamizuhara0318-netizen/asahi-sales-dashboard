@@ -70,11 +70,11 @@ DUMMY_CATALOG = [
 ]
 
 DUMMY_COMPANIES = [
-    {"id": "STD", "name": "標準卸（未指定）", "client_label": "ご提案先を指定なし", "rank": "標準100%", "rate": 1.00, "special_prices": {}},
-    {"id": "COMP-A", "name": "ダミー物産株式会社", "client_label": "ダミー物産株式会社", "rank": "Aランク・90%掛＋特値", "rate": 0.90, "special_prices": {"DMY-LT02": 800, "DMY-HY01": 620, "DMY-WM02": 1020, "DMY-FD01": 300}},
-    {"id": "COMP-B", "name": "モック商事株式会社", "client_label": "モック商事株式会社", "rank": "Bランク・95%掛＋特値", "rate": 0.95, "special_prices": {"DMY-LT01": 420, "DMY-WM01": 310, "DMY-SC02": 190}},
-    {"id": "COMP-C", "name": "サンプル防災サービス株式会社", "client_label": "サンプル防災サービス株式会社", "rank": "Sランク・82%掛＋大口特値", "rate": 0.82, "special_prices": {"DMY-LT02": 720, "DMY-HY01": 580, "DMY-WM01": 270, "DMY-WM02": 950, "DMY-FD01": 270, "DMY-FD02": 340}},
-    {"id": "COMP-D", "name": "テスト法人外商株式会社", "client_label": "テスト法人外商株式会社", "rank": "外商直販・108%掛", "rate": 1.08, "special_prices": {"DMY-SC01": 680, "DMY-LT03": 1980}},
+    {"id": "STD", "name": "標準卸（未指定）", "client_label": "ご提案先を指定なし", "rank_code": "標準", "rank": "標準（100%）", "rate": 1.00, "special_prices": {}},
+    {"id": "COMP-A", "name": "ダミー物産株式会社", "client_label": "ダミー物産株式会社", "rank_code": "Aランク", "rank": "Aランク（90%）＋特値4品", "rate": 0.90, "special_prices": {"DMY-LT02": 800, "DMY-HY01": 620, "DMY-WM02": 1020, "DMY-FD01": 300}},
+    {"id": "COMP-B", "name": "モック商事株式会社", "client_label": "モック商事株式会社", "rank_code": "Bランク", "rank": "Bランク（95%）＋特値3品", "rate": 0.95, "special_prices": {"DMY-LT01": 420, "DMY-WM01": 310, "DMY-SC02": 190}},
+    {"id": "COMP-C", "name": "サンプル防災サービス株式会社", "client_label": "サンプル防災サービス株式会社", "rank_code": "Sランク", "rank": "Sランク（82%）＋特値6品", "rate": 0.82, "special_prices": {"DMY-LT02": 720, "DMY-HY01": 580, "DMY-WM01": 270, "DMY-WM02": 950, "DMY-FD01": 270, "DMY-FD02": 340}},
+    {"id": "COMP-D", "name": "テスト法人外商株式会社", "client_label": "テスト法人外商株式会社", "rank_code": "外商ランク", "rank": "外商ランク（108%）＋特値2品", "rate": 1.08, "special_prices": {"DMY-SC01": 680, "DMY-LT03": 1980}},
 ]
 COMPANY_MAP = {c["id"]: c for c in DUMMY_COMPANIES}
 
@@ -184,7 +184,8 @@ def get_company_unit_price(item_info, company_obj):
     rate = float(company_obj.get("rate", 1.0))
     if abs(rate - 1.0) < 1e-6:
         return int(item_info["std_price"]), "標準"
-    return int(round(item_info["std_price"] * rate / 10.0) * 10), f"{int(round(rate * 100))}%"
+    rc = company_obj.get("rank_code") or f"{int(round(rate * 100))}%"
+    return int(round(item_info["std_price"] * rate / 10.0) * 10), rc
 
 
 def calc_set_metrics(set_obj, company_obj, catalog_map, target_margin=30, order_qty=100):
@@ -1855,9 +1856,22 @@ with h_sv:
 
         st.markdown("---")
         st.markdown("**新規案件を白紙から始める**")
-        new_pn = st.text_input("新規案件名", value=f"{cur_comp_hdr['name'][:10]} 新規ご提案", key="hdr_new_prop_nm")
-        if st.button("白紙の新規案件を作成", icon=":material/note_add:", use_container_width=True, key="hdr_new_prop_btn"):
-            _create_new_blank_proposal(new_pn, cur_ws_hdr, cur_comp_hdr)
+        new_p_cids = [c["id"] for c in DUMMY_COMPANIES]
+        cur_p_cidx = new_p_cids.index(cur_comp_hdr["id"]) if cur_comp_hdr["id"] in new_p_cids else 0
+        pick_new_cid = st.selectbox(
+            "提案先の会社（ランク・特値を自動適用）",
+            new_p_cids,
+            index=cur_p_cidx,
+            format_func=lambda cid: f"{COMPANY_MAP[cid]['name']}【{COMPANY_MAP[cid]['rank']}】",
+            key="hdr_new_prop_cid",
+        )
+        pick_new_comp = COMPANY_MAP[pick_new_cid]
+        st.caption(f"適用設定：{pick_new_comp['rank_code']} ／ 個別特値 {len(pick_new_comp.get('special_prices', {}))}品")
+        new_pn = st.text_input("新規案件名", value=f"{pick_new_comp['name'][:12]} ご提案", key=f"hdr_new_prop_nm_{pick_new_cid}")
+        if st.button("この会社で白紙の新規案件を作成", icon=":material/note_add:", use_container_width=True, key="hdr_new_prop_btn"):
+            st.session_state["mock_company_id"] = pick_new_cid
+            st.session_state["_mock_pending_company_id"] = pick_new_cid
+            _create_new_blank_proposal(new_pn, cur_ws_hdr, pick_new_comp)
             st.rerun()
 
         st.markdown("---")
@@ -2428,15 +2442,38 @@ def render_cockpit_fragment():
                     st.rerun(scope="fragment")
             with rp_t_add:
                 with st.popover("新規案", icon=":material/add:", use_container_width=True):
-                    st.markdown("**新しい案を追加（3つの方法）**")
+                    st.markdown("**① 提案先の会社を選択（ランク・商品特値）**")
+                    c_ids_add = [c["id"] for c in DUMMY_COMPANIES]
+                    c_idx_add = c_ids_add.index(cur_comp["id"]) if cur_comp["id"] in c_ids_add else 0
+                    chosen_cid_add = st.selectbox(
+                        "提案先会社",
+                        c_ids_add,
+                        index=c_idx_add,
+                        format_func=lambda cid: f"{COMPANY_MAP[cid]['name']}【{COMPANY_MAP[cid]['rank']}】",
+                        label_visibility="collapsed",
+                        key=f"m_add_cid_{active_set['id']}",
+                    )
+                    chosen_comp_add = COMPANY_MAP[chosen_cid_add]
+                    st.caption(f"適用：{chosen_comp_add['rank_code']}・個別特値 {len(chosen_comp_add.get('special_prices', {}))}品（ダッシュボード登録準拠）")
+                    comp_switched_add = (chosen_cid_add != cur_comp["id"])
+
+                    def _apply_chosen_comp_if_changed():
+                        if comp_switched_add:
+                            st.session_state["mock_company_id"] = chosen_cid_add
+                            st.session_state["_mock_pending_company_id"] = chosen_cid_add
+                            st.session_state["mock_proposal_name"] = f"{chosen_comp_add['name'][:12]} 防災セットご提案"
+
+                    st.markdown("**② 作り方をえらぶ（3つの方法）**")
                     if st.button("白紙から新しい案を作る", icon=":material/note_add:", type="primary", use_container_width=True, key=f"m_add_blank_{active_set['id']}"):
+                        _apply_chosen_comp_if_changed()
                         _add_blank_set_plan()
-                        st.session_state["mock_toast_msg"] = "白紙の新しい案を作成しました"
-                        st.rerun(scope="fragment")
+                        st.session_state["mock_toast_msg"] = f"{chosen_comp_add['name']}（{chosen_comp_add['rank_code']}）向けに白紙の新規案を作成しました"
+                        st.rerun() if comp_switched_add else st.rerun(scope="fragment")
                     if st.button("今の案を複製して別案を作る", icon=":material/content_copy:", use_container_width=True, key=f"m_dup_{active_set['id']}"):
+                        _apply_chosen_comp_if_changed()
                         _dup_set(active_set)
-                        st.session_state["mock_toast_msg"] = "現在の案を複製して別案を作成しました"
-                        st.rerun(scope="fragment")
+                        st.session_state["mock_toast_msg"] = f"{chosen_comp_add['name']}（{chosen_comp_add['rank_code']}）向けに現在の案を複製しました"
+                        st.rerun() if comp_switched_add else st.rerun(scope="fragment")
                     st.markdown("---")
                     st.caption("社内定番テンプレから追加（元の定番は壊れません）")
                     tpls = st.session_state["mock_set_templates"]
@@ -2448,9 +2485,10 @@ def render_cockpit_fragment():
                         key=f"m_tpl_pick_{active_set['id']}",
                     )
                     if st.button("この定番テンプレから案を追加", icon=":material/library_add:", use_container_width=True, key=f"m_tpl_add_{active_set['id']}"):
+                        _apply_chosen_comp_if_changed()
                         _add_template_set_plan(tpls[pick_tpl_idx])
-                        st.session_state["mock_toast_msg"] = f"定番「{tpls[pick_tpl_idx]['name']}」から新案を追加しました"
-                        st.rerun(scope="fragment")
+                        st.session_state["mock_toast_msg"] = f"{chosen_comp_add['name']}向けに定番「{tpls[pick_tpl_idx]['name']}」から新案を追加しました"
+                        st.rerun() if comp_switched_add else st.rerun(scope="fragment")
             with rp_t2:
                 with st.popover("価格・包材・送料", icon=":material/tune:", use_container_width=True):
                     st.markdown("**価格・諸掛・案の詳細設定**")
@@ -3002,12 +3040,34 @@ def render_bom_cockpit_fragment():
                     st.rerun(scope="fragment")
             with rt_add:
                 with st.popover("新規案", icon=":material/add:", use_container_width=True):
-                    st.markdown("**新しい部材案を追加（3つの方法）**")
+                    st.markdown("**① 提案先の会社を選択**")
+                    bc_ids_add = [c["id"] for c in DUMMY_COMPANIES]
+                    bc_idx_add = bc_ids_add.index(cur_comp["id"]) if cur_comp["id"] in bc_ids_add else 0
+                    b_chosen_cid = st.selectbox(
+                        "提案先会社",
+                        bc_ids_add,
+                        index=bc_idx_add,
+                        format_func=lambda cid: f"{COMPANY_MAP[cid]['name']}【{COMPANY_MAP[cid]['rank']}】",
+                        label_visibility="collapsed",
+                        key=f"bom_add_cid_{plan['id']}",
+                    )
+                    b_chosen_comp = COMPANY_MAP[b_chosen_cid]
+                    b_comp_sw = (b_chosen_cid != cur_comp["id"])
+
+                    def _apply_bom_chosen_comp():
+                        if b_comp_sw:
+                            st.session_state["mock_company_id"] = b_chosen_cid
+                            st.session_state["_mock_pending_company_id"] = b_chosen_cid
+                            st.session_state["mock_proposal_name"] = f"{b_chosen_comp['name'][:12]} OEM部材ご提案"
+
+                    st.markdown("**② 作り方をえらぶ（3つの方法）**")
                     if st.button("白紙から新しい案を作る", icon=":material/note_add:", type="primary", use_container_width=True, key=f"bom_add_blank_{plan['id']}"):
+                        _apply_bom_chosen_comp()
                         _add_blank_bom_plan()
-                        st.session_state["mock_toast_msg"] = "白紙の新しい部材案を作成しました"
-                        st.rerun(scope="fragment")
+                        st.session_state["mock_toast_msg"] = f"{b_chosen_comp['name']}向けに白紙の新規部材案を作成しました"
+                        st.rerun() if b_comp_sw else st.rerun(scope="fragment")
                     if st.button("今の案を複製して別案を作る", icon=":material/content_copy:", use_container_width=True, key=f"bom_dup_{plan['id']}"):
+                        _apply_bom_chosen_comp()
                         lbl = _next_plan_letter(st.session_state["mock_bom_plans"])
                         nid = f"BOM-CUSTOM-{datetime.now().strftime('%H%M%S')}-{len(st.session_state['mock_bom_plans']) + 1}"
                         st.session_state["mock_bom_plans"].append({
@@ -3018,8 +3078,8 @@ def render_bom_cockpit_fragment():
                             "lines": [dict(x) for x in plan["lines"]],
                         })
                         _sync_active_bom(nid)
-                        st.session_state["mock_toast_msg"] = "部材案を複製しました"
-                        st.rerun(scope="fragment")
+                        st.session_state["mock_toast_msg"] = f"{b_chosen_comp['name']}向けに部材案を複製しました"
+                        st.rerun() if b_comp_sw else st.rerun(scope="fragment")
                     st.markdown("---")
                     st.caption("社内定番テンプレから追加")
                     btpls = st.session_state["mock_bom_templates"]
@@ -3031,9 +3091,10 @@ def render_bom_cockpit_fragment():
                         key=f"bom_tpl_pick_{plan['id']}",
                     )
                     if st.button("この定番テンプレから案を追加", icon=":material/library_add:", use_container_width=True, key=f"bom_tpl_add_{plan['id']}"):
+                        _apply_bom_chosen_comp()
                         _add_template_bom_plan(btpls[pick_bt_idx])
-                        st.session_state["mock_toast_msg"] = f"定番「{btpls[pick_bt_idx]['name']}」から新案を追加しました"
-                        st.rerun(scope="fragment")
+                        st.session_state["mock_toast_msg"] = f"{b_chosen_comp['name']}向けに定番「{btpls[pick_bt_idx]['name']}」から新案を追加しました"
+                        st.rerun() if b_comp_sw else st.rerun(scope="fragment")
             with rt2:
                 with st.popover("価格・ロット設定", icon=":material/tune:", use_container_width=True):
                     b_chg = False
