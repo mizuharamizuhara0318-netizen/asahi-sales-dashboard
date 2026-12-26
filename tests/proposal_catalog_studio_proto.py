@@ -1861,6 +1861,28 @@ def build_sales_email_draft(
 # =========================================================================
 # 4. Streamlit UI（左30%トレイ × 右70%ギャラリー ＋ 🏆インサイト隔離）
 # =========================================================================
+SALES_REPS_DEFAULT = ["佐藤", "鈴木", "高橋", "田中", "水原"]
+
+
+def _get_active_rep() -> str:
+    rep = str(st.session_state.get("pcs_active_rep", "佐藤"))
+    reps_map: dict[str, list[str]] = st.session_state.setdefault("pcs_rep_catalogs", {})
+    if rep not in reps_map:
+        reps_map[rep] = []
+    return rep
+
+
+def _sync_active_rep_tray(rep_name: str | None = None) -> list[str]:
+    """現在選択中の営業のマイカタログ配列を pcs_tray_props と同一参照で同期する。"""
+    if rep_name:
+        st.session_state["pcs_active_rep"] = rep_name
+    rep = _get_active_rep()
+    reps_map: dict[str, list[str]] = st.session_state["pcs_rep_catalogs"]
+    st.session_state["pcs_tray_props"] = reps_map[rep]
+    st.session_state["pcs_sales_rep"] = f"旭電機化成 営業部 {rep}"
+    return reps_map[rep]
+
+
 def _init_state() -> None:
     if "pcs_v2_initialized" not in st.session_state:
         d = generate_dummy_studio_data()
@@ -1871,7 +1893,15 @@ def _init_state() -> None:
         st.session_state["pcs_sent_history"] = d["sent_history"]
         st.session_state["pcs_mode"] = "gallery"
         st.session_state["pcs_active_customer"] = "北関東コープ生活協同組合"
-        st.session_state["pcs_tray_props"] = ["PR-2501", "PR-2502"]
+        st.session_state["pcs_active_rep"] = "佐藤"
+        st.session_state["pcs_rep_catalogs"] = {
+            "佐藤": ["PR-2501", "PR-2502"],
+            "鈴木": ["PR-2502", "PR-2506", "PR-2511"],
+            "高橋": ["PR-2503", "PR-2507"],
+            "田中": ["PR-2504", "PR-2508"],
+            "水原": ["PR-2501", "PR-2502", "PR-2509"],
+        }
+        st.session_state["pcs_tray_props"] = st.session_state["pcs_rep_catalogs"]["佐藤"]
         st.session_state["pcs_tray_oems"] = ["OEM-A"]
         st.session_state["pcs_enable_specials"] = False
         st.session_state["pcs_tray_specials"] = ["SPC-502"]
@@ -1891,6 +1921,17 @@ def _init_state() -> None:
         st.session_state["pcs_price_mode"] = "retail_only"
         st.session_state["pcs_greeting"] = "御社売り場に合わせて厳選した先行企画を1冊のデジタルカタログにまとめました。"
         st.session_state["pcs_v2_initialized"] = True
+    # 既存セッション互換（v2.6→v2.7移行時にキーが無くても安全補完）
+    if "pcs_rep_catalogs" not in st.session_state:
+        st.session_state["pcs_active_rep"] = "佐藤"
+        st.session_state["pcs_rep_catalogs"] = {
+            "佐藤": list(st.session_state.get("pcs_tray_props", ["PR-2501", "PR-2502"])),
+            "鈴木": ["PR-2502", "PR-2506", "PR-2511"],
+            "高橋": ["PR-2503", "PR-2507"],
+            "田中": ["PR-2504", "PR-2508"],
+            "水原": ["PR-2501", "PR-2502", "PR-2509"],
+        }
+        st.session_state["pcs_tray_props"] = st.session_state["pcs_rep_catalogs"]["佐藤"]
 
 
 def _inject_studio_css() -> None:
@@ -2102,7 +2143,21 @@ def _render_gallery_and_tray() -> None:
     # 左ペイン（30%）：常時固定「CATALOG TRAY ｜ お客様送付トレイ」
     # ================================================================
     with left_tray:
-        tray_p_ids: list[str] = st.session_state["pcs_tray_props"]
+        active_rep = _get_active_rep()
+        reps_map: dict[str, list[str]] = st.session_state["pcs_rep_catalogs"]
+        rep_names = list(reps_map.keys())
+        sel_rep = st.selectbox(
+            "👤 営業別マイカタログ切替",
+            rep_names,
+            index=rep_names.index(active_rep),
+            format_func=lambda r: f"👤 {r} の提案カタログ（{len(reps_map.get(r, []))}点）",
+            key="tray_rep_switcher",
+        )
+        if sel_rep != active_rep:
+            _sync_active_rep_tray(sel_rep)
+            st.rerun()
+
+        tray_p_ids: list[str] = _sync_active_rep_tray(sel_rep)
         tray_o_ids: list[str] = st.session_state["pcs_tray_oems"]
         tray_sp_ids: list[str] = st.session_state["pcs_tray_specials"] if st.session_state["pcs_enable_specials"] else []
         prop_map = {p["企画ID"]: p for p in props}
@@ -2110,7 +2165,7 @@ def _render_gallery_and_tray() -> None:
         st.markdown(
             f"""
             <div class="tray-header">
-              <div style="font-size:0.74rem; color:#a7f3d0; font-weight:700;">CATALOG TRAY ｜ お客様送付トレイ</div>
+              <div style="font-size:0.74rem; color:#a7f3d0; font-weight:700;">CATALOG TRAY ｜ {_html.escape(sel_rep)} の提案カタログ</div>
               <div style="font-size:1.10rem; font-weight:900; margin-top:2px;">
                 🛍️ 企画 {len(tray_p_ids)}点 ＋ OEM {len(tray_o_ids)}案{" ＋ 特価 " + str(len(tray_sp_ids)) + "品" if tray_sp_ids else ""}
               </div>
@@ -2118,6 +2173,17 @@ def _render_gallery_and_tray() -> None:
             """,
             unsafe_allow_html=True,
         )
+
+        # 全画面カタログを最上部（一番目立つ位置）へ配置！
+        if st.button(
+            f"📖 {sel_rep} の提案カタログを開く（全画面）",
+            key="top_open_proposal_catalog",
+            use_container_width=True,
+            type="primary",
+            disabled=not (tray_p_ids or tray_o_ids or tray_sp_ids),
+        ):
+            st.session_state["pcs_mode"] = "slide"
+            st.rerun()
 
         if not tray_p_ids and not tray_o_ids and not tray_sp_ids:
             st.markdown(
@@ -2272,9 +2338,6 @@ def _render_gallery_and_tray() -> None:
             with st.expander("✉️ ③ そのまま送れるメール文面", expanded=False):
                 st.code(mail_subj, language=None)
                 st.code(mail_body, language=None)
-            if st.button("📱 ④ 全画面カタログをめくる（スマホ商談モード）", use_container_width=True):
-                st.session_state["pcs_mode"] = "slide"
-                st.rerun()
 
     # ================================================================
     # 右ペイン（70%）：3列ビジュアルギャラリー（引き算＋社内3要素）
@@ -2391,9 +2454,40 @@ def _render_gallery_and_tray() -> None:
 
 
 def _render_speed_triage_mode() -> None:
-    """📋 企画提案リスト（1課/2課・各営業・提案年月でワンクリック絞り込み ＋ 原本Excel確認＆方針決定）。"""
+    """📋 企画提案リスト（1課/2課・各営業・提案年月絞り込み ＋ 原本Excel確認 ＋ 営業別マイカタログ選択）。"""
     all_props: list[dict[str, Any]] = st.session_state["pcs_proposals"]
-    st.markdown("### 📋 企画提案リスト（原本Excel確認 ＆ 1クリック方針決定）")
+    active_rep = _get_active_rep()
+    reps_map: dict[str, list[str]] = st.session_state["pcs_rep_catalogs"]
+
+    st.markdown("### 📋 企画提案リスト（原本Excel確認 ＆ 営業別マイカタログ編成）")
+
+    # 営業別マイカタログ選択バー（どの営業の商談カタログへ追加するか1タップ切替）
+    with st.container(border=True):
+        rep_names = list(reps_map.keys())
+        rc = st.columns([1.8] + [1.0] * len(rep_names) + [1.5])
+        rc[0].markdown("<div style='padding-top:7px; font-weight:800; font-size:0.86rem; color:#065f46;'>📂 編集中カタログ：</div>", unsafe_allow_html=True)
+        for i, rname in enumerate(rep_names):
+            rcnt = len(reps_map.get(rname, []))
+            if rc[i + 1].button(
+                f"{rname} ({rcnt})",
+                key=f"pick_rep_cat_{rname}",
+                use_container_width=True,
+                type="primary" if active_rep == rname else "secondary",
+            ):
+                _sync_active_rep_tray(rname)
+                st.rerun()
+        if rc[-1].button(
+            f"📖 {active_rep}のカタログを開く",
+            key="list_open_rep_catalog",
+            use_container_width=True,
+            type="primary",
+            disabled=(len(reps_map.get(active_rep, [])) == 0 and len(st.session_state["pcs_tray_oems"]) == 0),
+        ):
+            _sync_active_rep_tray(active_rep)
+            st.session_state["pcs_mode"] = "slide"
+            st.rerun()
+
+    active_tray = _sync_active_rep_tray(active_rep)
 
     # ① 部署ワンクリックボタン（すべて / 1課 / 2課 / 共通）＋ ③ 提案年月フィルタ
     dept_choices = ["すべて", "1課", "2課", "共通"]
@@ -2514,6 +2608,24 @@ def _render_speed_triage_mode() -> None:
         st.markdown(f"#### {item['企画名']}")
         margin = round((item["標準下代"] - item["想定原価"]) / max(1, item["標準下代"]) * 100.0, 1)
         st.markdown(f"💰 原価 **¥{item['想定原価']:,}** → 下代 **¥{item['標準下代']:,}**（粗利率 **{margin}%**）")
+
+        # 営業別マイカタログへ1タップ追加／解除
+        in_rep_cat = pid_key in active_tray
+        if st.button(
+            f"✓ {active_rep} の提案カタログに追加済（クリックで解除）" if in_rep_cat else f"⭐ この企画を『{active_rep}』の提案カタログへ追加",
+            key=f"add_rep_cat_{active_rep}_{pid_key}",
+            use_container_width=True,
+            type="primary" if not in_rep_cat else "secondary",
+        ):
+            if in_rep_cat:
+                active_tray.remove(pid_key)
+                st.toast(f"{active_rep} の提案カタログから外しました")
+            else:
+                active_tray.append(pid_key)
+                st.toast(f"『{item['企画名']}』を {active_rep} の提案カタログへ追加しました！")
+            st.rerun()
+
+        st.divider()
 
         sel_prog = st.selectbox("進捗ステータス", PROGRESS_OPTIONS, index=PROGRESS_OPTIONS.index(item["進捗"]) if item["進捗"] in PROGRESS_OPTIONS else 0, key=f"sp_p_{pid_key}")
         sel_dept = st.radio("部署", DEPT_OPTIONS, index=DEPT_OPTIONS.index(item["部署"]), horizontal=True, key=f"sp_d_{pid_key}")
@@ -2790,12 +2902,13 @@ def _render_fullscreen_flipbook_mode() -> None:
         """,
         unsafe_allow_html=True,
     )
+    active_rep = _get_active_rep()
     cust_name = st.session_state["pcs_active_customer"]
     cust_info = st.session_state["pcs_customers"][cust_name]
     props = st.session_state["pcs_proposals"]
     oem_sets = st.session_state["pcs_oem_sets"]
     specials = st.session_state["pcs_secret_specials"]
-    tray_p_ids = st.session_state["pcs_tray_props"]
+    tray_p_ids = _sync_active_rep_tray(active_rep)
     tray_o_ids = st.session_state["pcs_tray_oems"]
     tray_sp_ids = st.session_state["pcs_tray_specials"] if st.session_state["pcs_enable_specials"] else []
 
@@ -2813,13 +2926,13 @@ def _render_fullscreen_flipbook_mode() -> None:
 
     c_back, c_title = st.columns([0.9, 5.1])
     with c_back:
-        if st.button("← 戻る", key="fb_back_btn", use_container_width=True):
+        if st.button("← TOPへ", key="fb_back_btn", use_container_width=True):
             st.session_state["pcs_mode"] = "gallery"
             st.rerun()
     with c_title:
         st.markdown(
             f"<div style='color:#e2e8f0; font-size:0.9rem; font-weight:700; padding-top:7px; text-align:right;'>"
-            f"✦ {_html.escape(cust_name)} 様 ｜ 特別ご提案カタログ</div>",
+            f"✦ {_html.escape(cust_name)} 様 ｜ {_html.escape(active_rep)} の提案カタログ</div>",
             unsafe_allow_html=True,
         )
 
@@ -2843,7 +2956,12 @@ def main() -> None:
     )
     _init_state()
 
-    # URL直通 ?mode=slide で開いた場合は最初から全画面カタログめくりモードへ
+    # URL直通 ?mode=slide / ?staff=佐藤 で開いた場合はその営業の提案カタログを即表示
+    qp_staff = st.query_params.get("staff")
+    if qp_staff and not st.session_state.get("_pcs_qp_staff_applied"):
+        if qp_staff in st.session_state["pcs_rep_catalogs"]:
+            _sync_active_rep_tray(qp_staff)
+        st.session_state["_pcs_qp_staff_applied"] = True
     if st.query_params.get("mode") == "slide" and not st.session_state.get("_pcs_qp_applied"):
         st.session_state["pcs_mode"] = "slide"
         st.session_state["_pcs_qp_applied"] = True
@@ -2854,12 +2972,12 @@ def main() -> None:
 
     _inject_studio_css()
 
-    # 上部1行バー
-    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.8, 1.3, 0.78, 1.28, 0.78, 1.25, 0.96, 0.8])
+    # 上部1行バー（TOP / 企画提案リスト / 提案カタログ / OEM / 組込＆AI加工 / 成績）
+    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.75, 1.25, 0.82, 1.25, 1.25, 0.78, 1.2, 0.78])
     with t1:
         st.markdown(
             "<div class='studio-logo'>✦ PROPOSAL & OEM STUDIO</div>"
-            "<div class='studio-sub'>企画カタログ × OEM × AI加工 v2.5</div>",
+            "<div class='studio-sub'>企画カタログ × OEM × 営業別提案 v2.7</div>",
             unsafe_allow_html=True,
         )
     with t2:
@@ -2873,7 +2991,7 @@ def main() -> None:
         )
     with t3:
         if st.button(
-            "🛍️ 棚",
+            "🏠 TOP",
             use_container_width=True,
             type="primary" if st.session_state["pcs_mode"] == "gallery" else "secondary",
         ):
@@ -2888,6 +3006,10 @@ def main() -> None:
             st.session_state["pcs_mode"] = "speed"
             st.rerun()
     with t5:
+        if st.button("📖 提案カタログ", use_container_width=True, type="primary"):
+            st.session_state["pcs_mode"] = "slide"
+            st.rerun()
+    with t6:
         if st.button(
             "🧩 OEM",
             use_container_width=True,
@@ -2895,17 +3017,13 @@ def main() -> None:
         ):
             st.session_state["pcs_mode"] = "oem"
             st.rerun()
-    with t6:
+    with t7:
         if st.button(
             "🖥️ 組込＆AI加工",
             use_container_width=True,
             type="primary" if st.session_state["pcs_mode"] in ("demo", "import") else "secondary",
         ):
             st.session_state["pcs_mode"] = "demo"
-            st.rerun()
-    with t7:
-        if st.button("📱 スライド", use_container_width=True, type="primary"):
-            st.session_state["pcs_mode"] = "slide"
             st.rerun()
     with t8:
         if st.button("🏆 成績", use_container_width=True):
