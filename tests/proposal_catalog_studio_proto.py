@@ -843,7 +843,7 @@ def build_dummy_raw_excel_sheet_png(item: dict[str, Any], proposer: str = "水�
             draw.rectangle([171, ry + 1, 579, ry + row_h - 1], fill="#fef2f2", outline="#ef4444", width=2)
             draw.text((178, ry + 8), v, font=f_cell, fill="#991b1b")
             draw.rectangle([502, ry + 5, 574, ry + 26], fill="#dc2626")
-            draw.text((508, ry + 8), "🚫社外秘", font=f_warn, fill="#ffffff")
+            draw.text((518, ry + 8), "社外秘", font=f_warn, fill="#ffffff")
         else:
             draw.text((178, ry + 8), v, font=f_bold if idx == 0 else f_cell, fill="#0f172a")
 
@@ -856,7 +856,7 @@ def build_dummy_raw_excel_sheet_png(item: dict[str, Any], proposer: str = "水�
 
     # 下部注記
     draw.rectangle([37, y0 + 11 * row_h + 4, W - 10, H - 8], fill="#fffbeb", outline="#f59e0b", width=1)
-    draw.text((48, y0 + 11 * row_h + 14), "⚠️ 原本Excelのまま送ると、赤枠の【原価・工場名・粗利率・社内メモ】がお客様に丸見えになります", font=f_hdr, fill="#92400e")
+    draw.text((48, y0 + 11 * row_h + 14), "【注意】原本Excelのまま送ると、赤枠の「原価・工場名・粗利率・社内メモ」がお客様に丸見えになります", font=f_hdr, fill="#92400e")
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -1879,6 +1879,9 @@ def _init_state() -> None:
             "PR-2501": "春のペット防災特集にドンピシャのスリム設計です。",
         }
         st.session_state["pcs_speed_idx"] = 0
+        st.session_state["pcs_list_dept"] = "すべて"
+        st.session_state["pcs_list_staff"] = "全員"
+        st.session_state["pcs_list_ym"] = "すべての年月"
         st.session_state["pcs_digest_png"] = None
         st.session_state["pcs_page"] = 1
         st.session_state["pcs_buyer_name"] = "商品部 バイヤー"
@@ -1895,7 +1898,11 @@ def _inject_studio_css() -> None:
         """
         <style>
         .stApp { background-color: #f8fafc; }
-        .block-container { max-width: 1420px; padding-top: 0.9rem; padding-bottom: 3rem; }
+        .block-container, [data-testid="stMainBlockContainer"] {
+            max-width: 1420px;
+            padding-top: 3.8rem !important;
+            padding-bottom: 3rem;
+        }
         .studio-logo { font-size: 1.22rem; font-weight: 900; letter-spacing: 0.05em; color: #065f46; }
         .studio-sub { font-size: 0.78rem; color: #64748b; font-weight: 600; }
         .card-title-1line {
@@ -2384,16 +2391,106 @@ def _render_gallery_and_tray() -> None:
 
 
 def _render_speed_triage_mode() -> None:
-    """📋 企画提案リスト（原本Excelを見ながら進捗・部署・販路・今後の動きを1クリック整理）。"""
-    props: list[dict[str, Any]] = st.session_state["pcs_proposals"]
+    """📋 企画提案リスト（1課/2課・各営業・提案年月でワンクリック絞り込み ＋ 原本Excel確認＆方針決定）。"""
+    all_props: list[dict[str, Any]] = st.session_state["pcs_proposals"]
+    st.markdown("### 📋 企画提案リスト（原本Excel確認 ＆ 1クリック方針決定）")
+
+    # ① 部署ワンクリックボタン（すべて / 1課 / 2課 / 共通）＋ ③ 提案年月フィルタ
+    dept_choices = ["すべて", "1課", "2課", "共通"]
+    cur_dept = st.session_state.get("pcs_list_dept", "すべて")
+    cur_staff = st.session_state.get("pcs_list_staff", "全員")
+    cur_ym = st.session_state.get("pcs_list_ym", "すべての年月")
+
+    f_row1 = st.columns([0.9, 1.0, 1.0, 1.0, 0.4, 2.2])
+    for i, d_lbl in enumerate(dept_choices):
+        cnt = len(all_props) if d_lbl == "すべて" else sum(1 for p in all_props if p["部署"] == d_lbl)
+        btn_lbl = f"{d_lbl} ({cnt})" if d_lbl == "すべて" else f"{d_lbl}の提案 ({cnt})"
+        if f_row1[i].button(
+            btn_lbl,
+            key=f"lst_dept_{d_lbl}",
+            use_container_width=True,
+            type="primary" if cur_dept == d_lbl else "secondary",
+        ):
+            st.session_state["pcs_list_dept"] = d_lbl
+            st.session_state["pcs_speed_idx"] = 0
+            st.rerun()
+
+    ym_counts: dict[str, int] = {}
+    for p in all_props:
+        ym_val = str(p.get("提案年月", "") or "年月不明")
+        ym_counts[ym_val] = ym_counts.get(ym_val, 0) + 1
+    ym_options = ["すべての年月"] + sorted(ym_counts.keys(), reverse=True)
+    if cur_ym not in ym_options:
+        cur_ym = "すべての年月"
+    with f_row1[5]:
+        def _fmt_ym(v: str) -> str:
+            if v == "すべての年月":
+                return f"📅 すべての年月（{len(all_props)}件）"
+            parts = v.split("-")
+            if len(parts) == 2:
+                return f"📅 {parts[0]}年{int(parts[1])}月の提案（{ym_counts.get(v, 0)}件）"
+            return f"📅 {v}（{ym_counts.get(v, 0)}件）"
+
+        sel_ym = st.selectbox(
+            "提案年月",
+            ym_options,
+            index=ym_options.index(cur_ym),
+            format_func=_fmt_ym,
+            label_visibility="collapsed",
+            key="lst_ym_sel",
+        )
+        if sel_ym != cur_ym:
+            st.session_state["pcs_list_ym"] = sel_ym
+            st.session_state["pcs_speed_idx"] = 0
+            st.rerun()
+
+    # ② 各営業（提案者）ワンクリックボタン
+    staff_list = ["全員"] + sorted({str(p.get("提案者", "") or "未設定") for p in all_props})
+    if cur_staff not in staff_list:
+        cur_staff = "全員"
+    s_cols = st.columns(min(8, len(staff_list)))
+    for i, s_name in enumerate(staff_list[:8]):
+        scnt = len(all_props) if s_name == "全員" else sum(1 for p in all_props if p.get("提案者") == s_name)
+        s_lbl = f"👥 全員 ({scnt})" if s_name == "全員" else f"👤 {s_name} ({scnt})"
+        if s_cols[i].button(
+            s_lbl,
+            key=f"lst_staff_{s_name}",
+            use_container_width=True,
+            type="primary" if cur_staff == s_name else "secondary",
+        ):
+            st.session_state["pcs_list_staff"] = s_name
+            st.session_state["pcs_speed_idx"] = 0
+            st.rerun()
+
+    # 絞り込み適用
+    props = [
+        p for p in all_props
+        if (cur_dept == "すべて" or p.get("部署") == cur_dept)
+        and (cur_staff == "全員" or p.get("提案者") == cur_staff)
+        and (cur_ym == "すべての年月" or str(p.get("提案年月", "")) == cur_ym)
+    ]
+
+    if not props:
+        st.info(f"選択中の条件（部署：{cur_dept} ／ 営業：{cur_staff} ／ 提案年月：{cur_ym}）に一致する企画がありません。")
+        if st.button("🔄 絞り込みをリセット"):
+            st.session_state["pcs_list_dept"] = "すべて"
+            st.session_state["pcs_list_staff"] = "全員"
+            st.session_state["pcs_list_ym"] = "すべての年月"
+            st.session_state["pcs_speed_idx"] = 0
+            st.rerun()
+        return
+
     idx = st.session_state["pcs_speed_idx"] % len(props)
     item = props[idx]
+    pid_key = item["企画ID"]
 
-    st.markdown("### 📋 企画提案リスト（原本Excel確認 ＆ 1クリック方針決定）")
     pt_val = get_proposal_points(item["進捗"])
     st.progress(
         (idx + 1) / len(props),
-        text=f"表示中：{idx + 1} / {len(props)} 件目（`{item['企画ID']}` ／ 提案者：{item['提案者']} ／ {item['進捗']} {pt_val}pt）",
+        text=(
+            f"表示中：{idx + 1} / {len(props)} 件目（`{item['企画ID']}` ／ 提案年月：{item['提案年月']} ／ "
+            f"部署：{item['部署']} ／ 提案者：{item['提案者']} ／ {item['進捗']} {pt_val}pt）"
+        ),
     )
 
     c_img, c_ctrl = st.columns([1.38, 1.0], gap="large")
@@ -2403,30 +2500,30 @@ def _render_speed_triage_mode() -> None:
             ["excel", "ai_catalog"],
             format_func=lambda x: "📄 元の提案Excel（社内原本・原価入り）" if x == "excel" else "✨ AI調整カタログ版（お客様向け）",
             horizontal=True,
-            key=f"sp_doc_{idx}",
+            key=f"sp_doc_{pid_key}",
             label_visibility="collapsed",
         )
         if view_doc == "excel":
             st.image(build_dummy_raw_excel_sheet_png(item, proposer=item["提案者"]), use_container_width=True)
-            st.caption(f"📄 元の社内提案Excel（起案：{item['提案者']}）を見ながら、右側で今後の動きを決定できます。")
+            st.caption(f"📄 元の社内提案Excel（起案：{item['提案者']} ／ {item['提案年月']}）を見ながら、右側で今後の動きを決定できます。")
         else:
             st.image(build_proposal_visual_png(item, width=800, height=500), use_container_width=True)
-            st.caption(f"✨ AI調整後のお客様向けカタログイメージ（社外秘自動カット済）")
+            st.caption("✨ AI調整後のお客様向けカタログイメージ（社外秘自動カット済）")
         st.caption(f"💡 社内推しポイント：{item['推しポイント']} ／ 📝 {item['社内メモ']}")
     with c_ctrl:
         st.markdown(f"#### {item['企画名']}")
         margin = round((item["標準下代"] - item["想定原価"]) / max(1, item["標準下代"]) * 100.0, 1)
         st.markdown(f"💰 原価 **¥{item['想定原価']:,}** → 下代 **¥{item['標準下代']:,}**（粗利率 **{margin}%**）")
 
-        sel_prog = st.selectbox("進捗ステータス", PROGRESS_OPTIONS, index=PROGRESS_OPTIONS.index(item["進捗"]) if item["進捗"] in PROGRESS_OPTIONS else 0, key=f"sp_p_{idx}")
-        sel_dept = st.radio("部署", DEPT_OPTIONS, index=DEPT_OPTIONS.index(item["部署"]), horizontal=True, key=f"sp_d_{idx}")
-        sel_ch = st.multiselect("販路（複数OK）", CHANNEL_OPTIONS, default=item["販路"], key=f"sp_c_{idx}")
+        sel_prog = st.selectbox("進捗ステータス", PROGRESS_OPTIONS, index=PROGRESS_OPTIONS.index(item["進捗"]) if item["進捗"] in PROGRESS_OPTIONS else 0, key=f"sp_p_{pid_key}")
+        sel_dept = st.radio("部署", DEPT_OPTIONS, index=DEPT_OPTIONS.index(item["部署"]), horizontal=True, key=f"sp_d_{pid_key}")
+        sel_ch = st.multiselect("販路（複数OK）", CHANNEL_OPTIONS, default=item["販路"], key=f"sp_c_{pid_key}")
         reopen_m = st.selectbox(
             "⏸️ 季節待ちの場合の再浮上月",
             list(range(1, 13)),
             index=(int(item["再浮上月"]) - 1) if item.get("再浮上月") else 2,
             format_func=lambda m: f"{m}月",
-            key=f"sp_m_{idx}",
+            key=f"sp_m_{pid_key}",
         )
 
         st.markdown("**今後の動きを決定（押した瞬間に保存して次の企画へ！）**")
@@ -2440,7 +2537,7 @@ def _render_speed_triage_mode() -> None:
             item["動き"] = action_label
             item["再浮上月"] = reopen_m if action_label == "⏸️ 季節待ち" else None
             item["更新経過日"] = 0
-            st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)
+            st.session_state["pcs_speed_idx"] = (idx + 1) % max(1, len(props))
             st.toast(f"{item['企画ID']} → {action_label} にして次へ！")
             st.rerun()
 
@@ -2455,10 +2552,10 @@ def _render_speed_triage_mode() -> None:
 
         n1, n2 = st.columns(2)
         if n1.button("◀ 前の企画へ", use_container_width=True):
-            st.session_state["pcs_speed_idx"] = (idx - 1) % len(props)
+            st.session_state["pcs_speed_idx"] = (idx - 1) % max(1, len(props))
             st.rerun()
         if n2.button("スキップして次へ ▶", use_container_width=True):
-            st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)
+            st.session_state["pcs_speed_idx"] = (idx + 1) % max(1, len(props))
             st.rerun()
 
 
