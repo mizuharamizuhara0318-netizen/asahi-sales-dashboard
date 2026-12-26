@@ -19,7 +19,9 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
+import zipfile
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -188,33 +190,33 @@ SHELF_REQ_CHIPS = {
 
 DEFAULT_SPEC_EVIDENCE = [
     # --- 防災トイレ（DMY-HY01：10回分）---
-    {"id": "EV-01", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "shelf_years", "field_label": "保存年数（10年/15年）", "judge": "◎", "value": "10年保存（アルミ包材・加速劣化試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-shelf10/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
-    {"id": "EV-02", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "antibacterial", "field_label": "抗菌試験", "judge": "◎", "value": "JIS Z 2801準拠 抗菌活性値4.2（大腸菌・黄色ブドウ球菌99.9%抑制／ボーケン）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-antibac/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
-    {"id": "EV-03", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "deodorant", "field_label": "消臭試験", "judge": "◎", "value": "アンモニア98.5%減少・硫化水素94%減少（検知管法／日本食品分析センター）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-deod/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
-    {"id": "EV-04", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "absorption", "field_label": "凝固時間・吸水量", "judge": "◎", "value": "500mlを約30秒で完全凝固（最大吸水量600ml）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-absorb/view", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
-    {"id": "EV-05", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "bag_shield", "field_label": "汚物袋の遮光・厚み", "judge": "◎", "value": "黒色遮光ポリ袋 0.04mm厚（透け防止仕様）", "pdf_url": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-01", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "shelf_years", "field_label": "保存年数（10年/15年）", "judge": "◎", "value": "10年保存（アルミ包材・加速劣化試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-shelf10/view", "drive_file_id": "MOCK-DRV-HY01-SH", "file_name": "DMY-HY01_保存年数_20250601.pdf", "test_date": "2025-06", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-02", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "antibacterial", "field_label": "抗菌試験", "judge": "◎", "value": "JIS Z 2801準拠 抗菌活性値4.2（大腸菌・黄色ブドウ球菌99.9%抑制／ボーケン）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-antibac/view", "drive_file_id": "MOCK-DRV-HY01-AB", "file_name": "DMY-HY01_抗菌試験_20250410.pdf", "test_date": "2025-04", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-03", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "deodorant", "field_label": "消臭試験", "judge": "◎", "value": "アンモニア98.5%減少・硫化水素94%減少（検知管法／日本食品分析センター）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-deod/view", "drive_file_id": "MOCK-DRV-HY01-DO", "file_name": "DMY-HY01_消臭試験_20220518.pdf", "test_date": "2022-05", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-04", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "absorption", "field_label": "凝固時間・吸水量", "judge": "◎", "value": "500mlを約30秒で完全凝固（最大吸水量600ml）", "pdf_url": "https://drive.google.com/file/d/dummy-hy01-absorb/view", "drive_file_id": "MOCK-DRV-HY01-AS", "file_name": "DMY-HY01_凝固吸水量_20250312.pdf", "test_date": "2025-03", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
+    {"id": "EV-05", "sku": "DMY-HY01", "product_name": "非常用簡易トイレ（10回分）", "spec_cat": "toilet", "field_key": "bag_shield", "field_label": "汚物袋の遮光・厚み", "judge": "◎", "value": "黒色遮光ポリ袋 0.04mm厚（透け防止仕様）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2025-03", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-10", "updated_by": "品質管理・山田"},
     # --- 防災トイレ（DMY-HY02：30回分 ※抗菌試験を意図的に「？未確認」にして社内確認文テスト可能に）---
-    {"id": "EV-06", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "shelf_years", "field_label": "保存年数（10年/15年）", "judge": "◎", "value": "10年保存（アルミ蒸着袋）", "pdf_url": "https://drive.google.com/file/d/dummy-hy02-shelf10/view", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
-    {"id": "EV-07", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "antibacterial", "field_label": "抗菌試験", "judge": "？", "value": "仕入先へ最新JIS試験成績書の有無を確認中", "pdf_url": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
-    {"id": "EV-08", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "deodorant", "field_label": "消臭試験", "judge": "◎", "value": "アンモニア96.0%減少（第三方試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-hy02-deod/view", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
-    {"id": "EV-09", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "absorption", "field_label": "凝固時間・吸水量", "judge": "△", "value": "450mlを約45秒で凝固（500ml仕様指定時は要確認）", "pdf_url": "", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
-    # --- 防臭袋（DMY-HY05）---
-    {"id": "EV-10", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "odor_test", "field_label": "臭気透過試験", "judge": "◎", "value": "アンモニア・メチルメルカプタン24時間後 透過率0.1%未満（カケンテストセンター）", "pdf_url": "https://drive.google.com/file/d/dummy-hy05-odor/view", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
-    {"id": "EV-11", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "material_layer", "field_label": "素材構造（多層フィルム）", "judge": "◎", "value": "EVOHバリア層含む7層共押出フィルム（厚み0.045mm）", "pdf_url": "https://drive.google.com/file/d/dummy-hy05-spec/view", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
-    {"id": "EV-12", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "bag_size", "field_label": "サイズ・容量", "judge": "◎", "value": "幅230×長さ380mm（マチ付・Mサイズ）", "pdf_url": "", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
-    {"id": "EV-13", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "temp_range", "field_label": "耐熱・耐冷温度", "judge": "？", "value": "耐冷-30℃表記あり／耐熱上限はメーカー確認待ち", "pdf_url": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
-    # --- エアマット（DMY-WM02：コンパクト120kg ※耐荷重150kg指定では△/✕、防炎は？）---
-    {"id": "EV-14", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "load_kg", "field_label": "耐荷重（kg）", "judge": "△", "value": "静止耐荷重120kg（150kg指定案件では高耐久モデル推奨）", "pdf_url": "https://drive.google.com/file/d/dummy-wm02-load/view", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
-    {"id": "EV-15", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "size_thick", "field_label": "膨張後サイズ・厚み", "judge": "◎", "value": "長さ190×幅58×厚み5.0cm", "pdf_url": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
-    {"id": "EV-16", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "inflate_way", "field_label": "空気入れ方式", "judge": "◎", "value": "付属ストロー膨張（逆止弁付・約90秒）", "pdf_url": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
-    {"id": "EV-17", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "flame_insul", "field_label": "防炎・断熱性能", "judge": "？", "value": "断熱試験あり／防炎試験成績書の有無は未確認", "pdf_url": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
-    {"id": "EV-18", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "quietness", "field_label": "静音性", "judge": "△", "value": "標準PEフィルム（寝返り音ややあり）", "pdf_url": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-06", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "shelf_years", "field_label": "保存年数（10年/15年）", "judge": "◎", "value": "10年保存（アルミ蒸着袋）", "pdf_url": "https://drive.google.com/file/d/dummy-hy02-shelf10/view", "drive_file_id": "MOCK-DRV-HY02-SH", "file_name": "DMY-HY02_保存年数_20250120.pdf", "test_date": "2025-01", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-07", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "antibacterial", "field_label": "抗菌試験", "judge": "？", "value": "仕入先へ最新JIS試験成績書の有無を確認中", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "", "external_share_ok": True, "needs_recheck": False, "alt_sku": "抗菌試験書急ぎなら DMY-HY01（10回分）×3個構成で代替可", "updated_at": "2026-12-18", "updated_by": "未確認"},
+    {"id": "EV-08", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "deodorant", "field_label": "消臭試験", "judge": "◎", "value": "アンモニア96.0%減少（第三者試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-hy02-deod/view", "drive_file_id": "MOCK-DRV-HY02-DO", "file_name": "DMY-HY02_消臭試験_20241105.pdf", "test_date": "2024-11", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-09", "sku": "DMY-HY02", "product_name": "非常用簡易トイレ（30回分）", "spec_cat": "toilet", "field_key": "absorption", "field_label": "凝固時間・吸水量", "judge": "△", "value": "450mlを約45秒で凝固（500ml仕様指定時は要確認）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2024-11", "external_share_ok": True, "needs_recheck": False, "alt_sku": "500ml指定時は DMY-HY01（最大600ml）を提案", "updated_at": "2026-12-12", "updated_by": "商品企画・佐藤"},
+    # --- 防臭袋（DMY-HY05 ※素材構造書を「社内確認専用（工場名あり）」にしてZIP自動除外テスト可能に）---
+    {"id": "EV-10", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "odor_test", "field_label": "臭気透過試験", "judge": "◎", "value": "アンモニア・メチルメルカプタン24時間後 透過率0.1%未満（カケンテストセンター）", "pdf_url": "https://drive.google.com/file/d/dummy-hy05-odor/view", "drive_file_id": "MOCK-DRV-HY05-OD", "file_name": "DMY-HY05_臭気透過試験_20250815.pdf", "test_date": "2025-08", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
+    {"id": "EV-11", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "material_layer", "field_label": "素材構造（多層フィルム）", "judge": "◎", "value": "EVOHバリア層含む7層共押出フィルム（厚み0.045mm・工場名記載原本）", "pdf_url": "https://drive.google.com/file/d/dummy-hy05-spec/view", "drive_file_id": "MOCK-DRV-HY05-SP", "file_name": "DMY-HY05_素材構造書_工場名入_20250815.pdf", "test_date": "2025-08", "external_share_ok": False, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
+    {"id": "EV-12", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "bag_size", "field_label": "サイズ・容量", "judge": "◎", "value": "幅230×長さ380mm（マチ付・Mサイズ）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2025-08", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-15", "updated_by": "品質管理・山田"},
+    {"id": "EV-13", "sku": "DMY-HY05", "product_name": "高機能防臭処理袋（30枚・多層フィルム）", "spec_cat": "odor_bag", "field_key": "temp_range", "field_label": "耐熱・耐冷温度", "judge": "？", "value": "耐冷-30℃表記あり／耐熱上限はメーカー確認待ち", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-18", "updated_by": "未確認"},
+    # --- エアマット（DMY-WM02：コンパクト120kg ※代替品番メモ付き）---
+    {"id": "EV-14", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "load_kg", "field_label": "耐荷重（kg）", "judge": "△", "value": "静止耐荷重120kg（150kg指定案件では高耐久モデル推奨）", "pdf_url": "https://drive.google.com/file/d/dummy-wm02-load/view", "drive_file_id": "MOCK-DRV-WM02-LD", "file_name": "DMY-WM02_耐荷重試験120kg_20240901.pdf", "test_date": "2024-09", "external_share_ok": True, "needs_recheck": False, "alt_sku": "耐荷重150kg以上指定時は DMY-WM05（高耐久200kg・防炎）を提案", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-15", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "size_thick", "field_label": "膨張後サイズ・厚み", "judge": "◎", "value": "長さ190×幅58×厚み5.0cm", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2024-09", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-16", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "inflate_way", "field_label": "空気入れ方式", "judge": "◎", "value": "付属ストロー膨張（逆止弁付・約90秒）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2024-09", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
+    {"id": "EV-17", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "flame_insul", "field_label": "防炎・断熱性能", "judge": "？", "value": "断熱試験あり／防炎試験成績書の有無は未確認", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "", "external_share_ok": True, "needs_recheck": False, "alt_sku": "防炎必須時は DMY-WM05（防炎性能試験合格）を提案", "updated_at": "2026-12-18", "updated_by": "未確認"},
+    {"id": "EV-18", "sku": "DMY-WM02", "product_name": "コンパクト防災エアマット", "spec_cat": "air_mat", "field_key": "quietness", "field_label": "静音性", "judge": "△", "value": "標準PEフィルム（寝返り音ややあり）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2024-09", "external_share_ok": True, "needs_recheck": False, "alt_sku": "静音指定時は DMY-WM05（低騒音TPU加工）を提案", "updated_at": "2026-12-08", "updated_by": "商品企画・佐藤"},
     # --- エアマット（DMY-WM05：高耐久200kg・防炎）---
-    {"id": "EV-19", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "load_kg", "field_label": "耐荷重（kg）", "judge": "◎", "value": "静止耐荷重200kg合格（第三者圧縮強度試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-load200/view", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
-    {"id": "EV-20", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "size_thick", "field_label": "膨張後サイズ・厚み", "judge": "◎", "value": "長さ195×幅62×厚み6.5cm（底冷え遮断厚型）", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-spec/view", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
-    {"id": "EV-21", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "inflate_way", "field_label": "空気入れ方式", "judge": "◎", "value": "足踏み内蔵ポンプ式（衛生仕様・約60秒）", "pdf_url": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
-    {"id": "EV-22", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "flame_insul", "field_label": "防炎・断熱性能", "judge": "◎", "value": "防炎性能試験合格（日本防炎協会基準準拠）・R値3.2断熱", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-flame/view", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
-    {"id": "EV-23", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "quietness", "field_label": "静音性", "judge": "◎", "value": "低騒音TPU加工（避難所向け静音設計）", "pdf_url": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-19", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "load_kg", "field_label": "耐荷重（kg）", "judge": "◎", "value": "静止耐荷重200kg合格（第三者圧縮強度試験済）", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-load200/view", "drive_file_id": "MOCK-DRV-WM05-LD", "file_name": "DMY-WM05_耐荷重試験200kg_20251010.pdf", "test_date": "2025-10", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-20", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "size_thick", "field_label": "膨張後サイズ・厚み", "judge": "◎", "value": "長さ195×幅62×厚み6.5cm（底冷え遮断厚型）", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-spec/view", "drive_file_id": "MOCK-DRV-WM05-SP", "file_name": "DMY-WM05_仕様書_20251010.xlsx", "test_date": "2025-10", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-21", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "inflate_way", "field_label": "空気入れ方式", "judge": "◎", "value": "足踏み内蔵ポンプ式（衛生仕様・約60秒）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2025-10", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-22", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "flame_insul", "field_label": "防炎・断熱性能", "judge": "◎", "value": "防炎性能試験合格（日本防炎協会基準準拠）・R値3.2断熱", "pdf_url": "https://drive.google.com/file/d/dummy-wm05-flame/view", "drive_file_id": "MOCK-DRV-WM05-FL", "file_name": "DMY-WM05_防炎性能試験_20251010.pdf", "test_date": "2025-10", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
+    {"id": "EV-23", "sku": "DMY-WM05", "product_name": "高耐久エアマット（耐荷重200kg・防炎）", "spec_cat": "air_mat", "field_key": "quietness", "field_label": "静音性", "judge": "◎", "value": "低騒音TPU加工（避難所向け静音設計）", "pdf_url": "", "drive_file_id": "", "file_name": "", "test_date": "2025-10", "external_share_ok": True, "needs_recheck": False, "alt_sku": "", "updated_at": "2026-12-16", "updated_by": "品質管理・山田"},
 ]
 
 USAGE_TAGS_ALL = ["オフィス用", "在宅用", "車載用", "女性向け", "ノベルティ"]
@@ -1167,6 +1169,10 @@ st.session_state.setdefault("mock_mob_preview", False)
 _MOCK_PROPOSALS_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_proposals.json")
 _MOCK_TEMPLATES_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_templates.json")
 _MOCK_SPEC_EV_PATH = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_spec_evidence.json")
+_MOCK_EVIDENCE_DIR = os.path.join(tempfile.gettempdir(), "oem_stylish_mock_evidence")
+_MOCK_EVIDENCE_BACKUP_DIR = os.path.join(_MOCK_EVIDENCE_DIR, "_backup")
+ALLOWED_EVIDENCE_EXTS = ("pdf", "xlsx", "xls", "png", "jpg", "jpeg")
+MAX_EVIDENCE_BYTES = 10 * 1024 * 1024  # 10MB上限（Streamlit Cloud 1GBメモリ保護）
 
 
 def _load_json_temp(path, default):
@@ -1189,22 +1195,113 @@ def _save_json_temp(path, obj):
         pass
 
 
+def _normalize_evidence_rec(e: dict) -> dict:
+    """Phase 1/2共通スキーマを安全補完（古い保存JSONでもKeyErrorゼロ）"""
+    seed_map = {s["id"]: s for s in DEFAULT_SPEC_EVIDENCE}
+    sd = seed_map.get(e.get("id", ""), {})
+    return {
+        **sd,
+        **e,
+        "drive_file_id": str(e.get("drive_file_id", sd.get("drive_file_id", "")) or ""),
+        "file_name": str(e.get("file_name", sd.get("file_name", "")) or ""),
+        "pdf_url": str(e.get("pdf_url", sd.get("pdf_url", "")) or ""),
+        "test_date": str(e.get("test_date", sd.get("test_date", "")) or ""),
+        "external_share_ok": bool(e.get("external_share_ok", sd.get("external_share_ok", True))),
+        "needs_recheck": bool(e.get("needs_recheck", sd.get("needs_recheck", False))),
+        "alt_sku": str(e.get("alt_sku", sd.get("alt_sku", "")) or ""),
+        "updated_at": str(e.get("updated_at", sd.get("updated_at", "")) or ""),
+        "updated_by": str(e.get("updated_by", sd.get("updated_by", "")) or ""),
+    }
+
+
+def _is_evidence_stale(test_date_str: str, years: int = 3) -> bool:
+    """試験実施年月（YYYY-MM または YYYY/MM）が現在から3年以上経過しているか判定"""
+    m = re.match(r"^\s*(\d{4})[-/](\d{1,2})", str(test_date_str or ""))
+    if not m:
+        return False
+    ty, tm = int(m.group(1)), int(m.group(2))
+    now = datetime.now()
+    months_diff = (now.year - ty) * 12 + (now.month - tm)
+    return months_diff >= years * 12
+
+
+def _sanitize_fname_token(text: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\s（）()]+', "_", str(text or "")).strip("_")[:28] or "spec"
+
+
+def _save_uploaded_evidence_file(sku: str, field_label: str, uploaded_file, old_file_name: str = ""):
+    """原本ファイル（PDF/Excel/画像・最大10MB）を命名規則で保存＆旧版を _backup へ自動退避（Drive Phase 2動作のモック再現）"""
+    raw = uploaded_file.getvalue()
+    if len(raw) > MAX_EVIDENCE_BYTES:
+        raise ValueError("ファイルサイズが上限（10MB）を超えています。圧縮して再アップロードしてください。")
+    orig_ext = os.path.splitext(uploaded_file.name)[1].lstrip(".").lower()
+    if orig_ext not in ALLOWED_EVIDENCE_EXTS:
+        raise ValueError(f"未対応の拡張子（.{orig_ext}）です。PDF / Excel / PNG / JPG を選択してください。")
+    os.makedirs(_MOCK_EVIDENCE_BACKUP_DIR, exist_ok=True)
+    # 旧ファイルが存在する場合は _backup へ日付付き退避
+    if old_file_name:
+        old_path = os.path.join(_MOCK_EVIDENCE_DIR, os.path.basename(old_file_name))
+        if os.path.exists(old_path):
+            stem, ext = os.path.splitext(os.path.basename(old_file_name))
+            bk_name = f"{stem}_old_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}"
+            shutil.move(old_path, os.path.join(_MOCK_EVIDENCE_BACKUP_DIR, bk_name))
+    today_s = datetime.now().strftime("%Y%m%d")
+    new_fname = f"{_sanitize_fname_token(sku)}_{_sanitize_fname_token(field_label)}_{today_s}.{orig_ext}"
+    dst_path = os.path.join(_MOCK_EVIDENCE_DIR, new_fname)
+    with open(dst_path, "wb") as fp:
+        fp.write(raw)
+    mock_drv_id = f"MOCK-DRV-{hashlib.md5((new_fname + str(len(raw))).encode('utf-8')).hexdigest()[:10].upper()}"
+    return new_fname, mock_drv_id
+
+
+def _build_submission_zip_bytes(proposal_name: str, a4_html_bytes: bytes, excel_bytes: bytes, excel_fname: str, share_ok_evidences: list):
+    """遅延生成：A4提案書HTML＋Excel＋社外提出OKの試験データのみを提出用リネームしてZIP化"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        safe_p = _sanitize_fname_token(proposal_name)
+        zf.writestr(f"00_A4企画提案書_{safe_p}.html", a4_html_bytes)
+        zf.writestr(f"00_{excel_fname}", excel_bytes)
+        for idx, ev in enumerate(share_ok_evidences, 1):
+            p_tok = _sanitize_fname_token(ev.get("product_name", ev.get("sku", "")))
+            f_tok = _sanitize_fname_token(ev.get("field_label", "試験書"))
+            fn = ev.get("file_name", "")
+            local_p = os.path.join(_MOCK_EVIDENCE_DIR, os.path.basename(fn)) if fn else ""
+            if local_p and os.path.exists(local_p):
+                ext = os.path.splitext(local_p)[1] or ".pdf"
+                with open(local_p, "rb") as fp:
+                    zf.writestr(f"{idx:02d}_{p_tok}_{f_tok}{ext}", fp.read())
+            else:
+                # ダミーシード品（未アップロード）でもZIPの中身・リネームを確認できるようサンプル証明書を同梱
+                sample_body = (
+                    f"【ダミー試験成績書サンプル（本番ではGoogleドライブ原本PDF/Excelを自動取得）】\n"
+                    f"商品名：{ev.get('product_name', '')}（{ev.get('sku', '')}）\n"
+                    f"項目　：{ev.get('field_label', '')}\n"
+                    f"試験年月：{ev.get('test_date', '—')}\n"
+                    f"結果　：{ev.get('value', '')}\n"
+                    f"原本参照：{ev.get('pdf_url', '—')}\n"
+                ).encode("utf-8-sig")
+                zf.writestr(f"{idx:02d}_{p_tok}_{f_tok}_サンプル確認用.txt", sample_body)
+    return buf.getvalue()
+
+
 def _get_spec_evidence_list():
     if "mock_spec_evidence" not in st.session_state:
         loaded_ev = _load_json_temp(_MOCK_SPEC_EV_PATH, [])
-        st.session_state["mock_spec_evidence"] = (
-            loaded_ev if loaded_ev else json.loads(json.dumps(DEFAULT_SPEC_EVIDENCE, ensure_ascii=False))
-        )
+        base_ev = loaded_ev if loaded_ev else json.loads(json.dumps(DEFAULT_SPEC_EVIDENCE, ensure_ascii=False))
+        st.session_state["mock_spec_evidence"] = [_normalize_evidence_rec(e) for e in base_ev]
+    else:
+        st.session_state["mock_spec_evidence"] = [_normalize_evidence_rec(e) for e in st.session_state["mock_spec_evidence"]]
     return st.session_state["mock_spec_evidence"]
 
 
 def _save_spec_evidence_list(ev_list):
-    st.session_state["mock_spec_evidence"] = ev_list
-    _save_json_temp(_MOCK_SPEC_EV_PATH, ev_list)
+    normed = [_normalize_evidence_rec(e) for e in ev_list]
+    st.session_state["mock_spec_evidence"] = normed
+    _save_json_temp(_MOCK_SPEC_EV_PATH, normed)
 
 
-def _collect_plan_evidences(items_detail, include_unknown=False):
-    """カート内商品に紐づく試験エビデンスを抽出（既定は ◎対応 のみ、社内確認用には ？未確認 も取得可）"""
+def _collect_plan_evidences(items_detail, include_unknown=False, only_shareable=True):
+    """カート内商品に紐づく試験エビデンスを抽出（既定は社外提出OKかつ要再確認OFFの ◎対応 のみ）"""
     skus = {it["sku"] for it in (items_detail or []) if isinstance(it, dict) and it.get("sku")}
     if not skus:
         return []
@@ -1214,9 +1311,44 @@ def _collect_plan_evidences(items_detail, include_unknown=False):
         if e.get("sku") not in skus:
             continue
         jdg = e.get("judge", "？")
-        if jdg == "◎" or (include_unknown and jdg == "？"):
+        if include_unknown:
+            if jdg in ("◎", "？"):
+                out.append(e)
+        elif jdg == "◎":
+            if only_shareable and (not e.get("external_share_ok", True) or e.get("needs_recheck", False)):
+                continue
             out.append(e)
     return out
+
+
+def _render_locked_proposal_banner(key_prefix: str):
+    """提案済・成約案件を開いて編集しようとした際の上書き防止ロック注意バナー（流用誘導）"""
+    pmeta = {**DEFAULT_PROPOSAL_META, **st.session_state.get("mock_proposal_meta", {})}
+    st_now = pmeta.get("status", "作成中")
+    if st_now not in ("提案済", "成約"):
+        return
+    cur_pid = st.session_state.get("mock_proposal_id")
+    bc1, bc2 = st.columns([2.6, 1.0], vertical_alignment="center")
+    with bc1:
+        st.markdown(
+            f'<div style="background:#fffbeb; border:1px solid #fcd34d; border-left:4px solid #d97706; border-radius:8px; '
+            f'padding:7px 12px; font-size:12px; color:#92400e; margin-bottom:6px;">'
+            f'🔒 <b>この案件は【{_html.escape(st_now)}】です。</b>提出時の証跡を守るため、条件を変えて再提案する場合は右のボタンから「流用して新規作成」を推奨します。'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    with bc2:
+        if st.button("流用して新規作成", icon=":material/content_copy:", use_container_width=True, key=f"{key_prefix}_clone_locked_btn"):
+            src_rec = next((r for r in st.session_state["mock_proposals"] if r["id"] == cur_pid), None)
+            if src_rec:
+                _open_proposal(src_rec, as_clone=True)
+            else:
+                st.session_state["mock_proposal_id"] = None
+                st.session_state["mock_proposal_name"] = f"{st.session_state['mock_proposal_name']}（改訂）"
+                st.session_state["mock_proposal_meta"]["status"] = "作成中"
+                st.session_state["mock_saved_sig"] = ""
+                st.session_state["mock_toast_msg"] = "別案件（作成中）として複製しました"
+            st.rerun()
 
 
 # 入札要件キーワード辞書（仕様書テキストから自動検出するルール）
@@ -1270,6 +1402,8 @@ def _match_tender_requirements(spec_text: str, catalog_all: list, evidence_list:
     cmap = {it["sku"]: it for it in catalog_all}
     rows = []
     unknown_items = []
+    alt_suggestions = []
+    seen_alt = set()
     for sk, scat in sku_cats.items():
         if scat not in target_cats:
             continue
@@ -1290,10 +1424,17 @@ def _match_tender_requirements(spec_text: str, catalog_all: list, evidence_list:
             else:
                 jdg = ev.get("judge", "？")
                 val = ev.get("value", "")
+                if ev.get("needs_recheck") and jdg == "◎":
+                    jdg = "△"
                 if fk == "load_kg" and jdg in ("◎", "△"):
                     m_vkg = re.search(r"(\d{2,3})\s*kg", str(val).lower())
                     if m_vkg and int(m_vkg.group(1)) < req_kg:
                         jdg = "✕"
+                if jdg in ("✕", "△", "？") and str(ev.get("alt_sku", "")).strip():
+                    akey = (sk, fk)
+                    if akey not in seen_alt:
+                        seen_alt.add(akey)
+                        alt_suggestions.append(f"・{c_item['name']}〔{flbl}：{jdg}〕→ {ev['alt_sku'].strip()}")
             cells[flbl] = jdg
             if jdg == "◎":
                 score += 3
@@ -1341,6 +1482,7 @@ def _match_tender_requirements(spec_text: str, catalog_all: list, evidence_list:
         "detected": detected,
         "rows": rows,
         "unknown_items": unknown_items,
+        "alt_suggestions": alt_suggestions,
         "ask_msg": ask_msg,
     }
 
@@ -3002,10 +3144,22 @@ def render_cockpit_fragment():
                     if it_i["sku"] not in seen_skus_ev:
                         seen_skus_ev.add(it_i["sku"])
                         all_plan_items.append(it_i)
-            ev_pdfs = [e for e in _collect_plan_evidences(all_plan_items) if e.get("pdf_url")]
-            ev_unks = [e for e in _collect_plan_evidences(all_plan_items, include_unknown=True) if e.get("judge") == "？"]
+            ev_all_for_plan = _collect_plan_evidences(all_plan_items, include_unknown=True, only_shareable=False)
+            ev_share_ok = [
+                e for e in ev_all_for_plan
+                if e.get("judge") == "◎" and e.get("external_share_ok", True) and not e.get("needs_recheck", False)
+                and (e.get("pdf_url") or e.get("file_name"))
+            ]
+            ev_internal_only = [
+                e for e in ev_all_for_plan
+                if e.get("judge") == "◎" and not e.get("external_share_ok", True)
+            ]
+            ev_recheck = [e for e in ev_all_for_plan if e.get("needs_recheck", False)]
+            ev_stale = [e for e in ev_share_ok if _is_evidence_stale(e.get("test_date", ""))]
+            ev_unks = [e for e in ev_all_for_plan if e.get("judge") == "？"]
+
             with st.popover("メール＆稟議", icon=":material/mail:", use_container_width=True):
-                tm1, tm2, tm3 = st.tabs(["フォローメール", "社内稟議ドラフト", f"添付PDF一覧({len(ev_pdfs)})"])
+                tm1, tm2, tm3 = st.tabs(["フォローメール", "社内稟議ドラフト", f"提出ZIP＆添付({len(ev_share_ok)})"])
                 with tm1:
                     tone_pub = st.radio(
                         "メールのトーン",
@@ -3017,34 +3171,79 @@ def render_cockpit_fragment():
                     subj_p, body_p = build_followup_email_texts(target_mail_list, cur_comp, tone=tone_pub)
                     st.caption("① 件名（1クリックコピー）")
                     st.code(subj_p, language="text")
-                    st.caption("② 本文（1クリックコピー → A4提案書PDF・Excel・試験書PDFを添付）")
+                    st.caption("② 本文（1クリックコピー → 提出一式ZIPまたはA4提案書・Excelを添付）")
                     st.code(body_p, language="text")
                 with tm2:
                     st.caption("先方の総務・購買担当者がそのまま社内稟議へコピペできる起案書ドラフトです。")
                     ringi_txt = build_ringi_draft_text(pmeta_full, target_mail_list, cur_comp)
                     st.code(ringi_txt, language="text")
                 with tm3:
-                    st.caption("【社内提出準備用】カート内商品に紐づく試験成績書PDFを自動抽出しています（添付漏れ防止）。")
-                    if ev_pdfs:
-                        for ep in ev_pdfs:
-                            st.markdown(
-                                f"- **{ep['product_name']}** 〔{ep['field_label']}〕：{ep['value']}  \n"
-                                f"  📎 `{ep['pdf_url']}`"
-                            )
-                        pdf_copy_txt = "\n".join(
-                            f"・{ep['product_name']}【{ep['field_label']}】{ep['pdf_url']}" for ep in ev_pdfs
-                        )
-                        st.caption("添付チェックリスト（コピー用）")
-                        st.code(pdf_copy_txt, language="text")
-                    else:
-                        st.info("現在の構成品にPDF紐付け済みの試験データ（◎対応）はありません。")
+                    st.caption("【社内提出準備用】「社外提出OK」かつ「要再確認OFF」の試験書だけを自動抽出・ZIP梱包します。")
+                    if ev_internal_only:
+                        int_names = "、".join(f"{e['product_name']}〔{e['field_label']}〕" for e in ev_internal_only)
+                        st.error(f"🔴 社内確認専用（仕入先・工場名あり／要マスク）が {len(ev_internal_only)}件 あります → 誤流出防止のためZIPから自動除外しました（{int_names}）")
+                    if ev_recheck:
+                        rc_names = "、".join(f"{e['product_name']}〔{e['field_label']}〕" for e in ev_recheck)
+                        st.warning(f"⚠️ 仕様変更・要再確認ブレーキ中が {len(ev_recheck)}件 あります → ZIPから自動除外しました（{rc_names}）")
+                    if ev_stale:
+                        st_names = "、".join(f"{e['product_name']}〔{e['field_label']}：{e['test_date']}〕" for e in ev_stale)
+                        st.warning(f"⏳ 試験日から3年以上経過（要鮮度確認）が {len(ev_stale)}件 あります（{st_names}）")
                     if ev_unks:
-                        st.warning(f"⚠️ 構成品の中に「？未確認」の仕様が {len(ev_unks)}件 あります（仕様・試験DBで確認できます）。")
+                        st.info(f"？ 未確認仕様が {len(ev_unks)}件 残っています（仕様・試験DBで更新できます）。")
+
+                    if ev_share_ok:
+                        for ep in ev_share_ok:
+                            stale_tag = " `⚠️3年超`" if _is_evidence_stale(ep.get("test_date", "")) else ""
+                            fn_disp = ep.get("file_name") or ep.get("pdf_url") or "登録済"
+                            st.markdown(
+                                f"- ✅ **{ep['product_name']}** 〔{ep['field_label']}〕（試験日:{ep.get('test_date') or '—'}）{stale_tag}  \n"
+                                f"  📎 `{fn_disp}`"
+                            )
+                    else:
+                        st.info("現在の構成品に社外提出OKの試験書ファイルはありません（A4提案書＋ExcelのみでZIP生成可能です）。")
+
+                    # ★ 遅延2ステップZIP生成（画面表示時は生成せず、ボタンを押した瞬間だけメモリ上でZIP作成！）
+                    st.markdown("---")
+                    zip_sig = hashlib.md5(
+                        f"{st.session_state['mock_proposal_name']}|{len(all_pub_metrics)}|{len(ev_share_ok)}|{st.session_state['mock_cart_ver']}".encode("utf-8")
+                    ).hexdigest()[:8]
+                    if st.button(
+                        f"📦 提出一式ZIPを作成（A4提案書＋Excel＋社外OK試験書 {len(ev_share_ok)}件）",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"pub_build_zip_{zip_sig}",
+                    ):
+                        xl_bytes = (
+                            build_multi_plan_excel_bytes(all_pub_metrics, cur_comp)
+                            if n_all_sets >= 2 else build_client_proposal_excel_bytes(active_set, m, cur_comp)
+                        )
+                        xl_fn = f"比較提案書_{n_all_sets}案.xlsx" if n_all_sets >= 2 else "企画提案書.xlsx"
+                        zbytes = _build_submission_zip_bytes(
+                            st.session_state["mock_proposal_name"], a4_html_bytes, xl_bytes, xl_fn, ev_share_ok
+                        )
+                        st.session_state["_mock_ready_zip"] = {"sig": zip_sig, "bytes": zbytes}
+
+                    ready_z = st.session_state.get("_mock_ready_zip")
+                    if ready_z and ready_z.get("sig") == zip_sig:
+                        z_sz = len(ready_z["bytes"])
+                        if z_sz >= 15 * 1024 * 1024:
+                            st.warning("⚠️ ZIPサイズが15MBを超えています。メール添付上限を超える可能性があるため、ギガファイル便やGoogleドライブ共有リンクをご利用ください。")
+                        sz_lbl = f"{z_sz / 1024:.1f} KB" if z_sz < 1024 * 1024 else f"{z_sz / (1024 * 1024):.1f} MB"
+                        st.download_button(
+                            f"提出一式ZIPをダウンロード（{sz_lbl}）",
+                            icon=":material/folder_zip:",
+                            data=ready_z["bytes"],
+                            file_name=f"提出一式_{_sanitize_fname_token(st.session_state['mock_proposal_name'])}_{datetime.now().strftime('%Y%m%d')}.zip",
+                            mime="application/zip",
+                            use_container_width=True,
+                            key=f"pub_dl_zip_{zip_sig}",
+                        )
         return
 
     # ------------------------------------------------------
     # B. 社内編集モード（1枚の白いKPIバー ＋ 左右2ペイン・ECカート風）
     # ------------------------------------------------------
+    _render_locked_proposal_banner("set_in")
     m = calc_set_metrics(active_set, cur_comp, cmap, target_margin=t_mgn, order_qty=o_qty)
 
     # ① 1枚の白い横長KPIバー（4区画＋目標粗利プログレスバー）
@@ -3469,6 +3668,10 @@ def render_cockpit_fragment():
                                         st.session_state["mock_cart_ver"] += 1
                                         st.session_state["mock_toast_msg"] = f"入札適合品 {len(picks_t)}品をカートへ追加しました"
                                         st.rerun(scope="fragment")
+
+                        # 非対応・条件付時の「代替品番 1行ガイド」自動表示
+                        if tres.get("alt_suggestions"):
+                            st.info("💡 **代替提案ガイド（非対応・条件付の切り返し）**\n" + "\n".join(tres["alt_suggestions"]))
 
                         # ？未確認がある場合のみ「担当者への確認メッセージ」を自動生成
                         if tres["unknown_items"]:
@@ -3921,6 +4124,7 @@ def render_bom_cockpit_fragment():
     # ------------------------------------------------------
     # B. 部材見積：社内編集モード（1枚の白いKPIバー ＋ 左右2ペイン）
     # ------------------------------------------------------
+    _render_locked_proposal_banner("bom_in")
     bm = calc_bom_metrics(plan, pmap)
     mgn_ok = bm["margin_pct"] >= bm["target_margin"]
     mgn_col = "#15803d" if mgn_ok else "#dc2626"
@@ -4610,7 +4814,7 @@ def render_archive_workspace():
 
 
 # ==========================================================
-# 9. 仕様・試験データDB（防災トイレ・防臭袋・エアマット特化／30秒追記・横断検索）
+# 9. 仕様・試験データDB（防災トイレ・防臭袋・エアマット特化／PDF・Excel保存＆_backup退避）
 # ==========================================================
 @st.fragment
 def render_spec_db_workspace():
@@ -4620,9 +4824,13 @@ def render_spec_db_workspace():
 
     ev_list = _get_spec_evidence_list()
     cnt_tot = len(ev_list)
-    cnt_ok = sum(1 for e in ev_list if e.get("judge") == "◎")
-    cnt_pdf = sum(1 for e in ev_list if e.get("judge") == "◎" and str(e.get("pdf_url", "")).strip())
-    cnt_cond = sum(1 for e in ev_list if e.get("judge") in ("△", "✕"))
+    cnt_share_ok = sum(
+        1 for e in ev_list
+        if e.get("judge") == "◎" and e.get("external_share_ok", True) and not e.get("needs_recheck", False)
+    )
+    cnt_int_only = sum(1 for e in ev_list if not e.get("external_share_ok", True))
+    cnt_stale = sum(1 for e in ev_list if _is_evidence_stale(e.get("test_date", "")))
+    cnt_recheck = sum(1 for e in ev_list if e.get("needs_recheck", False))
     cnt_unk = sum(1 for e in ev_list if e.get("judge") == "？")
 
     st.markdown(
@@ -4634,26 +4842,26 @@ def render_spec_db_workspace():
             <div class="kpi-sub">主力3カテゴリ（トイレ・防臭袋・エアマット）</div>
           </div>
           <div class="kpi-cell">
-            <div class="kpi-lbl">◎ 対応済（うちPDF紐付）</div>
-            <div class="kpi-val" style="color:#065f46;">{cnt_ok} 件 <span style="font-size:13px; color:#0f766e;">（PDF {cnt_pdf}件）</span></div>
-            <div class="kpi-sub">A4提案書・Excel・添付リストへ自動連動</div>
+            <div class="kpi-lbl">◎ 社外提出OK（ZIP自動梱包対象）</div>
+            <div class="kpi-val" style="color:#065f46;">{cnt_share_ok} 件</div>
+            <div class="kpi-sub">A4提案書・Excel・提出一式ZIPへ自動連動</div>
           </div>
           <div class="kpi-cell">
-            <div class="kpi-lbl">△ 条件付 ／ ✕ 非対応</div>
-            <div class="kpi-val" style="color:#b45309;">{cnt_cond} 件</div>
-            <div class="kpi-sub">入札要件チェックで自動警告・代替品案内</div>
+            <div class="kpi-lbl">社内専用 ／ 要再確認 ／ 3年超</div>
+            <div class="kpi-val" style="color:#b45309;">{cnt_int_only} ／ {cnt_recheck} ／ {cnt_stale} 件</div>
+            <div class="kpi-sub">社内専用＆要再確認はZIPから自動除外ガード</div>
           </div>
           <div class="kpi-cell">
             <div class="kpi-lbl">？ 未確認（要確認）</div>
             <div class="kpi-val" style="color:#dc2626;">{cnt_unk} 件</div>
-            <div class="kpi-sub">確認できたら下の表から30秒で上書き保存</div>
+            <div class="kpi-sub">原本PDF/Excelドロップで旧版自動 _backup 退避</div>
           </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    sf1, sf2, sf3, sf4 = st.columns([1.25, 1.1, 1.35, 0.95], vertical_alignment="center")
+    sf1, sf2, sf3, sf4 = st.columns([1.2, 1.15, 1.35, 1.0], vertical_alignment="center")
     with sf1:
         sc_filter = st.segmented_control(
             "試験カテゴリ",
@@ -4668,9 +4876,12 @@ def render_spec_db_workspace():
     with sf2:
         jdg_filter = st.segmented_control(
             "判定フィルタ",
-            ["ALL"] + SPEC_JUDGES,
+            ["ALL"] + SPEC_JUDGES + ["WARN"],
             default="ALL",
-            format_func=lambda v: "全判定" if v == "ALL" else ("？未確認" if v == "？" else v),
+            format_func=lambda v: (
+                "全判定" if v == "ALL"
+                else ("？未確認" if v == "？" else ("⚠️注意" if v == "WARN" else v))
+            ),
             label_visibility="collapsed",
             key="spec_jdg_seg",
         )
@@ -4679,13 +4890,13 @@ def render_spec_db_workspace():
     with sf3:
         kw_spec = st.text_input(
             "仕様検索",
-            placeholder="商品名・品番・抗菌・消臭・耐荷重・試験機関で検索...",
+            placeholder="商品名・品番・抗菌・消臭・耐荷重・代替品番で検索...",
             label_visibility="collapsed",
             key="spec_kw_in",
         )
     with sf4:
-        with st.popover("30秒で追記・登録", icon=":material/add_circle:", use_container_width=True):
-            st.markdown("**分かった試験データを30秒で記録**")
+        with st.popover("PDF/Excel登録・更新", icon=":material/upload_file:", use_container_width=True):
+            st.markdown("**試験データ＆原本ファイル登録（最大10MB・旧版自動 `_backup` 退避）**")
             cat_all_db = get_all_catalog()
             sku_opts = [it["sku"] for it in cat_all_db]
             add_sku = st.selectbox(
@@ -4694,65 +4905,104 @@ def render_spec_db_workspace():
                 format_func=lambda s: f"{s}：{next((x['name'] for x in cat_all_db if x['sku'] == s), s)}",
                 key="spec_add_sku",
             )
-            add_scat = st.selectbox(
-                "仕様カテゴリ",
-                [k for k, _ in SPEC_CATEGORIES],
-                format_func=lambda k: SPEC_CAT_LABEL[k],
-                key="spec_add_scat",
-            )
-            f_defs = SPEC_FIELD_DEFS[add_scat]
-            add_fk = st.selectbox(
-                "試験・仕様項目",
-                [fk for fk, _ in f_defs],
-                format_func=lambda fk: SPEC_FIELD_LABEL[fk],
-                key=f"spec_add_fk_{add_scat}",
-            )
-            add_jdg = st.radio(
-                "判定",
-                SPEC_JUDGES,
-                format_func=lambda j: f"{j} {SPEC_JUDGE_STYLE[j][0]}",
+            r_c1, r_c2 = st.columns(2)
+            with r_c1:
+                add_scat = st.selectbox(
+                    "仕様カテゴリ",
+                    [k for k, _ in SPEC_CATEGORIES],
+                    format_func=lambda k: SPEC_CAT_LABEL[k],
+                    key="spec_add_scat",
+                )
+            with r_c2:
+                f_defs = SPEC_FIELD_DEFS[add_scat]
+                add_fk = st.selectbox(
+                    "試験・仕様項目",
+                    [fk for fk, _ in f_defs],
+                    format_func=lambda fk: SPEC_FIELD_LABEL[fk],
+                    key=f"spec_add_fk_{add_scat}",
+                )
+            r_j1, r_j2 = st.columns([1.2, 1.0])
+            with r_j1:
+                add_jdg = st.radio(
+                    "判定",
+                    SPEC_JUDGES,
+                    format_func=lambda j: f"{j} {SPEC_JUDGE_STYLE[j][0]}",
+                    horizontal=True,
+                    key="spec_add_jdg",
+                )
+            with r_j2:
+                add_tdate = st.text_input("試験実施年月（鮮度判定用）", value=datetime.now().strftime("%Y-%m"), placeholder="YYYY-MM", key="spec_add_tdate")
+            add_share = st.radio(
+                "社外共有区分（中抜き・工場名流出防止）",
+                [True, False],
+                format_func=lambda v: "✅ 社外提出OK（自社名義・マスク済）" if v else "🔴 社内確認専用（工場名あり・ZIP自動除外）",
                 horizontal=True,
-                key="spec_add_jdg",
+                key="spec_add_share",
             )
-            add_val = st.text_input("根拠・数値（試験機関・結果など）", placeholder="例：JIS Z 2801準拠 抗菌活性値4.0（ボーケン）", key="spec_add_val")
-            add_pdf = st.text_input("原本PDFリンク（GoogleドライブURL等）", placeholder="https://drive.google.com/file/d/...", key="spec_add_pdf")
+            add_val = st.text_input("根拠・数値（試験機関・結果など）", placeholder="例：JIS Z 2801準拠 抗菌活性値4.2（ボーケン）", key="spec_add_val")
+            add_alt = st.text_input("非対応/条件付時の代替品番1行メモ（任意）", placeholder="例：150kg以上指定時は DMY-WM05 を提案", key="spec_add_alt")
+            add_up = st.file_uploader(
+                "原本ファイル（PDF / Excel / PNG / JPG・10MBまで）",
+                type=list(ALLOWED_EVIDENCE_EXTS),
+                key="spec_add_file_up",
+                help="本番では Googleドライブ専用フォルダ OEM_Puzzle_Data/evidence/ へ直接アップロード＆旧版を _backup へ自動退避します。",
+            )
+            add_pdf = st.text_input("外部Driveリンク（ファイル未添付時・任意）", placeholder="https://drive.google.com/file/d/...", key="spec_add_pdf")
             add_by = st.text_input("確認者", value="営業担当", key="spec_add_by")
-            if st.button("仕様・試験DBへ保存（上書き可）", icon=":material/save:", type="primary", use_container_width=True, key="spec_add_save_btn"):
+            if st.button("仕様・試験DBへ保存（上書き＆旧版退避）", icon=":material/save:", type="primary", use_container_width=True, key="spec_add_save_btn"):
                 p_nm = next((x["name"] for x in cat_all_db if x["sku"] == add_sku), add_sku)
                 today_str = datetime.now().strftime("%Y-%m-%d")
-                new_rec = {
-                    "id": f"EV-{datetime.now().strftime('%H%M%S')}-{len(ev_list) + 1}",
-                    "sku": add_sku,
-                    "product_name": p_nm,
-                    "spec_cat": add_scat,
-                    "field_key": add_fk,
-                    "field_label": SPEC_FIELD_LABEL[add_fk],
-                    "judge": add_jdg,
-                    "value": add_val.strip() or "（根拠未記入）",
-                    "pdf_url": add_pdf.strip(),
-                    "updated_at": today_str,
-                    "updated_by": add_by.strip() or "営業担当",
-                }
-                # 同一 SKU × field_key が既にあれば上書き更新（二重登録を防止）
-                replaced = False
-                for i_e, ex in enumerate(ev_list):
-                    if ex.get("sku") == add_sku and ex.get("field_key") == add_fk:
-                        new_rec["id"] = ex["id"]
-                        ev_list[i_e] = new_rec
-                        replaced = True
-                        break
-                if not replaced:
-                    ev_list.insert(0, new_rec)
-                _save_spec_evidence_list(ev_list)
-                st.session_state["mock_toast_msg"] = f"「{p_nm}」の【{SPEC_FIELD_LABEL[add_fk]}】を{('更新' if replaced else '登録')}しました"
-                st.rerun(scope="fragment")
+                existing = next((ex for ex in ev_list if ex.get("sku") == add_sku and ex.get("field_key") == add_fk), None)
+                fname_sv = existing.get("file_name", "") if existing else ""
+                drvid_sv = existing.get("drive_file_id", "") if existing else ""
+                url_sv = add_pdf.strip() or (existing.get("pdf_url", "") if existing else "")
+                err_up = None
+                if add_up is not None:
+                    try:
+                        fname_sv, drvid_sv = _save_uploaded_evidence_file(add_sku, SPEC_FIELD_LABEL[add_fk], add_up, old_file_name=fname_sv)
+                        url_sv = url_sv or f"https://drive.google.com/file/d/{drvid_sv}/view"
+                    except Exception as ex_u:
+                        err_up = str(ex_u)
+                if err_up:
+                    st.error(err_up)
+                else:
+                    new_rec = {
+                        "id": existing["id"] if existing else f"EV-{datetime.now().strftime('%H%M%S')}-{len(ev_list) + 1}",
+                        "sku": add_sku,
+                        "product_name": p_nm,
+                        "spec_cat": add_scat,
+                        "field_key": add_fk,
+                        "field_label": SPEC_FIELD_LABEL[add_fk],
+                        "judge": add_jdg,
+                        "value": add_val.strip() or "（根拠未記入）",
+                        "pdf_url": url_sv,
+                        "drive_file_id": drvid_sv,
+                        "file_name": fname_sv,
+                        "test_date": add_tdate.strip(),
+                        "external_share_ok": bool(add_share),
+                        "needs_recheck": False,
+                        "alt_sku": add_alt.strip(),
+                        "updated_at": today_str,
+                        "updated_by": add_by.strip() or "営業担当",
+                    }
+                    if existing:
+                        ev_list[ev_list.index(existing)] = new_rec
+                    else:
+                        ev_list.insert(0, new_rec)
+                    _save_spec_evidence_list(ev_list)
+                    bk_note = "（旧ファイルは _backup へ自動退避）" if (existing and add_up is not None) else ""
+                    st.session_state["mock_toast_msg"] = f"「{p_nm}」の【{SPEC_FIELD_LABEL[add_fk]}】を保存しました{bk_note}"
+                    st.rerun(scope="fragment")
 
     kw_sl = kw_spec.strip().lower()
     filt_ev = []
     for e in ev_list:
         if sc_filter != "ALL" and e.get("spec_cat") != sc_filter:
             continue
-        if jdg_filter != "ALL" and e.get("judge") != jdg_filter:
+        if jdg_filter == "WARN":
+            if not (not e.get("external_share_ok", True) or e.get("needs_recheck", False) or _is_evidence_stale(e.get("test_date", ""))):
+                continue
+        elif jdg_filter != "ALL" and e.get("judge") != jdg_filter:
             continue
         if kw_sl:
             hay = " ".join([
@@ -4760,6 +5010,8 @@ def render_spec_db_workspace():
                 str(e.get("product_name", "")),
                 str(e.get("field_label", "")),
                 str(e.get("value", "")),
+                str(e.get("alt_sku", "")),
+                str(e.get("file_name", "")),
                 str(e.get("updated_by", "")),
             ]).lower()
             if kw_sl not in hay:
@@ -4767,47 +5019,54 @@ def render_spec_db_workspace():
         filt_ev.append(e)
 
     if not filt_ev:
-        st.info("条件に合う試験データがありません。フィルタを緩めるか「30秒で追記・登録」から追加してください。")
+        st.info("条件に合う試験データがありません。フィルタを緩めるか「PDF/Excel登録・更新」から追加してください。")
         return
 
-    st.caption(f"表示 {len(filt_ev)}件（表の「判定」「根拠・数値」「原本PDFリンク」「確認者」を直接書き換えて下のボタンで一括保存できます）")
+    st.caption(f"表示 {len(filt_ev)}件（「判定」「社外提出OK」「要再確認ブレーキ」「試験年月」「根拠」「代替品番メモ」を直接編集して一括保存できます）")
     ed_rows = [
         {
             "id": e["id"],
             "カテゴリ": SPEC_CAT_LABEL.get(e.get("spec_cat", ""), ""),
-            "品番": e["sku"],
-            "商品名": e["product_name"],
-            "試験・仕様項目": e["field_label"],
+            "商品名": f"{e['product_name']} ({e['sku']})",
+            "試験項目": e["field_label"],
             "判定": e["judge"],
+            "社外OK": bool(e.get("external_share_ok", True)),
+            "要再確認": bool(e.get("needs_recheck", False)),
+            "試験年月": e.get("test_date", ""),
+            "鮮度": "⚠️3年超" if _is_evidence_stale(e.get("test_date", "")) else ("OK" if e.get("test_date") else "—"),
             "根拠・数値": e["value"],
-            "原本PDFリンク": e.get("pdf_url", ""),
-            "確認日": e.get("updated_at", ""),
+            "代替品番メモ": e.get("alt_sku", ""),
+            "原本ファイル": e.get("file_name") or ("DriveURL有" if e.get("pdf_url") else "—"),
             "確認者": e.get("updated_by", ""),
         }
         for e in filt_ev
     ]
-    sig_sp = hashlib.md5(f"{sc_filter}|{jdg_filter}|{kw_spec}|{len(ed_rows)}|{ev_list[0].get('updated_at','') if ev_list else ''}".encode("utf-8")).hexdigest()[:8]
+    sig_sp = hashlib.md5(f"{sc_filter}|{jdg_filter}|{kw_spec}|{len(ed_rows)}|{sum(1 for x in ev_list if x.get('needs_recheck'))}|{sum(1 for x in ev_list if x.get('external_share_ok'))}".encode("utf-8")).hexdigest()[:8]
     with st.form(f"spec_db_edit_form_{sig_sp}", border=False):
         ed_sp_df = st.data_editor(
             pd.DataFrame(ed_rows),
-            column_order=["カテゴリ", "品番", "商品名", "試験・仕様項目", "判定", "根拠・数値", "原本PDFリンク", "確認日", "確認者"],
-            disabled=["カテゴリ", "品番", "商品名", "試験・仕様項目", "確認日"],
+            column_order=["カテゴリ", "商品名", "試験項目", "判定", "社外OK", "要再確認", "試験年月", "鮮度", "根拠・数値", "代替品番メモ", "原本ファイル", "確認者"],
+            disabled=["カテゴリ", "商品名", "試験項目", "鮮度", "原本ファイル"],
             column_config={
                 "判定": st.column_config.SelectboxColumn("判定", options=SPEC_JUDGES, width="small", required=True),
-                "根拠・数値": st.column_config.TextColumn("根拠・数値（試験機関・結果）", width="large"),
-                "原本PDFリンク": st.column_config.LinkColumn("原本PDFリンク", width="medium"),
+                "社外OK": st.column_config.CheckboxColumn("社外OK", help="OFF＝社内確認専用（工場名あり・ZIPから自動除外）", width="small"),
+                "要再確認": st.column_config.CheckboxColumn("要再確認", help="仕様変更時の1クリック安全ブレーキ（ZIPから自動除外）", width="small"),
+                "試験年月": st.column_config.TextColumn("試験年月", width="small"),
+                "鮮度": st.column_config.TextColumn("鮮度", width="small"),
+                "根拠・数値": st.column_config.TextColumn("根拠・数値", width="large"),
+                "代替品番メモ": st.column_config.TextColumn("代替品番メモ", width="medium"),
                 "確認者": st.column_config.TextColumn("確認者", width="small"),
             },
             hide_index=True,
             use_container_width=True,
-            height=410,
+            height=390,
             key=f"spec_db_ed_{sig_sp}",
         )
-        sb1, sb2 = st.columns([1.2, 2.0], vertical_alignment="center")
+        sb1, sb2 = st.columns([1.2, 2.2], vertical_alignment="center")
         with sb1:
             do_save_sp = st.form_submit_button("表の編集内容をDBへ保存", icon=":material/save:", type="primary", use_container_width=True)
         with sb2:
-            st.caption("※「？未確認」を「◎」へ書き換えて保存すると、セット組みの絞り込み・A4提案書・添付PDF一覧へ即座に反映されます。")
+            st.caption("※「社外OK」OFFや「要再確認」ONにすると、即座に提出一式ZIPから自動除外され警告が表示されます。")
         if do_save_sp:
             today_str = datetime.now().strftime("%Y-%m-%d")
             by_id = {e["id"]: e for e in ev_list}
@@ -4817,13 +5076,21 @@ def render_spec_db_workspace():
                 if not tgt_e:
                     continue
                 nj = str(rec_e.get("判定") or "？")
+                nsh = bool(rec_e.get("社外OK", True))
+                nrc = bool(rec_e.get("要再確認", False))
+                ntd = str(rec_e.get("試験年月") or "").strip()
                 nv = str(rec_e.get("根拠・数値") or "").strip()
-                npdf = str(rec_e.get("原本PDFリンク") or "").strip()
+                nalt = str(rec_e.get("代替品番メモ") or "").strip()
                 nby = str(rec_e.get("確認者") or "").strip()
-                if (nj, nv, npdf, nby) != (tgt_e["judge"], tgt_e["value"], tgt_e.get("pdf_url", ""), tgt_e.get("updated_by", "")):
+                old_t = (tgt_e["judge"], tgt_e["external_share_ok"], tgt_e["needs_recheck"], tgt_e["test_date"], tgt_e["value"], tgt_e["alt_sku"], tgt_e["updated_by"])
+                new_t = (nj, nsh, nrc, ntd, nv, nalt, nby)
+                if new_t != old_t:
                     tgt_e["judge"] = nj
+                    tgt_e["external_share_ok"] = nsh
+                    tgt_e["needs_recheck"] = nrc
+                    tgt_e["test_date"] = ntd
                     tgt_e["value"] = nv
-                    tgt_e["pdf_url"] = npdf
+                    tgt_e["alt_sku"] = nalt
                     tgt_e["updated_by"] = nby
                     tgt_e["updated_at"] = today_str
                     upd_cnt += 1
@@ -4833,6 +5100,29 @@ def render_spec_db_workspace():
                 st.rerun(scope="fragment")
             else:
                 st.info("変更されたセルはありませんでした。")
+
+    # アップロード済み原本ファイルの個別ダウンロード ＆ _backup 退避履歴（軽量・インラインプレビュー無し）
+    uploaded_local = [
+        e for e in filt_ev
+        if e.get("file_name") and os.path.exists(os.path.join(_MOCK_EVIDENCE_DIR, os.path.basename(e["file_name"])))
+    ]
+    bk_files = sorted(os.listdir(_MOCK_EVIDENCE_BACKUP_DIR), reverse=True) if os.path.exists(_MOCK_EVIDENCE_BACKUP_DIR) else []
+    with st.expander(f"アップロード済み原本ファイル（{len(uploaded_local)}件）＆ _backup 退避履歴（{len(bk_files)}件）", icon=":material/folder_copy:", expanded=bool(uploaded_local)):
+        if uploaded_local:
+            for ue in uploaded_local:
+                lp = os.path.join(_MOCK_EVIDENCE_DIR, os.path.basename(ue["file_name"]))
+                u1, u2 = st.columns([2.4, 0.9], vertical_alignment="center")
+                with u1:
+                    sh_b = "✅社外OK" if ue.get("external_share_ok") else "🔴社内専用"
+                    st.markdown(f"**{ue['product_name']}** 〔{ue['field_label']}〕 {sh_b} — `{ue['file_name']}`")
+                with u2:
+                    with open(lp, "rb") as fp:
+                        st.download_button("原本DL", icon=":material/download:", data=fp.read(), file_name=ue["file_name"], use_container_width=True, key=f"dl_ev_{ue['id']}")
+        else:
+            st.caption("右上の「PDF/Excel登録・更新」からテスト用のPDF・Excel・画像をドロップすると、ここに原本DLと _backup 自動退避が表示されます。")
+        if bk_files:
+            st.markdown("**`_backup/` 自動退避済み旧ファイル一覧**")
+            st.code("\n".join(bk_files[:15]), language="text")
 
 
 if st.session_state["mock_workspace"] == "spec_db":
