@@ -1488,10 +1488,9 @@ def build_flipbook_catalog_html(
     overflow: hidden; user-select: none;
   }}
   .stage {{
-    width: 100%; height: calc(100% - 60px);
+    width: 100%; height: calc(100% - 62px);
     display: flex; align-items: stretch; justify-content: center;
-    padding: 6px 8px 4px 8px; position: relative; overflow: hidden;
-    perspective: 1400px;
+    padding: 8px 10px 4px 10px; position: relative; overflow: hidden;
   }}
   .track {{
     display: flex; width: 100%; height: 100%;
@@ -1504,48 +1503,54 @@ def build_flipbook_catalog_html(
     display: flex; align-items: stretch; justify-content: center;
     padding: 0 4px;
   }}
-  /* 📱 スマホ既定：1ページにピタッと綺麗にまとまるカード */
+  /* 📱 スマホ既定：1ページにピタッと綺麗にまとまり、絶対にTOPが見切れない */
   .page {{
     width: 100%; max-width: 520px; height: 100%;
     background: #ffffff; border-radius: 16px;
     box-shadow: 0 14px 36px rgba(0,0,0,0.40), 0 0 0 1px rgba(255,255,255,0.08);
-    display: flex; flex-direction: column; overflow: hidden;
-  }}
-  .p-body-grid {{
-    flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px;
-  }}
-  .p-feats-pc {{ display: none; font-size: 1.02rem; color: #334155; line-height: 1.7; margin-bottom: 14px; }}
-
-  /* 🖥️ PC大画面（860px以上）：PowerPoint 16:9 全画面スライドショー級に表示！ */
-  @media (min-width: 860px) {{
-    .stage {{ padding: 8px 18px 6px 18px; }}
-    .page {{
-      width: 97vw; max-width: 1580px; height: 100%;
-      padding: 26px 38px !important; border-radius: 20px;
-    }}
-    .cover-page {{ padding: 52px 72px !important; }}
-    .c-eyebrow {{ font-size: 0.95rem !important; }}
-    .c-to {{ font-size: 1.55rem !important; }}
-    .c-title {{ font-size: 2.75rem !important; margin-bottom: 20px !important; }}
-    .c-msg {{ font-size: 1.18rem !important; max-width: 900px; padding: 18px 22px !important; }}
-    .c-toc {{ font-size: 1.02rem !important; }}
-    .p-top {{ margin-bottom: 14px !important; }}
-    .b-num, .b-cat, .b-moq {{ font-size: 0.88rem !important; padding: 5px 14px !important; }}
-    .heart-btn {{ width: 48px !important; height: 48px !important; font-size: 1.55rem !important; }}
-    .p-body-grid {{
-      display: grid !important; grid-template-columns: 1.55fr 1fr; gap: 36px; align-items: center;
-    }}
-    .p-visual {{ height: 100%; max-height: none; margin-bottom: 0 !important; }}
-    .p-name {{ font-size: 1.9rem !important; margin-bottom: 12px !important; }}
-    .p-catch {{ font-size: 1.2rem !important; margin-bottom: 16px !important; }}
-    .p-feats-pc {{ display: block !important; }}
-    .p-note {{ font-size: 0.96rem !important; padding: 10px 14px !important; }}
-    .p-price {{ font-size: 1.24rem !important; padding: 14px 18px !important; }}
-    .p-price strong {{ font-size: 1.65rem !important; }}
+    display: flex; flex-direction: column; justify-content: flex-start;
+    overflow-y: auto; overflow-x: hidden;
   }}
   .cover-page {{
     background: linear-gradient(145deg, #064e3b 0%, #0f766e 60%, #115e59 100%);
-    color: #fff; justify-content: center; padding: 28px 24px;
+    color: #fff; justify-content: flex-start; padding: 24px 22px;
+  }}
+  .cover-inner, .sum-inner {{ margin-top: auto; margin-bottom: auto; width: 100%; }}
+  .p-body-grid {{
+    flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden;
+  }}
+  .p-feats-pc {{ display: none; font-size: 1.02rem; color: #334155; line-height: 1.7; margin-bottom: 14px; }}
+
+  /* 🖥️ PC大画面（860px以上）：PowerPoint 全画面スライドショー級（TOP見切れ絶対ゼロ） */
+  @media (min-width: 860px) {{
+    .stage {{ padding: 10px 20px 6px 20px; }}
+    .page {{
+      width: 97vw; max-width: 1580px; height: 100%;
+      padding: 22px 34px !important; border-radius: 18px;
+      overflow: hidden !important;
+    }}
+    .cover-page {{ padding: 40px 64px !important; overflow-y: auto !important; }}
+    .c-eyebrow {{ font-size: 0.92rem !important; }}
+    .c-to {{ font-size: 1.45rem !important; }}
+    .c-title {{ font-size: 2.5rem !important; margin-bottom: 16px !important; }}
+    .c-msg {{ font-size: 1.12rem !important; max-width: 880px; padding: 16px 20px !important; }}
+    .c-toc {{ font-size: 1.0rem !important; }}
+    .p-top {{ flex: 0 0 auto; margin-bottom: 12px !important; }}
+    .b-num, .b-cat, .b-moq {{ font-size: 0.86rem !important; padding: 4px 13px !important; }}
+    .heart-btn {{ width: 44px !important; height: 44px !important; font-size: 1.45rem !important; }}
+    .p-body-grid {{
+      flex: 1 1 0; min-height: 0; overflow: hidden;
+      display: grid !important; grid-template-columns: 1.52fr 1fr; gap: 32px; align-items: center;
+    }}
+    .p-visual {{ width: 100%; height: 100%; min-height: 0; max-height: 100%; overflow: hidden; margin-bottom: 0 !important; }}
+    .p-visual img {{ max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }}
+    .p-info {{ max-height: 100%; overflow-y: auto; padding-right: 4px; }}
+    .p-name {{ font-size: 1.78rem !important; margin-bottom: 10px !important; }}
+    .p-catch {{ font-size: 1.14rem !important; margin-bottom: 14px !important; }}
+    .p-feats-pc {{ display: block !important; }}
+    .p-note {{ font-size: 0.94rem !important; padding: 9px 13px !important; }}
+    .p-price {{ font-size: 1.18rem !important; padding: 12px 16px !important; }}
+    .p-price strong {{ font-size: 1.55rem !important; }}
   }}
   .c-eyebrow {{ font-size: 0.78rem; letter-spacing: 0.16em; color: #a7f3d0; font-weight: 800; margin-bottom: 12px; }}
   .c-to {{ font-size: 1.05rem; font-weight: 700; color: #d1fae5; margin-bottom: 8px; }}
@@ -1572,10 +1577,10 @@ def build_flipbook_catalog_html(
   }}
   .heart-btn.on {{ background: #fef2f2; border-color: #ef4444; color: #ef4444; transform: scale(1.08); }}
   .p-visual {{
-    flex: 1 1 auto; min-height: 120px; display: flex; align-items: center; justify-content: center;
+    flex: 1 1 0; min-height: 110px; display: flex; align-items: center; justify-content: center;
     background: #f8fafc; border-radius: 12px; overflow: hidden; margin-bottom: 4px; border: 1px solid #e2e8f0;
   }}
-  .p-visual img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
+  .p-visual img {{ max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; display: block; }}
   .p-info {{ flex-shrink: 0; }}
   .p-name {{ margin: 0 0 4px 0; font-size: 1.04rem; font-weight: 900; color: #0f172a; line-height: 1.25; }}
   .p-catch {{ margin: 0 0 6px 0; font-size: 0.84rem; color: #065f46; font-weight: 700; line-height: 1.38; }}
@@ -2379,17 +2384,35 @@ def _render_gallery_and_tray() -> None:
 
 
 def _render_speed_triage_mode() -> None:
+    """📋 企画提案リスト（原本Excelを見ながら進捗・部署・販路・今後の動きを1クリック整理）。"""
     props: list[dict[str, Any]] = st.session_state["pcs_proposals"]
     idx = st.session_state["pcs_speed_idx"] % len(props)
     item = props[idx]
 
-    st.markdown("### ⚡ スピード仕分けモード（1枚ずつポチポチ押すだけで次へ！）")
-    st.progress((idx + 1) / len(props), text=f"表示中：{idx + 1} / {len(props)} 件目（`{item['企画ID']}` ／ 提案者：{item['提案者']}）")
+    st.markdown("### 📋 企画提案リスト（原本Excel確認 ＆ 1クリック方針決定）")
+    pt_val = get_proposal_points(item["進捗"])
+    st.progress(
+        (idx + 1) / len(props),
+        text=f"表示中：{idx + 1} / {len(props)} 件目（`{item['企画ID']}` ／ 提案者：{item['提案者']} ／ {item['進捗']} {pt_val}pt）",
+    )
 
-    c_img, c_ctrl = st.columns([1.3, 1.0], gap="large")
+    c_img, c_ctrl = st.columns([1.38, 1.0], gap="large")
     with c_img:
-        st.image(build_proposal_visual_png(item, width=800, height=500), use_container_width=True)
-        st.caption(f"💡 推しポイント：{item['推しポイント']} ／ 📝 {item['社内メモ']}")
+        view_doc = st.radio(
+            "表示シート切替",
+            ["excel", "ai_catalog"],
+            format_func=lambda x: "📄 元の提案Excel（社内原本・原価入り）" if x == "excel" else "✨ AI調整カタログ版（お客様向け）",
+            horizontal=True,
+            key=f"sp_doc_{idx}",
+            label_visibility="collapsed",
+        )
+        if view_doc == "excel":
+            st.image(build_dummy_raw_excel_sheet_png(item, proposer=item["提案者"]), use_container_width=True)
+            st.caption(f"📄 元の社内提案Excel（起案：{item['提案者']}）を見ながら、右側で今後の動きを決定できます。")
+        else:
+            st.image(build_proposal_visual_png(item, width=800, height=500), use_container_width=True)
+            st.caption(f"✨ AI調整後のお客様向けカタログイメージ（社外秘自動カット済）")
+        st.caption(f"💡 社内推しポイント：{item['推しポイント']} ／ 📝 {item['社内メモ']}")
     with c_ctrl:
         st.markdown(f"#### {item['企画名']}")
         margin = round((item["標準下代"] - item["想定原価"]) / max(1, item["標準下代"]) * 100.0, 1)
@@ -2406,7 +2429,7 @@ def _render_speed_triage_mode() -> None:
             key=f"sp_m_{idx}",
         )
 
-        st.markdown("**動きを決定（押した瞬間に保存して次へ！）**")
+        st.markdown("**今後の動きを決定（押した瞬間に保存して次の企画へ！）**")
         b1, b2 = st.columns(2)
         b3, b4 = st.columns(2)
 
@@ -2431,7 +2454,7 @@ def _render_speed_triage_mode() -> None:
             _commit_and_next("🗃️ 見送り")
 
         n1, n2 = st.columns(2)
-        if n1.button("◀ 前の1枚へ", use_container_width=True):
+        if n1.button("◀ 前の企画へ", use_container_width=True):
             st.session_state["pcs_speed_idx"] = (idx - 1) % len(props)
             st.rerun()
         if n2.button("スキップして次へ ▶", use_container_width=True):
@@ -2652,19 +2675,17 @@ def _render_fullscreen_flipbook_mode() -> None:
         header[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"], footer { display: none !important; }
         html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
             background-color: #0f172a !important;
-            overflow: hidden !important;
-            height: 100dvh !important;
         }
         .block-container, [data-testid="stMainBlockContainer"] {
             max-width: 100% !important;
-            padding: 6px 10px 0 10px !important;
+            padding: 12px 14px 4px 14px !important;
             margin: 0 !important;
-            height: 100dvh !important;
         }
-        [data-testid="stVerticalBlock"] { gap: 4px !important; }
+        [data-testid="stVerticalBlock"] { gap: 6px !important; }
         iframe {
             width: 100% !important;
-            height: calc(100dvh - 54px) !important;
+            height: calc(100dvh - 76px) !important;
+            min-height: 520px !important;
             border: none !important;
             display: block !important;
         }
@@ -2737,11 +2758,11 @@ def main() -> None:
     _inject_studio_css()
 
     # 上部1行バー
-    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.85, 1.35, 0.85, 0.88, 0.82, 1.3, 1.0, 0.82])
+    t1, t2, t3, t4, t5, t6, t7, t8 = st.columns([1.8, 1.3, 0.78, 1.28, 0.78, 1.25, 0.96, 0.8])
     with t1:
         st.markdown(
             "<div class='studio-logo'>✦ PROPOSAL & OEM STUDIO</div>"
-            "<div class='studio-sub'>企画カタログ × OEM × AI加工 v2.4</div>",
+            "<div class='studio-sub'>企画カタログ × OEM × AI加工 v2.5</div>",
             unsafe_allow_html=True,
         )
     with t2:
@@ -2763,7 +2784,7 @@ def main() -> None:
             st.rerun()
     with t4:
         if st.button(
-            "⚡ 仕分け",
+            "📋 企画提案リスト",
             use_container_width=True,
             type="primary" if st.session_state["pcs_mode"] == "speed" else "secondary",
         ):
