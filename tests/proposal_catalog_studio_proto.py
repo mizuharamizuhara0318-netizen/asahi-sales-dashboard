@@ -956,6 +956,414 @@ def build_hybrid_catalog_html(
     return html_doc, size_bytes
 
 
+def build_flipbook_catalog_html(
+    customer_name: str,
+    buyer_name: str,
+    sales_rep: str,
+    catalog_title: str,
+    greeting: str,
+    clean_payload: dict[str, list[dict[str, Any]]],
+    reply_email: str = "sales@example.co.jp",
+) -> str:
+    """
+    スマホ・タブレット商談に特化した『紙のカタログめくり専用ビューアHTML』。
+    ・余分なUI・細かい文字を徹底削減（ビジュアル画像＋タイトル＋キャッチ1行＋価格＋♡のみ）
+    ・指に吸い付く左右スワイプ（縦誤操作防止の角度判定＋軽いページターン演出）
+    ・下部に親指で押しやすい ◀ ／ ドットインジケータ ／ ▶
+    ・最終ページに ♡ 選択済みまとめ＆1タップ返信
+    """
+    esc = _html.escape
+    today = datetime.now().strftime("%Y.%m.%d")
+    clean_props = clean_payload.get("proposals", [])
+    clean_oems = clean_payload.get("oem_sets", [])
+    clean_specials = clean_payload.get("specials", [])
+
+    pages: list[str] = []
+
+    # Page 1: 表紙
+    toc_parts = [f"厳選企画 {len(clean_props)}点"]
+    if clean_oems:
+        toc_parts.append(f"オリジナルセット {len(clean_oems)}案")
+    if clean_specials:
+        toc_parts.append(f"限定特価 {len(clean_specials)}品")
+    pages.append(
+        f"""
+        <div class="page cover-page">
+          <div class="cover-inner">
+            <div class="c-eyebrow">SPECIAL CATALOG ｜ {today}</div>
+            <div class="c-to">{esc(customer_name)} 様</div>
+            <h1 class="c-title">{esc(catalog_title)}</h1>
+            <p class="c-msg">{esc(greeting)}</p>
+            <div class="c-toc">{" ／ ".join(toc_parts)}</div>
+            <div class="c-swipe-hint">👈 左へスワイプ、または下の ▶ でページをめくる</div>
+          </div>
+        </div>
+        """
+    )
+
+    # Chapter 1: 企画ページ（1枚＝1企画・超ミニマル）
+    for idx, item in enumerate(clean_props, 1):
+        raw_png = build_proposal_visual_png(item, width=960, height=600)
+        b64_jpg, _ = compress_image_to_jpeg_b64(raw_png, max_width=1000, quality=80)
+        if "ご提案下代" in item:
+            p_chip = f"<div class='p-price'>御社下代 <strong>¥{int(item['ご提案下代']):,}</strong><span>（上代 ¥{int(item.get('想定上代', 0)):,}）</span></div>"
+        elif "想定上代" in item:
+            p_chip = f"<div class='p-price'>参考上代 <strong>¥{int(item['想定上代']):,}</strong><span>（税別）</span></div>"
+        else:
+            p_chip = "<div class='p-price soft'>ロットに応じて個別お見積り</div>"
+
+        heart_label = esc(f"[{item['企画ID']}] {item['企画名']}")
+        note_line = (
+            f"<div class='p-note'>💬 {esc(item['営業コメント'])}</div>"
+            if item.get("営業コメント")
+            else ""
+        )
+        pages.append(
+            f"""
+            <div class="page item-page">
+              <div class="p-top">
+                <div class="p-badges">
+                  <span class="b-num">{idx:02d}</span>
+                  <span class="b-cat">{esc(item['カテゴリ'])}</span>
+                  <span class="b-moq">{esc(item['MOQ目安'])}</span>
+                </div>
+                <button type="button" class="heart-btn" data-label="{heart_label}" onclick="toggleHeart(this)" aria-label="気になる">♡</button>
+              </div>
+              <div class="p-visual">
+                <img src="data:image/jpeg;base64,{b64_jpg}" alt="{esc(item['企画名'])}" draggable="false" />
+              </div>
+              <div class="p-info">
+                <h2 class="p-name">{esc(item['企画名'])}</h2>
+                <p class="p-catch">「{esc(item['キャッチ'])}」</p>
+                {note_line}
+                {p_chip}
+              </div>
+            </div>
+            """
+        )
+
+    # Chapter 2: OEMセットページ
+    for o in clean_oems:
+        items_li = "".join(f"<li>{esc(x)}</li>" for x in o["構成リスト"])
+        if "一式ご提案下代" in o:
+            op_chip = f"<div class='p-price'>一式下代 <strong>¥{int(o['一式ご提案下代']):,}</strong><span>（上代 ¥{int(o.get('想定上代', 0)):,}）</span></div>"
+        elif "想定上代" in o:
+            op_chip = f"<div class='p-price'>参考上代 <strong>¥{int(o['想定上代']):,}</strong><span>（税別）</span></div>"
+        else:
+            op_chip = "<div class='p-price soft'>ご希望セット数で個別お見積り</div>"
+        heart_label = esc(f"[{o['セットID']}] {o['セット名']}")
+        pages.append(
+            f"""
+            <div class="page item-page oem-theme">
+              <div class="p-top">
+                <div class="p-badges">
+                  <span class="b-num green">{esc(o['セットID'])}</span>
+                  <span class="b-cat">オリジナルセット（{o['点数合計']}点）</span>
+                </div>
+                <button type="button" class="heart-btn" data-label="{heart_label}" onclick="toggleHeart(this)" aria-label="気になる">♡</button>
+              </div>
+              <div class="oem-body">
+                <h2 class="p-name">{esc(o['セット名'])}</h2>
+                <p class="p-catch">{esc(o['コンセプト'])}</p>
+                <ul class="oem-ul">{items_li}</ul>
+                <div class="p-note">📦 保管目安：{esc(o['保管目安'])} ／ 想定ロット {o['セット数量目安']}セット〜</div>
+              </div>
+              <div class="p-info">{op_chip}</div>
+            </div>
+            """
+        )
+
+    # Chapter 3: シークレット特価ページ
+    for sp in clean_specials:
+        heart_label = esc(f"[{sp['特価ID']}] {sp['商品名']}（特価¥{int(sp['特価下代']):,}）")
+        pages.append(
+            f"""
+            <div class="page item-page sp-theme">
+              <div class="p-top">
+                <div class="p-badges">
+                  <span class="b-num red">限定特価</span>
+                  <span class="b-cat">在庫約{int(sp['在庫目安']):,}個</span>
+                </div>
+                <button type="button" class="heart-btn" data-label="{heart_label}" onclick="toggleHeart(this)" aria-label="気になる">♡</button>
+              </div>
+              <div class="oem-body">
+                <h2 class="p-name">{esc(sp['商品名'])}</h2>
+                <p class="p-catch">{esc(sp['コメント'])}</p>
+              </div>
+              <div class="p-info">
+                <div class="p-price red-price">特別下代 <strong>¥{int(sp['特価下代']):,}</strong><span>（参考上代 ¥{int(sp['参考上代']):,}）</span></div>
+              </div>
+            </div>
+            """
+        )
+
+    # 最終ページ: ♡ピックアップまとめ＆1タップ返信
+    pages.append(
+        f"""
+        <div class="page summary-page">
+          <div class="sum-inner">
+            <div class="b-cat" style="margin-bottom:8px; display:inline-block;">PICKUP SUMMARY</div>
+            <h2 class="p-name" style="margin-bottom:10px;">❤️ 気になった企画まとめ</h2>
+            <p class="p-catch" id="sumEmpty">前のページで右上の「♡」をタップした企画がここに自動で並びます。</p>
+            <ul id="sumList" class="sum-ul"></ul>
+            <div class="sum-actions">
+              <a id="fbMailto" class="sum-btn primary" href="mailto:{esc(reply_email)}">✉️ この内容で担当へ返信</a>
+              <button type="button" class="sum-btn" onclick="copyFbText()">📋 リストをコピー</button>
+            </div>
+            <div class="sum-foot">担当：{esc(sales_rep)}</div>
+          </div>
+        </div>
+        """
+    )
+
+    total = len(pages)
+    dots_html = "".join(
+        f"<button type='button' class='dot{' active' if i == 0 else ''}' onclick='goTo({i})' aria-label='ページ{i+1}'></button>"
+        for i in range(total)
+    )
+    js_cfg = json.dumps(
+        {
+            "email": reply_email,
+            "customer": customer_name,
+            "buyer": buyer_name,
+            "salesRep": sales_rep,
+            "title": catalog_title,
+            "total": total,
+        },
+        ensure_ascii=False,
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #0f172a; color: #0f172a;
+    font-family: "Yu Gothic UI", "Meiryo", "Hiragino Kaku Gothic ProN", sans-serif;
+    overflow: hidden; user-select: none;
+  }}
+  .stage {{
+    width: 100%; height: calc(100% - 68px);
+    display: flex; align-items: center; justify-content: center;
+    padding: 10px 10px 4px 10px; position: relative; overflow: hidden;
+    perspective: 1400px;
+  }}
+  .track {{
+    display: flex; width: 100%; height: 100%;
+    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform;
+  }}
+  .track.dragging {{ transition: none; }}
+  .slide-slot {{
+    flex: 0 0 100%; width: 100%; height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    padding: 0 4px;
+  }}
+  .page {{
+    width: 100%; max-width: 560px; height: 100%; max-height: 670px;
+    background: #ffffff; border-radius: 18px;
+    box-shadow: 0 18px 44px rgba(0,0,0,0.42), 0 0 0 1px rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; overflow: hidden;
+    transition: transform 0.32s ease, opacity 0.32s ease;
+  }}
+  .cover-page {{
+    background: linear-gradient(145deg, #064e3b 0%, #0f766e 60%, #115e59 100%);
+    color: #fff; justify-content: center; padding: 28px 24px;
+  }}
+  .c-eyebrow {{ font-size: 0.78rem; letter-spacing: 0.16em; color: #a7f3d0; font-weight: 800; margin-bottom: 12px; }}
+  .c-to {{ font-size: 1.05rem; font-weight: 700; color: #d1fae5; margin-bottom: 8px; }}
+  .c-title {{ font-size: 1.65rem; font-weight: 900; line-height: 1.3; margin: 0 0 16px 0; }}
+  .c-msg {{ background: rgba(255,255,255,0.12); padding: 14px 16px; border-radius: 12px; font-size: 0.92rem; line-height: 1.65; margin: 0 0 18px 0; white-space: pre-wrap; }}
+  .c-toc {{ font-size: 0.86rem; font-weight: 700; color: #ecfdf5; margin-bottom: 24px; }}
+  .c-swipe-hint {{ display: inline-block; background: rgba(255,255,255,0.18); padding: 8px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 700; }}
+
+  .item-page {{ padding: 14px 16px 16px 16px; justify-content: space-between; }}
+  .oem-theme {{ border-top: 6px solid #059669; }}
+  .sp-theme {{ border-top: 6px solid #dc2626; background: #fffafa; }}
+  .p-top {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-shrink: 0; margin-bottom: 8px; }}
+  .p-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .b-num {{ background: #0f172a; color: #fff; font-size: 0.74rem; font-weight: 900; padding: 3px 10px; border-radius: 999px; }}
+  .b-num.green {{ background: #047857; }}
+  .b-num.red {{ background: #dc2626; }}
+  .b-cat {{ background: #ecfdf5; color: #047857; font-size: 0.74rem; font-weight: 800; padding: 3px 10px; border-radius: 999px; }}
+  .b-moq {{ background: #f1f5f9; color: #475569; font-size: 0.72rem; font-weight: 700; padding: 3px 9px; border-radius: 999px; }}
+  .heart-btn {{
+    width: 42px; height: 42px; border-radius: 50%; border: 1.5px solid #cbd5e1;
+    background: #fff; font-size: 1.35rem; line-height: 1; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    transition: transform 0.15s ease, background 0.15s ease;
+  }}
+  .heart-btn.on {{ background: #fef2f2; border-color: #ef4444; color: #ef4444; transform: scale(1.08); }}
+  .p-visual {{
+    flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center;
+    background: #f8fafc; border-radius: 12px; overflow: hidden; margin-bottom: 10px; border: 1px solid #e2e8f0;
+  }}
+  .p-visual img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
+  .p-info {{ flex-shrink: 0; }}
+  .p-name {{ margin: 0 0 5px 0; font-size: 1.12rem; font-weight: 900; color: #0f172a; line-height: 1.3; }}
+  .p-catch {{ margin: 0 0 8px 0; font-size: 0.88rem; color: #065f46; font-weight: 700; line-height: 1.45; }}
+  .p-note {{ background: #f0fdf4; border-left: 3px solid #10b981; padding: 6px 10px; font-size: 0.8rem; color: #065f46; border-radius: 4px; margin-bottom: 8px; }}
+  .p-price {{ background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 10px; padding: 8px 12px; font-size: 0.96rem; color: #92400e; text-align: center; }}
+  .p-price strong {{ font-size: 1.18rem; }}
+  .p-price span {{ font-size: 0.78rem; margin-left: 4px; }}
+  .p-price.soft {{ background: #f8fafc; border-color: #cbd5e1; color: #475569; font-size: 0.86rem; }}
+  .p-price.red-price {{ background: #fef2f2; border-color: #ef4444; color: #991b1b; }}
+  .oem-body {{ flex: 1 1 auto; overflow-y: auto; padding: 6px 2px; }}
+  .oem-ul {{ margin: 10px 0 12px 0; padding-left: 20px; line-height: 1.7; font-size: 0.92rem; color: #1e293b; }}
+
+  .summary-page {{ padding: 24px 20px; justify-content: center; }}
+  .sum-ul {{ padding-left: 20px; margin: 12px 0 18px 0; line-height: 1.8; font-size: 0.94rem; color: #0f172a; max-height: 280px; overflow-y: auto; }}
+  .sum-actions {{ display: flex; flex-direction: column; gap: 10px; }}
+  .sum-btn {{ display: block; width: 100%; text-align: center; padding: 13px; border-radius: 12px; border: 1.5px solid #cbd5e1; background: #fff; color: #0f172a; font-size: 0.96rem; font-weight: 800; text-decoration: none; cursor: pointer; }}
+  .sum-btn.primary {{ background: #059669; border-color: #059669; color: #fff; }}
+  .sum-foot {{ margin-top: 16px; text-align: center; font-size: 0.82rem; color: #64748b; }}
+
+  .nav-bar {{
+    height: 68px; width: 100%; background: #0f172a;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; gap: 8px;
+  }}
+  .nav-btn {{
+    background: #1e293b; color: #fff; border: 1px solid #334155;
+    border-radius: 999px; height: 44px; padding: 0 18px;
+    font-size: 0.92rem; font-weight: 800; cursor: pointer; min-width: 82px;
+  }}
+  .nav-btn:disabled {{ opacity: 0.35; cursor: default; }}
+  .nav-center {{ display: flex; flex-direction: column; align-items: center; gap: 5px; }}
+  .page-num {{ color: #e2e8f0; font-size: 0.8rem; font-weight: 800; letter-spacing: 0.08em; }}
+  .dots {{ display: flex; gap: 6px; align-items: center; }}
+  .dot {{ width: 8px; height: 8px; border-radius: 50%; border: none; padding: 0; background: #475569; cursor: pointer; transition: all 0.2s; }}
+  .dot.active {{ width: 20px; border-radius: 999px; background: #10b981; }}
+</style>
+</head>
+<body>
+  <div id="stage" class="stage">
+    <div id="track" class="track">
+      {"".join(f'<div class="slide-slot">{p}</div>' for p in pages)}
+    </div>
+  </div>
+  <div class="nav-bar">
+    <button id="prevBtn" class="nav-btn" type="button" onclick="goTo(curIdx - 1)">◀ 前へ</button>
+    <div class="nav-center">
+      <div id="pageLabel" class="page-num">1 / {total}</div>
+      <div id="dots" class="dots">{dots_html}</div>
+    </div>
+    <button id="nextBtn" class="nav-btn" type="button" onclick="goTo(curIdx + 1)">次へ ▶</button>
+  </div>
+  <script>
+    const CFG = {js_cfg};
+    const track = document.getElementById("track");
+    const stage = document.getElementById("stage");
+    const prevBtn = document.getElementById("prevBtn");
+    const nextBtn = document.getElementById("nextBtn");
+    const pageLabel = document.getElementById("pageLabel");
+    const dots = Array.from(document.querySelectorAll(".dot"));
+    const hearted = new Set();
+    let curIdx = 0;
+
+    function goTo(idx) {{
+      curIdx = Math.max(0, Math.min(CFG.total - 1, idx));
+      track.classList.remove("dragging");
+      track.style.transform = "translate3d(" + (-curIdx * 100) + "%, 0, 0)";
+      pageLabel.textContent = (curIdx + 1) + " / " + CFG.total;
+      prevBtn.disabled = (curIdx === 0);
+      nextBtn.disabled = (curIdx === CFG.total - 1);
+      dots.forEach((d, i) => d.classList.toggle("active", i === curIdx));
+    }}
+
+    // 指に吸い付くスワイプ＋縦誤操作防止
+    let startX = 0, startY = 0, dx = 0, lockedAxis = null;
+    stage.addEventListener("touchstart", (e) => {{
+      if (e.touches.length !== 1) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      dx = 0;
+      lockedAxis = null;
+    }}, {{ passive: true }});
+
+    stage.addEventListener("touchmove", (e) => {{
+      if (e.touches.length !== 1) return;
+      const cx = e.touches[0].clientX - startX;
+      const cy = e.touches[0].clientY - startY;
+      if (!lockedAxis && (Math.abs(cx) > 8 || Math.abs(cy) > 8)) {{
+        lockedAxis = Math.abs(cx) > Math.abs(cy) ? "x" : "y";
+      }}
+      if (lockedAxis === "x") {{
+        dx = cx;
+        track.classList.add("dragging");
+        const pct = (dx / Math.max(1, stage.clientWidth)) * 100;
+        track.style.transform = "translate3d(" + (-curIdx * 100 + pct) + "%, 0, 0)";
+      }}
+    }}, {{ passive: true }});
+
+    stage.addEventListener("touchend", () => {{
+      if (lockedAxis === "x") {{
+        const threshold = Math.min(80, stage.clientWidth * 0.18);
+        if (dx < -threshold && curIdx < CFG.total - 1) goTo(curIdx + 1);
+        else if (dx > threshold && curIdx > 0) goTo(curIdx - 1);
+        else goTo(curIdx);
+      }}
+      dx = 0; lockedAxis = null;
+    }});
+
+    document.addEventListener("keydown", (e) => {{
+      if (e.key === "ArrowRight") goTo(curIdx + 1);
+      if (e.key === "ArrowLeft") goTo(curIdx - 1);
+    }});
+
+    function toggleHeart(btn) {{
+      const label = btn.getAttribute("data-label");
+      if (hearted.has(label)) {{
+        hearted.delete(label);
+        btn.classList.remove("on");
+        btn.textContent = "♡";
+      }} else {{
+        hearted.add(label);
+        btn.classList.add("on");
+        btn.textContent = "❤️";
+      }}
+      refreshSummary();
+    }}
+
+    function buildFbBody() {{
+      const NL = "\\r\\n";
+      const arr = Array.from(hearted);
+      const lines = arr.length ? arr.map((x, i) => (i + 1) + ". " + x).join(NL) : "（カタログ全般について相談希望）";
+      return CFG.salesRep + " 様" + NL + NL +
+        "『" + CFG.title + "』を拝見しました。" + NL +
+        "以下の企画についてサンプル・詳細をご相談希望です。" + NL + NL +
+        lines + NL + NL + CFG.customer + " " + CFG.buyer;
+    }}
+
+    function refreshSummary() {{
+      const arr = Array.from(hearted);
+      document.getElementById("sumEmpty").style.display = arr.length ? "none" : "block";
+      document.getElementById("sumList").innerHTML = arr.map(x => "<li>" + x + "</li>").join("");
+      const subj = "【ご相談】" + CFG.title + "（" + arr.length + "件）";
+      document.getElementById("fbMailto").href =
+        "mailto:" + encodeURIComponent(CFG.email) +
+        "?subject=" + encodeURIComponent(subj) +
+        "&body=" + encodeURIComponent(buildFbBody());
+    }}
+
+    function copyFbText() {{
+      if (navigator.clipboard) {{
+        navigator.clipboard.writeText(buildFbBody()).then(() => alert("リストをコピーしました！"));
+      }}
+    }}
+
+    goTo(0);
+    refreshSummary();
+  </script>
+</body>
+</html>
+"""
+
+
 def build_digest_summary_png(
     customer_name: str,
     catalog_title: str,
@@ -1095,6 +1503,12 @@ def _init_state() -> None:
         st.session_state["pcs_speed_idx"] = 0
         st.session_state["pcs_digest_png"] = None
         st.session_state["pcs_page"] = 1
+        st.session_state["pcs_buyer_name"] = "商品部 バイヤー"
+        st.session_state["pcs_sales_rep"] = "旭電機化成 営業部 佐藤"
+        st.session_state["pcs_reply_email"] = "sato@example.co.jp"
+        st.session_state["pcs_cat_title"] = "2027年春 先行企画＆オリジナル防災ご提案"
+        st.session_state["pcs_price_mode"] = "retail_only"
+        st.session_state["pcs_greeting"] = "御社売り場に合わせて厳選した先行企画を1冊のデジタルカタログにまとめました。"
         st.session_state["pcs_v2_initialized"] = True
 
 
@@ -1381,16 +1795,27 @@ def _render_gallery_and_tray() -> None:
             tray_sp_ids = st.session_state["pcs_tray_specials"]
 
         st.divider()
-        buyer_name = st.text_input("ご担当者様名", value=cust_info["担当"])
-        sales_rep = st.text_input("自社営業担当", value="旭電機化成 営業部 佐藤")
-        reply_email = st.text_input("返信先メールアドレス（1タップ返信ボタン用）", value="sato@example.co.jp")
-        cat_title = st.text_input("カタログ表紙タイトル", value="2027年春 先行企画＆オリジナル防災ご提案")
-        price_mode = st.selectbox("価格表示ルール", list(PRICE_MODES.keys()), format_func=lambda k: PRICE_MODES[k])
+        buyer_name = st.text_input("ご担当者様名", value=st.session_state.get("pcs_buyer_name", cust_info["担当"]))
+        sales_rep = st.text_input("自社営業担当", value=st.session_state.get("pcs_sales_rep", "旭電機化成 営業部 佐藤"))
+        reply_email = st.text_input("返信先メールアドレス（1タップ返信ボタン用）", value=st.session_state.get("pcs_reply_email", "sato@example.co.jp"))
+        cat_title = st.text_input("カタログ表紙タイトル", value=st.session_state.get("pcs_cat_title", "2027年春 先行企画＆オリジナル防災ご提案"))
+        price_mode = st.selectbox(
+            "価格表示ルール",
+            list(PRICE_MODES.keys()),
+            index=list(PRICE_MODES.keys()).index(st.session_state.get("pcs_price_mode", "retail_only")),
+            format_func=lambda k: PRICE_MODES[k],
+        )
         greeting = st.text_area(
             "挨拶文",
-            value="御社売り場に合わせて厳選した先行企画を1冊のデジタルカタログにまとめました。",
+            value=st.session_state.get("pcs_greeting", "御社売り場に合わせて厳選した先行企画を1冊のデジタルカタログにまとめました。"),
             height=64,
         )
+        st.session_state["pcs_buyer_name"] = buyer_name
+        st.session_state["pcs_sales_rep"] = sales_rep
+        st.session_state["pcs_reply_email"] = reply_email
+        st.session_state["pcs_cat_title"] = cat_title
+        st.session_state["pcs_price_mode"] = price_mode
+        st.session_state["pcs_greeting"] = greeting
 
         clean_payload = build_clean_hybrid_catalog_payload(
             proposals=props,
@@ -1462,9 +1887,9 @@ def _render_gallery_and_tray() -> None:
             with st.expander("✉️ ③ そのまま送れるメール文面", expanded=False):
                 st.code(mail_subj, language=None)
                 st.code(mail_body, language=None)
-            with st.expander("📱 ④ その場でスライドめくり試遊（商談プレビュー）", expanded=False):
-                st.caption("右上の「📱 スライド」ボタンを押すと、横スワイプ＆◀▶でページめくりを確認できます！")
-                st.components.v1.html(html_doc, height=560, scrolling=True)
+            if st.button("📱 ④ 全画面カタログをめくる（スマホ商談モード）", use_container_width=True):
+                st.session_state["pcs_mode"] = "slide"
+                st.rerun()
 
     # ================================================================
     # 右ペイン（70%）：3列ビジュアルギャラリー（引き算＋社内3要素）
@@ -1677,6 +2102,63 @@ def _render_oem_bridge_mode() -> None:
                     st.rerun()
 
 
+def _render_fullscreen_flipbook_mode() -> None:
+    """余分なUIを一切排除した『全画面・カタログめくり商談モード』（スマホ操作性最優先）。"""
+    st.markdown(
+        """
+        <style>
+        header[data-testid="stHeader"], [data-testid="stToolbar"], footer { display: none !important; }
+        .stApp { background-color: #0f172a !important; }
+        .block-container { max-width: 100% !important; padding: 0.35rem 0.5rem 0 0.5rem !important; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    cust_name = st.session_state["pcs_active_customer"]
+    cust_info = st.session_state["pcs_customers"][cust_name]
+    props = st.session_state["pcs_proposals"]
+    oem_sets = st.session_state["pcs_oem_sets"]
+    specials = st.session_state["pcs_secret_specials"]
+    tray_p_ids = st.session_state["pcs_tray_props"]
+    tray_o_ids = st.session_state["pcs_tray_oems"]
+    tray_sp_ids = st.session_state["pcs_tray_specials"] if st.session_state["pcs_enable_specials"] else []
+
+    clean_payload = build_clean_hybrid_catalog_payload(
+        proposals=props,
+        selected_prop_ids=tray_p_ids,
+        prop_comments=st.session_state["pcs_prop_comments"],
+        oem_sets=oem_sets,
+        selected_oem_ids=tray_o_ids,
+        price_mode=st.session_state.get("pcs_price_mode", "retail_only"),
+        customer_rate=float(cust_info["掛率"]),
+        secret_specials=specials,
+        selected_special_ids=tray_sp_ids,
+    )
+
+    c_back, c_title = st.columns([1.2, 4.0])
+    with c_back:
+        if st.button("← 戻る", key="fb_back_btn", use_container_width=True):
+            st.session_state["pcs_mode"] = "gallery"
+            st.rerun()
+    with c_title:
+        st.markdown(
+            f"<div style='color:#cbd5e1; font-size:0.86rem; font-weight:700; padding-top:8px; text-align:right;'>"
+            f"✦ {_html.escape(cust_name)} 様 ｜ カタログ商談ビュー（社外秘ゼロ）</div>",
+            unsafe_allow_html=True,
+        )
+
+    flip_html = build_flipbook_catalog_html(
+        customer_name=cust_name,
+        buyer_name=st.session_state.get("pcs_buyer_name", cust_info["担当"]),
+        sales_rep=st.session_state.get("pcs_sales_rep", "旭電機化成 営業部 佐藤"),
+        catalog_title=st.session_state.get("pcs_cat_title", "2027年春 先行企画＆オリジナル防災ご提案"),
+        greeting=st.session_state.get("pcs_greeting", "厳選した先行企画をまとめました。"),
+        clean_payload=clean_payload,
+        reply_email=st.session_state.get("pcs_reply_email", "sato@example.co.jp"),
+    )
+    st.components.v1.html(flip_html, height=740, scrolling=False)
+
+
 def main() -> None:
     st.set_page_config(
         page_title="PROPOSAL & OEM STUDIO v2（ダミー試作）",
@@ -1684,14 +2166,24 @@ def main() -> None:
         layout="wide",
     )
     _init_state()
+
+    # URL直通 ?mode=slide で開いた場合は最初から全画面カタログめくりモードへ
+    if st.query_params.get("mode") == "slide" and not st.session_state.get("_pcs_qp_applied"):
+        st.session_state["pcs_mode"] = "slide"
+        st.session_state["_pcs_qp_applied"] = True
+
+    if st.session_state["pcs_mode"] == "slide":
+        _render_fullscreen_flipbook_mode()
+        return
+
     _inject_studio_css()
 
-    # 上部1行バー（右上に小さな🏆インサイト隔離ボタン）
-    t1, t2, t3, t4, t5, t6 = st.columns([2.1, 1.7, 1.2, 1.1, 1.1, 0.95])
+    # 上部1行バー（右上に📱スライド商談 ＆ 小さな🏆インサイト隔離ボタン）
+    t1, t2, t3, t4, t5, t6, t7 = st.columns([2.0, 1.5, 1.05, 1.05, 1.0, 1.1, 0.9])
     with t1:
         st.markdown(
             "<div class='studio-logo'>✦ PROPOSAL & OEM STUDIO</div>"
-            "<div class='studio-sub'>企画カタログ × OEMセット × 双方向メール送付 v2</div>",
+            "<div class='studio-sub'>企画カタログ × OEMセット × スライド商談 v2.2</div>",
             unsafe_allow_html=True,
         )
     with t2:
@@ -1713,7 +2205,7 @@ def main() -> None:
             st.rerun()
     with t4:
         if st.button(
-            "⚡ スピード仕分け",
+            "⚡ 仕分け",
             use_container_width=True,
             type="primary" if st.session_state["pcs_mode"] == "speed" else "secondary",
         ):
@@ -1721,14 +2213,18 @@ def main() -> None:
             st.rerun()
     with t5:
         if st.button(
-            "🧩 OEM連携",
+            "🧩 OEM",
             use_container_width=True,
             type="primary" if st.session_state["pcs_mode"] == "oem" else "secondary",
         ):
             st.session_state["pcs_mode"] = "oem"
             st.rerun()
     with t6:
-        if st.button("🏆 インサイト", use_container_width=True):
+        if st.button("📱 スライド商談", use_container_width=True, type="primary"):
+            st.session_state["pcs_mode"] = "slide"
+            st.rerun()
+    with t7:
+        if st.button("🏆 成績", use_container_width=True):
             _open_insights_dialog()
 
     st.divider()

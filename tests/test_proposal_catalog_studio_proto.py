@@ -166,6 +166,35 @@ class TestProposalCatalogStudioProtoV2(unittest.TestCase):
         self.assertIn("SPC-502", body)
         self.assertNotIn("粗利", body)
 
+    def test_flipbook_catalog_html_has_swipe_hearts_and_zero_leaks(self) -> None:
+        payload = studio.build_clean_hybrid_catalog_payload(
+            proposals=self.data["proposals"],
+            selected_prop_ids=["PR-2501", "PR-2502"],
+            prop_comments={"PR-2501": "春の特集におすすめです"},
+            oem_sets=self.data["oem_sets"],
+            selected_oem_ids=["OEM-A"],
+            price_mode="retail_only",
+            secret_specials=self.data["secret_specials"],
+            selected_special_ids=["SPC-502"],
+        )
+        fb_html = studio.build_flipbook_catalog_html(
+            customer_name="北関東コープ生活協同組合",
+            buyer_name="商品部 バイヤー",
+            sales_rep="営業 佐藤",
+            catalog_title="春の新企画ご提案",
+            greeting="いつもありがとうございます。",
+            clean_payload=payload,
+            reply_email="sato@example.co.jp",
+        )
+        self.assertIn("touchstart", fb_html)
+        self.assertIn("toggleHeart", fb_html)
+        self.assertIn("PR-2501", fb_html)
+        self.assertIn("OEM-A", fb_html)
+        self.assertIn("SPC-502", fb_html)
+        self.assertNotIn("粗利40%超", fb_html)
+        self.assertNotIn("想定原価", fb_html)
+        self.assertNotIn("社内メモ", fb_html)
+
 
 if __name__ == "__main__":
     unittest.main()
