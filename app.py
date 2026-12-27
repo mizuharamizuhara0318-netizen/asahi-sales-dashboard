@@ -632,6 +632,19 @@ AUTH_ROLE = st.session_state.get("auth_role", "staff")
 IS_ADMIN_ROLE = (AUTH_ROLE == "admin") and (not LOCAL_MEETING_MODE)
 IS_STAFF_ROLE = not IS_ADMIN_ROLE
 
+# 📱 ?mobile=2 並走テスト専用アーリーリターン分岐（PC30万行DF・サイドバーを一切読み込まず即描画）
+_early_qp_m = st.query_params.get("mobile", "")
+_early_qp_m = _early_qp_m[0] if isinstance(_early_qp_m, list) else str(_early_qp_m or "")
+if _early_qp_m == "2":
+    from views.mobile_pocket_view import render_mobile_pocket_view
+    render_mobile_pocket_view(
+        is_admin_role=IS_ADMIN_ROLE,
+        local_meeting_mode=LOCAL_MEETING_MODE,
+        base_share=os.environ.get("ASAHI_DATA_DIR", "").strip() or r"G:\マイドライブ\売上ダッシュボード",
+        base_dir=os.path.dirname(os.path.abspath(__file__)),
+    )
+    st.stop()
+
 _early_qp_v = st.query_params.get("view", "")
 _early_qp_v = _early_qp_v[0] if isinstance(_early_qp_v, list) else str(_early_qp_v or "")
 _early_active_v = st.session_state.get("active_view_mode") or _early_qp_v or (
