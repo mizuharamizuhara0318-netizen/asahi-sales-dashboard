@@ -947,6 +947,41 @@
      - **Step 0（10分）**：UIを繋ぐ前に `core/oem_data_loader.py` の実データ読込（`99999` 未登録単価・原価 `0`・マイナスフリー在庫・重複JAN 等）の汚れ件数とフォールバック結果をコンソールで目視確認する。
      - **Step 1（初手から4ファイル分割移植）**：`core/oem_data_loader.py`（実データ＆Drive Read-Merge-Write/楽観ロック保存）／ `core/oem_calc.py`（採算・入札照合・NFKC正規化）／ `core/oem_export.py`（A4 HTML・Excel・メール・稟議・ZIP）／ `oem_puzzle_app.py`（UI本体・`mock_prop_ver` 切替・`target_skus` 複数紐づけ）へ分割して実装開始する（着手前に `_backups/` 退避＋復元タグ作成）。
 
+### 2026-12-28（会社PC・年内最終日）：週末提案3本柱（🅲 企画書10件dryrun ／ 🅰️ OEM Phase 1本番移植 ／ 🅱️ スマホ版 `?mobile=2` 並走実装）完了
+- **安全バックアップ（事前作成済）**
+  - 物理退避：`_backups/app_20261228.py`、`_backups/oem_puzzle_app_before_phase1_20261228.py`
+  - Git復元タグ：`backup/before-yearend-3pillars-20261228`（`main` `efcd2c8`）、`backup/before-oem-phase1-20261228`（`feat/oem-bousai-puzzle-proto` `5cc29ad`）
+  - **本番 `main` の `app.py` は一切未変更のまま維持**（年末年始も既存売上ダッシュボードを安全稼働）。
+- **実施① 🅲 企画書380件Excel・10件 `dryrun` 実データテスト（完了・外部送信ゼロ／読取専用）**
+  - 単体テスト `tests/test_proposal_extractor.py`：4件全通過。
+  - 実フォルダ `G:\マイドライブ\売上ダッシュボード\商品提案` から10件を `--mode dryrun` で抽出・マスク検証（`3.13秒`）：
+    - 結果：`total: 10` ／ `ok: 7` ／ `flagged: 3` ／ `moved_detected: 1`（WMF画像警告は正常スキップ）。
+  - 確認用レポート出力先：`_backups/proposal_dryrun_20261228/extract_test_report.html`（＋ `proposal_ai_catalog.json`、`manual_check_list.csv`）。
+- **実施② 🅰️ OEMパズル Phase 1 本番移植 ＆ クラウド反映（`feat/oem-bousai-puzzle-proto` `b5eb0e2`・プッシュ済）**
+  - **Step 0 実マスター診断（集計値のみ確認）**：`source: real`、`4.81秒`、全 **1,696品番**（防災OEM主力 664品）、原価0円 250品、売価0円（`99999` 除外後）78品、在庫0 938品、得意先 **527社**、ランク特値 **13,729件**。
+  - **4ファイル分割＋Phase 1 フル機能移植完了**：
+    - `core/oem_data_loader.py`：会社別価格O(1)キャッシュ（`build_company_price_cache`）、単一JSON安全保存（Read-Merge-Write＋楽観ロック `rev`＋`_backup/` スナップショット `save_record_with_rev_lock`）。
+    - `core/oem_calc.py`（新設）：法人提案メトリクス（保管スペース・5年更新圧縮率・ガイドライン4要素・税率8%/10%・ロット3段階単価・`99999`/原価0円ガード）、複数品番共用 `target_skus` 配列＆`target_part_ids: []`、6大安全ガード、NFKC正規化入札要件照合。
+    - `core/oem_export.py`（新設）：単体・複数案 A4横Excel、2トーンフォローメール（商流別単価ラベル）、稟議書ドラフト、A4横2枚印刷最適化HTML提案書、遅延生成提出一式ZIP（社外OK限定・ファイル名サニタイズ・15MB警告）、部材BOM複数案Excel＆メール。
+    - `oem_puzzle_app.py`：スタイリッシュ白ヘッダー2ペイン（`@st.fragment`）、4タブ（`セット`｜`部材BOM`｜`案件一覧`｜`仕様・試験DB`）、`@st.dialog` 連続直接編集モーダル、クラウド `drive.readonly`＋必須 `OEM_APP_PASSWORD` ゲート、本番引き算4点すべて反映。
+  - **検証結果**：構文チェック 6ファイル OK、`tests/test_oem_puzzle.py` 13件全通過、`AppTest` 6ビュー全画面エラー0件で通過。既存URL（`asahi-oem-puzzle-test.streamlit.app`）へ反映準備完了（`Reboot app` で即切替）。
+- **実施③ 🅱️ スマホ版「外出営業ポケット（`?mobile=2`）」並走実装 ＆ 事前集計JSONバッチ（`feat/mobile-pocket-v2` `e5a264d`・プッシュ済）**
+  - 自宅PCブランチ `feat/mobile-sales-pocket-mock` の設計を本番並走構成で実装（`main` 未統合のまま独立検証可能）：
+    - `core/mobile_pocket_builder.py`（新設）：朝バッチ事前集計JSON 2本（合計1MB未満・月初0行ガード・スマイルキッズ除外・休止/未採用抽出・営業日進捗）、色違い展開マップ、`99999` 異常単価サニタイズ、Linux/Windows日本語フォント解決、Retina 1000px 大文字見積PNG生成、LINE/確保依頼テキスト生成。
+    - `scripts/build_mobile_pocket_json.py`（新設）：Parquetから `mobile_customer_brief.json`・`mobile_sales_summary.json` を原子的書出するCLIスクリプト。
+    - `views/mobile_pocket_view.py`（新設）：`?mobile=2` 4タブUI（`即答` / `客先` / `売上` / `カタログ`）＋ `🌿 お客様モード` 2タブ固定ロック（`見積` / `カタログ`）＋ Spotlight検索＋色違いチップ＋共通見積カゴ＋`🖥️ PC版へ切替`。
+    - `app.py`：`IS_STAFF_ROLE` 判定直後に **10行の `?mobile=2` 早期リターンフックのみ** 追加（PC版・`?mobile=1` への影響ゼロ）。
+  - **検証結果**：構文チェック 6ファイル OK、既存＋新規 **219テスト全件通過**（`tests/test_mobile_pocket.py` 含む）、ダミーParquetでの事前集計CLI実行 OK（`total_kb: 2.3`）。
+- **補足（自宅PCの別ブランチ記録）**
+  - `origin/feat/mobile-sales-pocket-mock`（`505e1d3`）：スマホ版モック原型（今回 🅱️ へ本番並走移植完了）。
+  - `origin/feat/sports-news-hunter-proto`（`e6b6eba`）：別企画スポーツニュースハンター試作（年末年始以降の参考枠）。
+- **次のアクション（会社PCでの今すぐ確認 ＆ 年明け本番展開）**
+  - [ ] **🅲 確認**：`_backups/proposal_dryrun_20261228/extract_test_report.html` をブラウザで開き、原価の赤マスク漏れ有無・黄色数値・画像候補3枚の精度を目視確認 → OKなら年明けに全件実行＆検索統合へ。
+  - [ ] **🅰️ 確認**：`asahi-oem-puzzle-test.streamlit.app` で `Reboot app` → ログインして新スタイリッシュ2ペイン・法人A4提案書HTML・案件一覧・仕様DBを実データで確認。Phase 2（Gドライブ共有ドライブへのPDF/Excel直接アップロード＋保存共有化）は年明けに10行SA検証後に着工。
+  - [ ] **🅱️ 確認**：会社PCで `git checkout feat/mobile-pocket-v2` → `python scripts/build_mobile_pocket_json.py`（実Parquetから事前集計JSON 2本を生成）→ `python -m streamlit run app.py` で `http://localhost:8501/?mobile=2` を確認。問題なければ `main` へマージ＆JSON 2本をGドライブ同期対象へ組み込み、iPhone実機テストへ進む。
+  - [ ] **自宅PC引き継ぎ**：自宅PCで `git pull origin main` を実行して最新 `PLAN.md` を取得する。
+
+
 
 
 
