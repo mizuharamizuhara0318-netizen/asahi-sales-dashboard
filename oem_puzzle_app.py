@@ -1,51 +1,73 @@
 # -*- coding: utf-8 -*-
 """
-社内OEM・防災セット組み＆部材組み合わせパズル（スタンドアロン版）
-- 本番売上ダッシュボード（app.py）とは完全独立（メモリ・キャッシュを共有しない）。
-- 会社PC上の既存マスター（order_r（マスター）.xlsx・ロジザード在庫CSV・在庫確保.xlsx・
-  b2b_orders_cache.json）を読み取り専用で自動読込し、無い環境では自動でダミーデータへ切替。
-- 2大モードを搭載：
-  1) 🎒 防災セット組みパズル（自社商品・実在庫・得意先別単価でのセット構成＆採算）
-  2) 🧪 部材組み合わせ（防災トイレ等の凝固剤A/B × 袋A/B × 箱 × 工賃のBOM試算＆A/B/C比較）
-     → 部材で組んだオリジナル商品を1クリックで「防災セット組みパズル」へ投入可能。
-- フェイルセーフ厳守：初期表示は必ず「🕶️ お客様ご提案モード」（原価・粗利・仕入単価は完全非表示）。
-
-起動方法（会社PCローカル）:
-  python -m streamlit run oem_puzzle_app.py --server.port 8503
+社内OEM・防災セット＆部材組み合わせパズル（Phase 1 本番スタイリッシュ2ペイン版）
+- 本番売上ダッシュボード（app.py）とは完全独立（メモリ・キャッシュ非共有）。
+- 4ファイル分割アーキテクチャ：
+    * oem_puzzle_app.py       : 認証・白ヘッダー・4ワークスペースUI（@st.fragment高速2ペイン）
+    * core/oem_data_loader.py : 自社実データ読取専用アダプター・Drive同期・楽観ロックrev保存
+    * core/oem_calc.py        : 採算・法人提案フル計算・入札要件照合・target_skusエビデンス判定
+    * core/oem_export.py      : 単体/複数案Excel・A4 HTML提案書・メール・稟議・遅延提出ZIP
+    * core/oem_parts_logic.py : 部材組み合わせ（BOM）純粋計算・ダミー部材20種
+- フェイルセーフ厳守：起動時は必ず「お客様ご提案モード」（エメラルド4pxライン・原価/粗利ゼロ）。
 """
 from datetime import datetime
+import hashlib
 import html as _html
 import inspect
-import io
+import json
 import os
+import re
+import shutil
 
-import openpyxl
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import pandas as pd
 import streamlit as st
 
+from core.oem_calc import (
+    DEFAULT_PROPOSAL_META,
+    DEFAULT_SPEC_EVIDENCE_SEED,
+    SPEC_CAT_FIELDS,
+    SPEC_CAT_LABEL,
+    calc_set_metrics_pro,
+    clean_public_item_note,
+    collect_plan_evidences,
+    get_price_label,
+    is_evidence_stale,
+    match_tender_requirements,
+    normalize_evidence_rec,
+    render_balance_pills_html,
+    sanitize_fname_token,
+)
 from core.oem_data_loader import (
     CAT_META,
     CATEGORIES,
-    DISASTER_CATEGORIES,
     PACKAGING_PRESETS,
     USAGE_TAGS_ALL,
     apply_set_comparison_qty_edits,
+    build_company_price_cache,
     build_dummy_oem_dataset,
     build_real_oem_dataset,
-    calc_set_metrics,
     check_cloud_real_data_policy,
     extract_drive_creds_from_mapping,
     extract_oem_password_from_mapping,
     find_local_master_files,
-    get_company_unit_price,
     get_oem_local_data_dir,
     load_json_safe,
     make_duplicated_set_plan,
     parse_oem_set_natural_text,
     save_json_safe,
+    save_record_with_rev_lock,
     sync_oem_files_from_gdrive,
     verify_oem_password,
+)
+from core.oem_export import (
+    build_a4_proposal_html,
+    build_bom_followup_email,
+    build_client_proposal_excel_bytes,
+    build_followup_email_texts,
+    build_multi_bom_excel_bytes,
+    build_multi_plan_excel_bytes,
+    build_ringi_draft_text,
+    build_submission_zip_bytes,
 )
 from core.oem_parts_logic import (
     DEFAULT_BOM_PLANS,
@@ -63,9 +85,17 @@ from core.oem_parts_logic import (
 
 
 # ==========================================================
-# 1. バージョン安全 selectbox（filter_mode="contains" 対応）＆ 共通ヘルパー
+# 1. 共通ヘルパー・クラウド認証・高速データキャッシュ
 # ==========================================================
 _SELECTBOX_SUPPORTS_FILTER_MODE = "filter_mode" in inspect.signature(st.selectbox).parameters
+ALLOWED_EVIDENCE_EXTS = ("pdf", "xlsx", "xls", "png", "jpg", "jpeg")
+MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
+STATUS_BADGE_META = {
+    "作成中": ("#eff6ff", "#1d4ed8", "#bfdbfe"),
+    "提案済": ("#fffbeb", "#b45309", "#fde68a"),
+    "成約": ("#ecfdf5", "#047857", "#6ee7b7"),
+    "見送り": ("#f1f5f9", "#475569", "#cbd5e1"),
+}
 
 
 def _safe_selectbox(label, options, **kwargs):
@@ -75,23 +105,23 @@ def _safe_selectbox(label, options, **kwargs):
 
 
 def _render_cloud_password_gate(expected_pw: str):
-    """クラウド実データモードの必須ログイン画面（認証成功前はDrive同期も実データ読込も一切走らせない）"""
+    """クラウド実データモードの必須ログイン画面（認証成功前はDrive同期・実データ読込ゼロ）"""
     if st.session_state.get("_oem_pw_ok"):
         return True
     _, mid, _ = st.columns([1, 1.4, 1])
     with mid:
         st.markdown(
-            '<div style="background:linear-gradient(90deg,#0f766e,#1e3a8a); color:#fff; '
-            'padding:14px 18px; border-radius:12px; margin:20px 0 14px 0;">'
-            '<div style="font-size:18px; font-weight:900;">🔒 社内専用 OEM防災パズル</div>'
-            '<div style="font-size:12px; opacity:0.9; margin-top:3px;">'
-            '自社商品・得意先単価・実在庫を安全に利用するため、社内パスワードを入力してください。'
+            '<div style="background:#ffffff; border:1px solid #cbd5e1; border-top:4px solid #0f766e; '
+            'padding:18px 20px; border-radius:10px; margin:24px 0 14px 0;">'
+            '<div style="font-size:18px; font-weight:900; color:#0f172a;">OEM防災パズル ＆ 法人提案スタジオ</div>'
+            '<div style="font-size:12.5px; color:#475569; margin-top:4px;">'
+            '自社商品・得意先単価・実フリー在庫を安全に利用するため、社内パスワードを入力してください。'
             '</div></div>',
             unsafe_allow_html=True,
         )
         with st.form("_oem_login_form", clear_on_submit=False):
             inp = st.text_input("社内パスワード", type="password", key="_oem_pw_input")
-            submitted = st.form_submit_button("🔓 ログインして自社商品データで開く", type="primary", use_container_width=True)
+            submitted = st.form_submit_button("ログインして自社商品データで開く", type="primary", use_container_width=True)
             if submitted:
                 if verify_oem_password(inp, expected_pw):
                     st.session_state["_oem_pw_ok"] = True
@@ -99,8 +129,7 @@ def _render_cloud_password_gate(expected_pw: str):
                     st.rerun()
                 else:
                     st.error("パスワードが一致しません。Secrets の `OEM_APP_PASSWORD` を確認してください。")
-        st.markdown("")
-        if st.button("🧪 パスワードなしでダミー試作だけ確認する", use_container_width=True, key="_oem_guest_dummy_btn"):
+        if st.button("パスワードなしでダミー試作を確認する", use_container_width=True, key="_oem_guest_dummy_btn"):
             st.session_state["oem_force_dummy"] = True
             st.rerun()
     st.stop()
@@ -121,7 +150,7 @@ def _load_oem_dataset_cached(
         return build_dummy_oem_dataset("ユーザー切替（ダミーモード）")
     if load_mode == "cloud_blocked_no_password":
         ds_b = build_dummy_oem_dataset(
-            "🔒 安全ガード：Secrets に OEM_APP_PASSWORD が未設定のため、実データ読込をブロックしダミー起動しました"
+            "安全ガード：Secrets に OEM_APP_PASSWORD が未設定のため実データ読込をブロックしダミー起動"
         )
         ds_b["diagnostics"]["blocked_no_password"] = True
         return ds_b
@@ -151,123 +180,36 @@ def _load_oem_dataset_cached(
     )
 
 
-def build_client_proposal_excel_bytes(set_obj, metrics, company_obj):
-    """社外提出用 1枚企画提案書Excel（原価・粗利・個別単価を完全カット）"""
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "OEMセット企画提案書"
-
-    f_title = Font(name="Yu Gothic", size=16, bold=True, color="FFFFFF")
-    f_sec = Font(name="Yu Gothic", size=11, bold=True, color="0F172A")
-    f_hdr = Font(name="Yu Gothic", size=10, bold=True, color="0F172A")
-    f_body = Font(name="Yu Gothic", size=10, color="1E293B")
-    f_price = Font(name="Yu Gothic", size=14, bold=True, color="15803D")
-
-    fill_navy = PatternFill("solid", fgColor="1E3A8A")
-    fill_sub = PatternFill("solid", fgColor="EFF6FF")
-    fill_hdr = PatternFill("solid", fgColor="E2E8F0")
-    thin = Side(style="thin", color="CBD5E1")
-    bd = Border(left=thin, right=thin, top=thin, bottom=thin)
-
-    ws.merge_cells("A1:F1")
-    comp_prefix = f"{company_obj['name']} 様向け " if company_obj["id"] != "STD" else ""
-    ws["A1"] = f"{comp_prefix}オリジナル防災セット ご企画提案書（{set_obj['name']}）"
-    ws["A1"].font = f_title
-    ws["A1"].fill = fill_navy
-    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[1].height = 32
-
-    ship_lbl = "送料込" if set_obj.get("shipping_included", True) else "送料別"
-    ws["A3"] = "ご提供下代（セット一式・税別）"
-    ws["A3"].font = f_sec
-    ws["A3"].fill = fill_sub
-    ws.merge_cells("A3:B3")
-    ws["C3"] = f"¥{metrics['price']:,} （{ship_lbl}）"
-    ws["C3"].font = f_price
-    ws.merge_cells("C3:D3")
-    ws["E3"] = "作成日"
-    ws["E3"].font = f_hdr
-    ws["F3"] = datetime.now().strftime("%Y/%m/%d")
-    ws["F3"].font = f_body
-
-    ws["A4"] = "包材・パッケージ"
-    ws["A4"].font = f_hdr
-    ws["B4"] = set_obj.get("pack_name", "")
-    ws["B4"].font = f_body
-    ws["C4"] = "セット構成"
-    ws["C4"].font = f_hdr
-    ws["D4"] = f"全 {metrics['item_kinds']}種 / {metrics['total_pcs']}点（包材別）"
-    ws["D4"].font = f_body
-    ws["E4"] = "保存目安"
-    ws["E4"].font = f_hdr
-    ws["F4"] = metrics["min_shelf_short"]
-    ws["F4"].font = f_body
-
-    ws["A5"] = "ご想定数量・合計"
-    ws["A5"].font = f_hdr
-    ws["B5"] = f"{metrics['order_qty']:,} セット（合計 ¥{metrics['order_sales_total']:,}・税別）"
-    ws["B5"].font = f_body
-    ws.merge_cells("B5:D5")
-    ws["E5"] = "おすすめ用途"
-    ws["E5"].font = f_hdr
-    ws["F5"] = " ／ ".join(set_obj.get("tags", [])) or "汎用防災セット"
-    ws["F5"].font = f_body
-
-    headers = ["No.", "カテゴリ", "商品名", "数量", "特徴・ポイント", "保存目安"]
-    r_hdr = 7
-    for c_i, h in enumerate(headers, 1):
-        cell = ws.cell(row=r_hdr, column=c_i, value=h)
-        cell.font = f_hdr
-        cell.fill = fill_hdr
-        cell.border = bd
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    for idx, it in enumerate(metrics["items_detail"], 1):
-        rr = r_hdr + idx
-        # 社外提出書では社内アラート文言を除いた安全な備考を出力
-        clean_note = str(it.get("note", "")).replace("⚠️ 原価未登録", "").replace("⚠️ 単価未確定", "").strip(" /")
-        vals = [idx, it["cat_label"], it["name"], it["qty"], clean_note, it["shelf_txt"]]
-        for c_i, v in enumerate(vals, 1):
-            cell = ws.cell(row=rr, column=c_i, value=v)
-            cell.font = f_body
-            cell.border = bd
-            cell.alignment = Alignment(
-                horizontal="center" if c_i in (1, 2, 4, 6) else "left",
-                vertical="center",
-            )
-
-    for col_l, w in [("A", 6), ("B", 16), ("C", 34), ("D", 8), ("E", 34), ("F", 14)]:
-        ws.column_dimensions[col_l].width = w
-
-    out = io.BytesIO()
-    wb.save(out)
-    return out.getvalue()
-
-
-def render_balance_icons_html(covered_cats):
-    pills = []
-    for k, lbl, bg, tx, bd in DISASTER_CATEGORIES:
-        if k in covered_cats:
-            pills.append(
-                f'<span style="background:{bg}; color:{tx}; border:1px solid {bd}; '
-                f'padding:3px 9px; border-radius:999px; font-size:12px; font-weight:800; white-space:nowrap;">'
-                f'{_html.escape(lbl)} ✓</span>'
-            )
-        else:
-            pills.append(
-                f'<span style="background:#f1f5f9; color:#94a3b8; border:1px dashed #cbd5e1; '
-                f'padding:3px 9px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap;">'
-                f'{_html.escape(lbl)} 未収録</span>'
-            )
-    return '<div style="display:flex; flex-wrap:wrap; gap:6px; margin:6px 0;">' + "".join(pills) + "</div>"
+def _save_uploaded_evidence_file(evidence_dir: str, primary_sku: str, field_label: str, uploaded_file, old_file_name: str = ""):
+    raw = uploaded_file.getvalue()
+    if len(raw) > MAX_EVIDENCE_BYTES:
+        raise ValueError("ファイルサイズが上限（10MB）を超えています。")
+    orig_ext = os.path.splitext(uploaded_file.name)[1].lstrip(".").lower()
+    if orig_ext not in ALLOWED_EVIDENCE_EXTS:
+        raise ValueError(f"未対応の拡張子（.{orig_ext}）です。PDF / Excel / PNG / JPG を選択してください。")
+    bk_dir = os.path.join(evidence_dir, "_backup")
+    os.makedirs(bk_dir, exist_ok=True)
+    if old_file_name:
+        old_p = os.path.join(evidence_dir, os.path.basename(old_file_name))
+        if os.path.exists(old_p):
+            stem, ext = os.path.splitext(os.path.basename(old_file_name))
+            bk_nm = f"{stem}_old_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}"
+            shutil.move(old_p, os.path.join(bk_dir, bk_nm))
+    today_s = datetime.now().strftime("%Y%m%d")
+    new_fname = f"{sanitize_fname_token(primary_sku)}_{sanitize_fname_token(field_label)}_{today_s}.{orig_ext}"
+    dst = os.path.join(evidence_dir, new_fname)
+    with open(dst, "wb") as fp:
+        fp.write(raw)
+    fid = f"LOCAL-{hashlib.md5((new_fname + str(len(raw))).encode('utf-8')).hexdigest()[:10].upper()}"
+    return new_fname, fid
 
 
 # ==========================================================
-# 2. メインアプリ描画エントリポイント（★起動時は必ずお客様画面）
+# 2. メインエントリポイント
 # ==========================================================
 def main():
     st.set_page_config(
-        page_title="🧩 OEM防災セット＆部材パズル",
+        page_title="OEM防災パズル＆法人提案スタジオ",
         page_icon="🧩",
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -278,13 +220,17 @@ def main():
 def _run_oem_app():
     st.session_state.setdefault("oem_force_dummy", False)
     st.session_state.setdefault("oem_reload_nonce", 0)
-    st.session_state.setdefault("oem_internal_mode", False)  # フェイルセーフ：初期OFF
-    st.session_state.setdefault("oem_workspace_tab", "set")  # "set" | "parts"
+    st.session_state.setdefault("oem_internal_mode", False)  # フェイルセーフ：初期は常にお客様画面
+    st.session_state.setdefault("oem_workspace_tab", "set")  # "set" | "parts" | "archive" | "spec_db"
     st.session_state.setdefault("oem_custom_catalog", [])
     st.session_state.setdefault("oem_target_mgn", 30)
     st.session_state.setdefault("oem_order_qty", 100)
+    st.session_state.setdefault("oem_prop_ver", 0)
+    st.session_state.setdefault("oem_cart_ver", 0)
+    st.session_state.setdefault("oem_spec_ver", 0)
+    st.session_state.setdefault("oem_cmp_ed_ver", 0)
 
-    # ローカル環境・クラウドDrive設定・必須パスワードの安全ポリシー判定（実データ読込より先に評価！）
+    # ローカル・クラウドDrive・必須パスワードの安全ポリシー評価（実データ読込より先に評価）
     local_files = find_local_master_files()
     has_local_order_r = bool(local_files.get("order_r"))
     try:
@@ -312,7 +258,7 @@ def _run_oem_app():
         load_mode = "dummy"
 
     if load_mode == "cloud_gdrive":
-        with st.spinner("☁️ Googleドライブから自社商品マスター・在庫を読み取り専用で取得中..."):
+        with st.spinner("Googleドライブから自社商品マスター・在庫を読み取り専用で取得中..."):
             dataset = _load_oem_dataset_cached(
                 load_mode,
                 int(st.session_state["oem_reload_nonce"]),
@@ -325,62 +271,93 @@ def _run_oem_app():
             int(st.session_state["oem_reload_nonce"]),
         )
     data_source = dataset["source"]  # "real" | "dummy"
+    diag_info = dataset["diagnostics"]
 
-    local_data_dir = get_oem_local_data_dir()
-    sets_json_path = os.path.join(local_data_dir, f"oem_preset_sets_{data_source}.json")
-    parts_json_path = os.path.join(local_data_dir, "oem_parts_master.json")
-    bom_plans_json_path = os.path.join(local_data_dir, "oem_bom_plans.json")
+    # ローカル2層保存パス（real と dummy を完全分離）
+    data_root = os.path.join(get_oem_local_data_dir(), data_source)
+    os.makedirs(data_root, exist_ok=True)
+    proposals_json_path = os.path.join(data_root, "oem_proposals.json")
+    templates_json_path = os.path.join(data_root, "oem_templates.json")
+    parts_json_path = os.path.join(data_root, "oem_parts_master.json")
+    spec_ev_json_path = os.path.join(data_root, "oem_spec_evidence.json")
+    evidence_files_dir = os.path.join(data_root, "evidence")
+    os.makedirs(evidence_files_dir, exist_ok=True)
 
-    # データソース切替時（real ↔ dummy）はセット一覧と選択会社を安全に再初期化
-    if st.session_state.get("_oem_loaded_source") != data_source:
-        saved_sets = load_json_safe(sets_json_path, None)
-        if isinstance(saved_sets, list) and saved_sets:
-            st.session_state["oem_sets"] = saved_sets
-        else:
-            st.session_state["oem_sets"] = [
-                {**s, "tags": list(s["tags"]), "items": [dict(x) for x in s["items"]]}
-                for s in dataset["default_sets"]
-            ]
-        st.session_state["oem_active_id"] = st.session_state["oem_sets"][0]["id"]
-        st.session_state["oem_company_id"] = (
-            dataset["companies"][1]["id"]
-            if (data_source == "dummy" and len(dataset["companies"]) > 1)
-            else dataset["companies"][0]["id"]
+    companies_list = dataset["companies"]
+    company_map = {c["id"]: c for c in companies_list}
+    rank_price_map = dataset["rank_price_map"]
+
+    def _bump_proposal_version():
+        """案件切替・新規作成時に前案件の残留ウィジェットキーを一括解放（上書き戻り防止）"""
+        st.session_state["oem_prop_ver"] = int(st.session_state.get("oem_prop_ver", 0)) + 1
+        clear_prefixes = (
+            "hdr_prop_name_in", "hdr_meta_", "ed_pack_", "ed_labor_", "ed_ship_",
+            "ed_memo_", "ed_pm_", "ed_bp_", "ed_adj_", "ed_oh_", "ed_ship_inc_",
+            "ed_rec_", "bom_rec_", "bom_memo_",
         )
-        st.session_state["_oem_loaded_source"] = data_source
+        for k in list(st.session_state.keys()):
+            if k in ("oem_tmgn_in", "oem_oq_in") or any(k.startswith(p) for p in clear_prefixes):
+                st.session_state.pop(k, None)
 
-    # 部材マスター＆BOMプラン初期化（ダミー部材＋ローカル編集保持）
-    if "oem_parts_master" not in st.session_state:
+    # データソース切替時のセッション初期化
+    if st.session_state.get("_oem_loaded_source") != data_source:
+        def_sets = [
+            {**s, "tags": list(s.get("tags", [])), "items": [dict(x) for x in s.get("items", [])], "is_recommended": (i == 0)}
+            for i, s in enumerate(dataset["default_sets"])
+        ]
+        saved_tpls = load_json_safe(templates_json_path, None)
+        st.session_state["oem_templates"] = saved_tpls if (isinstance(saved_tpls, list) and saved_tpls) else [dict(s) for s in def_sets]
+
+        saved_props = load_json_safe(proposals_json_path, None)
+        if not isinstance(saved_props, list):
+            saved_props = []
+        st.session_state["oem_proposals"] = saved_props
+
         saved_parts = load_json_safe(parts_json_path, None)
         st.session_state["oem_parts_master"] = (
             saved_parts if (isinstance(saved_parts, list) and saved_parts)
             else [dict(p) for p in DEFAULT_DUMMY_PARTS]
         )
-    if "oem_bom_plans" not in st.session_state:
-        saved_plans = load_json_safe(bom_plans_json_path, None)
-        st.session_state["oem_bom_plans"] = (
-            saved_plans if (isinstance(saved_plans, list) and saved_plans)
-            else [{**p, "lines": [dict(x) for x in p["lines"]]} for p in DEFAULT_BOM_PLANS]
-        )
-    if "oem_bom_active_id" not in st.session_state:
-        st.session_state["oem_bom_active_id"] = st.session_state["oem_bom_plans"][0]["id"]
 
-    companies_list = dataset["companies"]
-    company_map = {c["id"]: c for c in companies_list}
-    rank_price_map = dataset["rank_price_map"]
-    diag_info = dataset["diagnostics"]
+        saved_ev = load_json_safe(spec_ev_json_path, None)
+        raw_ev = saved_ev if (isinstance(saved_ev, list) and saved_ev) else (DEFAULT_SPEC_EVIDENCE_SEED if data_source == "dummy" else [])
+        st.session_state["oem_spec_evidence"] = [normalize_evidence_rec(e) for e in raw_ev]
+
+        st.session_state["oem_sets"] = def_sets
+        st.session_state["oem_active_id"] = def_sets[0]["id"]
+        st.session_state["oem_bom_plans"] = [
+            {**p, "lines": [dict(x) for x in p["lines"]], "is_recommended": (i == 0)}
+            for i, p in enumerate(DEFAULT_BOM_PLANS)
+        ]
+        st.session_state["oem_bom_active_id"] = st.session_state["oem_bom_plans"][0]["id"]
+        st.session_state["oem_company_id"] = (
+            companies_list[1]["id"] if (data_source == "dummy" and len(companies_list) > 1) else companies_list[0]["id"]
+        )
+        st.session_state["oem_proposal_id"] = None
+        st.session_state["oem_proposal_rev"] = 0
+        st.session_state["oem_proposal_name"] = "新規OEMご提案案件"
+        st.session_state["oem_proposal_meta"] = dict(DEFAULT_PROPOSAL_META)
+        st.session_state["oem_saved_sig"] = ""
+        st.session_state["oem_rev_conflict"] = False
+        st.session_state["_oem_loaded_source"] = data_source
+        _bump_proposal_version()
 
     if st.session_state.get("oem_company_id") not in company_map:
         st.session_state["oem_company_id"] = companies_list[0]["id"]
 
+    active_company = company_map[st.session_state["oem_company_id"]]
+    catalog_all = dataset["catalog"] + st.session_state.get("oem_custom_catalog", [])
+    catalog_map = {it["sku"]: it for it in catalog_all}
 
-    def get_all_catalog():
-        return dataset["catalog"] + st.session_state.get("oem_custom_catalog", [])
-
-
-    def get_catalog_map():
-        return {item["sku"]: item for item in get_all_catalog()}
-
+    # 会社別価格＆検索インデックスをキャッシュ（1,696品番でもO(1)高速参照）
+    price_cache_sig = (data_source, active_company["id"], len(catalog_all), int(st.session_state["oem_reload_nonce"]))
+    if st.session_state.get("_oem_pcache_sig") != price_cache_sig:
+        pc_map, srch_idx = build_company_price_cache(catalog_all, active_company, rank_price_map=rank_price_map)
+        st.session_state["_oem_price_cache"] = pc_map
+        st.session_state["_oem_search_index"] = srch_idx
+        st.session_state["_oem_pcache_sig"] = price_cache_sig
+    price_cache = st.session_state["_oem_price_cache"]
+    search_index = st.session_state["_oem_search_index"]
 
     def _get_active_set():
         for s in st.session_state["oem_sets"]:
@@ -389,1918 +366,1681 @@ def _run_oem_app():
                 s.setdefault("price_adjust", 0)
                 s.setdefault("overhead_markup", False)
                 s.setdefault("shipping_included", True)
+                s.setdefault("is_recommended", False)
                 return s
         st.session_state["oem_active_id"] = st.session_state["oem_sets"][0]["id"]
         return st.session_state["oem_sets"][0]
 
-
-    def _get_active_bom_plan():
+    def _get_active_bom():
         for p in st.session_state["oem_bom_plans"]:
             if p["id"] == st.session_state["oem_bom_active_id"]:
                 p.setdefault("price_mode", "margin_auto")
                 p.setdefault("target_margin", 35)
                 p.setdefault("lot_qty", 500)
+                p.setdefault("is_recommended", False)
                 return p
         st.session_state["oem_bom_active_id"] = st.session_state["oem_bom_plans"][0]["id"]
         return st.session_state["oem_bom_plans"][0]
 
-
     def _add_sku_to_set(set_obj, sku, add_qty=1):
-        add_qty = max(1, int(add_qty))
+        q = max(1, int(add_qty))
         for x in set_obj["items"]:
             if x["sku"] == sku:
-                x["qty"] += add_qty
+                x["qty"] += q
+                st.session_state["oem_cart_ver"] += 1
                 return
-        set_obj["items"].append({"sku": sku, "qty": add_qty})
+        set_obj["items"].append({"sku": sku, "qty": q})
+        st.session_state["oem_cart_ver"] += 1
 
+    def _set_recommended_exclusive(plans_list, target_id, value: bool):
+        for p in plans_list:
+            p["is_recommended"] = bool(value) if p["id"] == target_id else (False if value else bool(p.get("is_recommended", False)))
 
-    def _apply_packaging_preset(set_id, pack_name, pack_cost):
-        for s in st.session_state["oem_sets"]:
-            if s["id"] == set_id:
-                s["pack_name"] = pack_name
-                s["pack_cost"] = int(pack_cost)
-                break
-        st.session_state[f"ed_pack_{set_id}"] = int(pack_cost)
+    def _compute_proposal_sig() -> str:
+        payload = {
+            "name": st.session_state.get("oem_proposal_name", ""),
+            "company_id": st.session_state.get("oem_company_id", ""),
+            "order_qty": int(st.session_state.get("oem_order_qty", 100)),
+            "target_mgn": int(st.session_state.get("oem_target_mgn", 30)),
+            "meta": st.session_state.get("oem_proposal_meta", {}),
+            "sets": st.session_state.get("oem_sets", []),
+            "boms": st.session_state.get("oem_bom_plans", []),
+        }
+        return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
+    def _is_proposal_dirty() -> bool:
+        saved = st.session_state.get("oem_saved_sig", "")
+        return (not saved) or (saved != _compute_proposal_sig())
 
-    def _apply_company_stack_to_budget(set_id, stacked_price):
-        for s in st.session_state["oem_sets"]:
-            if s["id"] == set_id:
-                s["price"] = int(stacked_price)
-                break
-        st.session_state[f"ed_price_{set_id}"] = int(stacked_price)
+    def _save_active_proposal(as_new_name: str | None = None):
+        now_str = datetime.now().strftime("%Y/%m/%d %H:%M")
+        pid = st.session_state.get("oem_proposal_id")
+        rev_cur = int(st.session_state.get("oem_proposal_rev", 0) or 0)
+        if as_new_name is not None or not pid:
+            pid = f"PROP-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            rev_cur = 0
+        pname = (as_new_name.strip() if as_new_name else str(st.session_state.get("oem_proposal_name", "")).strip()) or "無題OEM案件"
+        rec = {
+            "id": pid,
+            "rev": rev_cur,
+            "name": pname,
+            "workspace": st.session_state.get("oem_workspace_tab", "set"),
+            "company_id": st.session_state["oem_company_id"],
+            "company_name": active_company["name"],
+            "order_qty": int(st.session_state.get("oem_order_qty", 100)),
+            "target_mgn": int(st.session_state.get("oem_target_mgn", 30)),
+            "meta": {**DEFAULT_PROPOSAL_META, **st.session_state.get("oem_proposal_meta", {})},
+            "sets": json.loads(json.dumps(st.session_state["oem_sets"], ensure_ascii=False)),
+            "boms": json.loads(json.dumps(st.session_state["oem_bom_plans"], ensure_ascii=False)),
+            "updated_at": now_str,
+        }
+        ok, status, merged = save_record_with_rev_lock(proposals_json_path, rec, id_key="id")
+        if status == "conflict":
+            st.session_state["oem_proposals"] = merged
+            st.session_state["oem_rev_conflict"] = True
+            return False, "conflict"
+        if not ok:
+            return False, "error"
+        saved_rec = next((r for r in merged if r["id"] == pid), rec)
+        st.session_state["oem_proposals"] = merged
+        st.session_state["oem_proposal_id"] = pid
+        st.session_state["oem_proposal_rev"] = int(saved_rec.get("rev", 1))
+        st.session_state["oem_proposal_name"] = pname
+        st.session_state["oem_saved_sig"] = _compute_proposal_sig()
+        st.session_state["oem_rev_conflict"] = False
+        return True, "saved"
 
+    def _open_proposal(rec: dict, as_clone: bool = False):
+        if as_clone:
+            st.session_state["oem_proposal_id"] = None
+            st.session_state["oem_proposal_rev"] = 0
+            st.session_state["oem_proposal_name"] = f"{rec.get('name', '案件')}（流用）"
+            meta_copy = {**DEFAULT_PROPOSAL_META, **rec.get("meta", {}), "status": "作成中"}
+            st.session_state["oem_saved_sig"] = ""
+        else:
+            st.session_state["oem_proposal_id"] = rec["id"]
+            st.session_state["oem_proposal_rev"] = int(rec.get("rev", 1) or 1)
+            st.session_state["oem_proposal_name"] = rec.get("name", "無題案件")
+            meta_copy = {**DEFAULT_PROPOSAL_META, **rec.get("meta", {})}
+        st.session_state["oem_proposal_meta"] = meta_copy
+        cid = rec.get("company_id", "STD")
+        st.session_state["oem_company_id"] = cid if cid in company_map else companies_list[0]["id"]
+        st.session_state["oem_order_qty"] = int(rec.get("order_qty", 100) or 100)
+        st.session_state["oem_target_mgn"] = int(rec.get("target_mgn", 30) or 30)
+        if rec.get("sets"):
+            st.session_state["oem_sets"] = json.loads(json.dumps(rec["sets"], ensure_ascii=False))
+            st.session_state["oem_active_id"] = st.session_state["oem_sets"][0]["id"]
+        if rec.get("boms"):
+            st.session_state["oem_bom_plans"] = json.loads(json.dumps(rec["boms"], ensure_ascii=False))
+            st.session_state["oem_bom_active_id"] = st.session_state["oem_bom_plans"][0]["id"]
+        ws_t = rec.get("workspace", "set")
+        st.session_state["oem_workspace_tab"] = ws_t if ws_t in ("set", "parts") else "set"
+        st.session_state["oem_rev_conflict"] = False
+        _bump_proposal_version()
+        if not as_clone:
+            st.session_state["oem_saved_sig"] = _compute_proposal_sig()
 
-    def _apply_bom_use_count(plan_id, new_uses):
-        for p in st.session_state["oem_bom_plans"]:
-            if p["id"] == plan_id:
-                p["use_count"] = int(new_uses)
-                break
-        st.session_state[f"bom_uses_{plan_id}"] = int(new_uses)
+    def _save_spec_evidence_list(ev_list):
+        normed = [normalize_evidence_rec(e) for e in ev_list]
+        st.session_state["oem_spec_evidence"] = normed
+        st.session_state["oem_spec_ver"] = int(st.session_state.get("oem_spec_ver", 0)) + 1
+        save_json_safe(spec_ev_json_path, normed)
 
-
-    def _register_bom_to_set_catalog(plan_obj, metrics, also_add_to_active_set=False):
-        """部材自作商品をセット組みパズルのカタログへ登録（既存同SKUは最新値で更新）"""
-        item_dict = bom_plan_to_catalog_item(plan_obj, metrics)
+    def _register_bom_to_set_catalog(plan_obj, bm, also_add_to_set: bool = False):
+        item_dict = bom_plan_to_catalog_item(plan_obj, bm)
         custom_list = st.session_state["oem_custom_catalog"]
-        updated = False
-        for idx, existing in enumerate(custom_list):
-            if existing["sku"] == item_dict["sku"]:
-                custom_list[idx] = item_dict
-                updated = True
+        replaced = False
+        for idx_c, ex in enumerate(custom_list):
+            if ex["sku"] == item_dict["sku"]:
+                custom_list[idx_c] = item_dict
+                replaced = True
                 break
-        if not updated:
+        if not replaced:
             custom_list.append(item_dict)
-        if also_add_to_active_set:
+        st.session_state["_oem_pcache_sig"] = None  # 価格キャッシュ再計算
+        if also_add_to_set:
             _add_sku_to_set(_get_active_set(), item_dict["sku"], 1)
         return item_dict
 
-
     # ==========================================================
-    # 3. 共通CSS・ヘッダー帯・データソース/モード切替バー
+    # 3. SaaS洗練CSS・サイドバー・白ヘッダー（本番引き算：スマホトグル除去）
     # ==========================================================
     is_internal = bool(st.session_state["oem_internal_mode"])
-    catalog_all = get_all_catalog()
-    catalog_map = get_catalog_map()
-    active_company = company_map[st.session_state["oem_company_id"]]
+    accent_col = "#1e293b" if is_internal else "#0f766e"
+    mode_badge = "社内編集モード（原価・粗利表示中）" if is_internal else "お客様ご提案モード（原価非表示）"
 
     st.markdown(
-        """
+        f"""
         <style>
-            .block-container { padding-top: 0.85rem !important; }
-            input, select, textarea { font-size: 16px !important; }
-            [data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker):not(:has([data-testid="stHorizontalBlock"])) {
-                flex-direction: row !important;
-                flex-wrap: nowrap !important;
-                align-items: center !important;
-                gap: 6px !important;
-            }
-            [data-testid="stHorizontalBlock"]:has(.mob-keep-row-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"] {
-                min-width: 0 !important;
-                flex: 1 1 0% !important;
-            }
-            .mob-keep-row-marker { display: none; }
+            .block-container {{
+                padding-top: 2.9rem !important;
+                padding-left: 1.4rem !important;
+                padding-right: 1.4rem !important;
+                max-width: 100% !important;
+            }}
+            .oem-top-bar {{
+                background: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-top: 4px solid {accent_col};
+                border-radius: 10px;
+                padding: 10px 16px;
+                margin-bottom: 10px;
+                display: flex;
+                flex-wrap: wrap;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px;
+                box-shadow: 0 1px 3px rgba(15,23,42,0.05);
+            }}
+            .oem-kpi-bar {{
+                background: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 10px;
+                padding: 10px 14px;
+                margin-bottom: 10px;
+                display: grid;
+                grid-template-columns: repeat(4, minmax(140px, 1fr));
+                gap: 12px;
+                box-shadow: 0 1px 3px rgba(15,23,42,0.04);
+            }}
+            @media (max-width: 760px) {{
+                .oem-kpi-bar {{ grid-template-columns: repeat(2, 1fr); }}
+            }}
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    # サイドバーにデータソース管理（実データ読取専用 ↔ ダミー切替・読込診断・再読込・ログアウト）を配置
     with st.sidebar:
-        st.markdown("### ⚙️ OEMパズル データ設定")
+        st.markdown("### データ接続 ＆ 設定")
         if data_source == "real":
-            origin_lbl = (
-                "☁️ **Googleドライブ接続中（読取専用・認証済）**"
-                if diag_info.get("source_origin") == "gdrive"
-                else "💻 **会社PCローカル接続中（読取専用）**"
-            )
+            origin_lbl = "Googleドライブ接続中（読取専用・認証済）" if diag_info.get("source_origin") == "gdrive" else "会社PCローカル接続中（読取専用）"
             st.success(
-                f"{origin_lbl}\n\n"
+                f"**{origin_lbl}**\n\n"
                 f"- 登録商品：`{diag_info['sku_total']:,}` 品（防災主力 `{diag_info['core_oem_count']:,}` 品）\n"
                 f"- 得意先：`{diag_info['company_count']:,}` 社\n"
-                f"- 実在庫連動：{'有効' if diag_info['stock_loaded'] else '未検出（在庫表示なし）'}\n"
+                f"- 実フリー在庫：{'連動中' if diag_info['stock_loaded'] else '未検出'}\n"
                 f"- 読込時刻：{diag_info['loaded_at']}"
             )
             if diag_info.get("stock_sources"):
                 st.caption("在庫ソース：" + " / ".join(diag_info["stock_sources"]))
-            if diag_info.get("gdrive_downloaded"):
-                st.caption("Drive新規取得：" + ", ".join(diag_info["gdrive_downloaded"]))
-            if diag_info.get("gdrive_reused"):
-                st.caption("Driveキャッシュ再利用：" + ", ".join(diag_info["gdrive_reused"]))
         elif diag_info.get("blocked_no_password"):
-            st.warning(
-                "🔒 **実データ読込を安全ブロック中**\n\n"
-                "Googleドライブ設定は検出されましたが、Secrets に `OEM_APP_PASSWORD` が未設定のため、"
-                "情報保護のためダミーデータで起動しています。\n\n"
-                "Secrets に `OEM_APP_PASSWORD = \"社内パスワード\"` を追加して Reboot app してください。"
-            )
+            st.warning("Secrets に `OEM_APP_PASSWORD` が未設定のため安全ブロック中（ダミー起動）")
         else:
-            st.info(
-                f"🧪 **ダミーデータで動作中**\n\n"
-                f"理由：{diag_info.get('reason', '')}\n\n"
-                f"クラウドで自社商品を使うには、Secrets にメインアプリと同じ Google Drive 設定と `OEM_APP_PASSWORD` を設定してください。"
-            )
+            st.info(f"ダミーデータ動作中（{diag_info.get('reason', '')}）")
 
         use_dummy_chk = st.toggle(
-            "🧪 強制的にダミー商品データで表示",
+            "強制的にダミーデータで表示",
             value=bool(st.session_state["oem_force_dummy"]),
             key="oem_force_dummy_toggle",
-            help="社外デモ等で自社実商品を出したくない時にONにしてください。",
         )
         if use_dummy_chk != bool(st.session_state["oem_force_dummy"]):
             st.session_state["oem_force_dummy"] = use_dummy_chk
             st.rerun()
 
-        if st.button("🔄 マスター・在庫を再読込", use_container_width=True, key="oem_reload_btn"):
+        if st.button("マスター・在庫を再読込", icon=":material/refresh:", use_container_width=True, key="oem_reload_btn"):
             st.session_state["oem_reload_nonce"] += 1
             st.rerun()
 
         if st.session_state.get("_oem_pw_ok"):
-            if st.button("🔒 ログアウト（認証解除）", use_container_width=True, key="oem_logout_btn"):
+            if st.button("ログアウト", icon=":material/logout:", use_container_width=True, key="oem_logout_btn"):
                 st.session_state["_oem_pw_ok"] = False
                 st.session_state["oem_internal_mode"] = False
                 st.rerun()
 
         st.markdown("---")
-        st.caption(
-            "📌 **安全設計**\n"
-            "- Googleドライブは**読み取り専用（`drive.readonly`）**で最小5ファイルのみ取得します。\n"
-            "- 既存の `order_r`・ロジザードCSV・在庫確保ファイルは一切上書きしません。"
-        )
+        st.caption("既存マスターは読み取り専用です。案件・定番・部材・仕様DBは `_oem_local_data/` へ安全保存（楽観ロック `rev`＋`_backup` 退避）されます。")
 
-    if is_internal:
-        hdr_bg = "linear-gradient(90deg, #7c2d12, #c2410c)"
-        hdr_txt = "🔒 社内・裏採算＆パズル編集（原価・単価・粗利表示中）"
-    else:
-        hdr_bg = "linear-gradient(90deg, #065f46, #0f766e)"
-        hdr_txt = "🕶️ お客様ご提案モード（原価・粗利・仕入単価は完全非表示）"
-
-    src_pill = (
-        f"🟢 自社商品 {diag_info['sku_total']:,}品"
-        if (data_source == "real" and is_internal)
-        else ("🧪 ダミー商品" if (data_source == "dummy" and is_internal) else "")
-    )
-    src_pill_html = (
-        f'<span style="font-size:11.5px; background:rgba(255,255,255,0.22); padding:3px 9px; border-radius:999px;">{src_pill}</span>'
-        if src_pill else ""
-    )
-
+    # 白ヘッダー帯
+    src_badge = f"自社商品 {diag_info['sku_total']:,}品" if (data_source == "real" and is_internal) else ("ダミー試作" if is_internal else "")
+    dirty_dot = '<span style="color:#d97706; font-weight:800; font-size:11.5px; margin-left:6px;">● 未保存</span>' if (_is_proposal_dirty() and is_internal) else ""
+    pmeta_hdr = {**DEFAULT_PROPOSAL_META, **st.session_state.get("oem_proposal_meta", {})}
+    st_bg, st_tx, st_bd = STATUS_BADGE_META.get(pmeta_hdr["status"], ("#f1f5f9", "#334155", "#cbd5e1"))
     st.markdown(
-        f'<div style="background:{hdr_bg}; color:#ffffff; padding:10px 14px; border-radius:10px; '
-        f'font-size:15px; font-weight:800; margin-bottom:10px; display:flex; flex-wrap:wrap; '
-        f'justify-content:space-between; align-items:center; gap:6px;">'
-        f'<span>🧩 OEM防災セット ＆ 部材組み合わせパズル</span>'
-        f'<span style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">'
-        f'{src_pill_html}'
-        f'<span style="font-size:12px; background:rgba(255,255,255,0.18); padding:3px 10px; border-radius:999px;">{hdr_txt}</span>'
-        f'</span>'
-        f'</div>',
+        f'<div class="oem-top-bar">'
+        f'<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">'
+        f'<span style="font-size:16px; font-weight:900; color:#0f172a;">OEM防災パズル ＆ 法人提案スタジオ</span>'
+        f'<span style="font-size:11.5px; background:{st_bg}; color:{st_tx}; border:1px solid {st_bd}; padding:2px 8px; border-radius:999px; font-weight:700;">{_html.escape(pmeta_hdr["status"])}</span>'
+        f'<span style="font-size:12.5px; color:#334155; font-weight:700;">{_html.escape(st.session_state.get("oem_proposal_name", ""))}</span>'
+        f'{dirty_dot}'
+        f'</div>'
+        f'<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">'
+        f'{f"<span style=font-size:11px;background:#f1f5f9;color:#334155;padding:3px 9px;border-radius:999px;font-weight:700;>{src_badge}</span>" if src_badge else ""}'
+        f'<span style="font-size:11.5px; background:{"#1e293b" if is_internal else "#ecfdf5"}; color:{"#ffffff" if is_internal else "#065f46"}; '
+        f'border:1px solid {"#1e293b" if is_internal else "#6ee7b7"}; padding:3px 10px; border-radius:999px; font-weight:700;">{mode_badge}</span>'
+        f'</div></div>',
         unsafe_allow_html=True,
     )
 
-    # 上部ナビ行：大モード切替（セット組み vs 部材組み合わせ）＋ 裏採算トグル ＋ スマホ幅プレビュー
-    nav_c1, nav_c2, nav_c3 = st.columns([2.3, 1.15, 0.85])
-    with nav_c1:
-        ws_choice = st.radio(
-            "作業モード",
-            ["set", "parts"],
-            index=0 if st.session_state["oem_workspace_tab"] == "set" else 1,
-            format_func=lambda v: (
-                "🎒 防災セット組みパズル（商品組み合わせ）"
-                if v == "set"
-                else "🧪 部材組み合わせ（防災トイレ等 BOM試算）"
-            ),
-            horizontal=True,
+    if st.session_state.get("oem_toast_msg"):
+        st.toast(st.session_state.pop("oem_toast_msg"))
+
+    # 最上段1行ナビバー（4タブ ＋ 会社選択 ＋ 案件カルテ ＋ 案件切替 ＋ モード切替）
+    nv1, nv2, nv3, nv4, nv5 = st.columns([2.1, 1.55, 0.72, 0.72, 0.85], vertical_alignment="center")
+    with nv1:
+        ws_opts = ["set", "parts", "archive", "spec_db"] if is_internal else ["set", "parts"]
+        ws_labels = {
+            "set": "セット",
+            "parts": "部材BOM",
+            "archive": f"案件一覧({len(st.session_state['oem_proposals'])})",
+            "spec_db": f"仕様・試験DB({len(st.session_state['oem_spec_evidence'])})",
+        }
+        cur_ws = st.session_state["oem_workspace_tab"]
+        if cur_ws not in ws_opts:
+            cur_ws = "set"
+            st.session_state["oem_workspace_tab"] = "set"
+        picked_ws = st.segmented_control(
+            "ワークスペース",
+            ws_opts,
+            default=cur_ws,
+            format_func=lambda k: ws_labels[k],
             label_visibility="collapsed",
-            key="oem_ws_radio",
+            key="oem_ws_seg",
         )
-        if ws_choice != st.session_state["oem_workspace_tab"]:
-            st.session_state["oem_workspace_tab"] = ws_choice
+        if picked_ws is not None and picked_ws != cur_ws:
+            st.session_state["oem_workspace_tab"] = picked_ws
             st.rerun()
-    with nav_c2:
-        new_internal = st.toggle(
-            "🔒 裏採算＆パズル編集",
-            value=is_internal,
-            key="oem_internal_toggle",
-            help="商談中にお客様へ画面を見せる時はOFF（緑帯）のままお使いください。",
+    with nv2:
+        comp_ids = [c["id"] for c in companies_list]
+        c_idx = comp_ids.index(st.session_state["oem_company_id"]) if st.session_state["oem_company_id"] in comp_ids else 0
+        sel_cid = _safe_selectbox(
+            "見積先会社",
+            comp_ids,
+            index=c_idx,
+            format_func=lambda cid: (
+                f"{company_map[cid]['name']}【{company_map[cid]['rank']}】"
+                if is_internal else company_map[cid]["client_label"]
+            ),
+            label_visibility="collapsed",
+            key="oem_hdr_comp_sel",
         )
-        if new_internal != is_internal:
-            st.session_state["oem_internal_mode"] = new_internal
+        if sel_cid != st.session_state["oem_company_id"]:
+            st.session_state["oem_company_id"] = sel_cid
             st.rerun()
-    with nav_c3:
-        mob_preview = st.toggle("📱 スマホ幅", value=False, key="oem_mob_preview")
-
-    wrap = st.columns([1, 1.35, 1])[1] if mob_preview else st.container()
-
-
-    # ==========================================================
-    # 4. ワークスペースA：🎒 防災セット組みパズル（商品組み合わせ）
-    # ==========================================================
-    def render_set_puzzle_workspace():
-        top_c1, top_c2 = st.columns([2.2, 1.2])
-        with top_c1:
-            comp_ids = [c["id"] for c in companies_list]
-            cur_c_idx = comp_ids.index(st.session_state["oem_company_id"]) if st.session_state["oem_company_id"] in comp_ids else 0
-            comp_lbl = "🏢 見積する会社（得意先別特値・ランク単価を自動反映）" if is_internal else "🏢 ご提案先"
-            sel_comp_id = _safe_selectbox(
-                comp_lbl,
-                comp_ids,
-                index=cur_c_idx,
-                format_func=lambda cid: (
-                    f"{company_map[cid]['name']}【{company_map[cid]['rank']}】"
-                    if is_internal else company_map[cid]["client_label"]
-                ),
-                key="oem_company_sel",
-            )
-            st.session_state["oem_company_id"] = sel_comp_id
-        with top_c2:
-            sel_tag = st.selectbox(
-                "🏷️ 用途タグ",
-                ["（すべて表示）"] + USAGE_TAGS_ALL,
-                key="oem_tag_filter",
-            )
-
-        cur_company = company_map[st.session_state["oem_company_id"]]
-        target_margin_cur = int(st.session_state.get("oem_target_mgn", 30))
-        order_qty_cur = int(st.session_state.get("oem_order_qty", 100))
-
-        filtered_sets = [
-            s for s in st.session_state["oem_sets"]
-            if sel_tag == "（すべて表示）" or sel_tag in s.get("tags", [])
-        ]
-        if not filtered_sets:
-            filtered_sets = st.session_state["oem_sets"]
-
-        btn_cols = st.columns(min(len(filtered_sets), 4))
-        for idx_s, s_obj in enumerate(filtered_sets):
-            with btn_cols[idx_s % len(btn_cols)]:
-                is_cur = (s_obj["id"] == st.session_state["oem_active_id"])
-                pm_btn = calc_set_metrics(
-                    s_obj, cur_company, catalog_map,
-                    target_margin=target_margin_cur, order_qty=order_qty_cur,
-                    rank_price_map=rank_price_map,
+    with nv3:
+        if is_internal:
+            pver = int(st.session_state["oem_prop_ver"])
+            with st.popover("案件カルテ", icon=":material/assignment:", use_container_width=True):
+                pm_cur = {**DEFAULT_PROPOSAL_META, **st.session_state.get("oem_proposal_meta", {})}
+                st.session_state["oem_proposal_name"] = st.text_input(
+                    "案件名", value=st.session_state.get("oem_proposal_name", ""), key=f"hdr_prop_name_in_{pver}"
                 )
-                if st.button(
-                    f"{'▶ ' if is_cur else '📦 '}¥{pm_btn['price']:,}｜{s_obj['name'].replace('防災 ', '')[:13]}",
-                    key=f"sel_set_btn_{s_obj['id']}",
-                    type="primary" if is_cur else "secondary",
-                    use_container_width=True,
-                ):
-                    st.session_state["oem_active_id"] = s_obj["id"]
+                mc1, mc2 = st.columns(2)
+                with mc1:
+                    pm_cur["channel"] = st.radio(
+                        "商流表記", ["direct", "wholesale"],
+                        index=0 if pm_cur["channel"] == "direct" else 1,
+                        format_func=lambda v: "法人直販（単価）" if v == "direct" else "卸・代理店（下代+上代）",
+                        key=f"hdr_meta_ch_{pver}",
+                    )
+                    pm_cur["case_type"] = st.radio(
+                        "案件区分", ["normal", "tender"],
+                        index=0 if pm_cur["case_type"] == "normal" else 1,
+                        format_func=lambda v: "通常法人" if v == "normal" else "入札・仕様指定",
+                        key=f"hdr_meta_ct_{pver}",
+                    )
+                with mc2:
+                    st_opts = ["作成中", "提案済", "成約", "見送り"]
+                    pm_cur["status"] = st.selectbox(
+                        "ステータス", st_opts,
+                        index=st_opts.index(pm_cur["status"]) if pm_cur["status"] in st_opts else 0,
+                        key=f"hdr_meta_st_{pver}",
+                    )
+                    pm_cur["contact_name"] = st.text_input("先方担当者", value=pm_cur["contact_name"], key=f"hdr_meta_cn_{pver}")
+                pm_cur["purpose"] = st.text_input("導入目的", value=pm_cur["purpose"], key=f"hdr_meta_pur_{pver}")
+                pm_cur["delivery_due"] = st.text_input("希望納期", value=pm_cur["delivery_due"], key=f"hdr_meta_due_{pver}")
+                pm_cur["hearing_memo"] = st.text_area("商談・ヒアリングメモ", value=pm_cur["hearing_memo"], height=68, key=f"hdr_meta_hm_{pver}")
+                if pm_cur["case_type"] == "tender":
+                    pm_cur["tender_req_memo"] = st.text_area("先方必須要件・見送り理由メモ", value=pm_cur["tender_req_memo"], height=60, key=f"hdr_meta_tr_{pver}")
+                pm_cur["show_volume_tiers"] = st.checkbox("ロット別単価表（100/300/500）をA4提案書に印字", value=bool(pm_cur["show_volume_tiers"]), key=f"hdr_meta_vt_{pver}")
+                pm_cur["valid_days"] = int(st.number_input("有効期限（日）", min_value=7, max_value=180, value=int(pm_cur["valid_days"]), step=10, key=f"hdr_meta_vd_{pver}"))
+                st.session_state["oem_proposal_meta"] = pm_cur
+    with nv4:
+        if is_internal:
+            with st.popover(f"案件({len(st.session_state['oem_proposals'])})", icon=":material/folder_open:", use_container_width=True):
+                if st.button("白紙の新規案件を作成", icon=":material/add:", type="primary", use_container_width=True, key="hdr_new_prop_btn"):
+                    st.session_state["oem_proposal_id"] = None
+                    st.session_state["oem_proposal_rev"] = 0
+                    st.session_state["oem_proposal_name"] = f"新規OEM案件_{datetime.now().strftime('%m%d')}"
+                    st.session_state["oem_proposal_meta"] = dict(DEFAULT_PROPOSAL_META)
+                    st.session_state["oem_sets"] = [{
+                        "id": "SET-A", "name": "A案：新規OEMセット", "tags": ["オフィス用"],
+                        "price": 3000, "price_mode": "company_stack", "price_adjust": 0,
+                        "overhead_markup": False, "shipping_included": True,
+                        "pack_name": "A4ファイル型 備蓄BOX", "pack_cost": 280, "labor_cost": 150, "ship_cost": 400,
+                        "memo": "", "is_recommended": True, "items": [],
+                    }]
+                    st.session_state["oem_active_id"] = "SET-A"
+                    st.session_state["oem_saved_sig"] = ""
+                    _bump_proposal_version()
                     st.rerun()
+                if st.session_state["oem_proposals"]:
+                    st.caption("保存済み案件から開く")
+                    for pr in st.session_state["oem_proposals"][:8]:
+                        if st.button(f"[{pr.get('meta', {}).get('status', '作成中')}] {pr['name'][:18]}", key=f"hdr_open_p_{pr['id']}", use_container_width=True):
+                            _open_proposal(pr, as_clone=False)
+                            st.rerun()
+    with nv5:
+        new_in = st.toggle(
+            "社内編集",
+            value=is_internal,
+            key="oem_hdr_internal_tog",
+            help="商談中にお客様へ見せる時はOFF（緑ライン）にしてください。",
+        )
+        if new_in != is_internal:
+            st.session_state["oem_internal_mode"] = new_in
+            st.rerun()
 
-        active_set = _get_active_set()
-        m = calc_set_metrics(
-            active_set, cur_company, catalog_map,
-            target_margin=target_margin_cur, order_qty=order_qty_cur,
-            rank_price_map=rank_price_map,
+    # 楽観ロック競合警告バナー（他ユーザーが先に保存した場合）
+    if st.session_state.get("oem_rev_conflict") and is_internal:
+        cf1, cf2, cf3 = st.columns([2.2, 0.9, 0.9], vertical_alignment="center")
+        with cf1:
+            st.error("他のスタッフが先に同じ案件を保存しました（版数 rev 競合）。上書き事故を防ぐため保存を停止しています。")
+        with cf2:
+            if st.button("別名で保存", type="primary", use_container_width=True, key="oem_conflict_save_as"):
+                _save_active_proposal(as_new_name=f"{st.session_state['oem_proposal_name']}（複製）")
+                st.session_state["oem_toast_msg"] = "別名案件として安全に保存しました"
+                st.rerun()
+        with cf3:
+            if st.button("最新を読み直す", use_container_width=True, key="oem_conflict_reload"):
+                cur_id = st.session_state.get("oem_proposal_id")
+                latest = next((r for r in st.session_state["oem_proposals"] if r["id"] == cur_id), None)
+                if latest:
+                    _open_proposal(latest, as_clone=False)
+                st.rerun()
+
+    # ==========================================================
+    # 4. モーダル：A/B/C案 見比べ（連続編集＆全案まとめExcel）
+    # ==========================================================
+    @st.dialog("A案・B案・C案 見比べ", width="large")
+    def open_set_compare_modal():
+        cur_co = company_map[st.session_state["oem_company_id"]]
+        t_mgn = int(st.session_state.get("oem_target_mgn", 30))
+        o_qty = int(st.session_state.get("oem_order_qty", 100))
+        pmeta_c = {**DEFAULT_PROPOSAL_META, **st.session_state.get("oem_proposal_meta", {})}
+        ch = pmeta_c.get("channel", "direct")
+        plbl = get_price_label(ch)
+
+        sets_all = st.session_state["oem_sets"]
+        if len(sets_all) < 2:
+            st.info("見比べるには2案以上必要です。右ペインの「＋ 新規案」からB案を複製・追加してください。")
+            return
+
+        metrics_list = [
+            (ps, calc_set_metrics_pro(
+                ps, cur_co, catalog_map,
+                target_margin=t_mgn, order_qty=o_qty,
+                rank_price_map=rank_price_map, price_cache=price_cache,
+            ))
+            for ps in sets_all[:4]
+        ]
+        base_m = metrics_list[0][1]
+        cols = st.columns(len(metrics_list))
+        col_to_pid = {}
+        col_labels = []
+        used_l = set()
+
+        for idx_m, (ps, pm) in enumerate(metrics_list):
+            lbl = ps["name"][:14]
+            if lbl in used_l:
+                lbl = f"{lbl}#{idx_m + 1}"
+            used_l.add(lbl)
+            col_labels.append(lbl)
+            col_to_pid[lbl] = ps["id"]
+
+            dp = pm["price"] - base_m["price"]
+            ship_s = "送料込" if ps.get("shipping_included", True) else "送料別"
+            rec_b = '<span style="background:#0f766e; color:#fff; font-size:10px; padding:2px 6px; border-radius:4px; font-weight:700;">★推奨</span> ' if ps.get("is_recommended") else ""
+            diff_b = "基準案" if idx_m == 0 else f"基準比 {'+' if dp > 0 else ''}¥{dp:,}"
+            with cols[idx_m]:
+                internal_html = (
+                    f'<div style="font-size:11.5px; color:#475569;">原価 ¥{pm["total_cost"]:,} ／ 粗利 <b style="color:{"#047857" if pm["margin_pct"] >= t_mgn else "#dc2626"};">¥{pm["profit"]:,}（{pm["margin_pct"]:.1f}%）</b></div>'
+                    if is_internal else ""
+                )
+                st.markdown(
+                    f'<div style="background:#fff; border:{"2px solid #0f766e" if ps.get("is_recommended") else "1px solid #cbd5e1"}; border-radius:8px; padding:10px 12px; margin-bottom:6px;">'
+                    f'<div style="font-size:13px; font-weight:800; color:#0f172a;">{rec_b}{_html.escape(ps["name"])}</div>'
+                    f'<div style="font-size:20px; font-weight:900; color:#0f766e; margin:3px 0;">¥{pm["price"]:,} <span style="font-size:11px; color:#475569;">({ship_s})</span></div>'
+                    f'<div style="font-size:11px; color:#64748b;">{plbl}・税込 ¥{pm["price_inc_tax"]:,} ／ {diff_b}</div>'
+                    f'{internal_html}'
+                    f'<div style="font-size:11px; color:#475569; margin-top:3px;">{_html.escape(ps.get("pack_name", ""))} ／ 全{pm["item_kinds"]}種({pm["total_pcs"]}点)</div>'
+                    f'{render_balance_pills_html(pm["covered_cats"], compact=True)}'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+
+        only_diff = st.checkbox("案ごとの違いがある商品だけ表示", value=False, key="dlg_set_only_diff")
+        used_skus = []
+        for ps, _ in metrics_list:
+            for it in ps["items"]:
+                if it["sku"] not in used_skus:
+                    used_skus.append(it["sku"])
+
+        diff_rows = []
+        for sk in used_skus:
+            cinfo = catalog_map.get(sk)
+            if not cinfo:
+                continue
+            ck = cinfo.get("cat", "other")
+            row = {"カテゴリ": CAT_META.get(ck, CAT_META["other"])[0], "品番": sk, "商品名": cinfo["name"]}
+            qs = []
+            for (ps, _), clbl in zip(metrics_list, col_labels):
+                hq = sum(int(x["qty"]) for x in ps["items"] if x["sku"] == sk)
+                qs.append(hq)
+                row[clbl] = hq if is_internal else (f"◎ ({hq})" if hq > 0 else "—")
+            if only_diff and len(set(qs)) <= 1:
+                continue
+            diff_rows.append(row)
+
+        if diff_rows:
+            if is_internal:
+                col_cfg = {cl: st.column_config.NumberColumn(cl, min_value=0, max_value=999, step=1, format="%d個") for cl in col_labels}
+                ed_df = st.data_editor(
+                    pd.DataFrame(diff_rows),
+                    disabled=["カテゴリ", "品番", "商品名"],
+                    column_config=col_cfg,
+                    hide_index=True,
+                    use_container_width=True,
+                    key=f"dlg_cmp_ed_{st.session_state['oem_cmp_ed_ver']}_{only_diff}",
+                )
+                if apply_set_comparison_qty_edits(st.session_state["oem_sets"], col_to_pid, ed_df.to_dict("records")):
+                    st.session_state["oem_cmp_ed_ver"] += 1
+                    st.session_state["oem_cart_ver"] += 1
+                    st.rerun(scope="fragment")
+            else:
+                st.dataframe(pd.DataFrame(diff_rows), hide_index=True, use_container_width=True)
+
+        xl_all = build_multi_plan_excel_bytes(
+            metrics_list, cur_co, catalog_map,
+            channel=ch, evidence_list=st.session_state["oem_spec_evidence"],
+        )
+        st.download_button(
+            f"比較中 {len(metrics_list)}案まとめ Excel保存（原価非表示）",
+            data=xl_all,
+            file_name=f"OEM比較提案書_{sanitize_fname_token(st.session_state['oem_proposal_name'])}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
         )
 
-        # ---------- 4A. お客様ご提案モード ----------
-        if not is_internal:
-            t_single, t_comp = st.tabs(["🎁 ご提案セット詳細", "⚖️ A案・B案・C案 見比べ"])
-            with t_single:
-                ship_badge = "送料込" if active_set.get("shipping_included", True) else "送料別"
-                comp_line = (
-                    f'<div style="font-size:12px; font-weight:800; color:#0f766e; margin-bottom:2px;">🏢 {_html.escape(cur_company["name"])} 様 ご提案</div>'
-                    if cur_company["id"] != "STD" else ""
-                )
-                tags_html = "".join(
-                    f'<span style="background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; '
-                    f'padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; margin-right:4px;">#{_html.escape(t)}</span>'
-                    for t in active_set.get("tags", [])
-                )
-                qty_subline = (
-                    f'<div style="font-size:11.5px; color:#065f46; font-weight:700; margin-top:2px;">'
-                    f'{m["order_qty"]:,}セット時 合計 ¥{m["order_sales_total"]:,}（税別）</div>'
-                    if m["order_qty"] > 1 else ""
-                )
-                hero = "".join([
-                    '<div style="background:#ffffff; border:2px solid #0f766e; border-radius:12px; padding:14px 16px; margin-bottom:10px; box-shadow:0 2px 6px rgba(15,23,42,0.07);">',
-                    '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">',
-                    '<div>',
-                    comp_line,
-                    f'<div style="font-size:18px; font-weight:900; color:#0f172a;">🎁 {_html.escape(active_set["name"])}</div>',
-                    f'<div style="margin-top:4px;">{tags_html}</div>',
-                    '</div>',
-                    '<div style="text-align:right; background:#ecfdf5; border:1px solid #6ee7b7; border-radius:10px; padding:7px 14px;">',
-                    f'<div style="font-size:11px; color:#065f46; font-weight:700;">ご提供下代（セット一式・税別・{ship_badge}）</div>',
-                    f'<div style="font-size:24px; font-weight:900; color:#047857;">¥{m["price"]:,}</div>',
-                    qty_subline,
-                    '</div>',
-                    '</div>',
-                    f'<div style="margin-top:8px; font-size:12.5px; color:#334155;">'
-                    f'📦 <b>包材：</b>{_html.escape(active_set.get("pack_name", ""))} ｜ '
-                    f'<b>構成：</b>全 <b>{m["item_kinds"]}種（{m["total_pcs"]}点）</b> ｜ '
-                    f'<b>⏳ 保存目安：</b>{_html.escape(m["min_shelf_short"])}'
+    @st.dialog("部材見積 A案・B案・C案 見比べ", width="large")
+    def open_bom_compare_modal():
+        parts_map = {p["id"]: p for p in st.session_state["oem_parts_master"]}
+        boms = st.session_state["oem_bom_plans"][:4]
+        if len(boms) < 2:
+            st.info("比較するには2案以上必要です。")
+            return
+        bm_list = [(po, calc_bom_metrics(po, parts_map)) for po in boms]
+        cols = st.columns(len(bm_list))
+        for idx_b, (po, pm) in enumerate(bm_list):
+            with cols[idx_b]:
+                in_ln = f'<div style="font-size:11.5px; color:#475569;">1個原価 ¥{pm["unit_cost_total"]:,.1f} ／ 粗利 ¥{pm["profit_int"]:,}（{pm["margin_pct"]:.1f}%）</div>' if is_internal else ""
+                st.markdown(
+                    f'<div style="background:#fff; border:1px solid #cbd5e1; border-radius:8px; padding:10px 12px; margin-bottom:6px;">'
+                    f'<div style="font-size:13px; font-weight:800;">{_html.escape(po["name"])}</div>'
+                    f'<div style="font-size:20px; font-weight:900; color:#0f766e;">¥{pm["sell_price"]:,} <span style="font-size:11px; color:#475569;">({pm["use_count"]}回)</span></div>'
+                    f'{in_ln}'
+                    f'<div style="font-size:11px; color:#64748b;">1回あたり 約¥{pm["sell_per_use"]:,.1f} ／ ロット{pm["lot_qty"]:,}個</div>'
                     f'</div>',
-                    f'<div style="margin-top:4px; font-size:12px; color:#64748b;">{_html.escape(active_set.get("memo", ""))}</div>',
-                    '<div style="margin-top:8px; font-size:11.5px; font-weight:800; color:#334155;">防災バランス（5カテゴリ）</div>',
-                    render_balance_icons_html(m["covered_cats"]),
-                    '</div>',
-                ])
-                st.markdown(hero, unsafe_allow_html=True)
+                    unsafe_allow_html=True,
+                )
+        mat = []
+        for ck, clbl, *_ in PART_CATEGORIES:
+            if not is_internal and ck in ("labor", "logistics"):
+                continue
+            row = {"区分": clbl}
+            for po, pm in bm_list:
+                hits = [x for x in pm["parts_detail"] if x["cat"] == ck]
+                row[po["name"][:14]] = (
+                    "＋".join(f"{x['name'].split('（')[0]}×{x['qty']}" + (f"(¥{x['sub_cost']:,.0f})" if is_internal else "") for x in hits)
+                    if hits else "—"
+                )
+            mat.append(row)
+        st.dataframe(pd.DataFrame(mat), hide_index=True, use_container_width=True)
+        st.download_button(
+            f"部材仕様 {len(bm_list)}案まとめ Excel保存（原価非表示）",
+            data=build_multi_bom_excel_bytes(bm_list, active_company),
+            file_name=f"OEM部材比較_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            use_container_width=True,
+        )
 
-                if m["items_detail"]:
-                    disp_rows = [
-                        {
-                            "No.": i,
-                            "カテゴリ": it["cat_label"],
-                            "商品名": it["name"],
-                            "数量": it["qty"],
-                            "特徴・ポイント": str(it.get("note", "")).replace("⚠️ 原価未登録", "").replace("⚠️ 単価未確定", "").strip(" /"),
-                            "保存目安": it["shelf_txt"],
-                        }
-                        for i, it in enumerate(m["items_detail"], 1)
-                    ]
-                    st.dataframe(pd.DataFrame(disp_rows), use_container_width=True, hide_index=True)
-                else:
-                    st.info("構成品がまだ登録されていません。右上の「🔒 裏採算＆パズル編集」をONにして商品を追加してください。")
+    # ==========================================================
+    # 5. ワークスペースA：防災セット組みパズル（@st.fragment 高速2ペイン）
+    # ==========================================================
+    @st.fragment
+    def render_set_cockpit_fragment():
+        cur_co = company_map[st.session_state["oem_company_id"]]
+        pmeta = {**DEFAULT_PROPOSAL_META, **st.session_state.get("oem_proposal_meta", {})}
+        ch = pmeta.get("channel", "direct")
+        plbl = get_price_label(ch)
+        t_mgn = int(st.session_state.get("oem_target_mgn", 30))
+        o_qty = int(st.session_state.get("oem_order_qty", 100))
+        active_set = _get_active_set()
+        m = calc_set_metrics_pro(
+            active_set, cur_co, catalog_map,
+            target_margin=t_mgn, order_qty=o_qty,
+            rank_price_map=rank_price_map, price_cache=price_cache,
+        )
+        all_metrics = [
+            (ps, calc_set_metrics_pro(
+                ps, cur_co, catalog_map,
+                target_margin=t_mgn, order_qty=o_qty,
+                rank_price_map=rank_price_map, price_cache=price_cache,
+            ))
+            for ps in st.session_state["oem_sets"]
+        ]
 
+        # ---------- 5A. お客様ご提案モード（閲覧・比較・提出専用） ----------
+        if not is_internal:
+            # 1本操作バー（本番引き算②：上部にも分かりやすい「内容を編集する」入口配置）
+            ob1, ob2, ob3, ob4, ob5 = st.columns([1.0, 1.0, 1.15, 1.15, 1.0])
+            with ob1:
+                if st.button("内容を編集する", icon=":material/edit:", use_container_width=True, key="pub_back_edit_btn"):
+                    st.session_state["oem_internal_mode"] = True
+                    st.rerun()
+            with ob2:
+                if st.button(f"{len(all_metrics)}案を見比べる", icon=":material/compare:", use_container_width=True, key="pub_cmp_btn"):
+                    open_set_compare_modal()
+            with ob3:
+                xl_bytes = (
+                    build_multi_plan_excel_bytes(all_metrics, cur_co, catalog_map, channel=ch, evidence_list=st.session_state["oem_spec_evidence"])
+                    if len(all_metrics) >= 2
+                    else build_client_proposal_excel_bytes(active_set, m, cur_co, channel=ch, evidence_list=st.session_state["oem_spec_evidence"])
+                )
+                xl_fn = f"OEM提案書_{sanitize_fname_token(st.session_state['oem_proposal_name'])}_{datetime.now().strftime('%Y%m%d')}.xlsx"
                 st.download_button(
-                    "📥 企画提案書Excelを保存",
-                    data=build_client_proposal_excel_bytes(active_set, m, cur_company),
-                    file_name=f"OEM提案書_{active_set['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    f"全{len(all_metrics)}案まとめExcel" if len(all_metrics) >= 2 else "企画提案書Excel",
+                    data=xl_bytes,
+                    file_name=xl_fn,
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    icon=":material/download:",
                     type="primary",
                     use_container_width=True,
                 )
-
-            with t_comp:
-                st.caption("保存済みセットを2〜3案並べて、価格と中身の差分を一目で比較できます。")
-                all_names = {
-                    s["id"]: f"¥{calc_set_metrics(s, cur_company, catalog_map, target_margin=target_margin_cur, order_qty=order_qty_cur, rank_price_map=rank_price_map)['price']:,}｜{s['name']}"
-                    for s in st.session_state["oem_sets"]
-                }
-                def_ids = [s["id"] for s in st.session_state["oem_sets"][:3]]
-                pick_ids = st.multiselect(
-                    "比較するセットを選択（2〜3案推奨）",
-                    list(all_names.keys()),
-                    default=def_ids,
-                    format_func=lambda sid: all_names[sid],
-                    key="oem_compare_ids",
+            with ob4:
+                a4_html = build_a4_proposal_html(
+                    {**pmeta, "proposal_name": st.session_state.get("oem_proposal_name", "")},
+                    all_metrics, cur_co,
+                    evidence_list=st.session_state["oem_spec_evidence"],
                 )
-                picked = [s for s in st.session_state["oem_sets"] if s["id"] in pick_ids]
-                if len(picked) >= 2:
-                    ccols = st.columns(len(picked))
-                    p_metrics = []
-                    col_labels = []
-                    used_col_labels = set()
-                    for idx_p, ps in enumerate(picked):
-                        pm = calc_set_metrics(
-                            ps, cur_company, catalog_map,
-                            target_margin=target_margin_cur, order_qty=order_qty_cur,
-                            rank_price_map=rank_price_map,
-                        )
-                        p_metrics.append((ps, pm))
-                        base_col_lbl = f"{ps['name'].replace('防災 ', '')[:9]} (¥{pm['price']:,})"
-                        col_lbl = base_col_lbl if base_col_lbl not in used_col_labels else f"{base_col_lbl} #{idx_p + 1}"
-                        used_col_labels.add(col_lbl)
-                        col_labels.append(col_lbl)
-                    base_price_cmp = p_metrics[0][1]["price"] if p_metrics else 0
-                    for idx_p, (ps, pm) in enumerate(p_metrics):
-                        ps_ship = "送料込" if ps.get("shipping_included", True) else "送料別"
-                        diff_p = pm["price"] - base_price_cmp
-                        diff_badge = (
-                            '<span style="font-size:11px; background:#eff6ff; color:#1d4ed8; padding:2px 7px; border-radius:999px; font-weight:700;">基準案</span>'
-                            if idx_p == 0
-                            else (
-                                f'<span style="font-size:11px; background:{"#fef2f2" if diff_p > 0 else "#f0fdf4"}; '
-                                f'color:{"#b91c1c" if diff_p > 0 else "#15803d"}; padding:2px 7px; border-radius:999px; font-weight:700;">'
-                                f'基準比 {"+" if diff_p > 0 else ""}¥{diff_p:,}</span>'
-                            )
-                        )
-                        with ccols[idx_p]:
-                            st.markdown(
-                                f'<div style="background:#ffffff; border:2px solid {"#2563eb" if idx_p == 1 else "#cbd5e1"}; '
-                                f'border-radius:10px; padding:10px 12px; margin-bottom:8px;">'
-                                f'<div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">'
-                                f'<span style="font-size:13px; font-weight:800; color:#0f172a;">{_html.escape(ps["name"])}</span>'
-                                f'{diff_badge}</div>'
-                                f'<div style="font-size:22px; font-weight:900; color:#047857; margin:4px 0;">¥{pm["price"]:,} <span style="font-size:11px; color:#065f46;">({ps_ship})</span></div>'
-                                f'<div style="font-size:11.5px; color:#475569;">全{pm["item_kinds"]}種({pm["total_pcs"]}点) ／ {_html.escape(ps["pack_name"])}</div>'
-                                f'<div style="font-size:11.5px; color:#475569;">⏳ {_html.escape(pm["min_shelf_short"])}</div>'
-                                f'{render_balance_icons_html(pm["covered_cats"])}'
-                                f'</div>',
-                                unsafe_allow_html=True,
-                            )
-                    only_diff_pub = st.checkbox("🔍 案ごとの違いがある商品だけ表示", value=False, key="oem_pub_only_diff")
-                    all_used_skus = []
-                    for ps, _ in p_metrics:
-                        for it in ps["items"]:
-                            if it["sku"] not in all_used_skus:
-                                all_used_skus.append(it["sku"])
-                    diff_rows = []
-                    for sk in all_used_skus:
-                        cinfo = catalog_map.get(sk)
-                        if not cinfo:
-                            continue
-                        ck = cinfo.get("cat", "other")
-                        row_d = {"カテゴリ": CAT_META.get(ck, CAT_META["other"])[0], "商品名": cinfo["name"]}
-                        qtys_per_plan = []
-                        for (ps, _pm), clbl in zip(p_metrics, col_labels):
-                            hit_q = sum(x["qty"] for x in ps["items"] if x["sku"] == sk)
-                            qtys_per_plan.append(hit_q)
-                            row_d[clbl] = f"◎ ({hit_q})" if hit_q > 0 else "—"
-                        if only_diff_pub and len(set(qtys_per_plan)) <= 1:
-                            continue
-                        diff_rows.append(row_d)
-                    st.markdown("###### 🔍 構成品の差分比較（どの案で何が追加されるか）")
-                    if diff_rows:
-                        st.dataframe(pd.DataFrame(diff_rows), use_container_width=True, hide_index=True)
-                    else:
-                        st.info("選択した案の構成品はすべて同じです。")
-                else:
-                    st.info("比較したいセットを2つ以上選んでください。")
-            return
+                st.download_button(
+                    "A4企画提案書(PDF印刷用)",
+                    data=a4_html.encode("utf-8"),
+                    file_name=f"A4企画提案書_{sanitize_fname_token(st.session_state['oem_proposal_name'])}_{datetime.now().strftime('%Y%m%d')}.html",
+                    mime="text/html",
+                    icon=":material/picture_as_pdf:",
+                    use_container_width=True,
+                )
+            with ob5:
+                with st.popover("メール＆稟議", icon=":material/mail:", use_container_width=True):
+                    mt1, mt2 = st.tabs(["フォローメール", "稟議ドラフト"])
+                    with mt1:
+                        tone_c = st.radio("トーン", ["formal", "followup"], format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼・確認", horizontal=True, key="pub_mail_tone")
+                        subj, body = build_followup_email_texts(all_metrics, cur_co, tone=tone_c, channel=ch)
+                        st.caption("件名")
+                        st.code(subj, language="text")
+                        st.caption("本文（原価・個別単価除外済）")
+                        st.code(body, language="text")
+                    with mt2:
+                        st.code(build_ringi_draft_text(pmeta, all_metrics, cur_co), language="text")
 
-        # ---------- 4B. 社内・裏採算＆パズル組み替えモード ----------
-        st.info(
-            f"🏢 **選択中の見積先：{cur_company['name']}**（{cur_company['rank']}）｜ {cur_company['memo']}"
-        )
-
-        # 社内モードの2画面切替（ボタン制御なので見比べカードから1クリックで編集へジャンプ可能！）
-        st.session_state.setdefault("oem_in_subview", "edit")
-        st.session_state.setdefault("oem_cmp_ed_ver", 0)
-        sv1, sv2 = st.columns(2)
-        with sv1:
-            if st.button(
-                "🧩 セット編集 ＆ 💬 言葉入力",
-                type="primary" if st.session_state["oem_in_subview"] == "edit" else "secondary",
-                use_container_width=True,
-                key="oem_subview_btn_edit",
-            ):
-                st.session_state["oem_in_subview"] = "edit"
-                st.rerun()
-        with sv2:
-            if st.button(
-                f"⚖️ A案・B案・C案 見比べ（現在 {len(st.session_state['oem_sets'])}案）",
-                type="primary" if st.session_state["oem_in_subview"] == "compare" else "secondary",
-                use_container_width=True,
-                key="oem_subview_btn_cmp",
-            ):
-                st.session_state["oem_in_subview"] = "compare"
-                st.rerun()
-
-        if st.session_state["oem_in_subview"] == "compare":
-            st.caption("A案・B案・C案を横並び比較できます。カード下の **「✏️ この案を編集」** でその案へ即移動、下の比較表では**個数を直接クリックしてリアルタイム編集（0で削除）**できます。")
-            all_set_labels = {
-                s["id"]: f"¥{calc_set_metrics(s, cur_company, catalog_map, target_margin=target_margin_cur, order_qty=order_qty_cur, rank_price_map=rank_price_map)['price']:,}｜{s['name']}"
-                for s in st.session_state["oem_sets"]
-            }
-            def_in_ids = [s["id"] for s in st.session_state["oem_sets"][:4]]
-            pick_in_ids = st.multiselect(
-                "見比べる案を選択（2〜4案推奨）",
-                list(all_set_labels.keys()),
-                default=def_in_ids,
-                format_func=lambda sid: all_set_labels[sid],
-                key="oem_in_compare_ids",
-            )
-            picked_in = [s for s in st.session_state["oem_sets"] if s["id"] in pick_in_ids]
-            if len(picked_in) < 2:
-                st.info("見比べたい案を2つ以上選んでください（「🧩 セット編集」の **📋 今の案を複製して別案作成** でB案・C案をすぐ増やせます）。")
-            else:
-                in_metrics = [
-                    (ps, calc_set_metrics(
-                        ps, cur_company, catalog_map,
-                        target_margin=target_margin_cur, order_qty=order_qty_cur,
-                        rank_price_map=rank_price_map,
-                    ))
-                    for ps in picked_in
-                ]
-                base_m = in_metrics[0][1]
-                ic_cols = st.columns(len(in_metrics))
-                in_col_labels = []
-                col_to_plan_id = {}
-                used_in_lbl = set()
-                summary_rows_in = []
-                for idx_im, (ps, pm) in enumerate(in_metrics):
-                    # 編集テーブルの列名は価格変動に左右されない安定ラベルにする
-                    base_l = f"{ps['name'][:14]}"
-                    c_lbl = base_l if base_l not in used_in_lbl else f"{base_l} #{idx_im + 1}"
-                    used_in_lbl.add(c_lbl)
-                    in_col_labels.append(c_lbl)
-                    col_to_plan_id[c_lbl] = ps["id"]
-
-                    dp = pm["price"] - base_m["price"]
-                    dc = pm["total_cost"] - base_m["total_cost"]
-                    dprof = pm["profit"] - base_m["profit"]
-                    dmgn = round(pm["margin_pct"] - base_m["margin_pct"], 1)
-                    ok_m = pm["margin_pct"] >= target_margin_cur
-                    m_col = "#15803d" if ok_m else "#dc2626"
-                    ship_s = "送料込" if ps.get("shipping_included", True) else "送料別"
-                    inv_badge = (
-                        f"🚨 不足{len(pm['shortages'])}品（最大{pm['max_buildable']:,}）"
-                        if pm["shortages"]
-                        else (f"✅ 即納OK（最大{pm['max_buildable']:,}）" if pm["has_stock_managed_items"] else "📝 別途手配")
-                    )
-                    diff_line = (
-                        '<div style="font-size:11px; color:#1d4ed8; font-weight:700; margin-top:4px;">📌 比較の基準案</div>'
-                        if idx_im == 0
-                        else (
-                            f'<div style="font-size:11px; color:#334155; background:#f8fafc; border-radius:6px; padding:4px 6px; margin-top:4px;">'
-                            f'基準比：売価 <b>{"+" if dp > 0 else ""}¥{dp:,}</b> ／ 原価 <b>{"+" if dc > 0 else ""}¥{dc:,}</b><br>'
-                            f'粗利 <b>{"+" if dprof > 0 else ""}¥{dprof:,}</b>（{"+" if dmgn > 0 else ""}{dmgn:.1f}pt）</div>'
-                        )
-                    )
-                    with ic_cols[idx_im]:
-                        st.markdown(
-                            f'<div style="background:#ffffff; border:2px solid {"#ea580c" if ps["id"] == active_set["id"] else "#cbd5e1"}; '
-                            f'border-radius:10px; padding:10px 12px; margin-bottom:6px;">'
-                            f'<div style="font-size:13px; font-weight:900; color:#0f172a;">{_html.escape(ps["name"])}</div>'
-                            f'<div style="font-size:21px; font-weight:900; color:#0c4a6e; margin:4px 0 2px 0;">¥{pm["price"]:,} <span style="font-size:11px;">({ship_s})</span></div>'
-                            f'<div style="font-size:12px; color:#475569;">総原価 <b>¥{pm["total_cost"]:,}</b>（商品¥{pm["goods_cost"]:,}＋諸掛¥{pm["overhead_cost"]:,}）</div>'
-                            f'<div style="font-size:13px; font-weight:900; color:{m_col}; margin-top:2px;">粗利 ¥{pm["profit"]:,}（{pm["margin_pct"]:.1f}%）</div>'
-                            f'<div style="font-size:11px; color:#475569; margin-top:2px;">{pm["order_qty"]:,}セット粗利：<b>¥{pm["order_profit_total"]:,}</b></div>'
-                            f'<div style="font-size:11px; color:#475569;">📦 {_html.escape(ps.get("pack_name", ""))} ／ 全{pm["item_kinds"]}種({pm["total_pcs"]}点)</div>'
-                            f'<div style="font-size:11px; font-weight:700; color:{"#b91c1c" if pm["shortages"] else "#1e40af"}; margin-top:2px;">{inv_badge}</div>'
-                            f'{diff_line}'
-                            f'{render_balance_icons_html(pm["covered_cats"])}'
-                            f'</div>',
-                            unsafe_allow_html=True,
-                        )
-                        ca1, ca2 = st.columns([1.6, 0.9])
-                        with ca1:
-                            if st.button(
-                                "✏️ この案を編集",
-                                key=f"cmp_edit_set_{ps['id']}",
-                                type="primary" if ps["id"] == active_set["id"] else "secondary",
-                                use_container_width=True,
-                            ):
-                                st.session_state["oem_active_id"] = ps["id"]
-                                st.session_state["oem_in_subview"] = "edit"
-                                st.rerun()
-                        with ca2:
-                            if st.button("📋 複製", key=f"cmp_dup_set_{ps['id']}", use_container_width=True):
-                                dup_c = make_duplicated_set_plan(ps, st.session_state["oem_sets"])
-                                st.session_state["oem_sets"].append(dup_c)
-                                st.session_state["oem_active_id"] = dup_c["id"]
-                                save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                                st.rerun()
-
-                    summary_rows_in.append({
-                        "案名": ps["name"],
-                        "販売金額": f"¥{pm['price']:,}",
-                        "総原価": f"¥{pm['total_cost']:,}",
-                        "1セット粗利": f"¥{pm['profit']:,}",
-                        "粗利率": f"{pm['margin_pct']:.1f}%",
-                        f"{pm['order_qty']:,}セット売上": f"¥{pm['order_sales_total']:,}",
-                        f"{pm['order_qty']:,}セット粗利": f"¥{pm['order_profit_total']:,}",
-                        "包材": ps.get("pack_name", ""),
-                        "在庫状況": inv_badge,
-                    })
-
-                st.markdown("###### 📊 採算サマリー横並び一覧")
-                st.dataframe(pd.DataFrame(summary_rows_in), use_container_width=True, hide_index=True)
-
-                only_diff_in = st.checkbox("🔍 案ごとの違いがある商品だけ表示", value=False, key="oem_in_only_diff")
-                all_in_skus = []
-                for ps, _ in in_metrics:
-                    for it in ps["items"]:
-                        if it["sku"] not in all_in_skus:
-                            all_in_skus.append(it["sku"])
-                diff_rows_in = []
-                for sk in all_in_skus:
-                    cinfo = catalog_map.get(sk)
-                    if not cinfo:
-                        continue
-                    ck = cinfo.get("cat", "other")
-                    u_sell_d, _ = get_company_unit_price(cinfo, cur_company, rank_price_map=rank_price_map)
-                    row_d = {
-                        "カテゴリ": CAT_META.get(ck, CAT_META["other"])[0],
-                        "品番": sk,
-                        "商品名": cinfo["name"],
-                        "原価/売価": f"¥{cinfo['cost']:,} / ¥{u_sell_d:,}",
-                    }
-                    qtys_in = []
-                    for (ps, _pm), clbl in zip(in_metrics, in_col_labels):
-                        hq = sum(int(x["qty"]) for x in ps["items"] if x["sku"] == sk)
-                        qtys_in.append(hq)
-                        row_d[clbl] = hq
-                    if only_diff_in and len(set(qtys_in)) <= 1:
-                        continue
-                    diff_rows_in.append(row_d)
-
-                st.markdown("###### ✏️ 構成品の差分比較（各案の個数を直接クリックして変更OK・`0`で削除→即時再計算）")
-                if diff_rows_in:
-                    col_cfg_cmp = {
-                        clbl: st.column_config.NumberColumn(
-                            clbl,
-                            min_value=0,
-                            max_value=999,
-                            step=1,
-                            format="%d個",
-                            help="0にするとその案から削除、1以上で個数変更・追加されます",
-                        )
-                        for clbl in in_col_labels
-                    }
-                    ed_sig = f"{'_'.join(col_to_plan_id.values())}_{only_diff_in}_{st.session_state['oem_cmp_ed_ver']}"
-                    edited_cmp_df = st.data_editor(
-                        pd.DataFrame(diff_rows_in),
-                        disabled=["カテゴリ", "品番", "商品名", "原価/売価"],
-                        column_config=col_cfg_cmp,
-                        hide_index=True,
+            # 案切替ボタン
+            pcols = st.columns(min(len(all_metrics), 4))
+            for idx_p, (ps, pm) in enumerate(all_metrics):
+                with pcols[idx_p % len(pcols)]:
+                    star = "★ " if ps.get("is_recommended") else ""
+                    if st.button(
+                        f"{star}¥{pm['price']:,}｜{ps['name'][:14]}",
+                        key=f"pub_sel_set_{ps['id']}",
+                        type="primary" if ps["id"] == active_set["id"] else "secondary",
                         use_container_width=True,
-                        key=f"oem_in_cmp_editor_{ed_sig}",
-                    )
-                    if apply_set_comparison_qty_edits(
-                        st.session_state["oem_sets"],
-                        col_to_plan_id,
-                        edited_cmp_df.to_dict("records"),
                     ):
-                        st.session_state["oem_cmp_ed_ver"] += 1
-                        save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                        st.rerun()
-                else:
-                    st.info("選択した案の構成品はすべて同じです（または未登録です）。")
+                        st.session_state["oem_active_id"] = ps["id"]
+                        st.rerun(scope="fragment")
 
-                # 見比べ画面のまま新しい商品を任意の案へ追加できるクイックバー
-                st.markdown("###### ➕ 見比べ画面のまま商品を追加")
-                qa1, qa2, qa3, qa4 = st.columns([2.2, 1.3, 0.55, 0.75])
-                with qa1:
-                    all_skus_cmp = [it["sku"] for it in catalog_all]
-                    qa_sku = _safe_selectbox(
-                        "追加する商品",
-                        all_skus_cmp,
-                        format_func=lambda sk: f"{sk}｜{catalog_map[sk]['name'][:24]}（売¥{get_company_unit_price(catalog_map[sk], cur_company, rank_price_map=rank_price_map)[0]:,}/原¥{catalog_map[sk]['cost']:,}）",
-                        label_visibility="collapsed",
-                        key="oem_cmp_quick_add_sku",
-                    )
-                with qa2:
-                    qa_target_pid = st.selectbox(
-                        "追加先の案",
-                        [ps["id"] for ps, _ in in_metrics],
-                        format_func=lambda pid: next((ps["name"] for ps, _ in in_metrics if ps["id"] == pid), pid),
-                        label_visibility="collapsed",
-                        key="oem_cmp_quick_add_plan",
-                    )
-                with qa3:
-                    qa_qty = st.number_input("個数", min_value=1, max_value=100, value=1, step=1, label_visibility="collapsed", key="oem_cmp_quick_add_qty")
-                with qa4:
-                    if st.button("➕ 追加", type="primary", use_container_width=True, key="oem_cmp_quick_add_btn"):
-                        tgt_p = next((s for s in st.session_state["oem_sets"] if s["id"] == qa_target_pid), None)
-                        if tgt_p is not None:
-                            _add_sku_to_set(tgt_p, qa_sku, int(qa_qty))
-                            st.session_state["oem_cmp_ed_ver"] += 1
-                            save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                            st.rerun()
-
-        else:
-            # 案名編集 ＋ 1クリック「📋 複製して別案を作る」 ＋ 「➕ 空の新規案」 ＋ 削除バー
-            pb1, pb2, pb3, pb4 = st.columns([2.0, 1.05, 0.9, 0.5])
-            with pb1:
-                edited_set_nm = st.text_input(
-                    "📝 編集中の案名（例：A案：〇〇様 4,000円セット）",
-                    value=active_set["name"],
-                    key=f"oem_set_name_ed_{active_set['id']}",
-                )
-                if edited_set_nm.strip() and edited_set_nm.strip() != active_set["name"]:
-                    active_set["name"] = edited_set_nm.strip()
-            with pb2:
-                st.write("")
-                if st.button("📋 今の案を複製して別案作成", type="primary", use_container_width=True, key=f"oem_dup_set_btn_{active_set['id']}"):
-                    dup_s = make_duplicated_set_plan(active_set, st.session_state["oem_sets"])
-                    st.session_state["oem_sets"].append(dup_s)
-                    st.session_state["oem_active_id"] = dup_s["id"]
-                    save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                    st.rerun()
-            with pb3:
-                st.write("")
-                if st.button("➕ 空の新規案を追加", use_container_width=True, key=f"oem_blank_set_btn_{active_set['id']}"):
-                    blank_s = make_duplicated_set_plan(
-                        {**active_set, "name": "新規OEMセット", "items": []},
-                        st.session_state["oem_sets"],
-                    )
-                    st.session_state["oem_sets"].append(blank_s)
-                    st.session_state["oem_active_id"] = blank_s["id"]
-                    save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                    st.rerun()
-            with pb4:
-                st.write("")
-                if len(st.session_state["oem_sets"]) > 1:
-                    if st.button("🗑️ 削除", use_container_width=True, key=f"oem_del_set_btn_{active_set['id']}", help="この案を削除"):
-                        st.session_state["oem_sets"] = [s for s in st.session_state["oem_sets"] if s["id"] != active_set["id"]]
-                        st.session_state["oem_active_id"] = st.session_state["oem_sets"][0]["id"]
-                        save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                        st.rerun()
-
-            # 💬 ダッシュボード見積画面と同じ「言葉入力（自然文・メール丸ごと貼り付け）」パネル（st.formで1クリック確定送信！）
-            with st.expander("💬 言葉入力で一発セット（会社名・予算・セット数・品番/商品名を丸ごと貼り付けOK）", expanded=True):
-                with st.form("oem_set_nat_form", border=False):
-                    nat_txt = st.text_area(
-                        "依頼文や品番リストを入力・貼り付け",
-                        placeholder="例：丸金 予算4000円 200セット ABO-3500 1個、トイレ、ライト（メール丸ごと貼り付けもOK）",
-                        height=68,
-                        label_visibility="collapsed",
-                        key="oem_set_nat_input",
-                    )
-                    nb1, nb2, nb3 = st.columns(3)
-                    with nb1:
-                        btn_nat_rep = st.form_submit_button("✨ 入力文で今の案を上書き", type="primary", use_container_width=True)
-                    with nb2:
-                        btn_nat_add = st.form_submit_button("➕ 入力文の商品を今の案へ追加", use_container_width=True)
-                    with nb3:
-                        btn_nat_new = st.form_submit_button("📋 入力文から新しい案（B案等）を作成", use_container_width=True)
-
-                if btn_nat_rep or btn_nat_add or btn_nat_new:
-                    if not str(nat_txt or "").strip():
-                        if btn_nat_new:
-                            # 空欄で「新しい案を作成」が押された場合は親切に空の新規案を追加
-                            blank_s = make_duplicated_set_plan(
-                                {**active_set, "name": "新規OEMセット", "items": []},
-                                st.session_state["oem_sets"],
-                            )
-                            st.session_state["oem_sets"].append(blank_s)
-                            st.session_state["oem_active_id"] = blank_s["id"]
-                            save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                            st.rerun()
-                        st.warning("上のテキスト欄に品番・商品名・会社名・予算などを入力してからボタンを押してください。")
-                        p_res = None
-                    else:
-                        p_res = parse_oem_set_natural_text(nat_txt, catalog_all, companies_list)
-                    has_any = bool(p_res) and bool(
-                        p_res["items"]
-                        or p_res["variant_choices"]
-                        or p_res["company_id"]
-                        or p_res["company_matches"]
-                        or p_res["budget"]
-                        or p_res["order_qty"]
-                    )
-                    if p_res is not None and not has_any:
-                        st.warning(f"「{nat_txt.strip()[:40]}」に一致する会社名・商品・予算が見つかりませんでした（例：`3000円 トイレ、ライト、ブランケット` や `ABO-3500 1個`）。")
-                    elif p_res is not None:
-                        act_mode = "new" if btn_nat_new else ("replace" if btn_nat_rep else "append")
-                        if p_res["order_qty"]:
-                            st.session_state["oem_order_qty"] = int(p_res["order_qty"])
-                        if p_res["company_id"]:
-                            st.session_state["oem_company_id"] = p_res["company_id"]
-
-                        target_s = active_set
-                        if act_mode == "new":
-                            target_s = make_duplicated_set_plan(active_set, st.session_state["oem_sets"])
-                            target_s["items"] = []
-                            st.session_state["oem_sets"].append(target_s)
-                            st.session_state["oem_active_id"] = target_s["id"]
-                        elif act_mode == "replace" and (p_res["items"] or p_res["variant_choices"]):
-                            target_s["items"] = []
-
-                        if p_res["budget"]:
-                            target_s["price_mode"] = "fixed_budget"
-                            target_s["price"] = int(p_res["budget"])
-
-                        for it_p in p_res["items"]:
-                            _add_sku_to_set(target_s, it_p["sku"], it_p["qty"])
-
-                        st.session_state["_oem_nat_pending"] = {
-                            "target_set_id": target_s["id"],
-                            "company_matches": p_res["company_matches"] if (not p_res["company_id"] and len(p_res["company_matches"]) >= 2) else [],
-                            "variant_choices": p_res["variant_choices"],
-                            "unresolved": p_res["unresolved_lines"],
-                            "summary": {
-                                "items_cnt": len(p_res["items"]),
-                                "company_name": p_res["company_name"],
-                                "budget": p_res["budget"],
-                                "order_qty": p_res["order_qty"],
-                            },
-                        }
-                        st.rerun()
-
-                pend = st.session_state.get("_oem_nat_pending")
-                if isinstance(pend, dict):
-                    s_info = pend.get("summary") or {}
-                    notes_ok = []
-                    if s_info.get("company_name"):
-                        notes_ok.append(f"会社：{s_info['company_name']}")
-                    if s_info.get("budget"):
-                        notes_ok.append(f"予算：¥{s_info['budget']:,}")
-                    if s_info.get("order_qty"):
-                        notes_ok.append(f"数量：{s_info['order_qty']:,}セット")
-                    if s_info.get("items_cnt"):
-                        notes_ok.append(f"商品：{s_info['items_cnt']}品反映")
-                    if notes_ok:
-                        st.success("✅ 言葉入力を反映しました（" + " ／ ".join(notes_ok) + "）")
-
-                    # 複数会社候補の選択UI
-                    cm_list = pend.get("company_matches") or []
-                    if cm_list:
-                        st.info(f"🏢 会社候補が {len(cm_list)} 件見つかりました。見積先を選んで確定してください。")
-                        pick_cid = st.radio(
-                            "得意先候補",
-                            [c["id"] for c in cm_list],
-                            format_func=lambda cid: next((c["name"] for c in cm_list if c["id"] == cid), cid),
-                            horizontal=True,
-                            key="oem_nat_comp_pick",
-                        )
-                        if st.button("✅ この会社で確定", type="primary", key="oem_nat_comp_ok"):
-                            st.session_state["oem_company_id"] = pick_cid
-                            pend["company_matches"] = []
-                            st.rerun()
-
-                    # カラー・バリエーション・複数ヒット候補の選択UI
-                    vc_list = pend.get("variant_choices") or []
-                    if vc_list:
-                        st.warning("🎨 該当候補が複数見つかりました。セットへ入れたい商品にチェックを入れて確定してください。")
-                        picked_v_skus = []
-                        for vi, vc in enumerate(vc_list):
-                            st.markdown(f"**「{vc['base_code']}」の候補**（数量目安：{vc.get('qty', 1)}個）")
-                            v_cols = st.columns(min(len(vc["candidates"]), 2) or 1)
-                            for ci_v, sk_c in enumerate(vc["candidates"]):
-                                with v_cols[ci_v % len(v_cols)]:
-                                    c_obj = catalog_map.get(sk_c, {})
-                                    c_nm = c_obj.get("name", sk_c)
-                                    u_s, _ = get_company_unit_price(c_obj, cur_company, rank_price_map=rank_price_map) if c_obj else (0, "")
-                                    st_s = "別途" if c_obj.get("stock") is None else f"残{c_obj['stock']:,}"
-                                    if st.checkbox(f"{sk_c}｜{c_nm[:20]}（売¥{u_s:,}/原¥{c_obj.get('cost', 0):,}/{st_s}）", key=f"oem_nat_vchk_{vi}_{sk_c}"):
-                                        picked_v_skus.append((sk_c, max(1, int(vc.get("qty") or 1))))
-                        if st.button("✅ チェックした商品をセットへ追加", type="primary", key="oem_nat_v_ok"):
-                            tgt_obj = next((s for s in st.session_state["oem_sets"] if s["id"] == pend.get("target_set_id")), active_set)
-                            for sk_add, q_add in picked_v_skus:
-                                _add_sku_to_set(tgt_obj, sk_add, q_add)
-                            pend["variant_choices"] = []
-                            st.rerun()
-
-                    if pend.get("unresolved"):
-                        st.caption("⚠️ 読み取れなかった語句：" + " / ".join(pend["unresolved"][:5]))
-
-            pm_c1, pm_c2, pm_c3 = st.columns([1.85, 1.25, 0.9])
-            with pm_c1:
-                pm_choice = st.radio(
-                    "💴 セット販売金額（ご提供下代）の決め方",
-                    ["company_stack", "fixed_budget"],
-                    index=0 if active_set.get("price_mode", "company_stack") == "company_stack" else 1,
-                    format_func=lambda v: (
-                        "🏢 選択会社の単価から自動算出"
-                        if v == "company_stack"
-                        else "🎯 先方予算に固定（逆算）"
-                    ),
-                    horizontal=True,
-                    key=f"oem_pm_radio_{active_set['id']}",
-                )
-                if pm_choice != active_set.get("price_mode"):
-                    active_set["price_mode"] = pm_choice
-                    st.rerun()
-            with pm_c2:
-                if pm_choice == "company_stack":
-                    oh_mk = st.toggle(
-                        "📈 諸掛（包材・工賃・送料）にも利益を乗せる",
-                        value=bool(active_set.get("overhead_markup", False)),
-                        key=f"oem_oh_mk_{active_set['id']}",
-                        help="OFF＝諸掛は実費加算／ON＝諸掛にも目標粗利率を乗せて売価算出",
-                    )
-                    if oh_mk != bool(active_set.get("overhead_markup", False)):
-                        active_set["overhead_markup"] = oh_mk
-                        st.rerun()
-                else:
-                    st.write("")
-                    st.button(
-                        f"🔄 会社単価合計（¥{m['company_stacked_price']:,}）を予算へ反映",
-                        key=f"apply_comp_stack_btn_{active_set['id']}",
-                        on_click=_apply_company_stack_to_budget,
-                        args=(active_set["id"], int(m["company_stacked_price"])),
-                        use_container_width=True,
-                    )
-            with pm_c3:
-                new_oqty = st.number_input(
-                    "📦 希望セット数",
-                    min_value=1,
-                    max_value=100000,
-                    value=int(st.session_state.get("oem_order_qty", 100)),
-                    step=10,
-                    key="oem_order_qty_input",
-                )
-                st.session_state["oem_order_qty"] = int(new_oqty)
-
-            ed1, ed2, ed3, ed4, ed5, ed6 = st.columns([1.15, 0.85, 0.9, 0.9, 0.9, 0.95])
-            with ed1:
-                if pm_choice == "company_stack":
-                    adj_v = st.number_input(
-                        "± 値引/調整額(円)",
-                        min_value=-50000,
-                        max_value=50000,
-                        value=int(active_set.get("price_adjust", 0)),
-                        step=50,
-                        key=f"ed_price_adjust_{active_set['id']}",
-                    )
-                    active_set["price_adjust"] = int(adj_v)
-                else:
-                    new_price = st.number_input(
-                        "💴 ご提供下代(円)",
-                        min_value=100,
-                        max_value=100000,
-                        value=max(100, int(active_set["price"])),
-                        step=100,
-                        key=f"ed_price_{active_set['id']}",
-                    )
-                    active_set["price"] = int(new_price)
-            with ed2:
-                target_margin = st.number_input(
-                    "🎯 目標粗利(%)",
-                    min_value=5,
-                    max_value=70,
-                    value=int(st.session_state.get("oem_target_mgn", 30)),
-                    step=5,
-                    key="ed_target_mgn_input",
-                )
-                st.session_state["oem_target_mgn"] = int(target_margin)
-            with ed3:
-                new_pack = st.number_input("📦 包材代(円)", min_value=0, max_value=10000, value=int(active_set["pack_cost"]), step=10, key=f"ed_pack_{active_set['id']}")
-                active_set["pack_cost"] = int(new_pack)
-            with ed4:
-                new_labor = st.number_input("🔧 組込工賃(円)", min_value=0, max_value=5000, value=int(active_set["labor_cost"]), step=10, key=f"ed_labor_{active_set['id']}")
-                active_set["labor_cost"] = int(new_labor)
-            with ed5:
-                is_ship_inc_now = bool(st.session_state.get(f"ed_ship_inc_{active_set['id']}", active_set.get("shipping_included", True)))
-                new_ship = st.number_input(
-                    "🚚 送料(円)" if is_ship_inc_now else "🚚 送料(除外中)",
-                    min_value=0,
-                    max_value=5000,
-                    value=int(active_set["ship_cost"]),
-                    step=50,
-                    disabled=not is_ship_inc_now,
-                    key=f"ed_ship_{active_set['id']}",
-                )
-                active_set["ship_cost"] = int(new_ship)
-            with ed6:
-                st.write("")
-                ship_inc = st.checkbox(
-                    "送料込で提案",
-                    value=bool(active_set.get("shipping_included", True)),
-                    key=f"ed_ship_inc_{active_set['id']}",
-                )
-                active_set["shipping_included"] = bool(ship_inc)
-
-            pk_cols = st.columns(len(PACKAGING_PRESETS))
-            for p_idx, (pk_nm, pk_c) in enumerate(PACKAGING_PRESETS):
-                with pk_cols[p_idx]:
-                    st.button(
-                        f"📦 {pk_nm[:8]} (¥{pk_c})",
-                        key=f"pk_btn_{active_set['id']}_{p_idx}",
-                        on_click=_apply_packaging_preset,
-                        args=(active_set["id"], pk_nm, pk_c),
-                        use_container_width=True,
-                    )
-
-            m = calc_set_metrics(
-                active_set, cur_company, catalog_map,
-                target_margin=int(st.session_state["oem_target_mgn"]),
-                order_qty=int(st.session_state["oem_order_qty"]),
-                rank_price_map=rank_price_map,
+            ship_s = "送料込" if active_set.get("shipping_included", True) else "送料別"
+            rec_banner = '<div style="background:#0f766e; color:#fff; font-size:11px; font-weight:800; padding:3px 10px; border-radius:6px 6px 0 0; margin:-14px -16px 10px -16px;">★ おすすめプラン</div>' if active_set.get("is_recommended") else ""
+            msrp_line = f'<div style="font-size:11px; color:#475569;">参考上代目安：¥{m["msrp_est"]:,}（税別）</div>' if ch == "wholesale" else ""
+            guide_html = "".join(
+                f'<span style="background:{"#ecfdf5" if ok else "#f1f5f9"}; color:{"#065f46" if ok else "#94a3b8"}; '
+                f'border:1px solid {"#6ee7b7" if ok else "#cbd5e1"}; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; margin-right:5px;">'
+                f'{"✓ " if ok else "− "}{lbl}</span>'
+                for lbl, ok in m["guideline_checks"]
             )
-
-            # 未確定単価・未登録原価アラート（誤見積防止ガード）
-            if m["unconfirmed_items"]:
-                warn_names = "、".join(
-                    f"{u['sku']}({('原価0' if u['cost_missing'] else '')}{('/' if u['cost_missing'] and u['price_missing'] else '')}{('単価未確定' if u['price_missing'] else '')})"
-                    for u in m["unconfirmed_items"][:5]
-                )
-                st.warning(f"⚠️ **原価または販売単価が未確定の商品が含まれています**：{warn_names}（正確な採算のため仮アイテム入力やマスター確認をおすすめします）")
-
-            t_mgn = int(st.session_state["oem_target_mgn"])
-            allowed_total_cost = int(round(m["price"] * (1.0 - t_mgn / 100.0)))
-            remain_cost_budget = allowed_total_cost - m["total_cost"]
-            mgn_ok = m["margin_pct"] >= t_mgn
-            mgn_col = "#15803d" if mgn_ok else "#dc2626"
-            mgn_bg = "#f0fdf4" if mgn_ok else "#fef2f2"
-            mgn_bd = "#86efac" if mgn_ok else "#fca5a5"
-
-            oh_mode_lbl = f"諸掛利益乗せ ¥{m['overhead_sell']:,}" if m["overhead_markup"] else f"諸掛実費 ¥{m['overhead_sell']:,}"
-            if m["diff_vs_company_stack"] != 0:
-                sign = "+" if m["diff_vs_company_stack"] > 0 else "▲"
-                diff_txt = f"会社積上 ¥{m['company_stacked_price']:,} に対し {sign}¥{abs(m['diff_vs_company_stack']):,}（{oh_mode_lbl}）"
-            else:
-                diff_txt = f"商品売価 ¥{m['goods_sell_total']:,} ＋ {oh_mode_lbl}"
-
-            kpi_html = "".join([
-                '<div style="display:flex; flex-wrap:wrap; gap:8px; margin:10px 0 6px 0;">',
-                '<div style="flex:1; min-width:170px; background:#f0f9ff; border:2px solid #7dd3fc; border-radius:8px; padding:9px 11px;">',
-                f'<div style="font-size:11px; color:#0369a1; font-weight:800;">💴 {_html.escape(cur_company["name"][:12])} 向け販売金額</div>',
-                f'<div style="font-size:22px; font-weight:900; color:#0c4a6e;">¥{m["price"]:,} <span style="font-size:11px;">({"送料込" if active_set["shipping_included"] else "送料別"})</span></div>',
-                f'<div style="font-size:11px; color:#0369a1;">{diff_txt}</div>',
-                '</div>',
-                f'<div style="flex:1; min-width:170px; background:{mgn_bg}; border:2px solid {mgn_bd}; border-radius:8px; padding:9px 11px;">',
-                f'<div style="font-size:11px; color:{mgn_col}; font-weight:800;">📈 1セット粗利 ／ 粗利率（目標{t_mgn}%）</div>',
-                f'<div style="font-size:22px; font-weight:900; color:{mgn_col};">¥{m["profit"]:,}（{m["margin_pct"]:.1f}%）</div>',
-                f'<div style="font-size:11px; color:{mgn_col}; font-weight:700;">{"✅ あと ¥" + f"{remain_cost_budget:,}" + " 分の原価を追加可能" if remain_cost_budget >= 0 else "🚨 目標粗利まで原価 ¥" + f"{abs(remain_cost_budget):,}" + " オーバー"}</div>',
-                '</div>',
-                '<div style="flex:1; min-width:160px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:9px 11px;">',
-                '<div style="font-size:11px; color:#475569; font-weight:700;">💰 1セット総原価（内訳）</div>',
-                f'<div style="font-size:20px; font-weight:900; color:#0f172a;">¥{m["total_cost"]:,}</div>',
-                f'<div style="font-size:11px; color:#64748b;">商品¥{m["goods_cost"]:,}＋包材¥{m["pack_cost"]:,}＋工賃¥{m["labor_cost"]:,}＋{"送料¥" + format(m["ship_cost"], ",") if m["shipping_included"] else "送料¥0(送料別)"}</div>',
-                '</div>',
-                '<div style="flex:1; min-width:160px; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:9px 11px;">',
-                '<div style="font-size:11px; color:#92400e; font-weight:700;">⏳ 保存目安 ＆ 軽減税率目安</div>',
-                f'<div style="font-size:14px; font-weight:800; color:#92400e; margin-top:2px;">{_html.escape(m["min_shelf_short"])}</div>',
-                f'<div style="font-size:10.5px; color:#92400e; margin-top:2px;">{_html.escape(m["tax_note"])}</div>',
-                '</div>',
-                '</div>',
-            ])
-            st.markdown(kpi_html, unsafe_allow_html=True)
-
-            if not m["items_detail"]:
-                st_bg, st_bd, st_col = "#f8fafc", "#cbd5e1", "#475569"
-                inv_msg = "ℹ️ セットに商品がまだ入っていません（下のプルダウンや検索から追加してください）"
-            elif not m["has_stock_managed_items"]:
-                st_bg, st_bd, st_col = "#f5f3ff", "#c4b5fd", "#6d28d9"
-                inv_msg = f"📝 在庫管理外（仮／部材自作）アイテムで構成中（{len(m['temp_item_names'])}品別途手配）"
-            elif m["shortages"]:
-                st_bg, st_bd, st_col = "#fef2f2", "#fca5a5", "#b91c1c"
-                short_txt = " ／ ".join(f"{x['name'][:10]}(不足{x['short']:,}個)" for x in m["shortages"][:3])
-                if len(m["shortages"]) > 3:
-                    short_txt += f" ほか{len(m['shortages']) - 3}品"
-                inv_msg = f"🚨 {m['order_qty']:,}セットに対し在庫不足（最大即納 {m['max_buildable']:,}セット）→ 要手配：{short_txt}"
-                if m["temp_item_names"]:
-                    inv_msg += f" ※別途手配{len(m['temp_item_names'])}品"
-            else:
-                st_bg, st_bd, st_col = "#eff6ff", "#93c5fd", "#1e40af"
-                inv_msg = f"✅ {m['order_qty']:,}セット即納OK！（実フリー在庫で最大 {m['max_buildable']:,}セット対応可／ネック：{m['bottleneck_item']}）"
-                if m["temp_item_names"]:
-                    inv_msg += f" ※別途手配{len(m['temp_item_names'])}品"
-
             st.markdown(
-                f'<div style="background:{st_bg}; border:1.5px solid {st_bd}; border-radius:8px; padding:8px 12px; margin-bottom:8px; '
-                f'display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">'
-                f'<div style="font-size:13px; font-weight:900; color:#0f172a;">'
-                f'📦 {m["order_qty"]:,}セット受注時：売上合計 <span style="color:#1e3a8a;">¥{m["order_sales_total"]:,}</span> ／ '
-                f'粗利合計 <span style="color:{mgn_col};">¥{m["order_profit_total"]:,}</span>'
+                f'<div style="background:#fff; border:{"2px solid #0f766e" if active_set.get("is_recommended") else "1px solid #cbd5e1"}; border-radius:10px; padding:14px 16px; margin:8px 0 10px 0;">'
+                f'{rec_banner}'
+                f'<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">'
+                f'<div>'
+                f'<div style="font-size:12px; color:#0f766e; font-weight:700;">{_html.escape(cur_co["name"] + " 様 ご提案") if cur_co["id"] != "STD" else "オリジナル防災セット ご提案"}</div>'
+                f'<div style="font-size:20px; font-weight:900; color:#0f172a;">{_html.escape(active_set["name"])}</div>'
+                f'<div style="font-size:12.5px; color:#475569; margin-top:4px;">包材：<b>{_html.escape(active_set.get("pack_name", ""))}</b> ／ 全<b>{m["item_kinds"]}種（{m["total_pcs"]}点）</b> ／ {m["min_shelf_short"]}</div>'
                 f'</div>'
-                f'<div style="font-size:12px; font-weight:800; color:{st_col};">{_html.escape(inv_msg)}</div>'
-                f'</div>',
+                f'<div style="text-align:right; background:#ecfdf5; border:1px solid #6ee7b7; border-radius:8px; padding:8px 14px;">'
+                f'<div style="font-size:11px; color:#065f46; font-weight:700;">{plbl}（1セット・税別・{ship_s}）</div>'
+                f'<div style="font-size:24px; font-weight:900; color:#047857;">¥{m["price"]:,} <span style="font-size:12px; color:#065f46;">(税込 ¥{m["price_inc_tax"]:,})</span></div>'
+                f'{msrp_line}'
+                f'<div style="font-size:11.5px; color:#065f46; font-weight:700;">{m["order_qty"]:,}セット税込総額 ¥{m["order_sales_inc_tax"]:,} ／ 月額約¥{m["monthly_per_person"]}/人</div>'
+                f'</div></div>'
+                f'<div style="margin-top:8px; font-size:12px; color:#334155;">{_html.escape(active_set.get("memo", ""))}</div>'
+                f'<div style="margin-top:8px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">'
+                f'<div>{render_balance_pills_html(m["covered_cats"])}</div>'
+                f'<div style="font-size:11.5px; color:#475569;">備蓄4要素：{guide_html}</div>'
+                f'</div>'
+                f'<div style="margin-top:8px; padding-top:8px; border-top:1px solid #e2e8f0; font-size:11.5px; color:#475569; display:flex; flex-wrap:wrap; gap:14px;">'
+                f'<span>保管目安：外箱 約<b>{m["storage_cases"]}ケース</b>（コピー用紙箱 約{m["storage_copy_boxes"]}箱分／書庫 約{m["storage_cabinets"]}台分）</span>'
+                f'<span>5年後更新：{"期限品のみ交換で 約<b>" + str(m["renewal_save_pct"]) + "%圧縮</b>" if m["renewal_save_pct"] > 0 else "長期雑貨中心で維持負担軽減"}</span>'
+                f'</div></div>',
                 unsafe_allow_html=True,
             )
-            st.markdown(render_balance_icons_html(m["covered_cats"]), unsafe_allow_html=True)
 
-            st.markdown("##### 🧩 現在のセット中身（数量の －1 ／ ＋1 ・会社別単価＆粗利）")
-            if not active_set["items"]:
-                st.info("まだ商品が入っていません。下のプルダウン・検索・または「🧪 部材組み合わせ」から追加してください。")
-            else:
-                for idx_i, row_it in enumerate(list(active_set["items"])):
-                    cinfo = catalog_map.get(row_it["sku"])
-                    if not cinfo:
-                        continue
-                    qty_cur = int(row_it["qty"])
-                    u_sell, p_basis = get_company_unit_price(cinfo, cur_company, rank_price_map=rank_price_map)
-                    sub_sell = u_sell * qty_cur
-                    sub_cost = int(cinfo.get("cost", 0)) * qty_cur
-                    sub_prof = sub_sell - sub_cost
-                    if cinfo.get("is_bom_built"):
-                        basis_badge = "<span style='background:#ccfbf1; color:#0f766e; padding:1px 5px; border-radius:4px; font-size:10.5px; font-weight:800;'>🧪 部材自作</span>"
-                    elif cinfo.get("is_temp"):
-                        basis_badge = "<span style='background:#ede9fe; color:#6d28d9; padding:1px 5px; border-radius:4px; font-size:10.5px; font-weight:800;'>仮アイテム</span>"
-                    elif p_basis == "特値":
-                        basis_badge = "<span style='background:#fef3c7; color:#92400e; padding:1px 5px; border-radius:4px; font-size:10.5px; font-weight:800;'>特値</span>"
-                    elif p_basis == "単価未確定":
-                        basis_badge = "<span style='background:#fee2e2; color:#b91c1c; padding:1px 5px; border-radius:4px; font-size:10.5px; font-weight:800;'>⚠️ 単価未確定</span>"
-                    else:
-                        basis_badge = f"<span style='background:#e2e8f0; color:#334155; padding:1px 5px; border-radius:4px; font-size:10.5px;'>{_html.escape(p_basis)}</span>"
-
-                    stock_disp = "別途手配" if cinfo.get("stock") is None else f"フリー在庫{cinfo['stock']:,}"
-                    prof_col = "#15803d" if sub_prof >= 0 else "#dc2626"
-                    cat_lbl = CAT_META.get(cinfo.get("cat", "other"), CAT_META["other"])[0]
-
-                    outer_l, outer_r = st.columns([2.6, 1.5])
-                    with outer_l:
-                        st.markdown(
-                            f"**{cat_lbl}** `{cinfo['sku']}` {_html.escape(cinfo['name'])} {basis_badge}<br>"
-                            f"<span style='color:#64748b; font-size:11.5px;'>"
-                            f"原価¥{cinfo['cost']:,} → 売価<b>¥{u_sell:,}</b> ｜ "
-                            f"小計 <b>¥{sub_sell:,}</b>（<span style='color:{prof_col}; font-weight:700;'>粗利¥{sub_prof:,}</span>）｜ {stock_disp}"
-                            f"</span>",
-                            unsafe_allow_html=True,
-                        )
-                    with outer_r:
-                        b1, b2, b3, b4 = st.columns([1.0, 0.85, 1.0, 0.85])
-                        with b1:
-                            st.markdown('<span class="mob-keep-row-marker"></span>', unsafe_allow_html=True)
-                            if st.button("－1", key=f"dec_{active_set['id']}_{idx_i}", use_container_width=True):
-                                if active_set["items"][idx_i]["qty"] > 1:
-                                    active_set["items"][idx_i]["qty"] -= 1
-                                else:
-                                    active_set["items"].pop(idx_i)
-                                st.rerun()
-                        with b2:
-                            st.markdown(f"<div style='text-align:center; padding-top:6px; font-weight:900; font-size:14px;'>{qty_cur}個</div>", unsafe_allow_html=True)
-                        with b3:
-                            if st.button("＋1", key=f"inc_{active_set['id']}_{idx_i}", use_container_width=True):
-                                active_set["items"][idx_i]["qty"] += 1
-                                st.rerun()
-                        with b4:
-                            if st.button("🗑️", key=f"del_{active_set['id']}_{idx_i}", use_container_width=True):
-                                active_set["items"].pop(idx_i)
-                                st.rerun()
-
-            st.markdown("---")
-            st.markdown("##### ➕ 商品を追加（全商品プルダウン ／ フリー検索BOX ／ 仮アイテム手入力）")
-
-            dd1, dd2, dd3 = st.columns([2.6, 0.7, 0.9])
-            with dd1:
-                all_skus = [it["sku"] for it in catalog_all]
-                sel_add_sku = _safe_selectbox(
-                    f"📋 全商品プルダウン（全{len(all_skus):,}品・品番貼り付け＆部分一致検索OK）",
-                    all_skus,
-                    format_func=lambda sk: (
-                        f"{sk}｜{catalog_map[sk]['name'][:28]} "
-                        f"（売¥{get_company_unit_price(catalog_map[sk], cur_company, rank_price_map=rank_price_map)[0]:,} / 原¥{catalog_map[sk]['cost']:,} / "
-                        f"{'別途' if catalog_map[sk].get('stock') is None else '残' + format(catalog_map[sk]['stock'], ',')}）"
-                    ),
-                    key="oem_all_prod_dropdown",
-                )
-            with dd2:
-                sel_add_qty = st.number_input("個数", min_value=1, max_value=500, value=1, step=1, key="oem_all_prod_qty")
-            with dd3:
-                st.write("")
-                if st.button("➕ プルダウンから追加", type="primary", use_container_width=True, key="oem_all_prod_add_btn"):
-                    _add_sku_to_set(active_set, sel_add_sku, sel_add_qty)
-                    st.rerun()
-
-            with st.expander("✨ 仮アイテム（マスタ未登録品）を1行手入力してパズルへ混ぜる", expanded=False):
-                tc1, tc2, tc3, tc4, tc5, tc6 = st.columns([1.8, 1.0, 0.8, 0.8, 0.8, 0.8])
-                with tc1:
-                    t_name = st.text_input("仮商品名", placeholder="例：5年保存パン（缶入）", key="tmp_item_name")
-                with tc2:
-                    t_cat = st.selectbox("カテゴリ", [k for k, *_ in CATEGORIES], format_func=lambda k: CAT_META[k][0], index=4, key="tmp_item_cat")
-                with tc3:
-                    t_cost = st.number_input("仮原価(円)", min_value=1, max_value=50000, value=280, step=10, key="tmp_item_cost")
-                with tc4:
-                    t_sell = st.number_input("仮売価(円)", min_value=1, max_value=80000, value=480, step=10, key="tmp_item_sell")
-                with tc5:
-                    t_exp = st.selectbox("保存目安", [0, 36, 60, 120], index=2, format_func=lambda v: "期限なし" if v == 0 else f"{v // 12}年", key="tmp_item_exp")
-                with tc6:
-                    t_tax = st.selectbox("税率", [8, 10], index=0, format_func=lambda v: f"{v}%", key="tmp_item_tax")
-                if st.button("✨ この仮アイテムをセットへ追加", type="primary", key="tmp_item_add_btn"):
-                    if not t_name.strip():
-                        st.warning("仮商品名を入力してください。")
-                    else:
-                        new_sku = f"TMP-{len(st.session_state['oem_custom_catalog']) + 1:02d}"
-                        st.session_state["oem_custom_catalog"].append({
-                            "sku": new_sku,
-                            "name": t_name.strip(),
-                            "cat": t_cat,
-                            "cost": int(t_cost),
-                            "std_price": int(t_sell),
-                            "stock": None,
-                            "has_expiry": t_exp > 0,
-                            "shelf_life_months": int(t_exp) if t_exp > 0 else None,
-                            "tax_rate": int(t_tax),
-                            "note": "企画試作・新規手配アイテム",
-                            "is_temp": True,
-                            "is_core_oem": True,
-                        })
-                        _add_sku_to_set(active_set, new_sku, 1)
-                        st.rerun()
-
-            # フリー検索BOX ＋ カテゴリ絞り込み ＋ 防災主力のみトグル
-            sf1, sf2, sf3 = st.columns([1.4, 2.0, 0.9])
-            with sf1:
-                free_q = st.text_input(
-                    "🔍 フリー検索BOX（AND検索）",
-                    value="",
-                    placeholder="例：ABO- トイレ ライト 50回...",
-                    key="oem_free_search_box",
-                )
-            with sf2:
-                cat_filter = st.radio(
-                    "カテゴリ絞り込み",
-                    ["all"] + [k for k, *_ in CATEGORIES],
-                    format_func=lambda k: "すべて" if k == "all" else CAT_META[k][0],
-                    horizontal=True,
-                    key="oem_add_cat_radio",
-                )
-            with sf3:
-                st.write("")
-                core_only = st.checkbox(
-                    "⭐ 防災主力のみ",
-                    value=(data_source == "real"),
-                    key="oem_core_only_chk",
-                    help="実データ時は防災・OEM関連商品に絞ってボタンを軽く表示します（検索入力時は全品対象）。",
-                )
-
-            q_tokens = [tok.lower() for tok in free_q.replace("　", " ").split() if tok.strip()]
-            in_qty_map = {x["sku"]: int(x["qty"]) for x in active_set["items"]}
-            show_items = []
-            for it in catalog_all:
-                if cat_filter != "all" and it.get("cat") != cat_filter:
-                    continue
-                if core_only and not q_tokens and not it.get("is_core_oem"):
-                    continue
-                if q_tokens:
-                    hay = f"{it['sku']} {it['name']} {it.get('note', '')} {CAT_META.get(it.get('cat', 'other'), CAT_META['other'])[0]}".lower()
-                    if not all(tok in hay for tok in q_tokens):
-                        continue
-                show_items.append(it)
-
-            max_buttons = 48
-            total_matched = len(show_items)
-            display_items = show_items[:max_buttons]
-            trunc_note = f"（先頭{max_buttons}件を表示中／さらに絞るには検索BOXへ入力）" if total_matched > max_buttons else ""
-            st.caption(f"該当商品：{total_matched:,}件 ／ 全{len(catalog_all):,}品 {trunc_note}")
-            if not display_items:
-                st.warning("検索条件に一致する商品がありません。キーワードを短くするか「⭐ 防災主力のみ」のチェックを外してください。")
-            else:
-                for row_s in range(0, len(display_items), 3):
-                    chunk = display_items[row_s:row_s + 3]
-                    cols = st.columns(3)
-                    for ci, it in enumerate(chunk):
-                        with cols[ci]:
-                            cur_q = in_qty_map.get(it["sku"], 0)
-                            u_sell, p_basis = get_company_unit_price(it, cur_company, rank_price_map=rank_price_map)
-                            badge_q = f"✓({cur_q}) " if cur_q > 0 else "＋ "
-                            lbl = f"{badge_q}{it['name'][:13]} 売¥{u_sell}/原¥{it['cost']}"
-                            stock_help = "別途手配" if it.get("stock") is None else f"フリー在庫 {it['stock']:,}"
-                            if st.button(
-                                lbl,
-                                key=f"add_cat_{active_set['id']}_{it['sku']}",
-                                type="primary" if cur_q > 0 else "secondary",
-                                use_container_width=True,
-                                help=f"{it['sku']} {it['name']}｜{cur_company['name']}売価 ¥{u_sell:,}({p_basis}) / 原価 ¥{it['cost']:,} / 粗利 +¥{u_sell - it['cost']:,} / {stock_help}",
-                            ):
-                                _add_sku_to_set(active_set, it["sku"], 1)
-                                st.rerun()
-
-            st.markdown("---")
-            with st.expander("📋 既存見積画面へ渡す用（1行テキストコピー・社内用）", expanded=False):
-                ship_badge_in = "送料込" if active_set.get("shipping_included", True) else "送料別"
-                comp_txt = f"【{cur_company['name']}】 " if cur_company["id"] != "STD" else ""
-                est_line = f"{comp_txt}{active_set['name']}（全{m['item_kinds']}種・{active_set.get('pack_name', '')}） {m['order_qty']}セット @¥{m['price']:,}（{ship_badge_in}）"
-                st.code(est_line, language="text")
-
-            with st.expander("💾 定番セットとして保存（ローカルJSON永続化・次回も復元）", expanded=False):
-                sc1, sc2, sc3 = st.columns([2.0, 1.4, 1.0])
-                with sc1:
-                    save_nm = st.text_input("新しいセット名", value=f"防災 {m['price']:,}円 カスタム案", key=f"oem_new_save_name_{active_set['id']}_{m['price']}")
-                with sc2:
-                    save_tags = st.multiselect("用途タグ", USAGE_TAGS_ALL, default=active_set.get("tags", ["在宅用"]), key="oem_new_save_tags")
-                with sc3:
-                    st.write("")
-                    if st.button("💾 定番へ追加保存", type="primary", use_container_width=True, key="oem_save_new_btn"):
-                        new_id = f"SET-CUSTOM-{len(st.session_state['oem_sets']) + 1}"
-                        st.session_state["oem_sets"].append({
-                            "id": new_id,
-                            "name": save_nm.strip() or f"防災 {m['price']:,}円セット",
-                            "tags": save_tags or ["在宅用"],
-                            "price": int(m["price"]),
-                            "price_mode": active_set.get("price_mode", "company_stack"),
-                            "price_adjust": int(active_set.get("price_adjust", 0)),
-                            "overhead_markup": bool(active_set.get("overhead_markup", False)),
-                            "shipping_included": bool(active_set.get("shipping_included", True)),
-                            "pack_name": active_set.get("pack_name", "A4ファイル型 備蓄BOX"),
-                            "pack_cost": int(active_set["pack_cost"]),
-                            "labor_cost": int(active_set["labor_cost"]),
-                            "ship_cost": int(active_set["ship_cost"]),
-                            "memo": f"{cur_company['name']} ベースで保存した社内定番セット",
-                            "items": [dict(x) for x in active_set["items"]],
-                        })
-                        st.session_state["oem_active_id"] = new_id
-                        save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                        st.success(f"✅ 「{save_nm}」を定番セットへ追加し、ローカルへ保存しました！")
-                        st.rerun()
-
-                b_sv1, b_sv2 = st.columns(2)
-                with b_sv1:
-                    if st.button("💾 現在の全セット変更をローカルへ上書き保存", use_container_width=True, key="oem_save_all_sets_btn"):
-                        if save_json_safe(sets_json_path, st.session_state["oem_sets"]):
-                            st.success("✅ ローカルへ保存しました。")
-                with b_sv2:
-                    if st.button("♻️ 初期セット一覧へリセット", use_container_width=True, key="oem_reset_sets_btn"):
-                        st.session_state["oem_sets"] = [
-                            {**s, "tags": list(s["tags"]), "items": [dict(x) for x in s["items"]]}
-                            for s in dataset["default_sets"]
-                        ]
-                        st.session_state["oem_active_id"] = st.session_state["oem_sets"][0]["id"]
-                        save_json_safe(sets_json_path, st.session_state["oem_sets"])
-                        st.rerun()
-
-
-    # ==========================================================
-    # 5. ワークスペースB：🧪 部材組み合わせ（防災トイレ等 BOM試算）
-    # ==========================================================
-    def render_parts_bom_workspace():
-        parts_list = st.session_state["oem_parts_master"]
-        parts_map = {p["id"]: p for p in parts_list}
-        bom_plans = st.session_state["oem_bom_plans"]
-
-        # プラン切替ワンタップボタン
-        p_cols = st.columns(min(len(bom_plans), 4))
-        for idx_p, p_obj in enumerate(bom_plans):
-            with p_cols[idx_p % len(p_cols)]:
-                is_cur = (p_obj["id"] == st.session_state["oem_bom_active_id"])
-                pm = calc_bom_metrics(p_obj, parts_map)
-                btn_lbl = (
-                    f"{'▶ ' if is_cur else '🧪 '}¥{pm['sell_price']:,}｜{p_obj['name'][:14]}"
-                    if not is_internal
-                    else f"{'▶ ' if is_cur else '🧪 '}原¥{pm['unit_cost_int']:,}→売¥{pm['sell_price']:,}｜{p_obj['name'][:10]}"
-                )
-                if st.button(
-                    btn_lbl,
-                    key=f"sel_bom_btn_{p_obj['id']}",
-                    type="primary" if is_cur else "secondary",
-                    use_container_width=True,
-                ):
-                    st.session_state["oem_bom_active_id"] = p_obj["id"]
-                    st.rerun()
-
-        plan = _get_active_bom_plan()
-        bm = calc_bom_metrics(plan, parts_map)
-
-        # ---------- 5A. お客様ご提案モード（部材仕入単価・原価・工賃は完全非表示） ----------
-        if not is_internal:
-            bt1, bt2 = st.tabs(["🎁 ご提案仕様詳細", "⚖️ A案・B案・C案 比較"])
-            with bt1:
-                hero_bom = "".join([
-                    '<div style="background:#ffffff; border:2px solid #0f766e; border-radius:12px; padding:14px 16px; margin-bottom:10px; box-shadow:0 2px 6px rgba(15,23,42,0.07);">',
-                    '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">',
-                    '<div>',
-                    '<div style="font-size:12px; font-weight:800; color:#0f766e;">🧪 オリジナルOEM仕様ご提案（ダミー部材試算）</div>',
-                    f'<div style="font-size:18px; font-weight:900; color:#0f172a;">{_html.escape(plan["name"])}</div>',
-                    f'<div style="font-size:12px; color:#475569; margin-top:4px;">{_html.escape(plan.get("memo", ""))}</div>',
-                    '</div>',
-                    '<div style="text-align:right; background:#ecfdf5; border:1px solid #6ee7b7; border-radius:10px; padding:8px 14px;">',
-                    '<div style="font-size:11px; color:#065f46; font-weight:700;">ご提供下代（1個・税別）</div>',
-                    f'<div style="font-size:24px; font-weight:900; color:#047857;">¥{bm["sell_price"]:,}</div>',
-                    f'<div style="font-size:11.5px; color:#065f46; font-weight:700;">1回あたり 約¥{bm["sell_per_use"]:,.1f} ／ {bm["lot_qty"]:,}個合計 ¥{bm["lot_sales_total"]:,}</div>',
-                    '</div>',
-                    '</div>',
-                    '</div>',
-                ])
-                st.markdown(hero_bom, unsafe_allow_html=True)
-
-                # 加工工賃・物流費を除いた仕様のみ表示
+            if m["items_detail"]:
                 pub_rows = [
                     {
                         "No.": i,
-                        "区分": pt["cat_label"],
-                        "採用仕様": pt["name"],
-                        "入数": f"{pt['qty']:,} {pt['unit']}",
-                        "特徴・仕様": pt["spec"],
+                        "カテゴリ": it["cat_label"],
+                        "商品名": it["name"],
+                        "数量": it["qty"],
+                        "特徴・ポイント": clean_public_item_note(it.get("note", "")),
+                        "保存目安": it["shelf_txt"],
                     }
-                    for i, pt in enumerate(
-                        [x for x in bm["parts_detail"] if x["cat"] not in ("labor", "logistics")], 1
-                    )
+                    for i, it in enumerate(m["items_detail"], 1)
                 ]
-                st.dataframe(pd.DataFrame(pub_rows), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(pub_rows), hide_index=True, use_container_width=True)
+            else:
+                st.info("構成品がまだ入っていません。左上の「内容を編集する」から商品を追加してください。")
+            return
 
+        # ---------- 5B. 社内編集モード（1枚の白いKPIバー ＋ 左右2ペイン） ----------
+        # 提案済/成約時の上書き防止ロック注意バナー
+        if pmeta["status"] in ("提案済", "成約"):
+            lb1, lb2 = st.columns([3.0, 1.0], vertical_alignment="center")
+            with lb1:
+                st.markdown(
+                    f'<div style="background:#fffbeb; border:1px solid #fcd34d; border-left:4px solid #d97706; border-radius:8px; '
+                    f'padding:6px 12px; font-size:12px; color:#92400e; margin-bottom:6px;">'
+                    f'この案件は<b>【{_html.escape(pmeta["status"])}】</b>です。提出証跡を保つため、条件変更時は「流用して新規作成」を推奨します。</div>',
+                    unsafe_allow_html=True,
+                )
+            with lb2:
+                if st.button("流用して新規作成", icon=":material/content_copy:", use_container_width=True, key="set_clone_locked_btn"):
+                    cur_rec = next((r for r in st.session_state["oem_proposals"] if r["id"] == st.session_state.get("oem_proposal_id")), None)
+                    if cur_rec:
+                        _open_proposal(cur_rec, as_clone=True)
+                    else:
+                        st.session_state["oem_proposal_id"] = None
+                        st.session_state["oem_proposal_rev"] = 0
+                        st.session_state["oem_proposal_name"] = f"{st.session_state['oem_proposal_name']}（改訂）"
+                        st.session_state["oem_proposal_meta"]["status"] = "作成中"
+                        _bump_proposal_version()
+                    st.rerun()
+
+        # 1枚の白い横長KPIバー（4区画＋目標粗利プログレスバー）
+        allowed_cost = int(round(m["price"] * (1.0 - t_mgn / 100.0)))
+        remain_cost = allowed_cost - m["total_cost"]
+        mgn_ok = m["margin_pct"] >= t_mgn
+        mgn_col = "#047857" if mgn_ok else "#dc2626"
+        prog_w = min(100, max(0, int(round((m["margin_pct"] / max(t_mgn, 1)) * 100)))) if m["price"] > 0 else 0
+        inv_txt = (
+            f"不足{len(m['shortages'])}品（最大{m['max_buildable']:,}）"
+            if m["shortages"]
+            else (f"即納OK（最大{m['max_buildable']:,}）" if m["has_stock_managed_items"] else "別途手配")
+        )
+        inv_col = "#dc2626" if m["shortages"] else "#0f766e"
+        st.markdown(
+            f'<div class="oem-kpi-bar">'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">{plbl}（{"送料込" if m["shipping_included"] else "送料別"}・税込¥{m["price_inc_tax"]:,}）</div>'
+            f'<div style="font-size:21px; font-weight:900; color:#0f172a;">¥{m["price"]:,}</div>'
+            f'<div style="font-size:11px; color:#64748b;">会社積上 ¥{m["company_stacked_price"]:,} ／ {m["tax_note"]}</div></div>'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">1セット粗利 ／ 粗利率（目標{t_mgn}%）</div>'
+            f'<div style="font-size:21px; font-weight:900; color:{mgn_col};">¥{m["profit"]:,} <span style="font-size:14px;">({m["margin_pct"]:.1f}%)</span></div>'
+            f'<div style="height:5px; background:#e2e8f0; border-radius:99px; margin-top:4px;"><div style="height:5px; width:{prog_w}%; background:{mgn_col}; border-radius:99px;"></div></div></div>'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">1セット総原価（残原価枠）</div>'
+            f'<div style="font-size:21px; font-weight:900; color:#0f172a;">¥{m["total_cost"]:,}</div>'
+            f'<div style="font-size:11px; color:{mgn_col}; font-weight:700;">{"あと ¥" + format(remain_cost, ",") + " 追加可" if remain_cost >= 0 else "原価 ¥" + format(abs(remain_cost), ",") + " 超過"}</div></div>'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">{m["order_qty"]:,}セット受注採算 ＆ 在庫</div>'
+            f'<div style="font-size:17px; font-weight:900; color:#0f172a;">売上¥{m["order_sales_total"]:,} ／ 粗利¥{m["order_profit_total"]:,}</div>'
+            f'<div style="font-size:11px; color:{inv_col}; font-weight:700;">{inv_txt}</div></div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        # 左右2ペイン（左44% 商品棚 ／ 右56% カート＆提案仕上げ）
+        pane_l, pane_r = st.columns([4.4, 5.6], gap="medium")
+
+        # ==================== 左ペイン：商品を選ぶ棚 ====================
+        with pane_l:
+            st.markdown(
+                f'<div style="font-size:12px; color:#475569; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:6px 10px; margin-bottom:6px;">'
+                f'<b>{_html.escape(cur_co["name"])}</b>（{_html.escape(cur_co["rank"])}）｜ {_html.escape(cur_co["memo"])}</div>',
+                unsafe_allow_html=True,
+            )
+            lt_shelf, lt_nat = st.tabs(["商品棚から選ぶ", "言葉・入札仕様チェック"])
+
+            with lt_shelf:
+                s1, s2 = st.columns([2.2, 1.0])
+                with s1:
+                    q_shelf = st.text_input(
+                        "検索",
+                        placeholder="品番・商品名・JANで全社横断検索（例：ABO-3500、トイレ）",
+                        label_visibility="collapsed",
+                        key="shelf_search_in",
+                    )
+                with s2:
+                    cat_s = st.selectbox(
+                        "カテゴリ",
+                        ["all"] + [k for k, *_ in CATEGORIES],
+                        format_func=lambda k: "全カテゴリ" if k == "all" else CAT_META[k][0],
+                        label_visibility="collapsed",
+                        key="shelf_cat_sel",
+                    )
+
+                f1, f2, f3 = st.columns([1.15, 1.0, 0.95])
+                with f1:
+                    only_budget_fit = st.checkbox(
+                        f"残原価枠内(¥{max(0, remain_cost):,}以下)",
+                        value=False,
+                        key="shelf_remain_chk",
+                    )
+                with f2:
+                    only_sp = st.checkbox(
+                        f"★特値のみ({len(cur_co.get('special_prices', {}))})",
+                        value=False,
+                        disabled=(len(cur_co.get("special_prices", {})) == 0),
+                        key="shelf_sp_chk",
+                    )
+                with f3:
+                    with st.popover("仮商品を追加", icon=":material/add_box:", use_container_width=True):
+                        tnm = st.text_input("仮商品名", placeholder="例：5年保存パン", key="pop_tmp_nm")
+                        tcat = st.selectbox("カテゴリ", [k for k, *_ in CATEGORIES], format_func=lambda k: CAT_META[k][0], index=4, key="pop_tmp_cat")
+                        tc_c1, tc_c2 = st.columns(2)
+                        with tc_c1:
+                            tcost = st.number_input("仮原価(円)", min_value=1, max_value=50000, value=280, step=10, key="pop_tmp_cost")
+                        with tc_c2:
+                            tsell = st.number_input("仮売価(円)", min_value=1, max_value=80000, value=480, step=10, key="pop_tmp_sell")
+                        ttax = st.radio("税率", [8, 10], horizontal=True, format_func=lambda v: f"{v}%", key="pop_tmp_tax")
+                        if st.button("仮商品をカートへ追加", type="primary", use_container_width=True, key="pop_tmp_add"):
+                            if tnm.strip():
+                                nsku = f"TMP-{len(st.session_state['oem_custom_catalog']) + 1:02d}"
+                                st.session_state["oem_custom_catalog"].append({
+                                    "sku": nsku, "name": tnm.strip(), "cat": tcat,
+                                    "cost": int(tcost), "std_price": int(tsell), "stock": None,
+                                    "has_expiry": (tcat == "food"), "shelf_life_months": 60 if tcat == "food" else None,
+                                    "tax_rate": int(ttax), "note": "企画試作・新規手配",
+                                    "is_temp": True, "is_core_oem": True,
+                                })
+                                st.session_state["_oem_pcache_sig"] = None
+                                _add_sku_to_set(active_set, nsku, 1)
+                                st.rerun(scope="fragment")
+
+                # 衛生・防寒カテゴリ選択時のみ試験要件チップを表示（needs_recheck=False＆社外OK統一）
+                ev_ok_skus_by_field = {}
+                for e_raw in st.session_state["oem_spec_evidence"]:
+                    en = normalize_evidence_rec(e_raw)
+                    if en["judge"] == "◎" and en["external_share_ok"] and not en["needs_recheck"]:
+                        for tsk in en["target_skus"]:
+                            ev_ok_skus_by_field.setdefault(en["field_key"], set()).add(tsk)
+                sel_ev_fk = None
+                if cat_s == "hygiene":
+                    sel_ev_fk = st.segmented_control(
+                        "試験要件", ["antibacterial", "deodorant", "odor_test"],
+                        format_func=lambda k: {"antibacterial": "抗菌試験◎", "deodorant": "消臭試験◎", "odor_test": "臭気透過◎"}[k],
+                        label_visibility="collapsed", key="shelf_ev_hyg",
+                    )
+                elif cat_s == "warmth":
+                    sel_ev_fk = st.segmented_control(
+                        "試験要件", ["load_kg", "flame_insul", "quietness"],
+                        format_func=lambda k: {"load_kg": "耐荷重◎", "flame_insul": "防炎断熱◎", "quietness": "静音性◎"}[k],
+                        label_visibility="collapsed", key="shelf_ev_wm",
+                    )
+
+                # 高速フィルタ（初期表示は主力＆在庫あり確定上位45品、検索時は全1,696品から上位40件）
+                q_toks = [t for t in re.split(r"[\s\u3000]+", str(q_shelf or "").strip().lower()) if t]
+                sp_set = set(cur_co.get("special_prices", {}).keys())
+                in_cart_map = {x["sku"]: int(x["qty"]) for x in active_set["items"]}
+                ev_req_set = ev_ok_skus_by_field.get(sel_ev_fk, set()) if sel_ev_fk else None
+
+                shelf_rows = []
+                limit_n = 40 if q_toks else 45
+                for it in catalog_all:
+                    sk = it["sku"]
+                    if cat_s != "all" and it.get("cat") != cat_s:
+                        continue
+                    if only_sp and sk not in sp_set:
+                        continue
+                    if ev_req_set is not None and sk not in ev_req_set:
+                        continue
+                    if only_budget_fit and int(it.get("cost", 0)) > max(0, remain_cost):
+                        continue
+                    if q_toks:
+                        hay = search_index.get(sk, "")
+                        if not all(t in hay for t in q_toks):
+                            continue
+                    elif not only_sp and cat_s == "all" and data_source == "real":
+                        if not it.get("is_core_oem") or it.get("price_unconfirmed") or (it.get("stock") is not None and it["stock"] <= 0):
+                            continue
+
+                    u_sell, p_basis = price_cache.get(sk, (int(it.get("std_price", 0)), "標準"))
+                    in_q = in_cart_map.get(sk, 0)
+                    nm_disp = f"[入{in_q}] {it['name']}" if in_q > 0 else it["name"]
+                    if it.get("cost_unconfirmed") or it.get("price_unconfirmed"):
+                        nm_disp = f"⚠️ {nm_disp}"
+                    shelf_rows.append({
+                        "選択": False,
+                        "個数": 1,
+                        "品番": sk,
+                        "商品名": nm_disp[:28],
+                        "売価": u_sell,
+                        "区分": p_basis,
+                        "原価": int(it.get("cost", 0)),
+                        "在庫": "-" if it.get("stock") is None else f"{it['stock']:,}",
+                    })
+                    if len(shelf_rows) >= limit_n:
+                        break
+
+                st.caption(f"表示中：{len(shelf_rows)}件（全{len(catalog_all):,}品から検索・複数チェックで一括追加）")
+                with st.form(f"shelf_batch_form_{st.session_state['oem_cart_ver']}", border=False):
+                    if shelf_rows:
+                        ed_shelf = st.data_editor(
+                            pd.DataFrame(shelf_rows),
+                            disabled=["品番", "商品名", "売価", "区分", "原価", "在庫"],
+                            column_config={
+                                "選択": st.column_config.CheckboxColumn("選択", width="small"),
+                                "個数": st.column_config.NumberColumn("数", min_value=1, max_value=99, step=1, width="small"),
+                                "売価": st.column_config.NumberColumn("売価", format="¥%d"),
+                                "原価": st.column_config.NumberColumn("原価", format="¥%d"),
+                            },
+                            hide_index=True,
+                            use_container_width=True,
+                            height=380,
+                            key=f"shelf_ed_{st.session_state['oem_cart_ver']}_{cat_s}_{only_sp}_{only_budget_fit}_{len(q_toks)}",
+                        )
+                    else:
+                        ed_shelf = pd.DataFrame()
+                        st.info("該当する商品がありません。条件を緩めて再検索してください。")
+                    add_batch = st.form_submit_button("チェックした商品をまとめて追加", type="primary", use_container_width=True)
+                    if add_batch and not ed_shelf.empty:
+                        picked_df = ed_shelf[ed_shelf["選択"] == True]  # noqa: E712
+                        if not picked_df.empty:
+                            for _, rr in picked_df.iterrows():
+                                _add_sku_to_set(active_set, str(rr["品番"]), int(rr["個数"] or 1))
+                            st.rerun(scope="fragment")
+
+            with lt_nat:
+                st.caption("① 依頼文・品番リストから一発セット、または ② 入札仕様書メールから試験DB照合ができます。")
+                with st.form("nat_tender_form", border=False):
+                    nt_txt = st.text_area(
+                        "文章・仕様書を入力",
+                        placeholder="例：予算4000円 200セット ABO-3500 1個、トイレ、ライト\nまたは入札仕様：抗菌試験・消臭試験あり、エアマット耐荷重150kg以上",
+                        height=105,
+                        label_visibility="collapsed",
+                        key="nat_tender_txt",
+                    )
+                    nt1, nt2, nt3 = st.columns(3)
+                    with nt1:
+                        b_nat_add = st.form_submit_button("セットへ追加", type="primary", use_container_width=True)
+                    with nt2:
+                        b_nat_new = st.form_submit_button("別案(B案)で作成", use_container_width=True)
+                    with nt3:
+                        b_tender = st.form_submit_button("入札要件照合", use_container_width=True)
+
+                if b_nat_add or b_nat_new:
+                    if str(nt_txt or "").strip():
+                        pres = parse_oem_set_natural_text(nt_txt, catalog_all, companies_list)
+                        if pres["order_qty"]:
+                            st.session_state["oem_order_qty"] = int(pres["order_qty"])
+                        if pres["company_id"]:
+                            st.session_state["oem_company_id"] = pres["company_id"]
+                        tgt_s = active_set
+                        if b_nat_new:
+                            tgt_s = make_duplicated_set_plan(active_set, st.session_state["oem_sets"])
+                            tgt_s["items"] = []
+                            st.session_state["oem_sets"].append(tgt_s)
+                            st.session_state["oem_active_id"] = tgt_s["id"]
+                        if pres["budget"]:
+                            tgt_s["price_mode"] = "fixed_budget"
+                            tgt_s["price"] = int(pres["budget"])
+                        for it_p in pres["items"]:
+                            _add_sku_to_set(tgt_s, it_p["sku"], it_p["qty"])
+                        st.session_state["_oem_nat_v_choices"] = pres["variant_choices"]
+                        st.session_state["_oem_nat_target_sid"] = tgt_s["id"]
+                        if pres["items"] or pres["budget"] or pres["order_qty"] or pres["company_id"] or pres["variant_choices"]:
+                            st.rerun(scope="fragment")
+                        else:
+                            st.warning("一致する商品・予算が見つかりませんでした。")
+
+                if st.session_state.get("_oem_nat_v_choices"):
+                    st.caption("複数候補が見つかりました（チェックして追加）")
+                    picked_vs = []
+                    for vi, vc in enumerate(st.session_state["_oem_nat_v_choices"][:4]):
+                        st.markdown(f"**「{vc['base_code']}」の候補**")
+                        for sk_c in vc["candidates"][:6]:
+                            ci_obj = catalog_map.get(sk_c, {})
+                            us, _ = price_cache.get(sk_c, (0, ""))
+                            if st.checkbox(f"{sk_c}｜{ci_obj.get('name', sk_c)[:18]} (売¥{us:,}/原¥{ci_obj.get('cost', 0):,})", key=f"nvchk_{vi}_{sk_c}"):
+                                picked_vs.append((sk_c, max(1, int(vc.get("qty") or 1))))
+                    if st.button("選択候補を追加", type="primary", key="nvchk_apply"):
+                        ts = next((s for s in st.session_state["oem_sets"] if s["id"] == st.session_state.get("_oem_nat_target_sid")), active_set)
+                        for sk_a, qa in picked_vs:
+                            _add_sku_to_set(ts, sk_a, qa)
+                        st.session_state["_oem_nat_v_choices"] = []
+                        st.rerun(scope="fragment")
+
+                if b_tender and str(nt_txt or "").strip():
+                    st.session_state["_oem_tender_res"] = match_tender_requirements(
+                        nt_txt, catalog_all, st.session_state["oem_spec_evidence"]
+                    )
+
+                tres = st.session_state.get("_oem_tender_res")
+                if tres:
+                    st.markdown(f"**検出要件**：" + " / ".join(fl for _, fl, _ in tres["detected"]))
+                    if tres["rows"]:
+                        t_df_rows = []
+                        for r in tres["rows"]:
+                            rd = {"品番": r["sku"], "商品名": r["name"][:22], "適合": f"{r['ok_cnt']}/{r['req_cnt']}", **r["cells"]}
+                            t_df_rows.append(rd)
+                        st.dataframe(pd.DataFrame(t_df_rows), hide_index=True, use_container_width=True)
+                    else:
+                        st.info("仕様・試験DBに該当カテゴリの登録データがまだありません。「仕様・試験DB」タブから1件登録すると即照合できます。")
+                    if tres["alt_suggestions"]:
+                        st.info("💡 代替提案ガイド\n" + "\n".join(tres["alt_suggestions"]))
+                    if tres["ask_msg"]:
+                        st.caption("未確認（？）のみ社内確認メッセージ（コピー用）")
+                        st.code(tres["ask_msg"], language="text")
+
+        # ==================== 右ペイン：作成中のセット・カート ====================
+        with pane_r:
+            # 案切替バー ＋ 「＋ 新規案」ポップオーバー ＋ 見比べモーダル
+            rc1, rc2, rc3 = st.columns([2.4, 0.95, 0.95], vertical_alignment="center")
+            with rc1:
+                set_ids = [s["id"] for s in st.session_state["oem_sets"]]
+                set_lbl_map = {
+                    ps["id"]: f"{'★' if ps.get('is_recommended') else ''}{ps['name'][:11]} ¥{pm['price']:,}"
+                    for ps, pm in all_metrics
+                }
+                picked_sid = st.segmented_control(
+                    "編集案",
+                    set_ids,
+                    default=active_set["id"],
+                    format_func=lambda sid: set_lbl_map.get(sid, sid),
+                    label_visibility="collapsed",
+                    key="cart_set_seg",
+                )
+                if picked_sid is not None and picked_sid != active_set["id"]:
+                    st.session_state["oem_active_id"] = picked_sid
+                    st.rerun(scope="fragment")
+            with rc2:
+                with st.popover("＋ 新規案", use_container_width=True):
+                    if st.button("今の案を複製（B案等）", icon=":material/content_copy:", type="primary", use_container_width=True, key="pop_dup_set"):
+                        ds_new = make_duplicated_set_plan(active_set, st.session_state["oem_sets"])
+                        ds_new["is_recommended"] = False
+                        st.session_state["oem_sets"].append(ds_new)
+                        st.session_state["oem_active_id"] = ds_new["id"]
+                        st.rerun(scope="fragment")
+                    if st.button("白紙から新規案を追加", icon=":material/add:", use_container_width=True, key="pop_blank_set"):
+                        bs_new = make_duplicated_set_plan({**active_set, "name": "新規OEMセット", "items": []}, st.session_state["oem_sets"])
+                        bs_new["is_recommended"] = False
+                        st.session_state["oem_sets"].append(bs_new)
+                        st.session_state["oem_active_id"] = bs_new["id"]
+                        st.rerun(scope="fragment")
+                    if st.session_state["oem_templates"]:
+                        st.caption("社内定番テンプレから追加")
+                        for ti, tpl in enumerate(st.session_state["oem_templates"][:5]):
+                            if st.button(f"定番：{tpl['name'][:16]}", key=f"pop_tpl_add_{ti}", use_container_width=True):
+                                ts_new = make_duplicated_set_plan(tpl, st.session_state["oem_sets"])
+                                ts_new["is_recommended"] = False
+                                st.session_state["oem_sets"].append(ts_new)
+                                st.session_state["oem_active_id"] = ts_new["id"]
+                                st.rerun(scope="fragment")
+            with rc3:
+                if st.button(f"見比べる({len(all_metrics)})", icon=":material/compare:", use_container_width=True, key="cart_open_cmp"):
+                    open_set_compare_modal()
+
+            # 案名 ＋ 「価格・包材・送料」ポップオーバー ＋ 削除
+            pver = int(st.session_state["oem_prop_ver"])
+            cn1, cn2, cn3 = st.columns([2.2, 1.25, 0.45], vertical_alignment="center")
+            with cn1:
+                ed_sn = st.text_input(
+                    "案名",
+                    value=active_set["name"],
+                    label_visibility="collapsed",
+                    key=f"cart_set_nm_{active_set['id']}_{pver}",
+                )
+                if ed_sn.strip() and ed_sn.strip() != active_set["name"]:
+                    active_set["name"] = ed_sn.strip()
+            with cn2:
+                with st.popover("価格・包材・送料", icon=":material/tune:", use_container_width=True):
+                    pm_sel = st.radio(
+                        "販売金額の決め方", ["company_stack", "fixed_budget"],
+                        index=0 if active_set.get("price_mode", "company_stack") == "company_stack" else 1,
+                        format_func=lambda v: "会社単価積上" if v == "company_stack" else "先方予算固定",
+                        horizontal=True,
+                        key=f"ed_pm_{active_set['id']}_{pver}",
+                    )
+                    if pm_sel != active_set.get("price_mode"):
+                        active_set["price_mode"] = pm_sel
+                        st.rerun(scope="fragment")
+
+                    pp1, pp2 = st.columns(2)
+                    with pp1:
+                        if pm_sel == "company_stack":
+                            active_set["price_adjust"] = int(st.number_input("±値引/調整(円)", min_value=-50000, max_value=50000, value=int(active_set.get("price_adjust", 0)), step=50, key=f"ed_adj_{active_set['id']}_{pver}"))
+                            oh_v = st.checkbox("諸掛にも利益を乗せる", value=bool(active_set.get("overhead_markup", False)), key=f"ed_oh_{active_set['id']}_{pver}")
+                            if oh_v != bool(active_set.get("overhead_markup", False)):
+                                active_set["overhead_markup"] = oh_v
+                                st.rerun(scope="fragment")
+                        else:
+                            active_set["price"] = int(st.number_input("固定予算(円)", min_value=100, max_value=100000, value=max(100, int(active_set.get("price", 3000))), step=100, key=f"ed_bp_{active_set['id']}_{pver}"))
+                    with pp2:
+                        st.session_state["oem_target_mgn"] = int(st.number_input("目標粗利(%)", min_value=5, max_value=70, value=int(st.session_state["oem_target_mgn"]), step=5, key="oem_tmgn_in"))
+                        st.session_state["oem_order_qty"] = int(st.number_input("希望セット数", min_value=1, max_value=100000, value=int(st.session_state["oem_order_qty"]), step=10, key="oem_oq_in"))
+
+                    # Popover内バグ回避：送料込チェックを送料入力より上に配置
+                    ship_inc_v = st.checkbox("送料込で提案", value=bool(active_set.get("shipping_included", True)), key=f"ed_ship_inc_{active_set['id']}_{pver}")
+                    if ship_inc_v != bool(active_set.get("shipping_included", True)):
+                        active_set["shipping_included"] = ship_inc_v
+                        st.rerun(scope="fragment")
+
+                    pk_c1, pk_c2, pk_c3 = st.columns(3)
+                    with pk_c1:
+                        active_set["pack_cost"] = int(st.number_input("包材(円)", min_value=0, max_value=10000, value=int(active_set.get("pack_cost", 0)), step=10, key=f"ed_pack_{active_set['id']}_{pver}"))
+                    with pk_c2:
+                        active_set["labor_cost"] = int(st.number_input("工賃(円)", min_value=0, max_value=5000, value=int(active_set.get("labor_cost", 0)), step=10, key=f"ed_labor_{active_set['id']}_{pver}"))
+                    with pk_c3:
+                        active_set["ship_cost"] = int(st.number_input("送料(円)", min_value=0, max_value=5000, value=int(active_set.get("ship_cost", 0)), step=50, disabled=not ship_inc_v, key=f"ed_ship_{active_set['id']}_{pver}"))
+
+                    st.caption("包材プリセット（1クリック反映）")
+                    p_bcols = st.columns(2)
+                    for pi, (pnm, pcst) in enumerate(PACKAGING_PRESETS):
+                        with p_bcols[pi % 2]:
+                            if st.button(f"{pnm[:9]} ¥{pcst}", key=f"pk_set_{active_set['id']}_{pi}", use_container_width=True):
+                                active_set["pack_name"] = pnm
+                                active_set["pack_cost"] = int(pcst)
+                                st.session_state.pop(f"ed_pack_{active_set['id']}_{pver}", None)
+                                st.rerun(scope="fragment")
+            with cn3:
+                if len(st.session_state["oem_sets"]) > 1:
+                    if st.button("削除", icon=":material/delete:", use_container_width=True, key=f"del_set_{active_set['id']}", help="この案を削除"):
+                        st.session_state["oem_sets"] = [s for s in st.session_state["oem_sets"] if s["id"] != active_set["id"]]
+                        st.session_state["oem_active_id"] = st.session_state["oem_sets"][0]["id"]
+                        st.rerun(scope="fragment")
+
+            # 未確定単価・原価0アラート
+            if m["unconfirmed_items"]:
+                w_txt = "、".join(u["sku"] for u in m["unconfirmed_items"][:5])
+                st.warning(f"⚠️ 原価または単価が未確定の商品あり：{w_txt}")
+
+            # 防災5アイコン（主役のみ絵文字許可）
+            st.markdown(render_balance_pills_html(m["covered_cats"]), unsafe_allow_html=True)
+
+            # 右カート本体：st.data_editor で数量直接編集（0で自動削除）
+            if m["items_detail"]:
+                cart_rows = [
+                    {
+                        "品番": it["sku"],
+                        "商品名": it["name"][:24],
+                        "数量": int(it["qty"]),
+                        "売価": int(it["unit_sell"]),
+                        "区分": it["price_basis"],
+                        "小計": int(it["sub_sell"]),
+                        "原価計": int(it["sub_cost"]),
+                        "粗利": int(it["sub_profit"]),
+                        "在庫": "-" if it.get("stock") is None else f"{it['stock']:,}",
+                    }
+                    for it in m["items_detail"]
+                ]
+                ed_cart = st.data_editor(
+                    pd.DataFrame(cart_rows),
+                    disabled=["品番", "商品名", "売価", "区分", "小計", "原価計", "粗利", "在庫"],
+                    column_config={
+                        "数量": st.column_config.NumberColumn("数量(0削除)", min_value=0, max_value=999, step=1),
+                        "売価": st.column_config.NumberColumn("売価", format="¥%d"),
+                        "小計": st.column_config.NumberColumn("小計", format="¥%d"),
+                        "原価計": st.column_config.NumberColumn("原価計", format="¥%d"),
+                        "粗利": st.column_config.NumberColumn("粗利", format="¥%d"),
+                    },
+                    hide_index=True,
+                    use_container_width=True,
+                    height=290,
+                    key=f"cart_ed_{active_set['id']}_{st.session_state['oem_cart_ver']}",
+                )
+                # 数量変更・0削除の即時同期
+                new_items_list = []
+                cart_changed = False
+                orig_by_sku = {x["sku"]: int(x["qty"]) for x in active_set["items"]}
+                for _, cr in ed_cart.iterrows():
+                    sk_c = str(cr["品番"])
+                    nq = max(0, int(cr["数量"] or 0))
+                    if nq != orig_by_sku.get(sk_c, 0):
+                        cart_changed = True
+                    if nq > 0:
+                        new_items_list.append({"sku": sk_c, "qty": nq})
+                if cart_changed:
+                    active_set["items"] = new_items_list
+                    st.session_state["oem_cart_ver"] += 1
+                    st.rerun(scope="fragment")
+            else:
+                st.info("まだ商品が入っていません。左の商品棚でチェックを入れて「まとめて追加」してください。")
+
+            # カート直下：1行仕上げバー（★イチオシ案 ＋ お客様向けひとことコメント）
+            fn1, fn2 = st.columns([0.85, 2.35], vertical_alignment="center")
+            with fn1:
+                rec_v = st.checkbox("★ イチオシ案", value=bool(active_set.get("is_recommended", False)), key=f"ed_rec_{active_set['id']}_{pver}")
+                if rec_v != bool(active_set.get("is_recommended", False)):
+                    _set_recommended_exclusive(st.session_state["oem_sets"], active_set["id"], rec_v)
+                    st.rerun(scope="fragment")
+            with fn2:
+                active_set["memo"] = st.text_input(
+                    "お客様向けひとこと提案コメント",
+                    value=str(active_set.get("memo", "")),
+                    placeholder="例：デスク書庫に収まる定番モデル。5年後更新も最小コスト。",
+                    label_visibility="collapsed",
+                    key=f"ed_memo_{active_set['id']}_{pver}",
+                )
+
+            # 右ペイン下部：視線の終着点（案件を保存 → 提案プレビューを確認 → ⋯メニュー）
+            ft1, ft2, ft3, ft4 = st.columns([1.2, 1.35, 1.0, 0.55])
+            with ft1:
+                is_dirty = _is_proposal_dirty()
+                if st.button(
+                    "案件を保存" if is_dirty else "保存済み ✓",
+                    icon=":material/save:",
+                    type="primary" if is_dirty else "secondary",
+                    use_container_width=True,
+                    key="cart_save_prop_btn",
+                ):
+                    ok_sv, st_sv = _save_active_proposal()
+                    if ok_sv:
+                        st.session_state["oem_toast_msg"] = f"案件「{st.session_state['oem_proposal_name']}」を保存しました（rev.{st.session_state['oem_proposal_rev']}）"
+                    st.rerun()
+            with ft2:
+                if st.button("提案プレビューを確認 →", icon=":material/visibility:", use_container_width=True, key="cart_go_preview_btn"):
+                    st.session_state["oem_internal_mode"] = False
+                    st.rerun()
+            with ft3:
+                # 遅延2ステップ「提出一式ZIP」（A4提案書HTML＋Excel＋社外提出OK試験書）
+                with st.popover("提出ZIP・添付", icon=":material/folder_zip:", use_container_width=True):
+                    ev_all_inc = collect_plan_evidences(m["items_detail"], st.session_state["oem_spec_evidence"], include_unknown=True, only_shareable=False)
+                    ev_share_ok = collect_plan_evidences(m["items_detail"], st.session_state["oem_spec_evidence"], include_unknown=False, only_shareable=True)
+                    ev_blocked = [e for e in ev_all_inc if e["judge"] == "◎" and (not e["external_share_ok"] or e["needs_recheck"])]
+                    st.caption(f"社外提出OK試験書：{len(ev_share_ok)}件")
+                    if ev_blocked:
+                        st.error(f"誤流出防止で除外：{len(ev_blocked)}件（社内確認専用または要再確認）")
+                    if st.button("提出一式ZIPを生成", type="primary", use_container_width=True, key="gen_sub_zip_btn"):
+                        a4_b = build_a4_proposal_html(
+                            {**pmeta, "proposal_name": st.session_state.get("oem_proposal_name", "")},
+                            all_metrics, cur_co, evidence_list=st.session_state["oem_spec_evidence"],
+                        ).encode("utf-8")
+                        xl_b = (
+                            build_multi_plan_excel_bytes(all_metrics, cur_co, catalog_map, channel=ch, evidence_list=st.session_state["oem_spec_evidence"])
+                            if len(all_metrics) >= 2
+                            else build_client_proposal_excel_bytes(active_set, m, cur_co, channel=ch, evidence_list=st.session_state["oem_spec_evidence"])
+                        )
+                        xl_nm = f"OEM提案書_{sanitize_fname_token(st.session_state['oem_proposal_name'])}.xlsx"
+                        zbytes = build_submission_zip_bytes(
+                            st.session_state["oem_proposal_name"], a4_b, xl_b, xl_nm, ev_share_ok,
+                            evidence_dir=evidence_files_dir,
+                        )
+                        st.session_state["_oem_ready_zip"] = zbytes
+                    if st.session_state.get("_oem_ready_zip"):
+                        z_mb = len(st.session_state["_oem_ready_zip"]) / (1024 * 1024)
+                        if z_mb > 15.0:
+                            st.warning(f"ZIPサイズが {z_mb:.1f}MB（15MB超）です。Googleドライブ共有リンクで送付してください。")
+                        st.download_button(
+                            f"提出一式ZIPをダウンロード ({z_mb:.2f}MB)",
+                            data=st.session_state["_oem_ready_zip"],
+                            file_name=f"提出一式_{sanitize_fname_token(st.session_state['oem_proposal_name'])}_{datetime.now().strftime('%Y%m%d')}.zip",
+                            mime="application/zip",
+                            use_container_width=True,
+                        )
+            with ft4:
+                with st.popover("⋯", use_container_width=True):
+                    if st.button("安い順（松竹梅）に並替", use_container_width=True, key="more_sort_price"):
+                        st.session_state["oem_sets"].sort(
+                            key=lambda s: calc_set_metrics_pro(s, cur_co, catalog_map, target_margin=t_mgn, order_qty=o_qty, price_cache=price_cache)["price"]
+                        )
+                        st.rerun(scope="fragment")
+                    if st.button("この1案を社内定番へ登録", use_container_width=True, key="more_reg_tpl"):
+                        st.session_state["oem_templates"].append(json.loads(json.dumps(active_set, ensure_ascii=False)))
+                        save_json_safe(templates_json_path, st.session_state["oem_templates"])
+                        st.session_state["oem_toast_msg"] = "社内定番テンプレへ登録しました"
+                        st.rerun()
+                    st.caption("既存見積画面用 1行コピー")
+                    st.code(f"【{cur_co['name']}】{active_set['name']}（全{m['item_kinds']}種） {m['order_qty']}セット @¥{m['price']:,}", language="text")
+
+    # ==========================================================
+    # 6. ワークスペースB：部材組み合わせ（BOM・@st.fragment 2ペイン統一）
+    # ==========================================================
+    @st.fragment
+    def render_bom_cockpit_fragment():
+        parts_list = st.session_state["oem_parts_master"]
+        parts_map = {p["id"]: p for p in parts_list}
+        boms = st.session_state["oem_bom_plans"]
+        plan = _get_active_bom()
+        bm = calc_bom_metrics(plan, parts_map)
+        all_bms = [(po, calc_bom_metrics(po, parts_map)) for po in boms]
+
+        if not is_internal:
+            b1, b2, b3, b4 = st.columns([1.0, 1.0, 1.2, 1.0])
+            with b1:
+                if st.button("内容を編集する", icon=":material/edit:", use_container_width=True, key="pub_bom_back_edit"):
+                    st.session_state["oem_internal_mode"] = True
+                    st.rerun()
+            with b2:
+                if st.button(f"{len(all_bms)}案を見比べる", icon=":material/compare:", use_container_width=True, key="pub_bom_cmp_btn"):
+                    open_bom_compare_modal()
+            with b3:
+                xl_b = build_multi_bom_excel_bytes(all_bms, active_company) if len(all_bms) >= 2 else build_bom_client_excel_bytes(plan, bm, active_company["name"] if active_company["id"] != "STD" else "")
                 st.download_button(
-                    "📥 OEM仕様ご提案書Excelを保存",
-                    data=build_bom_client_excel_bytes(plan, bm, active_company["name"] if active_company["id"] != "STD" else ""),
-                    file_name=f"OEM部材仕様書_{plan['name']}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    f"全{len(all_bms)}案 仕様Excel" if len(all_bms) >= 2 else "仕様ご提案書Excel",
+                    data=xl_b,
+                    file_name=f"OEM部材仕様書_{sanitize_fname_token(plan['name'])}_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    icon=":material/download:",
                     type="primary",
                     use_container_width=True,
                 )
+            with b4:
+                with st.popover("フォローメール", icon=":material/mail:", use_container_width=True):
+                    btone = st.radio("トーン", ["formal", "followup"], format_func=lambda v: "丁寧な初回提案" if v == "formal" else "商談お礼", horizontal=True, key="pub_bom_mail_tone")
+                    bsub, bbody = build_bom_followup_email(all_bms, active_company, tone=btone)
+                    st.code(bsub, language="text")
+                    st.code(bbody, language="text")
 
-            with bt2:
-                st.caption("凝固剤・袋・化粧箱の組み合わせ違いによる仕様と下代の比較（仕入単価・原価は非表示）")
-                pub_bom_metrics = [(po, calc_bom_metrics(po, parts_map)) for po in bom_plans]
-                base_pub_sp = pub_bom_metrics[0][1]["sell_price"] if pub_bom_metrics else 0
-                comp_cards = st.columns(min(len(bom_plans), 4))
-                rows_cmp = []
-                for ci, (po, pm) in enumerate(pub_bom_metrics):
-                    dp_b = pm["sell_price"] - base_pub_sp
-                    d_pill = (
-                        '<span style="font-size:11px; background:#eff6ff; color:#1d4ed8; padding:2px 7px; border-radius:999px; font-weight:700;">基準案</span>'
-                        if ci == 0
-                        else f'<span style="font-size:11px; background:{"#fef2f2" if dp_b > 0 else "#f0fdf4"}; color:{"#b91c1c" if dp_b > 0 else "#15803d"}; padding:2px 7px; border-radius:999px; font-weight:700;">基準比 {"+" if dp_b > 0 else ""}¥{dp_b:,}</span>'
-                    )
-                    with comp_cards[ci % len(comp_cards)]:
-                        st.markdown(
-                            f'<div style="background:#ffffff; border:2px solid {"#0f766e" if po["id"] == plan["id"] else "#cbd5e1"}; '
-                            f'border-radius:10px; padding:10px 12px; margin-bottom:8px;">'
-                            f'<div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">'
-                            f'<span style="font-size:13px; font-weight:800; color:#0f172a;">{_html.escape(po["name"])}</span>'
-                            f'{d_pill}</div>'
-                            f'<div style="font-size:22px; font-weight:900; color:#047857; margin:4px 0;">¥{pm["sell_price"]:,}</div>'
-                            f'<div style="font-size:11.5px; color:#475569;">{pm["use_count"]}回分（1回あたり 約¥{pm["sell_per_use"]:,.1f}）</div>'
-                            f'<div style="font-size:11.5px; color:#475569;">想定{pm["lot_qty"]:,}個 合計 ¥{pm["lot_sales_total"]:,}</div>'
-                            f'</div>',
-                            unsafe_allow_html=True,
-                        )
-                    pub_map = {x["cat"]: f"{x['name']} ×{x['qty']}" for x in pm["parts_detail"] if x["cat"] not in ("labor", "logistics")}
-                    rows_cmp.append({
-                        "案": po["name"],
-                        "回数": f"{pm['use_count']}回",
-                        "ご提供下代": f"¥{pm['sell_price']:,}",
-                        "1回あたり": f"¥{pm['sell_per_use']:,.1f}",
-                        "凝固剤": pub_map.get("coagulant", "—"),
-                        "処理袋": pub_map.get("bag", "—"),
-                        "防臭袋": pub_map.get("odor_bag", "—"),
-                        "化粧箱": pub_map.get("box", "—"),
-                    })
-                st.dataframe(pd.DataFrame(rows_cmp), use_container_width=True, hide_index=True)
+            pcols = st.columns(min(len(all_bms), 4))
+            for i_b, (po, pm) in enumerate(all_bms):
+                with pcols[i_b % len(pcols)]:
+                    if st.button(f"¥{pm['sell_price']:,}｜{po['name'][:14]}", key=f"pub_sel_bom_{po['id']}", type="primary" if po["id"] == plan["id"] else "secondary", use_container_width=True):
+                        st.session_state["oem_bom_active_id"] = po["id"]
+                        st.rerun(scope="fragment")
+
+            st.markdown(
+                f'<div style="background:#fff; border:1px solid #cbd5e1; border-top:3px solid #0f766e; border-radius:10px; padding:14px 16px; margin:8px 0;">'
+                f'<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">'
+                f'<div><div style="font-size:18px; font-weight:900;">{_html.escape(plan["name"])}</div>'
+                f'<div style="font-size:12px; color:#475569;">{_html.escape(plan.get("memo", ""))}</div></div>'
+                f'<div style="text-align:right; background:#ecfdf5; border:1px solid #6ee7b7; border-radius:8px; padding:8px 14px;">'
+                f'<div style="font-size:11px; color:#065f46;">ご提供単価（1個・税別）</div>'
+                f'<div style="font-size:24px; font-weight:900; color:#047857;">¥{bm["sell_price"]:,}</div>'
+                f'<div style="font-size:11.5px; color:#065f46;">1回あたり 約¥{bm["sell_per_use"]:,.1f} ／ {bm["lot_qty"]:,}個合計 ¥{bm["lot_sales_total"]:,}</div>'
+                f'</div></div></div>',
+                unsafe_allow_html=True,
+            )
+            pub_rows = [
+                {"No.": i, "区分": pt["cat_label"], "採用仕様": pt["name"], "入数": f"{pt['qty']:,}{pt['unit']}", "仕様ポイント": pt["spec"]}
+                for i, pt in enumerate([x for x in bm["parts_detail"] if x["cat"] not in ("labor", "logistics")], 1)
+            ]
+            st.dataframe(pd.DataFrame(pub_rows), hide_index=True, use_container_width=True)
             return
 
-        # ---------- 5B. 社内・裏採算＆部材パズル編集モード ----------
-        st.info("🧪 **部材組み合わせ（BOM試算）モード**｜現在ダミー部材マスター20種で試算中。言葉入力やA↔B差し替えで1個原価・ロット総粗利の変化を即確認できます。")
+        # 社内編集モード：1枚の白いKPIバー
+        mgn_ok = bm["margin_pct"] >= bm["target_margin"]
+        mgn_col = "#047857" if mgn_ok else "#dc2626"
+        st.markdown(
+            f'<div class="oem-kpi-bar">'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">1個 部材総原価（1回原価）</div>'
+            f'<div style="font-size:21px; font-weight:900;">¥{bm["unit_cost_total"]:,.1f}</div>'
+            f'<div style="font-size:11px; color:#64748b;">1回 ¥{bm["cost_per_use"]:,.1f} ／ {bm["use_count"]}回分</div></div>'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">1個 想定下代（推奨）</div>'
+            f'<div style="font-size:21px; font-weight:900; color:#0c4a6e;">¥{bm["sell_price"]:,}</div>'
+            f'<div style="font-size:11px; color:#64748b;">1回売価 ¥{bm["sell_per_use"]:,.1f}（推奨¥{bm["recommended_sell_price"]:,}）</div></div>'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">1個 粗利 ／ 粗利率（目標{bm["target_margin"]}%）</div>'
+            f'<div style="font-size:21px; font-weight:900; color:{mgn_col};">¥{bm["profit_int"]:,} ({bm["margin_pct"]:.1f}%)</div></div>'
+            f'<div><div style="font-size:11px; color:#64748b; font-weight:700;">ロット {bm["lot_qty"]:,}個 合計</div>'
+            f'<div style="font-size:17px; font-weight:900; color:#0f172a;">粗利 ¥{bm["lot_profit_total"]:,}</div>'
+            f'<div style="font-size:11px; color:#64748b;">売上 ¥{bm["lot_sales_total"]:,} ／ 原価 ¥{bm["lot_cost_total"]:,}</div></div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
 
-        st.session_state.setdefault("oem_bom_subview", "edit")
-        bsv1, bsv2 = st.columns(2)
-        with bsv1:
-            if st.button(
-                "🧪 部材編集 ＆ 💬 言葉入力",
-                type="primary" if st.session_state["oem_bom_subview"] == "edit" else "secondary",
-                use_container_width=True,
-                key="oem_bom_subview_btn_edit",
-            ):
-                st.session_state["oem_bom_subview"] = "edit"
-                st.rerun()
-        with bsv2:
-            if st.button(
-                f"⚖️ A案・B案・C案 見比べ（現在 {len(bom_plans)}案）",
-                type="primary" if st.session_state["oem_bom_subview"] == "compare" else "secondary",
-                use_container_width=True,
-                key="oem_bom_subview_btn_cmp",
-            ):
-                st.session_state["oem_bom_subview"] = "compare"
-                st.rerun()
-
-        if st.session_state["oem_bom_subview"] == "compare":
-            st.caption("A案・B案・C案の1個原価・1回原価・下代・粗利・採用部材の差分を横に並べて比較できます。カード下の **「✏️ この案を編集」** でそのまま編集画面へ切替できます。")
-            bom_lbl_map = {
-                po["id"]: f"原¥{calc_bom_metrics(po, parts_map)['unit_cost_int']:,}→売¥{calc_bom_metrics(po, parts_map)['sell_price']:,}｜{po['name']}"
-                for po in bom_plans
-            }
-            pick_bom_ids = st.multiselect(
-                "見比べる案を選択（2〜4案推奨）",
-                list(bom_lbl_map.keys()),
-                default=[po["id"] for po in bom_plans[:4]],
-                format_func=lambda pid: bom_lbl_map[pid],
-                key="oem_bom_in_cmp_ids",
-            )
-            picked_boms = [po for po in bom_plans if po["id"] in pick_bom_ids]
-            if len(picked_boms) < 2:
-                st.info("見比べたい案を2つ以上選んでください（「🧪 部材編集」の **📋 複製して別案を作る** でB案・C案をすぐ増やせます）。")
-            else:
-                bom_m_list = [(po, calc_bom_metrics(po, parts_map)) for po in picked_boms]
-                base_bm = bom_m_list[0][1]
-                bc_cards = st.columns(len(bom_m_list))
-                for bi_c, (po, pm) in enumerate(bom_m_list):
-                    dc_u = round(pm["unit_cost_total"] - base_bm["unit_cost_total"], 1)
-                    ds_u = pm["sell_price"] - base_bm["sell_price"]
-                    dl_p = pm["lot_profit_total"] - base_bm["lot_profit_total"]
-                    ok_bm = pm["margin_pct"] >= pm["target_margin"]
-                    bm_col = "#15803d" if ok_bm else "#dc2626"
-                    diff_b_html = (
-                        '<div style="font-size:11px; color:#1d4ed8; font-weight:700; margin-top:4px;">📌 比較の基準案</div>'
-                        if bi_c == 0
-                        else (
-                            f'<div style="font-size:11px; color:#334155; background:#f8fafc; border-radius:6px; padding:4px 6px; margin-top:4px;">'
-                            f'基準比：原価 <b>{"+" if dc_u > 0 else ""}¥{dc_u:,.1f}</b> ／ 下代 <b>{"+" if ds_u > 0 else ""}¥{ds_u:,}</b><br>'
-                            f'ロット粗利 <b>{"+" if dl_p > 0 else ""}¥{dl_p:,}</b></div>'
-                        )
-                    )
-                    with bc_cards[bi_c]:
-                        st.markdown(
-                            f'<div style="background:#ffffff; border:2px solid {"#ea580c" if po["id"] == plan["id"] else "#cbd5e1"}; '
-                            f'border-radius:10px; padding:10px 12px; margin-bottom:6px;">'
-                            f'<div style="font-size:13px; font-weight:900; color:#0f172a;">{_html.escape(po["name"])}</div>'
-                            f'<div style="font-size:20px; font-weight:900; color:#0c4a6e; margin:4px 0 2px 0;">下代 ¥{pm["sell_price"]:,} <span style="font-size:11px;">({pm["use_count"]}回)</span></div>'
-                            f'<div style="font-size:12px; color:#475569;">1個原価 <b>¥{pm["unit_cost_total"]:,.1f}</b>（1回 ¥{pm["cost_per_use"]:,.1f}）</div>'
-                            f'<div style="font-size:13px; font-weight:900; color:{bm_col}; margin-top:2px;">粗利 ¥{pm["profit_int"]:,}（{pm["margin_pct"]:.1f}%）</div>'
-                            f'<div style="font-size:11px; color:#475569; margin-top:2px;">ロット{pm["lot_qty"]:,}個 粗利：<b>¥{pm["lot_profit_total"]:,}</b></div>'
-                            f'{diff_b_html}'
-                            f'</div>',
-                            unsafe_allow_html=True,
-                        )
-                        bca1, bca2 = st.columns([1.6, 0.9])
-                        with bca1:
-                            if st.button(
-                                "✏️ この案を編集",
-                                key=f"cmp_edit_bom_{po['id']}",
-                                type="primary" if po["id"] == plan["id"] else "secondary",
-                                use_container_width=True,
-                            ):
-                                st.session_state["oem_bom_active_id"] = po["id"]
-                                st.session_state["oem_bom_subview"] = "edit"
-                                st.rerun()
-                        with bca2:
-                            if st.button("📋 複製", key=f"cmp_dup_bom_{po['id']}", use_container_width=True):
-                                dup_bc = make_duplicated_bom_plan(po, bom_plans)
-                                bom_plans.append(dup_bc)
-                                st.session_state["oem_bom_active_id"] = dup_bc["id"]
-                                save_json_safe(bom_plans_json_path, bom_plans)
-                                st.rerun()
-
-                only_diff_bom = st.checkbox("🔍 案ごとの違いがある部材区分だけ表示", value=False, key="oem_bom_only_diff")
-                mat_rows = []
-                for cat_k, cat_lbl, *_ in PART_CATEGORIES:
-                    row_m = {"部材区分": cat_lbl}
-                    vals_cat = []
-                    for po, pm in bom_m_list:
-                        hits = [x for x in pm["parts_detail"] if x["cat"] == cat_k]
-                        cell_txt = " ＋ ".join(f"{x['name'].split('（')[0]} ¥{x['unit_cost']:g}×{x['qty']}=¥{x['sub_cost']:,.0f}" for x in hits) if hits else "—"
-                        vals_cat.append(cell_txt)
-                        row_m[f"{po['name'][:12]} (¥{pm['unit_cost_int']:,})"] = cell_txt
-                    if only_diff_bom and len(set(vals_cat)) <= 1:
-                        continue
-                    mat_rows.append(row_m)
-                st.markdown("###### 🔍 部材区分ごとの採用部材・小計 差分マトリクス")
-                if mat_rows:
-                    st.dataframe(pd.DataFrame(mat_rows), use_container_width=True, hide_index=True)
-                else:
-                    st.info("選択した案の採用部材はすべて同じです。")
-
-        else:
-            # 案名編集 ＋ 1クリック「📋 B案として複製」 ＋ 案削除バー
-            bb1, bb2, bb3 = st.columns([2.2, 1.15, 0.55])
-            with bb1:
-                edited_bom_nm = st.text_input(
-                    "📝 編集中の案名（例：A案：防災トイレ50回 高品質）",
-                    value=plan["name"],
-                    key=f"oem_bom_name_ed_{plan['id']}",
-                )
-                if edited_bom_nm.strip() and edited_bom_nm.strip() != plan["name"]:
-                    plan["name"] = edited_bom_nm.strip()
-            with bb2:
-                st.write("")
-                if st.button("📋 複製して別案（B案等）を作る", type="primary", use_container_width=True, key=f"oem_dup_bom_btn_{plan['id']}"):
-                    dup_b = make_duplicated_bom_plan(plan, bom_plans)
-                    bom_plans.append(dup_b)
-                    st.session_state["oem_bom_active_id"] = dup_b["id"]
-                    save_json_safe(bom_plans_json_path, bom_plans)
-                    st.rerun()
-            with bb3:
-                st.write("")
-                if len(bom_plans) > 1:
-                    if st.button("🗑️ 削除", use_container_width=True, key=f"oem_del_bom_btn_{plan['id']}", help="この案を削除"):
-                        st.session_state["oem_bom_plans"] = [p for p in bom_plans if p["id"] != plan["id"]]
-                        st.session_state["oem_bom_active_id"] = st.session_state["oem_bom_plans"][0]["id"]
-                        save_json_safe(bom_plans_json_path, st.session_state["oem_bom_plans"])
-                        st.rerun()
-
-            # 💬 言葉入力で部材を一発セット（st.formで1クリック確定送信！）
-            with st.expander("💬 言葉入力で部材を一発セット（回数・ロット・凝固剤A/B・袋A/B・箱などをまとめて指定）", expanded=True):
-                with st.form("oem_bom_nat_form", border=False):
-                    bom_nat_txt = st.text_input(
-                        "部材条件を入力",
-                        placeholder="例：50回分 500個 凝固剤B 処理袋A 防臭袋A 白無地箱 モノクロ取説 予算2500円",
-                        label_visibility="collapsed",
-                        key="oem_bom_nat_input",
-                    )
-                    bn1, bn2 = st.columns(2)
-                    with bn1:
-                        btn_bn_apply = st.form_submit_button("✨ 入力文で今の案を更新", type="primary", use_container_width=True)
-                    with bn2:
-                        btn_bn_new = st.form_submit_button("📋 入力文から新しい案（B案等）を作成", use_container_width=True)
-
-                if btn_bn_apply or btn_bn_new:
-                    if not str(bom_nat_txt or "").strip():
-                        if btn_bn_new:
-                            dup_b = make_duplicated_bom_plan(plan, bom_plans)
-                            bom_plans.append(dup_b)
-                            st.session_state["oem_bom_active_id"] = dup_b["id"]
-                            save_json_safe(bom_plans_json_path, bom_plans)
-                            st.rerun()
-                        st.warning("上の入力欄に回数や部材名を入力してからボタンを押してください（例：`50回分 凝固剤B 処理袋A 白無地箱`）。")
-                    else:
-                        bp = parse_natural_bom_text(bom_nat_txt, parts_list, base_plan=plan)
-                        if not (bp["use_count"] or bp["lot_qty"] or bp["sell_price"] or bp["matched_parts"]):
-                            st.warning("回数や部材名を読み取れませんでした（例：`50回分 凝固剤B 処理袋A 白無地箱`）。")
-                        else:
-                            tgt_b = plan
-                            if btn_bn_new:
-                                tgt_b = make_duplicated_bom_plan(plan, bom_plans)
-                                bom_plans.append(tgt_b)
-                                st.session_state["oem_bom_active_id"] = tgt_b["id"]
-                            if bp["use_count"]:
-                                tgt_b["use_count"] = int(bp["use_count"])
-                            if bp["lot_qty"]:
-                                tgt_b["lot_qty"] = int(bp["lot_qty"])
-                            if bp["sell_price"]:
-                                tgt_b["price_mode"] = "fixed"
-                                tgt_b["sell_price"] = int(bp["sell_price"])
-                            if bp["matched_parts"]:
-                                tgt_b["lines"] = bp["merged_lines"]
-                            st.session_state["_oem_bom_nat_msg"] = (
-                                f"✅ 反映しました（回数:{tgt_b['use_count']}回 ／ ロット:{tgt_b['lot_qty']:,}個 ／ "
-                                f"反映部材:{len(bp['matched_parts'])}件）"
-                            )
-                            st.rerun()
-
-                if st.session_state.get("_oem_bom_nat_msg"):
-                    st.success(st.session_state["_oem_bom_nat_msg"])
-
-            # 回数プリセット ＋ 売価モード ＋ 目標粗利率 ＋ 想定ロット
-            bc1, bc2, bc3, bc4, bc5 = st.columns([1.0, 1.35, 1.0, 0.85, 0.95])
-            with bc1:
-                new_uses = st.number_input(
-                    "🚽 回数（連動）",
-                    min_value=1,
-                    max_value=500,
-                    value=int(plan.get("use_count", 50)),
-                    step=10,
-                    key=f"bom_uses_{plan['id']}",
-                    help="回数を変えると「回数連動」「10回ごと」の部材数量が自動更新されます。",
-                )
-                plan["use_count"] = int(new_uses)
-            with bc2:
-                bom_pm = st.radio(
-                    "💴 下代の決め方",
-                    ["margin_auto", "fixed"],
-                    index=0 if plan.get("price_mode", "margin_auto") == "margin_auto" else 1,
-                    format_func=lambda v: "🎯 目標粗利から自動逆算" if v == "margin_auto" else "💴 希望下代を固定",
-                    horizontal=True,
-                    key=f"bom_pm_{plan['id']}",
-                )
-                plan["price_mode"] = bom_pm
-            with bc3:
-                if bom_pm == "fixed":
-                    new_sp = st.number_input(
-                        "💴 希望下代(円)",
-                        min_value=100,
-                        max_value=50000,
-                        value=max(100, int(plan.get("sell_price", bm["recommended_sell_price"] or 2500))),
-                        step=50,
-                        key=f"bom_sp_{plan['id']}",
-                    )
-                    plan["sell_price"] = int(new_sp)
-                else:
-                    st.metric("自動算出下代", f"¥{bm['recommended_sell_price']:,}")
-            with bc4:
-                new_tm = st.number_input(
-                    "🎯 目標粗利(%)",
-                    min_value=5,
-                    max_value=75,
-                    value=int(plan.get("target_margin", 35)),
-                    step=5,
-                    key=f"bom_tm_{plan['id']}",
-                )
-                plan["target_margin"] = int(new_tm)
-            with bc5:
-                new_lot = st.number_input(
-                    "📦 製造ロット(個)",
-                    min_value=10,
-                    max_value=100000,
-                    value=int(plan.get("lot_qty", 500)),
-                    step=100,
-                    key=f"bom_lot_{plan['id']}",
-                )
-                plan["lot_qty"] = int(new_lot)
-
-            # 回数ワンクリック切替ボタン
-            u_cols = st.columns(4)
-            for ui, u_val in enumerate((10, 30, 50, 100)):
-                with u_cols[ui]:
-                    st.button(
-                        f"🚽 {u_val}回分に切替",
-                        key=f"bom_u_btn_{plan['id']}_{u_val}",
-                        on_click=_apply_bom_use_count,
-                        args=(plan["id"], u_val),
-                        type="primary" if int(plan["use_count"]) == u_val else "secondary",
-                        use_container_width=True,
-                    )
-
-            bm = calc_bom_metrics(plan, parts_map)
-            mgn_ok = bm["margin_pct"] >= bm["target_margin"]
-            mgn_col = "#15803d" if mgn_ok else "#dc2626"
-            mgn_bg = "#f0fdf4" if mgn_ok else "#fef2f2"
-            mgn_bd = "#86efac" if mgn_ok else "#fca5a5"
-
-            bom_kpi_html = "".join([
-                '<div style="display:flex; flex-wrap:wrap; gap:8px; margin:10px 0 8px 0;">',
-                '<div style="flex:1; min-width:165px; background:#f8fafc; border:2px solid #cbd5e1; border-radius:8px; padding:9px 11px;">',
-                '<div style="font-size:11px; color:#475569; font-weight:800;">💰 1個 部材総原価（1回あたり）</div>',
-                f'<div style="font-size:22px; font-weight:900; color:#0f172a;">¥{bm["unit_cost_total"]:,.1f}</div>',
-                f'<div style="font-size:11px; color:#64748b;">1回原価 ¥{bm["cost_per_use"]:,.1f} ／ {bm["use_count"]}回分</div>',
-                '</div>',
-                '<div style="flex:1; min-width:165px; background:#f0f9ff; border:2px solid #7dd3fc; border-radius:8px; padding:9px 11px;">',
-                '<div style="font-size:11px; color:#0369a1; font-weight:800;">💴 1個 想定下代（税別）</div>',
-                f'<div style="font-size:22px; font-weight:900; color:#0c4a6e;">¥{bm["sell_price"]:,}</div>',
-                f'<div style="font-size:11px; color:#0369a1;">1回売価 ¥{bm["sell_per_use"]:,.1f}（推奨 ¥{bm["recommended_sell_price"]:,}）</div>',
-                '</div>',
-                f'<div style="flex:1; min-width:165px; background:{mgn_bg}; border:2px solid {mgn_bd}; border-radius:8px; padding:9px 11px;">',
-                f'<div style="font-size:11px; color:{mgn_col}; font-weight:800;">📈 1個 粗利 ／ 粗利率（目標{bm["target_margin"]}%）</div>',
-                f'<div style="font-size:22px; font-weight:900; color:{mgn_col};">¥{bm["profit_int"]:,}（{bm["margin_pct"]:.1f}%）</div>',
-                f'<div style="font-size:11px; color:{mgn_col}; font-weight:700;">{"✅ 目標粗利クリア" if mgn_ok else "🚨 目標粗利未達（部材見直しor値上げ）"}</div>',
-                '</div>',
-                '<div style="flex:1; min-width:170px; background:#fffbeb; border:2px solid #fde68a; border-radius:8px; padding:9px 11px;">',
-                f'<div style="font-size:11px; color:#92400e; font-weight:800;">📦 ロット {bm["lot_qty"]:,}個 合計採算</div>',
-                f'<div style="font-size:18px; font-weight:900; color:#92400e;">粗利 ¥{bm["lot_profit_total"]:,}</div>',
-                f'<div style="font-size:11px; color:#92400e;">売上 ¥{bm["lot_sales_total"]:,} ／ 原価 ¥{bm["lot_cost_total"]:,}</div>',
-                '</div>',
-                '</div>',
-            ])
-            st.markdown(bom_kpi_html, unsafe_allow_html=True)
-
-            # セット組みパズルへの1クリック連携ボタンバー
-            lk1, lk2 = st.columns([1.3, 1.3])
-            with lk1:
-                if st.button("🎒 この自作商品をセットパズルのカタログへ登録", type="primary", use_container_width=True, key=f"bom_send_cat_{plan['id']}"):
-                    created_it = _register_bom_to_set_catalog(plan, bm, also_add_to_active_set=False)
-                    st.success(f"✅ `{created_it['sku']}`（原価¥{created_it['cost']:,} / 売価¥{created_it['std_price']:,}）を防災セットパズルへ登録しました！")
-            with lk2:
-                if st.button("🎒＋ 登録して今の防災セットへ1個追加＆移動", use_container_width=True, key=f"bom_send_and_go_{plan['id']}"):
-                    _register_bom_to_set_catalog(plan, bm, also_add_to_active_set=True)
-                    st.session_state["oem_workspace_tab"] = "set"
-                    st.rerun()
-
-            # 現在の部材構成 ＆ 同カテゴリA/B差し替えUI
-            st.markdown("##### 🧩 採用部材とA/Bワンクリック差し替え（差額を即表示）")
-            for idx_l, pt in enumerate(bm["parts_detail"]):
-                same_cat_parts = [p for p in parts_list if p["cat"] == pt["cat"]]
-                c_left, c_swap, c_qty, c_del = st.columns([2.1, 1.8, 0.8, 0.45])
-                with c_left:
-                    auto_badge = (
-                        "<span style='background:#fef3c7; color:#92400e; padding:1px 5px; border-radius:4px; font-size:10px; font-weight:700;'>手動数</span>"
-                        if pt["is_override"]
-                        else f"<span style='background:#e2e8f0; color:#334155; padding:1px 5px; border-radius:4px; font-size:10px;'>{SCALE_MODE_LABELS.get(pt['scale_mode'], '固定')}</span>"
-                    )
-                    st.markdown(
-                        f"**{pt['cat_label']}** {_html.escape(pt['name'])} {auto_badge}<br>"
-                        f"<span style='color:#64748b; font-size:11.5px;'>"
-                        f"部材単価 <b>¥{pt['unit_cost']:,.1f}</b> × {pt['qty']:,}{pt['unit']} ＝ "
-                        f"<b style='color:#0f172a;'>¥{pt['sub_cost']:,.1f}</b> ｜ {_html.escape(pt['spec'])}"
-                        f"</span>",
-                        unsafe_allow_html=True,
-                    )
-                with c_swap:
-                    if len(same_cat_parts) >= 2:
-                        cand_ids = [p["id"] for p in same_cat_parts]
-                        cur_idx = cand_ids.index(pt["part_id"]) if pt["part_id"] in cand_ids else 0
-
-                        def _fmt_swap(cid, _line_idx=idx_l, _cur_pid=pt["part_id"]):
-                            cp = parts_map[cid]
-                            if cid == _cur_pid:
-                                return f"現在：{cp['name'][:14]} (¥{cp['unit_cost']:g})"
-                            d = simulate_part_swap_delta(plan, parts_map, _line_idx, cid)
-                            du = d["delta_unit_cost"]
-                            sign = "+" if du > 0 else ""
-                            return f"切替：{cp['name'][:12]} ({sign}¥{du:,.0f}/個)"
-
-                        picked_pid = st.selectbox(
-                            "部材A/B差し替え",
-                            cand_ids,
-                            index=cur_idx,
-                            format_func=_fmt_swap,
-                            label_visibility="collapsed",
-                            key=f"bom_swap_{plan['id']}_{idx_l}_{pt['part_id']}",
-                        )
-                        if picked_pid != pt["part_id"]:
-                            plan["lines"][idx_l]["part_id"] = picked_pid
-                            st.rerun()
-                    else:
-                        st.caption("（同区分に代替候補なし）")
-                with c_qty:
-                    new_q = st.number_input(
-                        "数量",
-                        min_value=0,
-                        max_value=1000,
-                        value=int(pt["qty"]),
-                        step=1,
-                        label_visibility="collapsed",
-                        key=f"bom_qty_{plan['id']}_{idx_l}_{plan['use_count']}_{pt['part_id']}",
-                    )
-                    if int(new_q) != int(pt["qty"]):
-                        plan["lines"][idx_l]["qty_override"] = int(new_q)
-                        st.rerun()
-                with c_del:
-                    if st.button("🗑️", key=f"bom_del_{plan['id']}_{idx_l}", use_container_width=True, help="この部材を外す"):
-                        plan["lines"].pop(idx_l)
-                        st.rerun()
-
-            # 部材を追加するバー
-            ad1, ad2 = st.columns([3.0, 1.0])
-            with ad1:
-                add_pid = _safe_selectbox(
-                    "➕ 部材を追加",
-                    [p["id"] for p in parts_list],
-                    format_func=lambda pid: f"[{PART_CAT_META.get(parts_map[pid]['cat'], ('他',))[0]}] {parts_map[pid]['name']}（¥{parts_map[pid]['unit_cost']:g}/{parts_map[pid]['unit']}・{SCALE_MODE_LABELS.get(parts_map[pid]['scale_mode'], '固定')}）",
-                    key=f"bom_add_sel_{plan['id']}",
-                )
-            with ad2:
-                st.write("")
-                if st.button("➕ この部材を追加", type="primary", use_container_width=True, key=f"bom_add_btn_{plan['id']}"):
-                    plan["lines"].append({"part_id": add_pid, "qty_override": None})
-                    st.rerun()
-
-            # 複数案（A案・B案・C案）の社内採算 横並び比較テーブル
-            st.markdown("---")
-            st.markdown("##### ⚖️ A案・B案・C案 社内採算 ＆ 採用部材 差分比較")
-            cmp_rows = []
-            for po in bom_plans:
-                pm = calc_bom_metrics(po, parts_map)
-                cat_txt = {x["cat"]: f"{x['name'].split('（')[0]}(¥{x['unit_cost']:g}×{x['qty']})" for x in pm["parts_detail"]}
-                cmp_rows.append({
-                    "案名": po["name"],
-                    "回数": f"{pm['use_count']}回",
-                    "1個原価": f"¥{pm['unit_cost_total']:,.1f}",
-                    "1回原価": f"¥{pm['cost_per_use']:,.1f}",
-                    "想定下代": f"¥{pm['sell_price']:,}",
-                    "1個粗利": f"¥{pm['profit_int']:,}",
-                    "粗利率": f"{pm['margin_pct']:.1f}%",
-                    "ロット総粗利": f"¥{pm['lot_profit_total']:,} ({pm['lot_qty']:,}個)",
-                    "凝固剤": cat_txt.get("coagulant", "—"),
-                    "処理袋": cat_txt.get("bag", "—"),
-                    "化粧箱": cat_txt.get("box", "—"),
-                })
-            st.dataframe(pd.DataFrame(cmp_rows), use_container_width=True, hide_index=True)
-
-            # 新しい比較案（D案など）として複製保存
-            with st.expander("💾 この部材構成を新しい比較案として複製保存（ローカルJSON保存）", expanded=False):
-                s1, s2 = st.columns([2.5, 1.0])
-                with s1:
-                    new_plan_nm = st.text_input("新しい案名", value=f"カスタム案：防災トイレ{plan['use_count']}回分", key=f"bom_save_nm_{plan['id']}")
-                with s2:
-                    st.write("")
-                    if st.button("💾 新規案として保存", type="primary", use_container_width=True, key="bom_save_new_plan_btn"):
-                        nid = f"BOM-CUSTOM-{len(bom_plans) + 1}"
-                        bom_plans.append({
-                            "id": nid,
-                            "name": new_plan_nm.strip() or f"カスタム案{len(bom_plans) + 1}",
-                            "product_type": plan.get("product_type", "防災トイレ"),
-                            "use_count": int(plan["use_count"]),
-                            "price_mode": plan.get("price_mode", "margin_auto"),
-                            "sell_price": int(bm["sell_price"]),
-                            "target_margin": int(plan["target_margin"]),
-                            "lot_qty": int(plan["lot_qty"]),
-                            "memo": f"{plan['name']} をベースに作成",
-                            "lines": [dict(x) for x in plan["lines"]],
-                        })
-                        st.session_state["oem_bom_active_id"] = nid
-                        save_json_safe(bom_plans_json_path, bom_plans)
-                        st.success("✅ 新しい比較案として保存しました！")
-                        st.rerun()
-
-            # 🛠️ ダミー部材マスター編集（単価変更・新規部材追加・初期化）
-            with st.expander("🛠️ ダミー部材マスターの編集（単価変更・新しい部材の追加・JSON保存）", expanded=False):
-                st.caption("実際の仕入先見積が手に入ったら、ここで部材単価を書き換えたり新しい部材を追加して即テストできます。")
-                df_parts = pd.DataFrame(parts_list)
-                edited_df = st.data_editor(
-                    df_parts,
-                    use_container_width=True,
-                    num_rows="dynamic",
-                    column_config={
-                        "id": st.column_config.TextColumn("部材ID", required=True),
-                        "cat": st.column_config.SelectboxColumn("区分", options=[k for k, *_ in PART_CATEGORIES], required=True),
-                        "name": st.column_config.TextColumn("部材名", required=True),
-                        "unit_cost": st.column_config.NumberColumn("単価(円)", min_value=0.0, max_value=100000.0, step=1.0, format="%.1f"),
-                        "unit": st.column_config.TextColumn("単位"),
-                        "scale_mode": st.column_config.SelectboxColumn("数量連動", options=list(SCALE_MODE_LABELS.keys())),
-                        "spec": st.column_config.TextColumn("仕様メモ"),
-                        "supplier": st.column_config.TextColumn("仕入先(仮)"),
-                    },
-                    key="bom_parts_editor",
-                )
-                pe1, pe2 = st.columns(2)
-                with pe1:
-                    if st.button("💾 部材マスターの変更を反映＆保存", type="primary", use_container_width=True, key="bom_parts_save_btn"):
-                        cleaned = []
-                        for _, rr in edited_df.iterrows():
-                            pid_v = str(rr.get("id", "") or "").strip()
-                            nm_v = str(rr.get("name", "") or "").strip()
-                            if not pid_v or not nm_v:
-                                continue
-                            cleaned.append({
-                                "id": pid_v,
-                                "cat": str(rr.get("cat", "logistics") or "logistics"),
-                                "name": nm_v,
-                                "unit_cost": float(rr.get("unit_cost", 0.0) or 0.0),
-                                "unit": str(rr.get("unit", "個") or "個"),
-                                "scale_mode": str(rr.get("scale_mode", "fixed") or "fixed"),
-                                "spec": str(rr.get("spec", "") or ""),
-                                "supplier": str(rr.get("supplier", "") or ""),
-                            })
+        bl, br = st.columns([4.2, 5.8], gap="medium")
+        with bl:
+            bt_lib, bt_nat = st.tabs(["部材マスター（20種）", "言葉で一発指定"])
+            with bt_lib:
+                cat_b = st.selectbox("区分", ["all"] + [k for k, *_ in PART_CATEGORIES], format_func=lambda k: "全区分" if k == "all" else PART_CAT_META[k][0], label_visibility="collapsed", key="bom_cat_f")
+                show_parts = [p for p in parts_list if cat_b == "all" or p["cat"] == cat_b]
+                for pt in show_parts:
+                    pc1, pc2 = st.columns([2.6, 0.85], vertical_alignment="center")
+                    with pc1:
+                        st.markdown(f"**{pt['name'][:22]}**<br><span style='font-size:11px;color:#64748b;'>¥{pt['unit_cost']:g}/{pt['unit']}・{SCALE_MODE_LABELS.get(pt['scale_mode'], '固定')}</span>", unsafe_allow_html=True)
+                    with pc2:
+                        if st.button("追加", key=f"bom_add_p_{plan['id']}_{pt['id']}", use_container_width=True):
+                            plan["lines"].append({"part_id": pt["id"], "qty_override": None})
+                            st.rerun(scope="fragment")
+                with st.expander("部材単価の編集・追加（ダミーマスター）", expanded=False):
+                    ed_pm = st.data_editor(pd.DataFrame(parts_list), num_rows="dynamic", hide_index=True, use_container_width=True, key="bom_pm_ed")
+                    if st.button("部材マスターを保存", type="primary", use_container_width=True, key="bom_pm_save"):
+                        cleaned = [
+                            {
+                                "id": str(r["id"]).strip(), "cat": str(r.get("cat") or "logistics"),
+                                "name": str(r["name"]).strip(), "unit_cost": float(r.get("unit_cost") or 0),
+                                "unit": str(r.get("unit") or "個"), "scale_mode": str(r.get("scale_mode") or "fixed"),
+                                "spec": str(r.get("spec") or ""), "supplier": str(r.get("supplier") or ""),
+                            }
+                            for _, r in ed_pm.iterrows() if str(r.get("id") or "").strip() and str(r.get("name") or "").strip()
+                        ]
                         if cleaned:
                             st.session_state["oem_parts_master"] = cleaned
                             save_json_safe(parts_json_path, cleaned)
-                            st.success(f"✅ 部材マスター（{len(cleaned)}件）を反映・保存しました！")
-                            st.rerun()
-                with pe2:
-                    if st.button("♻️ ダミー部材マスターを初期値に戻す", use_container_width=True, key="bom_parts_reset_btn"):
-                        st.session_state["oem_parts_master"] = [dict(p) for p in DEFAULT_DUMMY_PARTS]
-                        st.session_state["oem_bom_plans"] = [{**p, "lines": [dict(x) for x in p["lines"]]} for p in DEFAULT_BOM_PLANS]
-                        st.session_state["oem_bom_active_id"] = st.session_state["oem_bom_plans"][0]["id"]
-                        save_json_safe(parts_json_path, st.session_state["oem_parts_master"])
-                        save_json_safe(bom_plans_json_path, st.session_state["oem_bom_plans"])
+                            st.rerun(scope="fragment")
+            with bt_nat:
+                with st.form("bom_nat_form_v2", border=False):
+                    bn_txt = st.text_input("条件入力", placeholder="例：50回分 500個 凝固剤B 処理袋A 白無地箱 モノクロ取説", label_visibility="collapsed", key="bom_nat_in_v2")
+                    bn_c1, bn_c2 = st.columns(2)
+                    with bn_c1:
+                        bn_upd = st.form_submit_button("今の案へ反映", type="primary", use_container_width=True)
+                    with bn_c2:
+                        bn_new = st.form_submit_button("別案として作成", use_container_width=True)
+                if bn_upd or bn_new:
+                    bp = parse_natural_bom_text(bn_txt, parts_list, base_plan=plan)
+                    tgt = make_duplicated_bom_plan(plan, boms) if bn_new else plan
+                    if bn_new:
+                        boms.append(tgt)
+                        st.session_state["oem_bom_active_id"] = tgt["id"]
+                    if bp["use_count"]:
+                        tgt["use_count"] = int(bp["use_count"])
+                    if bp["lot_qty"]:
+                        tgt["lot_qty"] = int(bp["lot_qty"])
+                    if bp["sell_price"]:
+                        tgt["price_mode"] = "fixed"
+                        tgt["sell_price"] = int(bp["sell_price"])
+                    if bp["matched_parts"]:
+                        tgt["lines"] = bp["merged_lines"]
+                    st.rerun(scope="fragment")
+
+        with br:
+            bc1, bc2, bc3 = st.columns([2.3, 0.9, 0.9], vertical_alignment="center")
+            with bc1:
+                bids = [p["id"] for p in boms]
+                blbls = {po["id"]: f"{po['name'][:11]} ¥{pm['sell_price']:,}" for po, pm in all_bms}
+                pk_bid = st.segmented_control("部材案", bids, default=plan["id"], format_func=lambda k: blbls.get(k, k), label_visibility="collapsed", key="bom_seg_ctl")
+                if pk_bid is not None and pk_bid != plan["id"]:
+                    st.session_state["oem_bom_active_id"] = pk_bid
+                    st.rerun(scope="fragment")
+            with bc2:
+                if st.button("＋ 複製", use_container_width=True, key="bom_dup_top"):
+                    nb = make_duplicated_bom_plan(plan, boms)
+                    boms.append(nb)
+                    st.session_state["oem_bom_active_id"] = nb["id"]
+                    st.rerun(scope="fragment")
+            with bc3:
+                if st.button(f"見比べる({len(boms)})", icon=":material/compare:", use_container_width=True, key="bom_cmp_top"):
+                    open_bom_compare_modal()
+
+            u1, u2, u3, u4 = st.columns([1.2, 1.0, 0.9, 0.9])
+            with u1:
+                plan["use_count"] = int(st.number_input("回数連動", min_value=1, max_value=500, value=int(plan["use_count"]), step=10, key=f"b_u_{plan['id']}"))
+            with u2:
+                plan["lot_qty"] = int(st.number_input("ロット(個)", min_value=10, max_value=100000, value=int(plan["lot_qty"]), step=100, key=f"b_l_{plan['id']}"))
+            with u3:
+                plan["target_margin"] = int(st.number_input("目標粗利%", min_value=5, max_value=75, value=int(plan["target_margin"]), step=5, key=f"b_m_{plan['id']}"))
+            with u4:
+                pm_b = st.selectbox("下代計算", ["margin_auto", "fixed"], index=0 if plan.get("price_mode", "margin_auto") == "margin_auto" else 1, format_func=lambda v: "粗利逆算" if v == "margin_auto" else "下代固定", key=f"b_pm_{plan['id']}")
+                plan["price_mode"] = pm_b
+            if plan["price_mode"] == "fixed":
+                plan["sell_price"] = int(st.number_input("固定下代(円)", min_value=100, max_value=50000, value=max(100, int(plan.get("sell_price", 2500))), step=50, key=f"b_sp_{plan['id']}"))
+
+            # 採用部材＆同区分A/B差し替え（差額表示）
+            for idx_l, pt in enumerate(bm["parts_detail"]):
+                same_cat = [p for p in parts_list if p["cat"] == pt["cat"]]
+                cl, cs, cq, cd = st.columns([2.0, 1.7, 0.65, 0.4], vertical_alignment="center")
+                with cl:
+                    st.markdown(f"**{pt['name'][:20]}**<br><span style='font-size:11px;color:#64748b;'>¥{pt['unit_cost']:g}×{pt['qty']}=<b>¥{pt['sub_cost']:,.0f}</b></span>", unsafe_allow_html=True)
+                with cs:
+                    if len(same_cat) >= 2:
+                        cids = [p["id"] for p in same_cat]
+                        cix = cids.index(pt["part_id"]) if pt["part_id"] in cids else 0
+                        def _fmt_sw(cid, _li=idx_l, _cur=pt["part_id"]):
+                            cp = parts_map[cid]
+                            if cid == _cur:
+                                return f"現在:{cp['name'][:11]}"
+                            d = simulate_part_swap_delta(plan, parts_map, _li, cid)
+                            du = d["delta_unit_cost"]
+                            return f"切替:{cp['name'][:10]} ({'+' if du > 0 else ''}¥{du:,.0f})"
+                        pk_p = st.selectbox("切替", cids, index=cix, format_func=_fmt_sw, label_visibility="collapsed", key=f"bsw_{plan['id']}_{idx_l}_{pt['part_id']}")
+                        if pk_p != pt["part_id"]:
+                            plan["lines"][idx_l]["part_id"] = pk_p
+                            st.rerun(scope="fragment")
+                with cq:
+                    nq = st.number_input("数", min_value=0, max_value=1000, value=int(pt["qty"]), step=1, label_visibility="collapsed", key=f"bq_{plan['id']}_{idx_l}_{plan['use_count']}_{pt['part_id']}")
+                    if int(nq) != int(pt["qty"]):
+                        plan["lines"][idx_l]["qty_override"] = int(nq)
+                        st.rerun(scope="fragment")
+                with cd:
+                    if st.button("×", key=f"bdl_{plan['id']}_{idx_l}", use_container_width=True):
+                        plan["lines"].pop(idx_l)
+                        st.rerun(scope="fragment")
+
+            st.markdown("---")
+            sl1, sl2 = st.columns(2)
+            with sl1:
+                if st.button("防災セットのカタログへ登録", icon=":material/inventory_2:", use_container_width=True, key=f"bom_reg_cat_{plan['id']}"):
+                    it_c = _register_bom_to_set_catalog(plan, bm, also_add_to_set=False)
+                    st.session_state["oem_toast_msg"] = f"`{it_c['sku']}` をセットパズルへ登録しました"
+                    st.rerun()
+            with sl2:
+                if st.button("登録して今の防災セットへ追加＆移動", icon=":material/arrow_forward:", type="primary", use_container_width=True, key=f"bom_reg_go_{plan['id']}"):
+                    _register_bom_to_set_catalog(plan, bm, also_add_to_set=True)
+                    st.session_state["oem_workspace_tab"] = "set"
+                    st.rerun()
+
+    # ==========================================================
+    # 7. ワークスペースC：案件一覧アーカイブ（過去提案・テスト案件一元管理）
+    # ==========================================================
+    @st.fragment
+    def render_archive_workspace():
+        props = st.session_state["oem_proposals"]
+        st.markdown("##### 案件一覧アーカイブ（過去提案・入札案件・テスト案件）")
+        cnt_by = {s: sum(1 for r in props if r.get("meta", {}).get("status", "作成中") == s) for s in ("作成中", "提案済", "成約", "見送り")}
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("総案件数", f"{len(props)}件")
+        k2.metric("成約", f"{cnt_by['成約']}件")
+        k3.metric("提案済", f"{cnt_by['提案済']}件")
+        k4.metric("作成中", f"{cnt_by['作成中']}件")
+        k5.metric("見送り", f"{cnt_by['見送り']}件")
+
+        af1, af2, af3 = st.columns([1.8, 1.0, 1.0])
+        with af1:
+            aq = st.text_input("検索", placeholder="案件名・会社名・要件メモで検索", label_visibility="collapsed", key="arch_q")
+        with af2:
+            a_st = st.selectbox("ステータス", ["すべて", "作成中", "提案済", "成約", "見送り"], label_visibility="collapsed", key="arch_st")
+        with af3:
+            a_ct = st.selectbox("案件区分", ["すべて", "通常法人", "入札・仕様指定"], label_visibility="collapsed", key="arch_ct")
+
+        filtered = []
+        for r in props:
+            rm = {**DEFAULT_PROPOSAL_META, **r.get("meta", {})}
+            if a_st != "すべて" and rm["status"] != a_st:
+                continue
+            if a_ct == "通常法人" and rm["case_type"] != "normal":
+                continue
+            if a_ct == "入札・仕様指定" and rm["case_type"] != "tender":
+                continue
+            if aq.strip():
+                hay = f"{r.get('name', '')} {r.get('company_name', '')} {rm.get('purpose', '')} {rm.get('tender_req_memo', '')}".lower()
+                if aq.strip().lower() not in hay:
+                    continue
+            filtered.append((r, rm))
+
+        if not filtered:
+            st.info("該当する保存済み案件がありません。「セット」タブで案件を保存するとここへ蓄積されます。")
+            return
+
+        for r, rm in filtered:
+            sb, stx, sbd = STATUS_BADGE_META.get(rm["status"], ("#f1f5f9", "#334155", "#cbd5e1"))
+            ct_lbl = "入札・仕様指定" if rm["case_type"] == "tender" else "通常法人"
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([2.6, 0.85, 0.85, 0.65], vertical_alignment="center")
+                with c1:
+                    st.markdown(
+                        f'<span style="background:{sb};color:{stx};border:1px solid {sbd};padding:2px 7px;border-radius:999px;font-size:11px;font-weight:700;">{rm["status"]}</span> '
+                        f'<span style="background:#f1f5f9;color:#334155;padding:2px 7px;border-radius:999px;font-size:11px;">{ct_lbl}</span> '
+                        f'**{_html.escape(r["name"])}**（{_html.escape(r.get("company_name", ""))}）<br>'
+                        f'<span style="font-size:11.5px;color:#64748b;">更新:{r.get("updated_at", "")} ／ rev.{r.get("rev", 1)} ／ {len(r.get("sets", []))}案 ／ {r.get("order_qty", 100):,}セット</span>',
+                        unsafe_allow_html=True,
+                    )
+                with c2:
+                    if st.button("開いて編集", type="primary", use_container_width=True, key=f"arch_open_{r['id']}"):
+                        _open_proposal(r, as_clone=False)
+                        st.rerun()
+                with c3:
+                    if st.button("流用して新規", use_container_width=True, key=f"arch_clone_{r['id']}"):
+                        _open_proposal(r, as_clone=True)
+                        st.rerun()
+                with c4:
+                    if st.button("削除", use_container_width=True, key=f"arch_del_{r['id']}"):
+                        st.session_state["oem_proposals"] = [x for x in props if x["id"] != r["id"]]
+                        save_json_safe(proposals_json_path, st.session_state["oem_proposals"])
                         st.rerun()
 
+    # ==========================================================
+    # 8. ワークスペースD：仕様・試験DB（target_skus複数紐づけ＆6大ガード）
+    # ==========================================================
+    @st.fragment
+    def render_spec_db_workspace():
+        ev_list = [normalize_evidence_rec(e) for e in st.session_state["oem_spec_evidence"]]
+        st.markdown("##### 仕様・試験データDB（複数品番共用 `target_skus`・社外OK/要再確認ガード対応）")
+
+        sh1, sh2 = st.columns([2.2, 1.0], vertical_alignment="center")
+        with sh1:
+            sc_filt = st.segmented_control(
+                "カテゴリ", ["all", "toilet", "odor_bag", "air_mat", "other"],
+                default="all",
+                format_func=lambda k: "すべて" if k == "all" else SPEC_CAT_LABEL[k],
+                label_visibility="collapsed",
+                key="spec_cat_seg",
+            ) or "all"
+        with sh2:
+            with st.popover("30秒で登録・更新", icon=":material/add_circle:", use_container_width=True):
+                all_skus_ev = [it["sku"] for it in catalog_all]
+                sel_skus = st.multiselect(
+                    "対象品番（複数選択OK・10回/30回/50回共通など）",
+                    all_skus_ev,
+                    format_func=lambda sk: f"{sk}｜{catalog_map[sk]['name'][:20]}",
+                    key="ev_reg_skus",
+                )
+                reg_cat = st.selectbox("仕様カテゴリ", list(SPEC_CAT_LABEL.keys()), format_func=lambda k: SPEC_CAT_LABEL[k], key="ev_reg_cat")
+                f_opts = SPEC_CAT_FIELDS.get(reg_cat, SPEC_CAT_FIELDS["other"])
+                reg_fk = st.selectbox("試験項目", [fk for fk, _ in f_opts], format_func=lambda fk: dict(f_opts).get(fk, fk), key="ev_reg_fk")
+                reg_jdg = st.radio("判定", ["◎", "△", "✕", "？"], horizontal=True, key="ev_reg_jdg")
+                reg_val = st.text_input("根拠・数値メモ", placeholder="例：JIS Z 2801 抗菌活性値2.0以上", key="ev_reg_val")
+                rc1, rc2 = st.columns(2)
+                with rc1:
+                    reg_dt = st.text_input("試験年月(YYYY-MM)", value=datetime.now().strftime("%Y-%m"), key="ev_reg_dt")
+                with rc2:
+                    reg_alt = st.text_input("代替品番メモ（✕/△時）", placeholder="例：ABO-3050へ切替", key="ev_reg_alt")
+                reg_url = st.text_input("原本PDF/Drive URL（任意）", key="ev_reg_url")
+                reg_up = st.file_uploader("原本ファイル添付（PDF/Excel/画像・最大10MB）", type=list(ALLOWED_EVIDENCE_EXTS), key="ev_reg_file")
+                rc3, rc4 = st.columns(2)
+                with rc3:
+                    reg_ext = st.checkbox("社外提出OK（工場名なし）", value=True, key="ev_reg_ext")
+                with rc4:
+                    reg_rechk = st.checkbox("要再確認（仕様変更ブレーキ）", value=False, key="ev_reg_rechk")
+                if st.button("仕様・試験DBへ保存", type="primary", use_container_width=True, key="ev_reg_save_btn"):
+                    if not sel_skus:
+                        st.warning("対象品番を1つ以上選択してください。")
+                    else:
+                        p_sku = sel_skus[0]
+                        p_nm = catalog_map[p_sku]["name"] if len(sel_skus) == 1 else f"{catalog_map[p_sku]['name'][:18]} ほか{len(sel_skus)}品番"
+                        flbl = dict(f_opts).get(reg_fk, reg_fk)
+                        fn_s, drv_id = "", ""
+                        if reg_up is not None:
+                            try:
+                                fn_s, drv_id = _save_uploaded_evidence_file(evidence_files_dir, p_sku, flbl, reg_up)
+                            except ValueError as ve:
+                                st.error(str(ve))
+                                st.stop()
+                        new_rec = normalize_evidence_rec({
+                            "id": f"EV-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                            "sku": p_sku,
+                            "target_skus": list(sel_skus),
+                            "target_part_ids": [],
+                            "product_name": p_nm,
+                            "spec_cat": reg_cat,
+                            "field_key": reg_fk,
+                            "field_label": flbl,
+                            "judge": reg_jdg,
+                            "value": reg_val.strip(),
+                            "test_date": reg_dt.strip(),
+                            "external_share_ok": bool(reg_ext),
+                            "needs_recheck": bool(reg_rechk),
+                            "alt_sku": reg_alt.strip(),
+                            "pdf_url": reg_url.strip(),
+                            "file_name": fn_s,
+                            "drive_file_id": drv_id,
+                            "updated_at": datetime.now().strftime("%Y/%m/%d"),
+                            "updated_by": "社内更新",
+                        })
+                        ev_list.insert(0, new_rec)
+                        _save_spec_evidence_list(ev_list)
+                        st.session_state["oem_toast_msg"] = f"仕様・試験データ（{len(sel_skus)}品番紐づけ）を登録しました"
+                        st.rerun(scope="fragment")
+
+        # 本番引き算④：一覧編集テーブルは厳選8列に絞りスッキリ表示
+        show_ev = [e for e in ev_list if sc_filt == "all" or e["spec_cat"] == sc_filt]
+        if not show_ev:
+            st.info("登録済みの試験データがありません。右上の「30秒で登録・更新」から追加してください。")
+            return
+
+        tbl_rows = []
+        for e in show_ev:
+            stale_mark = " ⚠️3年超" if is_evidence_stale(e["test_date"]) else ""
+            tbl_rows.append({
+                "id": e["id"],
+                "対象品番": ", ".join(e["target_skus"]),
+                "商品名": e["product_name"][:22],
+                "区分": SPEC_CAT_LABEL.get(e["spec_cat"], e["spec_cat"]),
+                "試験項目": e["field_label"],
+                "判定": e["judge"],
+                "根拠・数値": e["value"],
+                "試験年月": f"{e['test_date']}{stale_mark}",
+                "社外OK": bool(e["external_share_ok"]),
+                "要再確認": bool(e["needs_recheck"]),
+            })
+        ed_ev = st.data_editor(
+            pd.DataFrame(tbl_rows),
+            disabled=["id", "対象品番", "商品名", "区分", "試験項目", "試験年月"],
+            column_config={
+                "id": None,
+                "判定": st.column_config.SelectboxColumn("判定", options=["◎", "△", "✕", "？"]),
+                "社外OK": st.column_config.CheckboxColumn("社外OK"),
+                "要再確認": st.column_config.CheckboxColumn("要再確認"),
+            },
+            hide_index=True,
+            use_container_width=True,
+            key=f"spec_ev_ed_{st.session_state['oem_spec_ver']}_{sc_filt}",
+        )
+        if st.button("テーブルの変更を保存", type="primary", key="spec_ev_save_tbl"):
+            ed_map = {str(r["id"]): r for _, r in ed_ev.iterrows()}
+            for e in ev_list:
+                if e["id"] in ed_map:
+                    rr = ed_map[e["id"]]
+                    e["judge"] = str(rr["判定"])
+                    e["value"] = str(rr["根拠・数値"] or "")
+                    e["external_share_ok"] = bool(rr["社外OK"])
+                    e["needs_recheck"] = bool(rr["要再確認"])
+                    e["updated_at"] = datetime.now().strftime("%Y/%m/%d")
+            _save_spec_evidence_list(ev_list)
+            st.session_state["oem_toast_msg"] = "仕様・試験DBを更新しました"
+            st.rerun(scope="fragment")
 
     # ==========================================================
-    # 6. メイン描画ディスパッチ
+    # 9. メイン描画ディスパッチ
     # ==========================================================
-    with wrap:
-        if st.session_state["oem_workspace_tab"] == "set":
-            render_set_puzzle_workspace()
-        else:
-            render_parts_bom_workspace()
+    ws_now = st.session_state["oem_workspace_tab"]
+    if ws_now == "set":
+        render_set_cockpit_fragment()
+    elif ws_now == "parts":
+        render_bom_cockpit_fragment()
+    elif ws_now == "archive" and is_internal:
+        render_archive_workspace()
+    elif ws_now == "spec_db" and is_internal:
+        render_spec_db_workspace()
+    else:
+        render_set_cockpit_fragment()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

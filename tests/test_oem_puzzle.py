@@ -14,10 +14,20 @@ import unittest
 
 import openpyxl
 
+from core.oem_calc import (
+    DEFAULT_PROPOSAL_META,
+    DEFAULT_SPEC_EVIDENCE_SEED,
+    calc_set_metrics_pro,
+    collect_plan_evidences,
+    is_evidence_stale,
+    match_tender_requirements,
+    normalize_evidence_rec,
+)
 from core.oem_data_loader import (
     DUMMY_CATALOG,
     DUMMY_COMPANIES,
     apply_set_comparison_qty_edits,
+    build_company_price_cache,
     build_real_oem_dataset,
     calc_set_metrics,
     check_cloud_real_data_policy,
@@ -31,8 +41,17 @@ from core.oem_data_loader import (
     make_duplicated_set_plan,
     parse_oem_set_natural_text,
     save_json_safe,
+    save_record_with_rev_lock,
     select_oem_drive_targets,
     verify_oem_password,
+)
+from core.oem_export import (
+    build_a4_proposal_html,
+    build_client_proposal_excel_bytes,
+    build_followup_email_texts,
+    build_multi_plan_excel_bytes,
+    build_ringi_draft_text,
+    build_submission_zip_bytes,
 )
 from core.oem_parts_logic import (
     DEFAULT_BOM_PLANS,
@@ -402,6 +421,101 @@ class TestOemNaturalInputAndPlanCompare(unittest.TestCase):
         dup_b = make_duplicated_bom_plan(base, DEFAULT_BOM_PLANS)
         self.assertTrue(dup_b["name"].startswith("D案："))
         self.assertNotEqual(dup_b["id"], base["id"])
+
+
+class TestOemPhase1ProFeatures(unittest.TestCase):
+    def test_rev_optimistic_lock_and_read_merge_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            jp = os.path.join(td, "oem_proposals.json")
+            # 1人目が保存 → rev=1
+            ok1, st1, lst1 = save_record_with_rev_lock(jp, {"id": "P1", "rev": 0, "name": "案件A"})
+            self.assertTrue(ok1)
+            self.assertEqual(st1, "saved")
+            self.assertEqual(lst1[0]["rev"], 1)
+
+            # 2人目が別案件を保存 → P1を消さずにマージされる
+            ok2, st2, lst2 = save_record_with_rev_lock(jp, {"id": "P2", "rev": 0, "name": "案件B"})
+            self.assertTrue(ok2)
+            self.assertEqual({r["id"] for r in lst2}, {"P1", "P2"})
+
+            # P1を rev=1 で正常更新 → rev=2
+            ok3, st3, lst3 = save_record_with_rev_lock(jp, {"id": "P1", "rev": 1, "name": "案件A改"})
+            self.assertTrue(ok3)
+            self.assertEqual(next(r for r in lst3 if r["id"] == "P1")["rev"], 2)
+
+            # 古い rev=1 で上書きしようとすると conflict でブロック！
+            ok4, st4, _ = save_record_with_rev_lock(jp, {"id": "P1", "rev": 1, "name": "古い上書き"})
+            self.assertFalse(ok4)
+            self.assertEqual(st4, "conflict")
+
+    def test_target_skus_evidence_guards_and_exports(self):
+        cmap = {it["sku"]: it for it in DUMMY_CATALOG}
+        comp = DUMMY_COMPANIES[1]
+        pcache, _ = build_company_price_cache(DUMMY_CATALOG, comp)
+
+        ev_list = list(DEFAULT_SPEC_EVIDENCE_SEED) + [
+            # 社内確認専用（誤流出防止で除外されるべき）
+            normalize_evidence_rec({
+                "id": "EV-INT-ONLY", "sku": "DMY-HY01", "target_skus": ["DMY-HY01", "DMY-HY02"],
+                "product_name": "工場名入り試験書", "spec_cat": "toilet",
+                "field_key": "absorption", "field_label": "凝固試験", "judge": "◎",
+                "value": "工場A秘密データ", "external_share_ok": False, "needs_recheck": False,
+            }),
+            # 要再確認ブレーキON（社外除外＆適合表は△へ降格）
+            normalize_evidence_rec({
+                "id": "EV-RECHK", "sku": "DMY-WM02", "target_skus": ["DMY-WM02"],
+                "product_name": "エアマット防炎", "spec_cat": "air_mat",
+                "field_key": "flame_insul", "field_label": "防炎・断熱", "judge": "◎",
+                "value": "仕様変更中", "external_share_ok": True, "needs_recheck": True,
+                "alt_sku": "DMY-WM01へ切替推奨",
+            }),
+        ]
+
+        # DMY-HY02（target_skusの2番目）でもEV-SEED-01/02がヒットし、EV-INT-ONLYは社外除外されること
+        set_obj = {
+            "id": "S-PRO", "name": "A案：法人5000円", "is_recommended": True,
+            "pack_name": "A4ファイル型 備蓄BOX", "pack_cost": 280, "labor_cost": 150, "ship_cost": 400,
+            "shipping_included": True, "price_mode": "company_stack", "price_adjust": 0,
+            "items": [{"sku": "DMY-HY02", "qty": 1}, {"sku": "DMY-WM02", "qty": 1}, {"sku": "DMY-FD01", "qty": 1}],
+        }
+        m = calc_set_metrics_pro(set_obj, comp, cmap, order_qty=100, price_cache=pcache)
+        self.assertGreater(m["price_inc_tax"], m["price"])
+        self.assertGreater(m["storage_cases"], 0)
+
+        share_ok = collect_plan_evidences(m["items_detail"], ev_list, only_shareable=True)
+        share_ids = {e["id"] for e in share_ok}
+        self.assertIn("EV-SEED-01", share_ids)
+        self.assertNotIn("EV-INT-ONLY", share_ids)
+        self.assertNotIn("EV-RECHK", share_ids)
+
+        # 全角入力（NFKC正規化）の入札要件照合
+        tres = match_tender_requirements("抗菌試験あり、エアマット耐荷重１５０ｋｇ以上、防炎性能必須", DUMMY_CATALOG, ev_list)
+        self.assertTrue(len(tres["rows"]) >= 2)
+        self.assertTrue(any("DMY-WM01" in s for s in tres["alt_suggestions"]))
+
+        # A4 HTML・複数案Excel・フォローメール・稟議・提出ZIPに原価・工場秘密データが漏れないこと
+        pmeta = {**DEFAULT_PROPOSAL_META, "proposal_name": "テスト法人案件", "channel": "direct"}
+        a4_html = build_a4_proposal_html(pmeta, [(set_obj, m)], comp, evidence_list=ev_list)
+        self.assertIn("ご提供単価", a4_html)
+        self.assertNotIn("工場A秘密データ", a4_html)
+        self.assertNotIn("総原価", a4_html)
+
+        xl_b = build_multi_plan_excel_bytes([(set_obj, m)], comp, cmap, channel="direct", evidence_list=ev_list)
+        zip_b = build_submission_zip_bytes("テスト法人案件", a4_html.encode("utf-8"), xl_b, "test.xlsx", share_ok)
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(zip_b), "r") as zf:
+            names = zf.namelist()
+            self.assertTrue(any(n.startswith("00_A4企画提案書_") for n in names))
+            self.assertTrue(any(n.endswith(".xlsx") for n in names))
+            self.assertFalse(any("工場名入り" in n for n in names))
+
+        subj, body = build_followup_email_texts([(set_obj, m)], comp, channel="direct")
+        self.assertIn("ご提供単価", body)
+        self.assertNotIn("原価", body)
+        ringi = build_ringi_draft_text(pmeta, [(set_obj, m)], comp)
+        self.assertIn("稟議起案書ドラフト", ringi)
+        self.assertTrue(is_evidence_stale("2020-01"))
+        self.assertFalse(is_evidence_stale("2026-01"))
 
 
 if __name__ == "__main__":
