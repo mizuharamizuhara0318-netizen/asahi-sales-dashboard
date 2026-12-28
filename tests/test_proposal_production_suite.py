@@ -28,6 +28,7 @@ from core.proposal_catalog_core import (
     detect_duplicate_proposals,
     encode_jpeg_b64_with_budget,
     extract_and_mask_worksheet,
+    extract_sellersprite_market_data,
     extract_zip_to_versioned_tempdir,
     left_join_saved_and_catalog,
     make_proposal_sheet_key,
@@ -363,6 +364,49 @@ class TestProposalProductionSuite(unittest.TestCase):
             self.assertEqual(res_n, 1)
             joined3 = left_join_saved_and_catalog(json.loads(sp.read_text(encoding="utf-8")), {})
             self.assertEqual([x["prop_id"] for x in joined3], ["P1", "P2", "P3"])
+
+    def test_10_sellersprite_market_data_extraction_and_html_isolation(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "浸け置き洗い キャップ"
+        ws["A1"] = "商品名"
+        ws["B1"] = "浸け置き洗い キャップ"
+        # C52〜C58 に水原さん企画書と同じ複数競合のセラースプライト月別表を配置
+        ws.cell(4, 52, "山崎実業")
+        ws.cell(5, 52, "月")
+        ws.cell(5, 53, "販売数")
+        ws.cell(5, 54, "販売額(￥)")
+        ws.cell(4, 56, "パール金属")
+        ws.cell(5, 56, "月")
+        ws.cell(5, 57, "販売数")
+        ws.cell(5, 58, "販売額(￥)")
+        for i in range(12):
+            ym = f"2026-{12 - i:02d}"
+            ws.cell(6 + i, 52, ym)
+            ws.cell(6 + i, 53, 300)
+            ws.cell(6 + i, 54, 390000)
+            ws.cell(6 + i, 56, ym)
+            ws.cell(6 + i, 57, 200)
+            ws.cell(6 + i, 58, 150000)
+
+        md = extract_sellersprite_market_data(ws)
+        self.assertTrue(md.get("has_data"))
+        self.assertEqual(md["table_count"], 2)
+        self.assertEqual(md["primary_label"], "山崎実業")
+        self.assertEqual(md["avg_monthly_qty"], 300)
+        self.assertEqual(md["annual_qty"], 3600)
+        self.assertEqual(md["annual_sales"], 4680000)
+        self.assertEqual(md["avg_unit_price"], 1300)
+
+        # お客様HTMLへはセラースプライト社内参考情報を一切混ぜないこと
+        payload = build_clean_hybrid_catalog_payload(
+            [{"prop_id": "P77", "title": "浸け置き洗い キャップ", "category": "キッチン雑貨", "catch_default": "便利キャップ", "features_text": "ステンレス製", "market_data": md}],
+            ["P77"],
+            {},
+        )
+        html_doc, _ = build_hybrid_catalog_html("テスト社", "担当", "営業", "企画書", "", payload)
+        self.assertNotIn("山崎実業", html_doc)
+        self.assertNotIn("セラースプライト", html_doc)
 
 
 if __name__ == "__main__":

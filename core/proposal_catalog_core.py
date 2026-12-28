@@ -503,6 +503,131 @@ def extract_and_mask_worksheet(ws, max_row: int = 100, max_col: int = 40) -> dic
     }
 
 
+def _parse_market_num(val: Any) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = unicodedata.normalize("NFKC", str(val)).replace(",", "").replace("¥", "").replace("￥", "").replace("円", "").replace("個", "").strip()
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return 0.0
+
+
+def extract_sellersprite_market_data(ws, max_row: int = 120, max_col: int = 85) -> dict[str, Any]:
+    """
+    企画書Excel内（例：C52〜C58）に貼られたセラースプライトの月別販売データ表
+    （「月 / 販売数 / 販売額(￥)」形式・1シート複数競合並列にも対応）を自動抽出・集計する。
+    """
+    actual_r = min(int(getattr(ws, "max_row", 1) or 1), max_row)
+    actual_c = min(int(getattr(ws, "max_column", 1) or 1), max_col)
+
+    def _cval(r: int, c: int) -> str:
+        if r < 1 or c < 1 or r > actual_r or c > actual_c:
+            return ""
+        v = ws.cell(row=r, column=c).value
+        return "" if v is None else str(v).strip()
+
+    tables: list[dict[str, Any]] = []
+    used_headers: set[tuple[int, int]] = set()
+
+    for r in range(1, actual_r + 1):
+        for c in range(1, actual_c):
+            if (r, c) in used_headers:
+                continue
+            h1 = unicodedata.normalize("NFKC", _cval(r, c)).replace(" ", "")
+            h2 = unicodedata.normalize("NFKC", _cval(r, c + 1)).replace(" ", "")
+            if h1 not in ("月", "年月", "対象月", "時期") or not any(k in h2 for k in ("販売数", "販売個数", "売れ数", "売上数")):
+                continue
+            h3 = unicodedata.normalize("NFKC", _cval(r, c + 2)).replace(" ", "") if c + 2 <= actual_c else ""
+            has_sales_col = any(k in h3 for k in ("販売額", "売上", "金額", "￥", "¥"))
+            used_headers.add((r, c))
+
+            # 1行上に競合ブランド名・商品名ラベルがあれば取得
+            brand_lbl = _cval(r - 1, c) if r > 1 else ""
+            if not brand_lbl and r > 1:
+                brand_lbl = _cval(r - 1, c + 1)
+            if not brand_lbl or len(brand_lbl) > 36:
+                brand_lbl = f"Amazon競合 #{len(tables) + 1}"
+
+            monthly_rows: list[dict[str, Any]] = []
+            empty_streak = 0
+            for rr in range(r + 1, actual_r + 1):
+                ym_raw = unicodedata.normalize("NFKC", _cval(rr, c))
+                m_ym = re.search(r"(20\d{2})[-/年](\d{1,2})", ym_raw)
+                if not m_ym:
+                    if not ym_raw:
+                        empty_streak += 1
+                        if empty_streak >= 3:
+                            break
+                    continue
+                empty_streak = 0
+                ym_norm = f"{m_ym.group(1)}-{int(m_ym.group(2)):02d}"
+                qty_raw = ws.cell(row=rr, column=c + 1).value
+                if qty_raw is None or str(qty_raw).strip() == "":
+                    continue
+                qty = int(round(_parse_market_num(qty_raw)))
+                sales = int(round(_parse_market_num(ws.cell(row=rr, column=c + 2).value))) if has_sales_col else 0
+                if qty >= 0:
+                    monthly_rows.append({"ym": ym_norm, "qty": qty, "sales": sales})
+
+            if not monthly_rows:
+                continue
+
+            # 年月降順（最新月先頭）に重複除去して整列
+            seen_ym: set[str] = set()
+            dedup_rows: list[dict[str, Any]] = []
+            for mr in sorted(monthly_rows, key=lambda x: x["ym"], reverse=True):
+                if mr["ym"] not in seen_ym:
+                    seen_ym.add(mr["ym"])
+                    dedup_rows.append(mr)
+
+            last12 = dedup_rows[:12]
+            m_cnt = len(last12)
+            sum_qty_12 = sum(x["qty"] for x in last12)
+            sum_sales_12 = sum(x["sales"] for x in last12)
+            avg_m_qty = int(round(sum_qty_12 / max(1, m_cnt)))
+            est_annual_qty = sum_qty_12 if m_cnt >= 12 else int(round(avg_m_qty * 12))
+            est_annual_sales = sum_sales_12 if m_cnt >= 12 else int(round((sum_sales_12 / max(1, m_cnt)) * 12))
+            avg_price = int(round(sum_sales_12 / sum_qty_12)) if (sum_qty_12 > 0 and sum_sales_12 > 0) else 0
+
+            tables.append({
+                "label": brand_lbl,
+                "latest_ym": last12[0]["ym"],
+                "latest_qty": last12[0]["qty"],
+                "avg_monthly_qty": avg_m_qty,
+                "annual_qty": est_annual_qty,
+                "actual_months": m_cnt,
+                "actual_sum_qty": sum_qty_12,
+                "annual_sales": est_annual_sales,
+                "avg_unit_price": avg_price,
+                "monthly_rows": last12,
+            })
+
+    if not tables:
+        return {}
+
+    # 複数競合がある場合は最も月平均販売数が多い代表テーブルをサマリー指標へ採用
+    best = max(tables, key=lambda t: (t["avg_monthly_qty"], t["annual_qty"]))
+    return {
+        "has_data": True,
+        "table_count": len(tables),
+        "primary_label": best["label"],
+        "latest_ym": best["latest_ym"],
+        "latest_qty": best["latest_qty"],
+        "avg_monthly_qty": best["avg_monthly_qty"],
+        "annual_qty": best["annual_qty"],
+        "actual_months": best["actual_months"],
+        "annual_sales": best["annual_sales"],
+        "avg_unit_price": best["avg_unit_price"],
+        "tables": tables,
+    }
+
+
 def post_redact_ai_output(ai_dict: dict[str, Any]) -> list[str]:
     """サンドイッチ後検閲：社外出力用フィールドに社外秘ワード・外貨が混入していないか検査。"""
     safe_copy = {k: v for k, v in (ai_dict or {}).items() if k != "buyer_qa_memo"}
@@ -1076,6 +1201,10 @@ def left_join_saved_and_catalog(
             "has_saved_record": bool(base_saved.get("prop_id")),
             "manual_overrides": ov_f,
             "lock_all": bool((cat_rec or {}).get("lock_all", False)),
+            "market_data": dict((cat_rec or {}).get("market_data") or {}),
+            "market_monthly_qty": int(((cat_rec or {}).get("market_data") or {}).get("avg_monthly_qty") or 0),
+            "market_annual_qty": int(((cat_rec or {}).get("market_data") or {}).get("annual_qty") or 0),
+            "market_annual_sales": int(((cat_rec or {}).get("market_data") or {}).get("annual_sales") or 0),
         }
 
     # 削除済みトゥームストーン（_deleted: True）および非企画書（売上数量・売上実績昨対表等）を完全除外

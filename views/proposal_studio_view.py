@@ -194,6 +194,7 @@ def _inject_studio_css() -> None:
         .badge-prog { background: #ecfdf5; color: #047857; }
         .badge-stale { background: #fef2f2; color: #b91c1c; }
         .badge-sheet { background: #eff6ff; color: #1d4ed8; }
+        .badge-mkt { background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; }
         .badge-sent { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
         .by-owner { font-size: 0.72rem; color: #64748b; font-weight: 600; float: right; }
         .tray-header {
@@ -423,6 +424,154 @@ def _restore_proposals_safe(paths: dict[str, Path], prop_ids: list[str]) -> int:
     return cnt
 
 
+def _resolve_original_proposal_file(paths: dict[str, Path], rel_path: str, fetch_remote: bool = False) -> Optional[Path]:
+    """原本の企画Excel / PDFファイルをローカル共有フォルダ・キャッシュ・(必要時)Gドライブから解決する。"""
+    if not rel_path:
+        return None
+    norm_rel = str(rel_path).replace("\\", "/").strip("/")
+    share_dir = paths.get("share_dir")
+    if share_dir:
+        cand_local = Path(share_dir) / "商品提案" / norm_rel.replace("/", os.sep)
+        if cand_local.is_file():
+            return cand_local
+    sync_dir = paths.get("sync_dir")
+    if sync_dir:
+        import re as _re_f
+        safe_nm = _re_f.sub(r'[\\/:*?"<>|]', "_", norm_rel)
+        cache_p = Path(sync_dir) / "proposal_files" / safe_nm
+        if cache_p.is_file() and cache_p.stat().st_size > 0:
+            return cache_p
+        if fetch_remote and callable(paths.get("_gdrive_cb")):
+            try:
+                svc, root_fid = paths["_gdrive_cb"]()
+                if svc and root_fid:
+                    parts = ["商品提案"] + [p for p in norm_rel.split("/") if p]
+                    curr = root_fid
+                    for idx_p, part_nm in enumerate(parts):
+                        esc_nm = part_nm.replace("'", "\\'")
+                        is_last = (idx_p == len(parts) - 1)
+                        q = (
+                            f"'{curr}' in parents and name = '{esc_nm}' and trashed = false"
+                            if is_last
+                            else f"'{curr}' in parents and name = '{esc_nm}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+                        )
+                        res = svc.files().list(
+                            q=q, fields="files(id, name)", supportsAllDrives=True, includeItemsFromAllDrives=True
+                        ).execute().get("files", [])
+                        if not res:
+                            return None
+                        if is_last:
+                            from googleapiclient.http import MediaIoBaseDownload
+                            import io as _io_orig
+                            req = svc.files().get_media(fileId=res[0]["id"], supportsAllDrives=True)
+                            fh = _io_orig.BytesIO()
+                            dl = MediaIoBaseDownload(fh, req)
+                            done = False
+                            while not done:
+                                _, done = dl.next_chunk()
+                            cache_p.parent.mkdir(parents=True, exist_ok=True)
+                            cache_p.write_bytes(fh.getvalue())
+                            return cache_p
+                        curr = res[0]["id"]
+            except Exception:
+                return None
+    return None
+
+
+def _render_original_file_download_ui(paths: dict[str, Path], item: dict[str, Any], key_prefix: str) -> None:
+    """企画の原本 Excel / PDF ダウンロードボタンを描画（ローカル即DL・クラウドは1クリック遅延取得）。"""
+    rel_p = str(item.get("drive_rel_path") or "").strip()
+    if not rel_p:
+        return
+    fname = os.path.basename(rel_p.replace("\\", "/")) or f"{item.get('prop_id', 'proposal')}.xlsx"
+    ext = os.path.splitext(fname)[1].lower()
+    mime = "application/pdf" if ext == ".pdf" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    icon_lbl = "📄 原本PDF" if ext == ".pdf" else "📊 原本Excel"
+
+    local_p = _resolve_original_proposal_file(paths, rel_p, fetch_remote=False)
+    if local_p and local_p.is_file():
+        try:
+            raw_b = local_p.read_bytes()
+            st.download_button(
+                f"📥 {icon_lbl}をダウンロード（{fname[:24]}）",
+                data=raw_b,
+                file_name=fname,
+                mime=mime,
+                use_container_width=True,
+                key=f"{key_prefix}_dl_orig_{item.get('prop_id', '')}",
+            )
+            return
+        except OSError:
+            pass
+
+    # クラウド環境等で未キャッシュの場合：押下時のみオンデマンド取得
+    if st.button(f"☁️ {icon_lbl}を取得してダウンロード準備", use_container_width=True, key=f"{key_prefix}_fetch_orig_{item.get('prop_id', '')}"):
+        with st.spinner("Googleドライブから原本ファイルを取得中..."):
+            fetched = _resolve_original_proposal_file(paths, rel_p, fetch_remote=True)
+        if fetched and fetched.is_file():
+            st.toast("原本ファイルのダウンロード準備ができました！")
+            st.rerun()
+        else:
+            st.warning("原本ファイルが見つかりませんでした（移動・削除済みの可能性があります）。")
+
+
+def _render_sellersprite_market_panel(item: dict[str, Any]) -> None:
+    """水原さんの企画書等に含まれるセラースプライト（Amazon売れ数）情報を分かりやすく表示（社内専用）。"""
+    md = item.get("market_data") or {}
+    tables = md.get("tables") or []
+    if not tables:
+        return
+    st.markdown("##### 🛒 Amazon市場売れ数データ（セラースプライト・社内参考）")
+    for idx_t, tb in enumerate(tables):
+        lbl = str(tb.get("label") or f"競合 #{idx_t + 1}")
+        m_cnt = int(tb.get("actual_months") or 0)
+        ann_lbl = "年間販売数(12ヶ月)" if m_cnt >= 12 else f"年間換算({m_cnt}ヶ月実績)"
+        if len(tables) > 1:
+            st.caption(f"📌 **{lbl}**（最新月：{tb.get('latest_ym', '—')}）")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("月平均販売数", f"{int(tb.get('avg_monthly_qty') or 0):,}個/月", delta=f"最新月 {int(tb.get('latest_qty') or 0):,}個", delta_color="off")
+        k2.metric(ann_lbl, f"{int(tb.get('annual_qty') or 0):,}個/年")
+        ann_s = int(tb.get("annual_sales") or 0)
+        k3.metric("年間市場売上", f"約{ann_s / 10000:,.0f}万円" if ann_s >= 10000 else (f"¥{ann_s:,}" if ann_s > 0 else "—"))
+        avg_p = int(tb.get("avg_unit_price") or 0)
+        k4.metric("平均実売単価", f"¥{avg_p:,}" if avg_p > 0 else "—")
+
+        m_rows = tb.get("monthly_rows") or []
+        if m_rows:
+            with st.expander(f"📅 {lbl} の月別販売推移を見る（直近{len(m_rows)}ヶ月）", expanded=(idx_t == 0 and len(tables) == 1)):
+                df_m = pd.DataFrame([
+                    {"年月": r["ym"], "販売数(個)": int(r["qty"]), "販売額(円)": int(r.get("sales") or 0)}
+                    for r in m_rows
+                ])
+                st.dataframe(df_m, use_container_width=True, hide_index=True, height=min(240, 38 + len(df_m) * 35))
+
+
+def _trigger_scroll_to_top_if_needed() -> None:
+    """下部ページネーション押下直後に画面最上部へ自動スクロールする（1回のみ発火）。"""
+    if st.session_state.pop("_pcs_scroll_top", False):
+        st.components.v1.html(
+            """
+            <script>
+            (function() {
+              try {
+                const doc = window.parent.document;
+                const targets = [
+                  doc.querySelector('[data-testid="stMain"]'),
+                  doc.querySelector('section.main'),
+                  doc.querySelector('.main'),
+                  doc.documentElement,
+                  doc.body
+                ];
+                targets.forEach(el => { if (el && el.scrollTo) el.scrollTo({top: 0, behavior: 'instant'}); if (el) el.scrollTop = 0; });
+                window.parent.scrollTo(0, 0);
+              } catch (e) {}
+            })();
+            </script>
+            """,
+            height=0,
+        )
+
+
 # =========================================================================
 # 2. 🏆 成績モーダル（実集計ポイント＋提案者MVP＋60日放置アラート）
 # =========================================================================
@@ -517,6 +666,8 @@ def open_proposal_detail_dialog(
             f"👤 提案者：**{item['staff']}** ｜ 進捗：**{item['status']}（{pt_val}pt）** ｜ "
             f"経過：**{item['stale_days']}日** ｜ 👍 **{len(item.get('likes') or [])}**"
         )
+        _render_original_file_download_ui(paths, item, key_prefix="dlg")
+        _render_sellersprite_market_panel(item)
 
         # 未展開の複数シートExcel用：他シート切替確認 ＋ 個別案件展開ボタン
         if extra_sheets:
@@ -892,7 +1043,9 @@ def render_gallery_and_tray(
     # 右ペイン（70%）：3列ビジュアルギャラリー（18件ページング）
     # ================================================================
     with right_gallery:
+        _trigger_scroll_to_top_if_needed()
         stale30_cnt = sum(1 for p in items if p["stale_days"] >= 30 and p["action_tag"] != "🗃️ 見送り")
+        mkt_cnt = sum(1 for p in items if int(p.get("market_monthly_qty") or 0) > 0)
         ym_counts_g: dict[str, int] = {}
         for p in items:
             ym_v = str(p.get("target_ym") or "年月不明")
@@ -913,13 +1066,14 @@ def render_gallery_and_tray(
         only_hot = f5.toggle("🔥 優先のみ", value=False, key="gal_hot_prod")
         show_archived = f6.toggle("🗃️ 見送り", value=False, key="gal_arch_prod")
 
-        qf1, qf2, qf3, qf4, qf5 = st.columns([1.15, 1.15, 1.15, 1.25, 1.3], vertical_alignment="center")
+        qf1, qf2, qf3, qf4, qf5, qf6 = st.columns([1.05, 1.05, 1.0, 1.05, 1.15, 1.1], vertical_alignment="center")
         only_stale30 = qf1.toggle(f"🔥 滞留30日超 ({stale30_cnt})", value=False, key="gal_stale_prod")
         only_mine = qf2.toggle(f"👤 自分の担当 ({sel_rep})", value=False, key="gal_mine_prod")
-        only_with_img = qf3.toggle("🖼️ 画像ありのみ", value=False, key="gal_img_only_prod")
-        sort_by = qf4.selectbox(
+        only_with_img = qf3.toggle("🖼️ 画像あり", value=False, key="gal_img_only_prod")
+        only_with_mkt = qf4.toggle(f"🛒 売れ数あり ({mkt_cnt})", value=False, key="gal_mkt_only_prod")
+        sort_by = qf5.selectbox(
             "並び順",
-            ["📅 新着・更新順", "⏰ 滞留日数が多い順", "🏅 ポイント順", "🔤 タイトル順"],
+            ["📅 新着・更新順", "🛒 Amazon売れ数順", "⏰ 滞留日数が多い順", "🏅 ポイント順", "🔤 タイトル順"],
             label_visibility="collapsed",
             key="gal_sort_prod",
         )
@@ -937,6 +1091,8 @@ def render_gallery_and_tray(
             if only_mine and sel_rep not in str(p.get("staff") or ""):
                 continue
             if only_with_img and not p.get("primary_img"):
+                continue
+            if only_with_mkt and int(p.get("market_monthly_qty") or 0) <= 0:
                 continue
             if f_dept != "全部署" and p["dept"] != f_dept:
                 continue
@@ -1046,7 +1202,9 @@ def render_gallery_and_tray(
                         st.toast(f"{len(sel_res_ids)}件 を一覧へ復元しました")
                         st.rerun()
 
-        if sort_by == "⏰ 滞留日数が多い順":
+        if sort_by == "🛒 Amazon売れ数順":
+            filtered.sort(key=lambda x: (-int(x.get("market_annual_qty") or 0), -int(x.get("market_monthly_qty") or 0), x["prop_id"]))
+        elif sort_by == "⏰ 滞留日数が多い順":
             filtered.sort(key=lambda x: (-x["stale_days"], x["prop_id"]))
         elif sort_by == "🏅 ポイント順":
             filtered.sort(key=lambda x: (-x["points"], -x["pickup_count"]))
@@ -1055,7 +1213,7 @@ def render_gallery_and_tray(
         else:
             filtered.sort(key=lambda x: x["updated_at"], reverse=True)
 
-        with qf5:
+        with qf6:
             if st.button("⚡ 上位4件を一括追加", use_container_width=True, key="gal_add4_prod"):
                 nxt = list(tray_p_ids)
                 added = 0
@@ -1098,6 +1256,10 @@ def render_gallery_and_tray(
                 point_short = point_src[:25] + ("…" if len(point_src) > 25 else "")
 
                 chips = [f"<span class='mini-badge badge-prog'>{_html.escape(item['status'])} {item['points']}pt</span>"]
+                m_mo = int(item.get("market_monthly_qty") or 0)
+                m_yr = int(item.get("market_annual_qty") or 0)
+                if m_mo > 0:
+                    chips.append(f"<span class='mini-badge badge-mkt'>🛒 月{m_mo:,}個／年{m_yr:,}個</span>")
                 if extra_n > 0:
                     chips.append(f"<span class='mini-badge badge-sheet'>📑 他{extra_n}シートあり</span>")
                 if item["stale_days"] >= 30 and item["action_tag"] != "🗃️ 見送り":
@@ -1132,15 +1294,17 @@ def render_gallery_and_tray(
                             _save_rep_items(paths, sel_rep, nxt)
                             st.rerun()
 
-        # 下部ページネーション（一覧をスクロールした最下部でもそのまま次ページへ移動可能）
+        # 下部ページネーション（一覧をスクロールした最下部でも押下後にTOPへ自動スクロール）
         st.divider()
         bp1, bp2, bp3 = st.columns([2.6, 0.9, 0.9], vertical_alignment="center")
         bp1.caption(f"ページ **{cur_pg} / {total_pages}**（全 {len(filtered)}企画）")
         if bp2.button("◀ 前へ", disabled=(cur_pg <= 1), use_container_width=True, key="gal_prev_pg_bottom"):
             st.session_state["pcs_page"] = cur_pg - 1
+            st.session_state["_pcs_scroll_top"] = True
             st.rerun()
         if bp3.button("次へ ▶", disabled=(cur_pg >= total_pages), use_container_width=True, key="gal_next_pg_bottom"):
             st.session_state["pcs_page"] = cur_pg + 1
+            st.session_state["_pcs_scroll_top"] = True
             st.rerun()
 
 
@@ -1237,8 +1401,10 @@ def render_speed_triage_mode(
     with c_img:
         st.image(_get_item_img_bytes(item, list_thumbs_dir, prefer_hd=False), use_container_width=True)
         st.caption(f"📂 元ファイル：`{item['drive_rel_path']}` ／ シート：`{item['sheet_name'] or '代表'}`")
+        _render_original_file_download_ui(paths, item, key_prefix="spd")
+        _render_sellersprite_market_panel(item)
         if item.get("clean_text"):
-            st.text_area("マスク済仕様プレビュー", value=item["clean_text"][:1400], height=180, key=f"sp_cln_{pid}")
+            st.text_area("マスク済仕様プレビュー", value=item["clean_text"][:1400], height=160, key=f"sp_cln_{pid}")
     with c_ctrl:
         st.markdown(f"#### {item['title']}")
         in_rep = pid in active_tray

@@ -39,6 +39,7 @@ from core.proposal_catalog_core import (
     convert_image_to_clean_jpeg,
     extract_and_mask_worksheet,
     extract_drawing_texts_from_xlsx,
+    extract_sellersprite_market_data,
     find_secret_hits,
     is_valid_proposal_source,
     iter_target_proposal_sheets,
@@ -257,6 +258,7 @@ def process_single_excel_file(
             needs_review_logs = list(ext_res["needs_review_logs"])
 
             img_cands, img_skip_logs = save_sheet_image_candidates(ws, pid, thumbs_dir, max_candidates=3)
+            market_data = extract_sellersprite_market_data(ws)
             ai_fields, post_hits = rule_based_polish_fields(rel_path, sh_nm, clean_lines)
 
             reasons: list[str] = []
@@ -294,6 +296,7 @@ def process_single_excel_file(
                 "textbox_count": len(tb_clean) + len(tb_masked),
                 "ai_prompt_clean_text": clean_text,
                 "ai_fields": ai_fields,
+                "market_data": market_data,
                 "manual_overrides": prev_overrides,
                 "lock_all": prev_lock,
                 "post_redact_hits": post_hits,
