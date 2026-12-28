@@ -2216,6 +2216,67 @@ def render_proposals_view(ctx):
 
     st.markdown("#### 💡 商品提案・進捗管理ダッシュボード")
 
+    # ✦ 新・商品提案カタログ＆進捗スタジオ切替（既存機能も1クリックでそのまま利用可能）
+    _prop_top_mode = st.radio(
+        "表示切替",
+        ["🎨 企画カタログ＆進捗（新）", "📋 登録・月別ポイント表・旧ツリー（既存）"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="prop_main_ui_mode_v2",
+    )
+    if _prop_top_mode == "🎨 企画カタログ＆進捗（新）":
+        from views.proposal_studio_view import render_proposal_studio_workspace
+
+        st.session_state.setdefault("studio_nav_mode", "gallery")
+        if active_bookmark_staff and not st.session_state.get("_pcs_bmk_staff_applied"):
+            st.session_state["pcs_active_rep"] = active_bookmark_staff
+            st.session_state["_pcs_bmk_staff_applied"] = True
+        st.session_state.setdefault("pcs_main_customer_name", "ご提案先企業様")
+
+        cur_nav = st.session_state.get("studio_nav_mode", "gallery")
+        if cur_nav != "slide":
+            sn1, sn2, sn3, sn4, sn5 = st.columns([1.85, 1.25, 1.15, 1.1, 0.8], vertical_alignment="center")
+            with sn1:
+                st.session_state["pcs_main_customer_name"] = st.text_input(
+                    "提案先会社名",
+                    value=st.session_state["pcs_main_customer_name"],
+                    placeholder="提案先の会社名を入力（例：〇〇生協）",
+                    label_visibility="collapsed",
+                    key="pcs_main_cust_in",
+                )
+            with sn2:
+                if st.button("🏠 ギャラリー＆トレイ", use_container_width=True, type="primary" if cur_nav == "gallery" else "secondary", key="pm_nav_gal"):
+                    st.session_state["studio_nav_mode"] = "gallery"
+                    st.rerun()
+            with sn3:
+                if st.button("📋 スピード仕分け", use_container_width=True, type="primary" if cur_nav == "speed" else "secondary", key="pm_nav_spd"):
+                    st.session_state["studio_nav_mode"] = "speed"
+                    st.rerun()
+            with sn4:
+                if st.button("📖 フリップブック", use_container_width=True, type="secondary", key="pm_nav_fb"):
+                    st.session_state["studio_nav_mode"] = "slide"
+                    st.rerun()
+            open_ins = False
+            with sn5:
+                if st.button("🏆 成績", use_container_width=True, key="pm_nav_ins"):
+                    open_ins = True
+        else:
+            open_ins = False
+
+        c_nm_active = str(st.session_state.get("pcs_main_customer_name") or "").strip() or "ご提案先企業様"
+        render_proposal_studio_workspace(
+            nav_mode=cur_nav,
+            base_dir=BASE_DIR,
+            base_share=BASE_SHARE,
+            gdrive_sync_dir=GDRIVE_SYNC_DIR,
+            active_company={"id": "MAIN-CUST", "name": c_nm_active, "client_label": c_nm_active, "rank": "標準"},
+            oem_sets_for_bridge=[],
+            open_insights_trigger=open_ins,
+            upload_file_to_gdrive=upload_file_to_gdrive,
+            get_gdrive_service_and_folder=ctx.get("get_gdrive_service_and_folder"),
+        )
+        st.stop()
+
     # ローカルGドライブ直結時に未取込の新規提案ファイル（12月分など）があれば自動で初回1回取り込む
     if not st.session_state.get("_prop_auto_scan_checked"):
         st.session_state["_prop_auto_scan_checked"] = True
