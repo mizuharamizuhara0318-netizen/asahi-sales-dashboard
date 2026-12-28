@@ -981,6 +981,27 @@
   - [ ] **🅱️ 確認**：会社PCで `git checkout feat/mobile-pocket-v2` → `python scripts/build_mobile_pocket_json.py`（実Parquetから事前集計JSON 2本を生成）→ `python -m streamlit run app.py` で `http://localhost:8501/?mobile=2` を確認。問題なければ `main` へマージ＆JSON 2本をGドライブ同期対象へ組み込み、iPhone実機テストへ進む。
   - [ ] **自宅PC引き継ぎ**：自宅PCで `git pull origin main` を実行して最新 `PLAN.md` を取得する。
 
+### 2026-12-28（会社PC・追加完了）：商品提案カタログの本番 `main` 統合 ＆ OEMパズル土曜モック100%忠実移植
+- **本番 `main` 統合完了：商品提案・企画カタログ＆進捗管理スタジオ（ルート①）**
+  - 安全バックアップ：`_backups/app_before_proposal_main_20261228.py`、`_backups/proposals_view_before_main_20261228.py`、復元タグ `backup/before-proposal-catalog-main-20261228`。
+  - **全商品提案Excel 完全無料一括抽出（`--mode local`・外部AI送信ゼロ・所要3分41秒・エラー0件）**：
+    - 対象 `G:\マイドライブ\売上ダッシュボード\商品提案` から **182ファイル・3,855可視シート・画像1,165枚・原価マスク5,293箇所** を抽出。
+    - 本番配信用へ軽量スリム化（`21.4 MB → 7.29 MB`）し、`proposal_ai_catalog.json`・`proposal_thumbs_list.zip`（12.9MB）・`proposal_thumbs_out.zip`（27.2MB）・`rep_catalogs.json`・`catalog_sent_history.json` を `G:\マイドライブ\売上ダッシュボード\` ＆ `_gdrive_sync_cache\` へ配置済。
+  - **本番組み込み（最小差分・既存機能無傷）**：
+    - [app.py](file:///c:/Users/mizuh/Documents/asahi-sales-dashboard/app.py)：Googleドライブ同期対象へ `proposal_thumbs_list.zip`（420px軽量ZIP 1本のみ）を追加（高画質ZIPは詳細拡大・HTML生成時のみ遅延DL）。
+    - [proposals_view.py](file:///c:/Users/mizuh/Documents/asahi-sales-dashboard/views/proposals_view.py)：最上部に `🎨 企画カタログ＆進捗（新）` ⇄ `📋 登録・月別ポイント表・旧ツリー（既存）` 切替を追加（既存2,600行は1行も変更なし）。
+    - [proposal_studio_view.py](file:///c:/Users/mizuh/Documents/asahi-sales-dashboard/views/proposal_studio_view.py) / [proposal_catalog_core.py](file:///c:/Users/mizuh/Documents/asahi-sales-dashboard/core/proposal_catalog_core.py)：OEM混在なし・挨拶文なし・スリム左トレイ（`18.5% : 81.5%`）・ワンクリックメール作成ボタン（`mailto:`）・2段階フォールバック Left Join・9段階進捗＆動き「見送り」自動同期・`upload_file_to_gdrive` 連動保存。
+    - [extract_proposals_batch.py](file:///c:/Users/mizuh/Documents/asahi-sales-dashboard/scripts/extract_proposals_batch.py)：完全無料 `--mode local` 標準＋30件単位磨き込み入出力（`--export-polish` / `--import-polish`）＋22バイト有効空ZIP生成。
+  - **検証結果**：構文チェック OK・既存＋新規 **全 223 テスト全通過（`8.361s — OK`）**。
+- **別アプリ OEMパズル（`feat/oem-bousai-puzzle-proto` `7077892`・プッシュ済）**
+  - 土曜完成モック（`tests/oem_stylish_ui_mock.py`・5,448行）のレイアウト・CSS・全機能（`登録単価(〇)`・`★特値のみ`・試験要件チップ・部材BOM統一2ペイン・法人提案フル装備・仕様DB 10MBアップ＆`_backup`退避）を100%忠実移植し、自社実データ（1,696品番・527社・特値13,729件・実フリー在庫・Excelロック回避pickleフォールバック・必須パスワード）へ直結完了（`asahi-oem-puzzle-test.streamlit.app` へ反映準備済）。
+- **スマホ版 `?mobile=2`（`feat/mobile-pocket-v2` `d5c0f4b`・プッシュ済）**
+  - `order_r（マスター）.xlsx` の Excel 開放中ロックを回避する一時コピー＋`_order_r_master_cache_v2.pkl` 自動フォールバック修正済。
+- **年明けの運用メモ**
+  - [ ] 新しい商品提案Excelを追加した際は、会社PCで `python scripts/extract_proposals_batch.py --mode local --output-dir _backups/proposal_full_build_20261228`（`source_hash` 差分スキップで数秒）を回してスリムJSON＋ZIPを同期する運用を定例化する。
+  - [ ] 自宅PCでは `git pull origin main` で最新状態を確認する。
+
+
 
 
 
