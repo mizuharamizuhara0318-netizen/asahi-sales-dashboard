@@ -25,15 +25,18 @@ from core.proposal_catalog_core import (
     build_flipbook_catalog_html,
     build_hybrid_catalog_html,
     convert_image_to_clean_jpeg,
+    detect_duplicate_proposals,
     encode_jpeg_b64_with_budget,
     extract_and_mask_worksheet,
     extract_zip_to_versioned_tempdir,
     left_join_saved_and_catalog,
     make_proposal_sheet_key,
     make_sheet_join_key,
+    mark_proposals_deleted,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
     resolve_item_image_bytes,
+    restore_deleted_proposals,
     sync_miokuri_fields,
     write_empty_drive_init_files,
 )
@@ -320,6 +323,43 @@ class TestProposalProductionSuite(unittest.TestCase):
             append_sent_history(lambda: json.loads(hp.read_text(encoding="utf-8")) if hp.exists() else [], lambda d: atomic_write_json(hp, d), ent)
             append_sent_history(lambda: json.loads(hp.read_text(encoding="utf-8")), lambda d: atomic_write_json(hp, d), ent)
             self.assertEqual(len(json.loads(hp.read_text(encoding="utf-8"))), 1)
+
+    def test_09_duplicate_detection_and_soft_delete_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "saved_proposals.json"
+            atomic_write_json(
+                sp,
+                [
+                    {"prop_id": "P1", "prod_name": "防災ライト 300lm", "status": "採用・商品化", "updated_at": "2026-12-20"},
+                    {"prop_id": "P2", "prod_name": "防災ライト　300lm", "status": "起案中", "updated_at": "2026-12-10"},
+                    {"prop_id": "P3", "prod_name": "別商品トイレ", "status": "起案中", "updated_at": "2026-12-15"},
+                ],
+            )
+            joined1 = left_join_saved_and_catalog(json.loads(sp.read_text(encoding="utf-8")), {})
+            dups = detect_duplicate_proposals(joined1)
+            self.assertEqual(len(dups), 1)
+            self.assertEqual(dups[0]["keep"]["prop_id"], "P1")
+            self.assertEqual([x["prop_id"] for x in dups[0]["duplicates"]], ["P2"])
+
+            # P2 を論理削除 → Left Join から消える
+            del_n = mark_proposals_deleted(
+                lambda: json.loads(sp.read_text(encoding="utf-8")),
+                lambda d: atomic_write_json(sp, d),
+                ["P2"],
+            )
+            self.assertEqual(del_n, 1)
+            joined2 = left_join_saved_and_catalog(json.loads(sp.read_text(encoding="utf-8")), {})
+            self.assertEqual([x["prop_id"] for x in joined2], ["P1", "P3"])
+
+            # 復元 → P2 が元に戻る
+            res_n = restore_deleted_proposals(
+                lambda: json.loads(sp.read_text(encoding="utf-8")),
+                lambda d: atomic_write_json(sp, d),
+                ["P2"],
+            )
+            self.assertEqual(res_n, 1)
+            joined3 = left_join_saved_and_catalog(json.loads(sp.read_text(encoding="utf-8")), {})
+            self.assertEqual([x["prop_id"] for x in joined3], ["P1", "P2", "P3"])
 
 
 if __name__ == "__main__":

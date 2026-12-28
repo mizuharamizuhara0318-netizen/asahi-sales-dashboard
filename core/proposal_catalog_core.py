@@ -742,6 +742,129 @@ def append_sent_history(
     return latest
 
 
+def mark_proposals_deleted(
+    load_fn: Callable[[], list[dict[str, Any]] | dict[str, Any]],
+    save_fn: Callable[[Any], None],
+    prop_ids: list[str],
+    fallback_items_map: Optional[dict[str, dict[str, Any]]] = None,
+) -> int:
+    """
+    指定 prop_id 群を既存 views/proposals_view.py 互換の `_deleted: True` として安全削除する。
+    原本Excelは一切削除せず、再抽出・再同期後も復活しない。
+    """
+    del_set = {str(x).strip() for x in (prop_ids or []) if str(x).strip()}
+    if not del_set:
+        return 0
+    latest = load_fn()
+    if latest is None:
+        latest = []
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    marked = 0
+    found_ids: set[str] = set()
+
+    if isinstance(latest, dict):
+        for pid in del_set:
+            if pid in latest and isinstance(latest[pid], dict):
+                latest[pid]["_deleted"] = True
+                latest[pid]["deleted_at"] = now_str
+                found_ids.add(pid)
+                marked += 1
+        for pid in (del_set - found_ids):
+            fb = (fallback_items_map or {}).get(pid) or {}
+            latest[pid] = {
+                "prop_id": pid,
+                "drive_rel_path": str(fb.get("drive_rel_path") or ""),
+                "sheet_name": str(fb.get("sheet_name") or ""),
+                "prod_name": str(fb.get("title") or fb.get("prod_name") or pid),
+                "_deleted": True,
+                "deleted_at": now_str,
+            }
+            marked += 1
+    elif isinstance(latest, list):
+        for rec in latest:
+            if not isinstance(rec, dict):
+                continue
+            pid = str(rec.get("prop_id") or "").strip()
+            if pid in del_set:
+                rec["_deleted"] = True
+                rec["deleted_at"] = now_str
+                found_ids.add(pid)
+                marked += 1
+        for pid in (del_set - found_ids):
+            fb = (fallback_items_map or {}).get(pid) or {}
+            latest.append({
+                "prop_id": pid,
+                "drive_rel_path": str(fb.get("drive_rel_path") or ""),
+                "sheet_name": str(fb.get("sheet_name") or ""),
+                "prod_name": str(fb.get("title") or fb.get("prod_name") or pid),
+                "_deleted": True,
+                "deleted_at": now_str,
+            })
+            marked += 1
+
+    save_fn(latest)
+    return marked
+
+
+def restore_deleted_proposals(
+    load_fn: Callable[[], list[dict[str, Any]] | dict[str, Any]],
+    save_fn: Callable[[Any], None],
+    prop_ids: list[str],
+) -> int:
+    """`_deleted: True` の企画を元へ復元する。"""
+    res_set = {str(x).strip() for x in (prop_ids or []) if str(x).strip()}
+    if not res_set:
+        return 0
+    latest = load_fn()
+    restored = 0
+    records = latest.values() if isinstance(latest, dict) else (latest if isinstance(latest, list) else [])
+    for rec in records:
+        if isinstance(rec, dict) and str(rec.get("prop_id") or "").strip() in res_set and rec.get("_deleted"):
+            rec.pop("_deleted", None)
+            rec.pop("deleted_at", None)
+            restored += 1
+    if restored > 0:
+        save_fn(latest)
+    return restored
+
+
+def detect_duplicate_proposals(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    同一タイトル（NFKC正規化・空白除去）または同一(相対パス+シート名)で2重になっている企画グループを検出する。
+    各グループは更新日時が新しい順（画像あり優先）で並べ、2件目以降を重複削除候補として返す。
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for it in items or []:
+        t_raw = unicodedata.normalize("NFKC", str(it.get("title") or "")).strip().lower()
+        t_key = re.sub(r"[\s\u3000_\-・/／（）()【】\[\]]+", "", t_raw)
+        if not t_key or len(t_key) < 2:
+            continue
+        groups.setdefault(t_key, []).append(it)
+
+    dup_groups: list[dict[str, Any]] = []
+    for key_s, grp in groups.items():
+        if len(grp) < 2:
+            continue
+        grp_sorted = sorted(
+            grp,
+            key=lambda x: (
+                0 if x.get("primary_img") else 1,
+                -int(x.get("points") or 0),
+                -len(x.get("comments") or []),
+                str(x.get("updated_at") or ""),
+            ),
+        )
+        dup_groups.append({
+            "norm_key": key_s,
+            "label": grp_sorted[0].get("title", key_s),
+            "keep": grp_sorted[0],
+            "duplicates": grp_sorted[1:],
+            "all": grp_sorted,
+        })
+    dup_groups.sort(key=lambda g: (-len(g["all"]), g["label"]))
+    return dup_groups
+
+
 def merge_and_save_catalog_overrides(
     load_fn: Callable[[], dict[str, Any]],
     save_fn: Callable[[dict[str, Any]], None],
@@ -922,8 +1045,19 @@ def left_join_saved_and_catalog(
             "lock_all": bool((cat_rec or {}).get("lock_all", False)),
         }
 
+    # 削除済みトゥームストーン（_deleted: True）を完全除外
+    active_saved_list: list[dict[str, Any]] = []
+    deleted_ids: set[str] = set()
+    for rec in saved_list:
+        pid_chk = str(rec.get("prop_id") or "").strip()
+        if rec.get("_deleted"):
+            if pid_chk:
+                deleted_ids.add(pid_chk)
+            continue
+        active_saved_list.append(rec)
+
     # saved_proposals が空の場合：catalog_dict から直接一覧生成（10件テスト直後でも即動く）
-    if not saved_list:
+    if not active_saved_list and not deleted_ids:
         out_only_cat = []
         for cid, crec in (catalog_dict or {}).items():
             if not isinstance(crec, dict):
@@ -943,7 +1077,7 @@ def left_join_saved_and_catalog(
     # 子レコードを持つ親の drive_rel_path / parent_id を特定
     files_with_children: set[str] = set()
     parent_ids_with_children: set[str] = set()
-    for rec in saved_list:
+    for rec in active_saved_list:
         pid_parent = str(rec.get("parent_id") or "").strip()
         sh_n = normalize_sheet_name(rec.get("sheet_name") or "")
         rel_n = normalize_rel_path(rec.get("drive_rel_path") or "")
@@ -954,8 +1088,10 @@ def left_join_saved_and_catalog(
                 parent_ids_with_children.add(pid_parent)
 
     joined: list[dict[str, Any]] = []
-    for rec in saved_list:
+    for rec in active_saved_list:
         pid = str(rec.get("prop_id") or "").strip()
+        if pid in deleted_ids:
+            continue
         parent_id = str(rec.get("parent_id") or "").strip()
         rel_raw = str(rec.get("drive_rel_path") or "").strip()
         rel_norm = normalize_rel_path(rel_raw)

@@ -35,13 +35,16 @@ from core.proposal_catalog_core import (
     build_flipbook_catalog_html,
     build_hybrid_catalog_html,
     build_sales_email_draft,
+    detect_duplicate_proposals,
     extract_zip_to_versioned_tempdir,
     get_proposal_points,
     left_join_saved_and_catalog,
+    mark_proposals_deleted,
     merge_and_save_catalog_overrides,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
     resolve_item_image_bytes,
+    restore_deleted_proposals,
 )
 
 SALES_REPS_DEFAULT = ["水原", "佐藤", "鈴木", "高橋", "田中"]
@@ -382,6 +385,44 @@ def _save_proposal_edit(
     _cached_item_image_bytes.clear()
 
 
+def _delete_proposals_safe(
+    paths: dict[str, Path],
+    prop_ids: list[str],
+    items_map: dict[str, dict[str, Any]],
+    rep_raw: Optional[dict[str, Any]] = None,
+) -> int:
+    """不要・重複企画を `_deleted: True` で安全削除（原本Excelは消さない・トレイからも除外・Gドライブ即同期）。"""
+    cnt = mark_proposals_deleted(
+        load_fn=lambda: _load_json_file(paths["saved_proposals"], []),
+        save_fn=lambda d: atomic_write_json(paths["saved_proposals"], d),
+        prop_ids=prop_ids,
+        fallback_items_map=items_map,
+    )
+    if cnt > 0:
+        _sync_saved_json_to_cloud_and_mirror(paths["saved_proposals"], paths, upload_cb=paths.get("_upload_cb"))
+        del_set = {str(x) for x in prop_ids}
+        if isinstance(rep_raw, dict):
+            for rname in list(rep_raw.keys()):
+                cur_ids = _get_rep_items(rep_raw, rname)
+                nxt_ids = [x for x in cur_ids if x not in del_set]
+                if len(nxt_ids) != len(cur_ids):
+                    _save_rep_items(paths, rname, nxt_ids)
+        _cached_item_image_bytes.clear()
+    return cnt
+
+
+def _restore_proposals_safe(paths: dict[str, Path], prop_ids: list[str]) -> int:
+    cnt = restore_deleted_proposals(
+        load_fn=lambda: _load_json_file(paths["saved_proposals"], []),
+        save_fn=lambda d: atomic_write_json(paths["saved_proposals"], d),
+        prop_ids=prop_ids,
+    )
+    if cnt > 0:
+        _sync_saved_json_to_cloud_and_mirror(paths["saved_proposals"], paths, upload_cb=paths.get("_upload_cb"))
+        _cached_item_image_bytes.clear()
+    return cnt
+
+
 # =========================================================================
 # 2. 🏆 成績モーダル（実集計ポイント＋提案者MVP＋60日放置アラート）
 # =========================================================================
@@ -594,6 +635,24 @@ def open_proposal_detail_dialog(
         if b_like.button("👍 いいね済" if liked_now else "👍 いいね", use_container_width=True, key=f"dlg_like_{pid}"):
             _save_proposal_edit(paths, item, toggle_like_user=active_rep)
             st.rerun()
+
+        # 不要・重複データの安全削除（2段階確認・原本Excelは削除しません）
+        cfm_k = f"_dlg_del_cfm_{pid}"
+        if not st.session_state.get(cfm_k):
+            if st.button("🗑️ 不要・重複として一覧から削除", use_container_width=True, key=f"dlg_del_req_{pid}"):
+                st.session_state[cfm_k] = True
+                st.rerun()
+        else:
+            st.warning("一覧から削除しますか？（原本Excelは消えません・あとから復元も可能）")
+            dc1, dc2 = st.columns(2)
+            if dc1.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"dlg_del_yes_{pid}"):
+                _delete_proposals_safe(paths, [pid], {pid: item})
+                st.session_state.pop(cfm_k, None)
+                st.toast(f"『{item['title']}』を一覧から削除しました")
+                st.rerun()
+            if dc2.button("キャンセル", use_container_width=True, key=f"dlg_del_no_{pid}"):
+                st.session_state.pop(cfm_k, None)
+                st.rerun()
 
         # 社内コメント投稿（Read-Merge-Write）
         st.divider()
@@ -834,13 +893,25 @@ def render_gallery_and_tray(
     # ================================================================
     with right_gallery:
         stale30_cnt = sum(1 for p in items if p["stale_days"] >= 30 and p["action_tag"] != "🗃️ 見送り")
+        ym_counts_g: dict[str, int] = {}
+        for p in items:
+            ym_v = str(p.get("target_ym") or "年月不明")
+            ym_counts_g[ym_v] = ym_counts_g.get(ym_v, 0) + 1
+        ym_opts_g = ["すべての年月"] + sorted(ym_counts_g.keys(), reverse=True)
 
-        f1, f2, f3, f4, f5 = st.columns([2.1, 0.9, 1.0, 1.0, 0.9])
+        f1, f2, f3, f4, f5, f6 = st.columns([1.9, 1.15, 0.85, 0.95, 0.9, 0.85])
         kw = f1.text_input("検索", placeholder="🔍 スペースAND検索（商品名・仕様・担当）", label_visibility="collapsed", key="gal_kw_prod")
-        f_dept = f2.selectbox("部署", ["全部署"] + DEPT_OPTIONS, label_visibility="collapsed", key="gal_dept_prod")
-        f_ch = f3.selectbox("販路", ["全販路"] + CHANNEL_OPTIONS, label_visibility="collapsed", key="gal_ch_prod")
-        only_hot = f4.toggle("🔥 優先のみ", value=False, key="gal_hot_prod")
-        show_archived = f5.toggle("🗃️ 見送り", value=False, key="gal_arch_prod")
+        f_ym = f2.selectbox(
+            "提案年月",
+            ym_opts_g,
+            format_func=lambda v: f"📅 全期間({len(items)})" if v == "すべての年月" else f"📅 {v} ({ym_counts_g.get(v, 0)})",
+            label_visibility="collapsed",
+            key="gal_ym_prod",
+        )
+        f_dept = f3.selectbox("部署", ["全部署"] + DEPT_OPTIONS, label_visibility="collapsed", key="gal_dept_prod")
+        f_ch = f4.selectbox("販路", ["全販路"] + CHANNEL_OPTIONS, label_visibility="collapsed", key="gal_ch_prod")
+        only_hot = f5.toggle("🔥 優先のみ", value=False, key="gal_hot_prod")
+        show_archived = f6.toggle("🗃️ 見送り", value=False, key="gal_arch_prod")
 
         qf1, qf2, qf3, qf4 = st.columns([1.2, 1.1, 1.3, 1.4], vertical_alignment="center")
         only_stale30 = qf1.toggle(f"🔥 滞留30日超 ({stale30_cnt})", value=False, key="gal_stale_prod")
@@ -855,6 +926,8 @@ def render_gallery_and_tray(
         filtered: list[dict[str, Any]] = []
         for p in items:
             if not show_archived and (p["action_tag"] == "🗃️ 見送り" or p["status"] == "見送り"):
+                continue
+            if f_ym != "すべての年月" and str(p.get("target_ym") or "年月不明") != f_ym:
                 continue
             if only_hot and p["action_tag"] != "🔥 優先提案":
                 continue
@@ -874,6 +947,101 @@ def render_gallery_and_tray(
                 if any(tok.lower() not in blob for tok in kw.strip().split()):
                     continue
             filtered.append(p)
+
+        # 🧹 重複・不要データの一括削除＆復元パネル（原本Excelは消さず _deleted フラグで安全管理）
+        dup_groups = detect_duplicate_proposals(items)
+        dup_cand_ids = [d["prop_id"] for g in dup_groups for d in g["duplicates"]]
+        raw_saved_all = _load_json_file(paths["saved_proposals"], [])
+        raw_saved_list = list(raw_saved_all.values()) if isinstance(raw_saved_all, dict) else (raw_saved_all if isinstance(raw_saved_all, list) else [])
+        deleted_recs = [r for r in raw_saved_list if isinstance(r, dict) and r.get("_deleted") and r.get("prop_id")]
+
+        with st.expander(
+            f"🧹 重複・不要データを削除して整理（重複候補 {len(dup_cand_ids)}件 ／ 削除済 {len(deleted_recs)}件）",
+            expanded=False,
+        ):
+            t_dup, t_any, t_res = st.tabs([
+                f"♻️ 重複の自動整理 ({len(dup_cand_ids)}件)",
+                "🗑️ 不要データを選んで一括削除",
+                f"↩️ 削除済を復元 ({len(deleted_recs)}件)",
+            ])
+            with t_dup:
+                if not dup_groups:
+                    st.success("同じ商品名の重複データは見つかりませんでした！")
+                else:
+                    st.caption("同一タイトルの企画を自動検出しました（画像あり・高ポイント側を残し、2重側を削除候補にしています）。")
+                    dup_opts = {}
+                    for g in dup_groups[:120]:
+                        keep_t = g["keep"]["title"][:24]
+                        for d_it in g["duplicates"]:
+                            dpid = d_it["prop_id"]
+                            lbl = f"【重複】{keep_t} ｜ ID:{dpid}（{d_it['target_ym']} / {d_it['staff']} / {d_it['status']}）"
+                            dup_opts[lbl] = dpid
+                    sel_dup_lbls = st.multiselect(
+                        "削除する重複企画（初期値：自動検出された2重側すべて）",
+                        options=list(dup_opts.keys()),
+                        default=list(dup_opts.keys())[:30],
+                        key="gal_dup_del_ms",
+                    )
+                    sel_dup_ids = [dup_opts[l] for l in sel_dup_lbls if l in dup_opts]
+                    if sel_dup_ids:
+                        if not st.session_state.get("_gal_dup_cfm"):
+                            if st.button(f"🗑️ 選択した重複 {len(sel_dup_ids)}件を削除", key="gal_dup_del_req"):
+                                st.session_state["_gal_dup_cfm"] = True
+                                st.rerun()
+                        else:
+                            st.warning(f"⚠️ 選択した **{len(sel_dup_ids)}件** の重複データを一覧から削除しますか？（原本Excelは消えません）")
+                            dc1, dc2 = st.columns(2)
+                            if dc1.button("⚠️ 重複削除を確定", type="primary", use_container_width=True, key="gal_dup_del_yes"):
+                                _delete_proposals_safe(paths, sel_dup_ids, item_map, rep_raw=rep_raw)
+                                st.session_state.pop("_gal_dup_cfm", None)
+                                st.toast(f"重複データ {len(sel_dup_ids)}件 を削除しました")
+                                st.rerun()
+                            if dc2.button("キャンセル", use_container_width=True, key="gal_dup_del_no"):
+                                st.session_state.pop("_gal_dup_cfm", None)
+                                st.rerun()
+
+            with t_any:
+                any_opts = {}
+                for p_it in filtered[:150]:
+                    lbl = f"【{p_it['prop_id']}】{p_it['title'][:28]}（{p_it['target_ym']} / {p_it['staff']} / {p_it['status']}）"
+                    any_opts[lbl] = p_it["prop_id"]
+                sel_any_lbls = st.multiselect(
+                    "現在絞り込み中の企画から不要なものを選択（最大150件表示）",
+                    options=list(any_opts.keys()),
+                    key="gal_any_del_ms",
+                )
+                sel_any_ids = [any_opts[l] for l in sel_any_lbls if l in any_opts]
+                if sel_any_ids:
+                    if not st.session_state.get("_gal_any_cfm"):
+                        if st.button(f"🗑️ 選択した {len(sel_any_ids)}件を一括削除", key="gal_any_del_req"):
+                            st.session_state["_gal_any_cfm"] = True
+                            st.rerun()
+                    else:
+                        st.warning(f"⚠️ 選択した **{len(sel_any_ids)}件** を一覧から削除しますか？（原本Excelは消えません）")
+                        ac1, ac2 = st.columns(2)
+                        if ac1.button("⚠️ 一括削除を確定", type="primary", use_container_width=True, key="gal_any_del_yes"):
+                            _delete_proposals_safe(paths, sel_any_ids, item_map, rep_raw=rep_raw)
+                            st.session_state.pop("_gal_any_cfm", None)
+                            st.toast(f"不要データ {len(sel_any_ids)}件 を削除しました")
+                            st.rerun()
+                        if ac2.button("キャンセル", use_container_width=True, key="gal_any_del_no"):
+                            st.session_state.pop("_gal_any_cfm", None)
+                            st.rerun()
+
+            with t_res:
+                if not deleted_recs:
+                    st.caption("削除済みの企画はありません。")
+                else:
+                    res_opts = {
+                        f"【{r.get('prop_id','')}】{str(r.get('prod_name') or r.get('drive_rel_path') or '')[:30]}（削除:{r.get('deleted_at','')}）": str(r.get("prop_id"))
+                        for r in deleted_recs[:150]
+                    }
+                    sel_res_lbls = st.multiselect("復元する企画を選択", options=list(res_opts.keys()), key="gal_res_ms")
+                    sel_res_ids = [res_opts[l] for l in sel_res_lbls if l in res_opts]
+                    if sel_res_ids and st.button(f"↩️ 選択した {len(sel_res_ids)}件を復元", type="primary", key="gal_res_go"):
+                        _restore_proposals_safe(paths, sel_res_ids)
+                        st.toast(f"{len(sel_res_ids)}件 を一覧へ復元しました")
+                        st.rerun()
 
         if sort_by == "⏰ 滞留日数が多い順":
             filtered.sort(key=lambda x: (-x["stale_days"], x["prop_id"]))
@@ -1101,6 +1269,24 @@ def render_speed_triage_mode(
         if n3.button("スキップ ▶", use_container_width=True, key=f"sp_skip_{pid}"):
             st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)
             st.rerun()
+
+        # スピード仕分けからの1タップ不要・重複削除（2段階確認付）
+        sp_del_k = f"_sp_del_cfm_{pid}"
+        if not st.session_state.get(sp_del_k):
+            if st.button("🗑️ この企画を削除（不要・重複）", use_container_width=True, key=f"sp_del_req_{pid}"):
+                st.session_state[sp_del_k] = True
+                st.rerun()
+        else:
+            st.warning("この企画を一覧から削除しますか？（原本Excelは消えません）")
+            sd1, sd2 = st.columns(2)
+            if sd1.button("⚠️ 削除確定して次へ", type="primary", use_container_width=True, key=f"sp_del_yes_{pid}"):
+                _delete_proposals_safe(paths, [pid], {pid: item}, rep_raw=rep_raw)
+                st.session_state.pop(sp_del_k, None)
+                st.toast(f"『{item['title']}』を削除しました")
+                st.rerun()
+            if sd2.button("キャンセル", use_container_width=True, key=f"sp_del_no_{pid}"):
+                st.session_state.pop(sp_del_k, None)
+                st.rerun()
 
 
 # =========================================================================

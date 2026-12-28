@@ -8477,7 +8477,7 @@ else:
             st.write("")
             st.info(f"📘 操作マニュアル **{MANUAL_VERSION}** ｜ 最終更新：**{MANUAL_UPDATED_AT}** ｜ URL直通：`?view=manual`")
             quick_choice = '当月'
-        elif view_type in ['⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
+        elif view_type in ['💡 商品提案・進捗管理', '⚡ 楽楽B2B：リアルタイム受注＆見込み速報 (API)', '📢 Amazon広告ROAS・損益分岐分析', '🔍 Amazon売れ筋リサーチ', '📦 Amazon注文・FBA出荷実績（SP-API）', '🛍️ 楽天：商品分析＆売れない原因診断 (CSV)', AI_ASSISTANT_VIEW_NAME, PROCUREMENT_VIEW_NAME]:
             st.write("")
             quick_choice = '当月'
         else:
