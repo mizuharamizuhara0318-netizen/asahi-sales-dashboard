@@ -2216,6 +2216,19 @@ def render_proposals_view(ctx):
 
     st.markdown("#### 💡 商品提案・進捗管理ダッシュボード")
 
+    # 🧪 企画書AIカタログ（10件dryrunテスト版）切替フック（既存進捗管理には一切影響しない）
+    _prop_sub_mode = st.radio(
+        "表示モード",
+        ["📋 商品提案・進捗管理（既存）", "🔍 企画書AIカタログ（10件テスト）"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="prop_view_sub_mode_v1",
+    )
+    if _prop_sub_mode == "🔍 企画書AIカタログ（10件テスト）":
+        from views.proposal_catalog_panel import render_proposal_catalog_panel
+        render_proposal_catalog_panel(ctx)
+        st.stop()
+
     # ローカルGドライブ直結時に未取込の新規提案ファイル（12月分など）があれば自動で初回1回取り込む
     if not st.session_state.get("_prop_auto_scan_checked"):
         st.session_state["_prop_auto_scan_checked"] = True
