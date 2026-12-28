@@ -40,6 +40,7 @@ from core.proposal_catalog_core import (
     extract_and_mask_worksheet,
     extract_drawing_texts_from_xlsx,
     find_secret_hits,
+    is_valid_proposal_source,
     iter_target_proposal_sheets,
     make_proposal_sheet_key,
     make_sheet_join_key,
@@ -56,18 +57,16 @@ SKIP_FOLDER_KEYWORDS = ("没", "ボツ", "botu", "_backup", "archive", "旧版")
 
 
 def is_target_proposal_excel(rel_path: str) -> bool:
-    """没フォルダ・一時ファイルを除外した対象 .xlsx ファイル判定。"""
+    """既存 views/proposals_view.py と完全同一の厳密ルールで本来の商品提案 .xlsx のみ抽出する。"""
     norm = rel_path.replace("\\", "/")
     bn = os.path.basename(norm)
-    if bn.startswith("~$") or bn.startswith("."):
-        return False
     if not bn.lower().endswith(".xlsx"):
         return False
     parts = [p.lower() for p in norm.split("/")]
     for p in parts[:-1]:
         if any(kw in p for kw in SKIP_FOLDER_KEYWORDS):
             return False
-    return True
+    return is_valid_proposal_source(norm, bn)
 
 
 def collect_excel_files(input_dir: Path, limit: int = 0) -> list[tuple[Path, str]]:

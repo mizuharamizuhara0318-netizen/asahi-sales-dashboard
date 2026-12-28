@@ -91,7 +91,38 @@ SAFE_HEADER_WHITELIST = [
 
 SECRET_SHEET_KEYWORDS = [
     "原価", "試算", "計算", "社内", "利益", "コスト", "仕入", "見積計算", "採算",
+    "売上数量", "売上実績", "昨対表", "売上推移", "出荷実績", "集計表",
 ]
+
+
+def is_valid_proposal_source(rel_path: str, file_name: str = "") -> bool:
+    """
+    既存 views/proposals_view.py の _is_valid_proposal_drive_item と100%同一の厳密抽出ルール：
+      1) 拡張子が .xlsx / .xls / .pdf であること
+      2) 没・ボツフォルダ（没 / botu / ボツ）配下でないこと
+      3) ファイル名に「商品提案」または親フォルダ（相対パス）に「新商品の提案資料は」を含むこと
+    """
+    norm_p = unicodedata.normalize("NFC", str(rel_path or "")).replace("\\", "/").strip("/")
+    fn = unicodedata.normalize("NFC", str(file_name or (norm_p.rsplit("/", 1)[-1] if norm_p else ""))).strip()
+    if not fn or fn.startswith("~$") or fn.startswith("."):
+        return False
+    ext = os.path.splitext(fn or norm_p)[1].lower()
+    if ext not in (".xlsx", ".xls", ".pdf"):
+        return False
+    dir_parts = [seg.strip().lower() for seg in norm_p.split("/")[:-1] if seg.strip()]
+    if any(seg in ("没", "botu", "ボツ") for seg in dir_parts):
+        return False
+    return ("商品提案" in fn) or ("新商品の提案資料は" in norm_p)
+
+
+def is_non_proposal_sheet_or_title(text: str) -> bool:
+    """売上実績昨対表・売上数量・6桁年月のみ等の非企画書シートを除外判定する。"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not s:
+        return False
+    if re.fullmatch(r"20\d{4}", s):
+        return True
+    return any(kw in s for kw in ("売上数量", "売上実績", "昨対表", "売上推移", "出荷実績"))
 
 CATEGORY_KEYWORDS = [
     ("防災トイレ", ["トイレ", "凝固剤", "排泄", "汚物袋", "防臭袋", "非常用トイレ"]),
@@ -347,15 +378,16 @@ def build_merged_cell_map(ws) -> dict[tuple[int, int], tuple[int, int, int, int]
 
 
 def iter_target_proposal_sheets(wb) -> tuple[list[Any], list[str]]:
-    """非表示シート・社外秘シート名を除外した処理対象シート一覧を返す。"""
+    """非表示シート・社外秘シート名・売上集計シート名を除外した処理対象シート一覧を返す。"""
     targets: list[Any] = []
     skipped: list[str] = []
     for ws in wb.worksheets:
         if getattr(ws, "sheet_state", "visible") != "visible":
             skipped.append(f"{ws.title} (非表示シート)")
             continue
-        if any(kw in str(ws.title or "") for kw in SECRET_SHEET_KEYWORDS):
-            skipped.append(f"{ws.title} (社外秘シート名)")
+        title_s = str(ws.title or "")
+        if any(kw in title_s for kw in SECRET_SHEET_KEYWORDS) or is_non_proposal_sheet_or_title(title_s):
+            skipped.append(f"{title_s} (除外シート名)")
             continue
         targets.append(ws)
     return targets, skipped
@@ -927,6 +959,7 @@ def _parse_msrp_int(val: Any) -> int:
 def left_join_saved_and_catalog(
     saved_proposals: list[dict[str, Any]] | dict[str, Any],
     catalog_dict: dict[str, dict[str, Any]],
+    strict_proposal_filter: bool = True,
 ) -> list[dict[str, Any]]:
     """
     確定2段階フォールバック Left Join：
@@ -1045,7 +1078,7 @@ def left_join_saved_and_catalog(
             "lock_all": bool((cat_rec or {}).get("lock_all", False)),
         }
 
-    # 削除済みトゥームストーン（_deleted: True）を完全除外
+    # 削除済みトゥームストーン（_deleted: True）および非企画書（売上数量・売上実績昨対表等）を完全除外
     active_saved_list: list[dict[str, Any]] = []
     deleted_ids: set[str] = set()
     for rec in saved_list:
@@ -1054,6 +1087,13 @@ def left_join_saved_and_catalog(
             if pid_chk:
                 deleted_ids.add(pid_chk)
             continue
+        if strict_proposal_filter:
+            rel_chk = str(rec.get("drive_rel_path") or "").strip()
+            fn_chk = str(rec.get("file_name") or "").strip()
+            if rel_chk and not is_valid_proposal_source(rel_chk, fn_chk):
+                continue
+            if is_non_proposal_sheet_or_title(rec.get("sheet_name") or "") or is_non_proposal_sheet_or_title(rec.get("prod_name") or ""):
+                continue
         active_saved_list.append(rec)
 
     # saved_proposals が空の場合：catalog_dict から直接一覧生成（10件テスト直後でも即動く）
@@ -1062,10 +1102,17 @@ def left_join_saved_and_catalog(
         for cid, crec in (catalog_dict or {}).items():
             if not isinstance(crec, dict):
                 continue
+            src_c = str(crec.get("source_file") or "")
+            sh_c = normalize_sheet_name(crec.get("sheet_name") or "")
+            if strict_proposal_filter:
+                if src_c and not is_valid_proposal_source(src_c):
+                    continue
+                if is_non_proposal_sheet_or_title(sh_c):
+                    continue
             synth_saved = {
                 "prop_id": str(crec.get("proposal_id") or cid),
-                "drive_rel_path": str(crec.get("source_file") or ""),
-                "sheet_name": normalize_sheet_name(crec.get("sheet_name") or ""),
+                "drive_rel_path": src_c,
+                "sheet_name": sh_c,
                 "prod_name": "",
                 "staff": str(crec.get("proposer") or "未設定"),
                 "status": "起案中",

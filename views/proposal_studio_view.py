@@ -913,10 +913,11 @@ def render_gallery_and_tray(
         only_hot = f5.toggle("🔥 優先のみ", value=False, key="gal_hot_prod")
         show_archived = f6.toggle("🗃️ 見送り", value=False, key="gal_arch_prod")
 
-        qf1, qf2, qf3, qf4 = st.columns([1.2, 1.1, 1.3, 1.4], vertical_alignment="center")
+        qf1, qf2, qf3, qf4, qf5 = st.columns([1.15, 1.15, 1.15, 1.25, 1.3], vertical_alignment="center")
         only_stale30 = qf1.toggle(f"🔥 滞留30日超 ({stale30_cnt})", value=False, key="gal_stale_prod")
         only_mine = qf2.toggle(f"👤 自分の担当 ({sel_rep})", value=False, key="gal_mine_prod")
-        sort_by = qf3.selectbox(
+        only_with_img = qf3.toggle("🖼️ 画像ありのみ", value=False, key="gal_img_only_prod")
+        sort_by = qf4.selectbox(
             "並び順",
             ["📅 新着・更新順", "⏰ 滞留日数が多い順", "🏅 ポイント順", "🔤 タイトル順"],
             label_visibility="collapsed",
@@ -934,6 +935,8 @@ def render_gallery_and_tray(
             if only_stale30 and p["stale_days"] < 30:
                 continue
             if only_mine and sel_rep not in str(p.get("staff") or ""):
+                continue
+            if only_with_img and not p.get("primary_img"):
                 continue
             if f_dept != "全部署" and p["dept"] != f_dept:
                 continue
@@ -1052,8 +1055,8 @@ def render_gallery_and_tray(
         else:
             filtered.sort(key=lambda x: x["updated_at"], reverse=True)
 
-        with qf4:
-            if st.button("⚡ 表示中の上位4件を一括追加", use_container_width=True, key="gal_add4_prod"):
+        with qf5:
+            if st.button("⚡ 上位4件を一括追加", use_container_width=True, key="gal_add4_prod"):
                 nxt = list(tray_p_ids)
                 added = 0
                 for p in filtered[:4]:
@@ -1128,6 +1131,17 @@ def render_gallery_and_tray(
                             nxt = [x for x in tray_p_ids if x != pid] if in_tray else (list(tray_p_ids) + [pid])
                             _save_rep_items(paths, sel_rep, nxt)
                             st.rerun()
+
+        # 下部ページネーション（一覧をスクロールした最下部でもそのまま次ページへ移動可能）
+        st.divider()
+        bp1, bp2, bp3 = st.columns([2.6, 0.9, 0.9], vertical_alignment="center")
+        bp1.caption(f"ページ **{cur_pg} / {total_pages}**（全 {len(filtered)}企画）")
+        if bp2.button("◀ 前へ", disabled=(cur_pg <= 1), use_container_width=True, key="gal_prev_pg_bottom"):
+            st.session_state["pcs_page"] = cur_pg - 1
+            st.rerun()
+        if bp3.button("次へ ▶", disabled=(cur_pg >= total_pages), use_container_width=True, key="gal_next_pg_bottom"):
+            st.session_state["pcs_page"] = cur_pg + 1
+            st.rerun()
 
 
 # =========================================================================

@@ -170,7 +170,7 @@ class TestProposalProductionSuite(unittest.TestCase):
             ws_hidden.sheet_state = "hidden"
             ws_hidden["A1"] = "非表示企画"
 
-            wb.save(in_dir / "202612_防災企画提案.xlsx")
+            wb.save(in_dir / "202612_防災商品提案.xlsx")
 
             summary = run_batch(in_dir, out_dir, limit=10, force=True)
             self.assertEqual(summary["sheets_total"], 2)  # 原価シート・非表示シートは除外
@@ -207,9 +207,10 @@ class TestProposalProductionSuite(unittest.TestCase):
             self.assertEqual(imp_res["flagged"], 1)
 
     def test_06_two_stage_fallback_left_join(self):
-        rel_single = "2026年12月/単一企画.xlsx"
-        rel_multi = "2026年12月/複数企画.xlsx"
-        rel_expanded = "2026年12月/展開済企画.xlsx"
+        rel_single = "2026年12月/単一商品提案.xlsx"
+        rel_multi = "2026年12月/複数商品提案.xlsx"
+        rel_expanded = "2026年12月/展開済商品提案.xlsx"
+        rel_sales_junk = "2025年01月/202501_売上実績昨対表.xlsx"
 
         saved = [
             {"prop_id": "P001", "parent_id": "", "drive_rel_path": rel_single, "sheet_name": "", "prod_name": "単一親", "staff": "水原", "status": "サンプル確認"},
@@ -217,6 +218,8 @@ class TestProposalProductionSuite(unittest.TestCase):
             {"prop_id": "P003", "parent_id": "", "drive_rel_path": rel_expanded, "sheet_name": "", "prod_name": "展開親", "staff": "田中", "status": "起案中"},
             {"prop_id": "P003-S01", "parent_id": "P003", "drive_rel_path": rel_expanded, "sheet_name": "案A", "prod_name": "案A", "staff": "田中", "status": "営業預かり"},
             {"prop_id": "P003-S02", "parent_id": "P003", "drive_rel_path": rel_expanded, "sheet_name": "案B", "prod_name": "案B", "staff": "田中", "status": "採用・商品化"},
+            {"prop_id": "JUNK-1", "parent_id": "", "drive_rel_path": rel_sales_junk, "sheet_name": "売上数量", "prod_name": "売上数量", "staff": "西山", "status": "起案中"},
+            {"prop_id": "JUNK-2", "parent_id": "", "drive_rel_path": rel_single, "sheet_name": "202501", "prod_name": "202501", "staff": "西山", "status": "起案中"},
         ]
         cat = {
             make_proposal_sheet_key(rel_single, "Sheet1"): {"source_file": rel_single, "sheet_name": "Sheet1", "ai_fields": {"title": "単一タイトル"}},
