@@ -11,6 +11,7 @@ PROPOSAL & OEM STUDIO（柱②：土曜モック v2.7 デザイン＆遷移 本�
 """
 from __future__ import annotations
 
+import base64
 import html as _html
 import json
 import os
@@ -25,6 +26,7 @@ import streamlit as st
 from core.proposal_catalog_core import (
     ACTION_OPTIONS,
     CHANNEL_OPTIONS,
+    DEFAULT_GALLERY_FILTER_VALUES,
     DEPT_OPTIONS,
     PRICE_MODES,
     PROGRESS_OPTIONS,
@@ -35,6 +37,8 @@ from core.proposal_catalog_core import (
     build_hybrid_catalog_html,
     build_safe_mailto_payload,
     build_sales_email_draft,
+    compute_modal_nav_state,
+    count_active_detail_filters,
     detect_duplicate_proposals,
     extract_zip_to_versioned_tempdir,
     get_proposal_points,
@@ -43,6 +47,7 @@ from core.proposal_catalog_core import (
     merge_and_save_catalog_overrides,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
+    reset_gallery_filters_in_state,
     resolve_gallery_page,
     resolve_item_image_bytes,
     restore_deleted_proposals,
@@ -219,39 +224,203 @@ def _get_item_img_bytes(item: dict[str, Any], thumbs_dir: Optional[Path], prefer
     )
 
 
+def _img_bytes_to_data_uri(raw_bytes: bytes) -> str:
+    """カードサムネイル用バイト列を軽量 Data URI へ変換（st.image の固定幅・DOM依存を完全回避）。"""
+    if not raw_bytes:
+        return ""
+    mime = "image/png" if raw_bytes[:4] == b"\x89PNG" else "image/jpeg"
+    return f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+
+
 def _inject_studio_css() -> None:
     st.markdown(
         """
         <style>
         .studio-logo { font-size: 1.15rem; font-weight: 900; letter-spacing: 0.04em; color: #065f46; line-height: 1.2; }
         .studio-sub { font-size: 0.74rem; color: #64748b; font-weight: 600; }
+        .pcs-main-title { font-size: 1.35rem; font-weight: 800; color: #0f172a; line-height: 1.3; margin: 0 0 6px 0; }
+        .pcs-sec-title { font-size: 1.25rem; font-weight: 800; color: #0f172a; line-height: 1.35; margin: 4px 0 4px 0; }
+        .pcs-card-marker, .pcs-nav-marker, .pcs-pager-marker { display: none; }
+        /* ギャラリーカード画像ラッパー（Streamlit DOMバージョンに一切依存せず100%確実に収める） */
+        .pcs-card-thumb {
+            width: 100%;
+            max-width: 100%;
+            height: 175px;
+            background: #ffffff;
+            border-radius: 6px;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-sizing: border-box;
+            margin-bottom: 4px;
+        }
+        .pcs-card-thumb img {
+            width: 100%;
+            height: 100%;
+            max-width: 100%;
+            max-height: 175px;
+            object-fit: contain;
+            display: block;
+            background: #ffffff;
+        }
+        /* スピード仕分け用画像ラッパー（PCでは大きめ・スマホでは170px上限で縦積み） */
+        .pcs-speed-thumb {
+            width: 100%;
+            max-width: 100%;
+            max-height: 360px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-sizing: border-box;
+            margin-bottom: 6px;
+        }
+        .pcs-speed-thumb img {
+            width: 100%;
+            max-width: 100%;
+            max-height: 356px;
+            height: auto;
+            object-fit: contain;
+            display: block;
+            background: #ffffff;
+        }
         .card-title-1line {
-            font-size: 0.90rem; font-weight: 800; color: #0f172a;
+            font-size: 0.88rem; font-weight: 800; color: #0f172a;
             white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-            margin: 5px 0 3px 0;
+            max-width: 100%;
+            margin: 4px 0 2px 0;
+        }
+        .card-meta-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 3px 6px;
+            max-width: 100%;
+            box-sizing: border-box;
+            margin-bottom: 3px;
+        }
+        .card-chips {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 3px;
+            min-width: 0;
+            max-width: 100%;
         }
         .card-point-1line {
-            font-size: 0.76rem; color: #475569;
+            font-size: 0.75rem; color: #475569;
             white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-            margin: 2px 0 6px 0;
+            max-width: 100%;
+            margin: 2px 0 5px 0;
+        }
+        .tray-item-title {
+            font-size: 0.82rem; font-weight: 800; color: #0f172a; line-height: 1.35;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            max-width: 100%; display: block; padding-top: 4px;
         }
         .mini-badge {
-            display: inline-block; padding: 1px 7px; border-radius: 999px;
-            font-size: 0.70rem; font-weight: 700; margin-right: 4px;
+            display: inline-block; padding: 1px 6px; border-radius: 999px;
+            font-size: 0.69rem; font-weight: 700;
+            max-width: 100%; box-sizing: border-box;
         }
         .badge-prog { background: #ecfdf5; color: #047857; }
         .badge-stale { background: #fef2f2; color: #b91c1c; }
         .badge-sheet { background: #eff6ff; color: #1d4ed8; }
         .badge-mkt { background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; }
         .badge-sent { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
-        .by-owner { font-size: 0.72rem; color: #64748b; font-weight: 600; float: right; }
+        .by-owner {
+            font-size: 0.71rem; color: #64748b; font-weight: 600;
+            margin-left: auto; max-width: 100%;
+        }
         .tray-header {
             background: linear-gradient(120deg, #065f46 0%, #0f766e 100%);
-            color: #ffffff; border-radius: 12px; padding: 12px 16px; margin-bottom: 10px;
+            color: #ffffff; border-radius: 10px; padding: 9px 12px; margin-bottom: 8px;
+            max-width: 100%; box-sizing: border-box;
         }
         .empty-guide {
             background: #ffffff; border: 1.5px dashed #94a3b8; border-radius: 10px;
-            padding: 14px; font-size: 0.84rem; color: #334155; line-height: 1.7; margin-bottom: 12px;
+            padding: 9px 11px; font-size: 0.78rem; color: #334155; line-height: 1.55; margin-bottom: 8px;
+            max-width: 100%; box-sizing: border-box;
+        }
+        /* スマホ（iPhone 12 mini 375px含む）専用：Streamlit標準の縦積み(stColumn)は一切阻害せず安全に調整 */
+        @media (max-width: 768px) {
+            html, body, .stApp,
+            [data-testid="stAppViewContainer"],
+            section.main,
+            [data-testid="stMain"] {
+                overflow-x: hidden !important;
+                max-width: 100vw !important;
+                box-sizing: border-box !important;
+            }
+            [data-testid="stMainBlockContainer"],
+            .block-container {
+                padding-left: 0.6rem !important;
+                padding-right: 0.6rem !important;
+                max-width: 100vw !important;
+                box-sizing: border-box !important;
+            }
+            .pcs-main-title,
+            .pcs-sec-title {
+                font-size: 1.15rem !important;
+                line-height: 1.35 !important;
+                margin: 0.15rem 0 0.35rem 0 !important;
+            }
+            div[role="radiogroup"] {
+                flex-wrap: wrap !important;
+                max-width: 100% !important;
+            }
+            .pcs-card-thumb,
+            .pcs-speed-thumb {
+                height: auto !important;
+                max-height: 170px !important;
+                width: 100% !important;
+                max-width: 100% !important;
+                background: #ffffff !important;
+                margin-bottom: 4px !important;
+            }
+            .pcs-card-thumb img,
+            .pcs-speed-thumb img,
+            [data-testid="stImage"] img {
+                max-height: 170px !important;
+                width: 100% !important;
+                max-width: 100% !important;
+                height: auto !important;
+                object-fit: contain !important;
+                background: #ffffff !important;
+                display: block !important;
+                margin: 0 auto !important;
+            }
+            [data-testid="stImage"] {
+                max-width: 100% !important;
+                width: 100% !important;
+                overflow: hidden !important;
+            }
+            .card-meta-row, .card-chips {
+                flex-wrap: wrap !important;
+                max-width: 100% !important;
+            }
+            .card-title-1line { font-size: 0.85rem !important; margin: 3px 0 2px 0 !important; }
+            .card-point-1line { font-size: 0.73rem !important; margin: 1px 0 4px 0 !important; }
+            .mini-badge { font-size: 0.66rem !important; padding: 1px 5px !important; }
+            .by-owner { font-size: 0.69rem !important; margin-left: auto !important; }
+            /* タップ領域確保＆375pxでの折り返し安全化 */
+            div.stButton > button {
+                min-height: 40px !important;
+                max-width: 100% !important;
+                box-sizing: border-box !important;
+            }
+            /* iOS Safari フォーカス時自動ズーム防止（16px以上） */
+            input, textarea, select,
+            [data-baseweb="input"] input,
+            [data-baseweb="textarea"] textarea,
+            [data-baseweb="select"] input {
+                font-size: 16px !important;
+            }
         }
         </style>
         """,
@@ -755,8 +924,16 @@ def open_insights_dialog(items: list[dict[str, Any]], sent_history: list[dict[st
         st.caption("まだ送付履歴はありません。左トレイからHTMLカタログを保存すると自動記録されます。")
 
 
+def _rerun_dialog_fragment() -> None:
+    """モーダルを閉じずに中身だけ再描画する（未対応バージョンは通常rerunへフォールバック）。"""
+    try:
+        st.rerun(scope="fragment")
+    except TypeError:
+        st.rerun()
+
+
 # =========================================================================
-# 3. 🔍 企画詳細・社内編集 ＆ 15秒ピッチ モーダル（スクロール位置維持）
+# 3. 🔍 企画詳細・社内編集 ＆ 15秒ピッチ モーダル（閉じずに連続送り対応）
 # =========================================================================
 @st.dialog("🔍 企画詳細・社内編集 ＆ 15秒ピッチ", width="large")
 def open_proposal_detail_dialog(
@@ -764,21 +941,57 @@ def open_proposal_detail_dialog(
     paths: dict[str, Path],
     customer_name: str,
     active_rep: str,
+    nav_item_ids: Optional[list[str]] = None,
+    items_by_id: Optional[dict[str, dict[str, Any]]] = None,
 ) -> None:
-    pid = item["prop_id"]
+    pool = items_by_id if isinstance(items_by_id, dict) and items_by_id else {str(item["prop_id"]): item}
+    ordered_ids = [str(x) for x in (nav_item_ids or [item["prop_id"]]) if str(x) in pool]
+    if not ordered_ids:
+        ordered_ids = [str(item["prop_id"])]
+
+    cur_pid = str(st.session_state.get("_pcs_dlg_prop_id") or item["prop_id"])
+    if cur_pid not in pool:
+        cur_pid = str(item["prop_id"])
+        st.session_state["_pcs_dlg_prop_id"] = cur_pid
+
+    # モーダル内連続編集中の最新値（保存・いいね・コメント）を即時反映
+    live_ov = (st.session_state.get("_pcs_dlg_live_overrides") or {}).get(cur_pid)
+    cur_item = dict(pool[cur_pid])
+    if isinstance(live_ov, dict):
+        cur_item.update(live_ov)
+
+    nav = compute_modal_nav_state(ordered_ids, cur_pid)
+
+    # 最上部：◀ 前の企画 / 3 / 24 / 次の企画 ▶（モーダルを閉じずに連続送り）
+    if nav["total"] > 1:
+        st.markdown("<span class='pcs-pager-marker'></span>", unsafe_allow_html=True)
+        mn1, mn2, mn3 = st.columns([1.2, 1.0, 1.2], vertical_alignment="center")
+        if mn1.button("◀ 前の企画", disabled=(nav["prev_id"] is None), use_container_width=True, key=f"dlg_nav_prev_{cur_pid}"):
+            st.session_state["_pcs_dlg_prop_id"] = nav["prev_id"]
+            _rerun_dialog_fragment()
+        mn2.markdown(
+            f"<div style='text-align:center; font-weight:800; font-size:0.9rem; color:#0f172a;'>{nav['pos_label']}</div>",
+            unsafe_allow_html=True,
+        )
+        if mn3.button("次の企画 ▶", disabled=(nav["next_id"] is None), use_container_width=True, key=f"dlg_nav_next_{cur_pid}"):
+            st.session_state["_pcs_dlg_prop_id"] = nav["next_id"]
+            _rerun_dialog_fragment()
+        st.divider()
+
+    pid = cur_item["prop_id"]
     hd_dir = _resolve_hd_thumbs_dir(paths)
-    extra_sheets = item.get("extra_sheets") or []
+    extra_sheets = cur_item.get("extra_sheets") or []
 
     c_img, c_form = st.columns([1.15, 1.1], gap="medium")
     with c_img:
-        st.image(_get_item_img_bytes(item, hd_dir, prefer_hd=True), use_container_width=True)
-        pt_val = get_proposal_points(item["status"])
+        st.image(_get_item_img_bytes(cur_item, hd_dir, prefer_hd=True), use_container_width=True)
+        pt_val = get_proposal_points(cur_item["status"])
         st.info(
-            f"👤 提案者：**{item['staff']}** ｜ 進捗：**{item['status']}（{pt_val}pt）** ｜ "
-            f"経過：**{item['stale_days']}日** ｜ 👍 **{len(item.get('likes') or [])}**"
+            f"👤 提案者：**{cur_item['staff']}** ｜ 進捗：**{cur_item['status']}（{pt_val}pt）** ｜ "
+            f"経過：**{cur_item['stale_days']}日** ｜ 👍 **{len(cur_item.get('likes') or [])}**"
         )
-        _render_original_file_download_ui(paths, item, key_prefix="dlg")
-        _render_sellersprite_market_panel(item)
+        _render_original_file_download_ui(paths, cur_item, key_prefix="dlg")
+        _render_sellersprite_market_panel(cur_item)
 
         # 未展開の複数シートExcel用：他シート切替確認 ＋ 個別案件展開ボタン
         if extra_sheets:
@@ -793,14 +1006,14 @@ def open_proposal_detail_dialog(
                         child_rec = {
                             "prop_id": new_child_id,
                             "parent_id": pid,
-                            "drive_rel_path": item["drive_rel_path"],
+                            "drive_rel_path": cur_item["drive_rel_path"],
                             "sheet_name": sh_nm,
                             "prod_name": sh_ai.get("title") or sh_nm,
-                            "staff": item["staff"],
-                            "status": item["status"],
-                            "dept": item["dept"],
-                            "channels": list(sh_ai.get("channels") or item["channels"]),
-                            "action_tag": item["action_tag"],
+                            "staff": cur_item["staff"],
+                            "status": cur_item["status"],
+                            "dept": cur_item["dept"],
+                            "channels": list(sh_ai.get("channels") or cur_item["channels"]),
+                            "action_tag": cur_item["action_tag"],
                             "push_point": "",
                             "memo": "",
                             "comments": [],
@@ -815,123 +1028,156 @@ def open_proposal_detail_dialog(
                         st.rerun()
 
         st.markdown(f"**🎤 {customer_name} 向け「15秒ひとことピッチ」**")
-        st.code(_build_15sec_pitch(item, customer_name), language=None)
+        st.code(_build_15sec_pitch(cur_item, customer_name), language=None)
 
-        if item.get("clean_text"):
+        if cur_item.get("clean_text"):
             with st.expander("📝 原価マスク済 抽出テキスト（確認用）", expanded=False):
-                st.caption(f"🔴 マスク済：{len(item.get('masked_logs') or [])}件 ／ 🟡 確認：{len(item.get('needs_review_logs') or [])}件")
-                st.text_area("clean", value=item["clean_text"][:2500], height=160, label_visibility="collapsed", key=f"dlg_cln_{pid}")
+                st.caption(f"🔴 マスク済：{len(cur_item.get('masked_logs') or [])}件 ／ 🟡 確認：{len(cur_item.get('needs_review_logs') or [])}件")
+                st.text_area("clean", value=cur_item["clean_text"][:2500], height=160, label_visibility="collapsed", key=f"dlg_cln_{pid}")
 
     with c_form:
-        st.caption(f"ID：`{pid}` ｜ 年月：{item['target_ym']} ｜ シート：{item['sheet_name'] or '（代表）'}")
+        st.caption(f"ID：`{pid}` ｜ 年月：{cur_item['target_ym']} ｜ シート：{cur_item['sheet_name'] or '（代表）'}")
         new_title = st.text_input(
             "商品名（企画名）※「提案3」などの仮名もここで変更可",
-            value=item["title"],
+            value=cur_item["title"],
             key=f"dlg_title_main_{pid}",
         )
 
         r1, r2 = st.columns(2)
-        new_staff = r1.text_input("提案者", value=item["staff"], key=f"dlg_own_{pid}")
+        new_staff = r1.text_input("提案者", value=cur_item["staff"], key=f"dlg_own_{pid}")
         new_prog = r2.selectbox(
             "進捗ステータス（9段階）",
             PROGRESS_OPTIONS,
-            index=PROGRESS_OPTIONS.index(item["status"]) if item["status"] in PROGRESS_OPTIONS else 0,
+            index=PROGRESS_OPTIONS.index(cur_item["status"]) if cur_item["status"] in PROGRESS_OPTIONS else 0,
             key=f"dlg_prg_{pid}",
         )
         new_point = st.text_input(
             "社内推しポイント（一覧表示用・お客様出力時は物理カット）",
-            value=item["push_point"],
+            value=cur_item["push_point"],
             key=f"dlg_pt_{pid}",
         )
         new_dept = st.radio(
             "部署",
             DEPT_OPTIONS,
-            index=DEPT_OPTIONS.index(item["dept"]) if item["dept"] in DEPT_OPTIONS else 0,
+            index=DEPT_OPTIONS.index(cur_item["dept"]) if cur_item["dept"] in DEPT_OPTIONS else 0,
             horizontal=True,
             key=f"dlg_dept_{pid}",
         )
         new_channels = st.multiselect(
             "販路タグ",
             CHANNEL_OPTIONS,
-            default=[c for c in item["channels"] if c in CHANNEL_OPTIONS],
+            default=[c for c in cur_item["channels"] if c in CHANNEL_OPTIONS],
             key=f"dlg_ch_{pid}",
         )
         new_action = st.selectbox(
             "今後の動き（見送りは進捗と自動連動）",
             ACTION_OPTIONS,
-            index=ACTION_OPTIONS.index(item["action_tag"]) if item["action_tag"] in ACTION_OPTIONS else 0,
+            index=ACTION_OPTIONS.index(cur_item["action_tag"]) if cur_item["action_tag"] in ACTION_OPTIONS else 0,
             key=f"dlg_act_{pid}",
         )
-        new_memo = st.text_area("社内メモ（社外秘）", value=item["memo"], height=64, key=f"dlg_memo_{pid}")
+        new_memo = st.text_area("社内メモ（社外秘）", value=cur_item["memo"], height=64, key=f"dlg_memo_{pid}")
 
         with st.expander("✏️ カタログ用キャッチコピー上書き（manual_overrides）", expanded=False):
-            ov_catch = st.text_input("汎用キャッチコピー", value=item["catch_default"], key=f"dlg_ov_c_{pid}")
-            ov_lock = st.checkbox("🔒 バッチ再実行で上書き禁止（lock_all）", value=bool(item.get("lock_all")), key=f"dlg_ov_lk_{pid}")
+            ov_catch = st.text_input("汎用キャッチコピー", value=cur_item["catch_default"], key=f"dlg_ov_c_{pid}")
+            ov_lock = st.checkbox("🔒 バッチ再実行で上書き禁止（lock_all）", value=bool(cur_item.get("lock_all")), key=f"dlg_ov_lk_{pid}")
 
         b_save, b_like = st.columns([1.6, 1.0])
         if b_save.button("💾 商品名・進捗を保存", type="primary", use_container_width=True, key=f"dlg_save_{pid}"):
-            clean_title = new_title.strip() or item["title"]
+            clean_title = new_title.strip() or cur_item["title"]
+            clean_staff = new_staff.strip() or cur_item["staff"]
+            clean_ch = new_channels or ["生協"]
             _save_proposal_edit(
                 paths,
-                item,
+                cur_item,
                 field_updates={
                     "prod_name": clean_title,
                     "custom_title": clean_title,
-                    "staff": new_staff.strip() or item["staff"],
+                    "staff": clean_staff,
                     "status": new_prog,
                     "push_point": new_point.strip(),
                     "dept": new_dept,
-                    "channels": new_channels or ["生協"],
+                    "channels": clean_ch,
                     "action_tag": new_action,
                     "memo": new_memo.strip(),
                 },
             )
-            if item.get("catalog_id"):
+            if cur_item.get("catalog_id"):
                 _save_catalog_overrides_locked(
                     paths,
-                    item["catalog_id"],
+                    cur_item["catalog_id"],
                     overrides_patch={"title": clean_title, "catch_default": ov_catch.strip()},
                     lock_all=ov_lock,
                 )
+            ov_map = dict(st.session_state.get("_pcs_dlg_live_overrides") or {})
+            ov_map[pid] = {
+                "title": clean_title,
+                "staff": clean_staff,
+                "status": new_prog,
+                "points": get_proposal_points(new_prog),
+                "push_point": new_point.strip(),
+                "dept": new_dept,
+                "channels": clean_ch,
+                "action_tag": new_action,
+                "memo": new_memo.strip(),
+                "catch_default": ov_catch.strip() or cur_item["catch_default"],
+                "lock_all": ov_lock,
+            }
+            st.session_state["_pcs_dlg_live_overrides"] = ov_map
             st.toast(f"『{clean_title}』を安全マージ保存しました！")
+            # 裏のギャラリーカード（タイトル・進捗・ポイント）へ即時反映させるため通常リランを実行
             st.rerun()
 
-        liked_now = active_rep in (item.get("likes") or [])
+        liked_now = active_rep in (cur_item.get("likes") or [])
         if b_like.button("👍 いいね済" if liked_now else "👍 いいね", use_container_width=True, key=f"dlg_like_{pid}"):
-            _save_proposal_edit(paths, item, toggle_like_user=active_rep)
-            st.rerun()
+            _save_proposal_edit(paths, cur_item, toggle_like_user=active_rep)
+            nxt_likes = [x for x in (cur_item.get("likes") or []) if x != active_rep] if liked_now else (list(cur_item.get("likes") or []) + [active_rep])
+            ov_map = dict(st.session_state.get("_pcs_dlg_live_overrides") or {})
+            prev_ov = dict(ov_map.get(pid) or {})
+            prev_ov["likes"] = nxt_likes
+            ov_map[pid] = prev_ov
+            st.session_state["_pcs_dlg_live_overrides"] = ov_map
+            _rerun_dialog_fragment()
 
-        # 不要・重複データの安全削除（2段階確認・原本Excelは削除しません）
-        cfm_k = f"_dlg_del_cfm_{pid}"
-        if not st.session_state.get(cfm_k):
-            if st.button("🗑️ 不要・重複として一覧から削除", use_container_width=True, key=f"dlg_del_req_{pid}"):
-                st.session_state[cfm_k] = True
-                st.rerun()
-        else:
-            st.warning("一覧から削除しますか？（原本Excelは消えません・あとから復元も可能）")
-            dc1, dc2 = st.columns(2)
-            if dc1.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"dlg_del_yes_{pid}"):
-                _delete_proposals_safe(paths, [pid], {pid: item})
-                st.session_state.pop(cfm_k, None)
-                st.toast(f"『{item['title']}』を一覧から削除しました")
-                st.rerun()
-            if dc2.button("キャンセル", use_container_width=True, key=f"dlg_del_no_{pid}"):
-                st.session_state.pop(cfm_k, None)
-                st.rerun()
-
-        # 社内コメント投稿（Read-Merge-Write）
+        # 社内コメント投稿（Read-Merge-Write・モーダルを閉じずに即時反映）
         st.divider()
         st.markdown("**💬 社内コメント（社外出力には含まれません）**")
-        for c in (item.get("comments") or [])[-5:]:
+        for c in (cur_item.get("comments") or [])[-5:]:
             if isinstance(c, dict):
                 st.caption(f"・**{c.get('user','')}**（{c.get('at','')}）：{c.get('text','')}")
         cc1, cc2 = st.columns([2.6, 0.9], vertical_alignment="bottom")
         new_cmt = cc1.text_input("コメント入力", placeholder="確認メモや改良要望を1行入力...", label_visibility="collapsed", key=f"dlg_cmt_in_{pid}")
         if cc2.button("投稿", use_container_width=True, key=f"dlg_cmt_btn_{pid}"):
             if new_cmt.strip():
-                _save_proposal_edit(paths, item, append_comment={"user": active_rep, "text": new_cmt.strip()})
+                cmt_obj = {"user": active_rep, "text": new_cmt.strip(), "at": datetime.now().strftime("%Y-%m-%d %H:%M")}
+                _save_proposal_edit(paths, cur_item, append_comment=cmt_obj)
+                ov_map = dict(st.session_state.get("_pcs_dlg_live_overrides") or {})
+                prev_ov = dict(ov_map.get(pid) or {})
+                prev_ov["comments"] = list(cur_item.get("comments") or []) + [cmt_obj]
+                ov_map[pid] = prev_ov
+                st.session_state["_pcs_dlg_live_overrides"] = ov_map
                 st.toast("社内コメントを追記しました！")
-                st.rerun()
+                _rerun_dialog_fragment()
+
+        # 最下部折りたたみへ隔離：誤タップ防止の個別削除（保存・いいね・コメントから物理分離）
+        st.write("")
+        with st.expander("🗑️ この企画を削除・整理", expanded=False):
+            st.caption("一覧から非表示にします（原本Excelは削除されず、あとから復元も可能です）。")
+            cfm_k = f"_dlg_del_cfm_{pid}"
+            if not st.session_state.get(cfm_k):
+                if st.button("🗑️ 不要・重複として一覧から削除", use_container_width=True, key=f"dlg_del_req_{pid}"):
+                    st.session_state[cfm_k] = True
+                    _rerun_dialog_fragment()
+            else:
+                st.warning("本当に一覧から削除しますか？")
+                dc1, dc2 = st.columns(2)
+                if dc1.button("⚠️ 削除を確定する", type="primary", use_container_width=True, key=f"dlg_del_yes_{pid}"):
+                    _delete_proposals_safe(paths, [pid], {pid: cur_item})
+                    st.session_state.pop(cfm_k, None)
+                    st.toast(f"『{cur_item['title']}』を一覧から削除しました")
+                    st.rerun()
+                if dc2.button("キャンセル", use_container_width=True, key=f"dlg_del_no_{pid}"):
+                    st.session_state.pop(cfm_k, None)
+                    _rerun_dialog_fragment()
 
 
 # =========================================================================
@@ -958,11 +1204,24 @@ def render_gallery_and_tray(
     st.session_state.setdefault("pcs_cat_title", "商品企画ご提案カタログ")
     st.session_state.setdefault("pcs_price_mode", "retail_only")
 
-    # 左トレイをさらにスリムに抑え（約18.5% : 81.5%）、右の企画ギャラリーを広く表示
-    left_tray, right_gallery = st.columns([1.85, 8.15], gap="medium")
+    # フィルタリセット要求をウィジェット描画前に安全適用（Streamlitキー競合回避）
+    pending_reset = st.session_state.pop("_pcs_pending_filter_reset", None)
+    if pending_reset in ("all", "detail"):
+        reset_gallery_filters_in_state(st.session_state, detail_only=(pending_reset == "detail"))
+    for _fk, _fv in DEFAULT_GALLERY_FILTER_VALUES.items():
+        st.session_state.setdefault(_fk, _fv)
+
+    # PCの「📱 スマホ表示」トグルON時もスマホ用レイアウト（上段折りたたみトレイ＋1列カード）で表示
+    is_mobile_opt = bool(st.session_state.get("mobile_opt_toggle", False))
+    if is_mobile_opt:
+        left_tray = st.container()
+        right_gallery = st.container()
+    else:
+        # ノートPC最適化：左23%トレイ × 右77%ギャラリー（窮屈な折り返しを解消）
+        left_tray, right_gallery = st.columns([2.3, 7.7], gap="medium")
 
     # ================================================================
-    # 左ペイン（スリム23%）：商品提案・企画カタログ送付トレイ
+    # 左ペイン（23%）：折りたたみ対応・提案トレイ（スマホで1タップ開閉可能）
     # ================================================================
     with left_tray:
         rep_names = list(rep_raw.keys())
@@ -971,197 +1230,199 @@ def render_gallery_and_tray(
             active_rep = rep_names[0]
             st.session_state["pcs_active_rep"] = active_rep
 
-        sel_rep = st.selectbox(
-            "👤 担当マイカタログ",
-            rep_names,
-            index=rep_names.index(active_rep),
-            format_func=lambda r: f"👤 {r}（{len(_get_rep_items(rep_raw, r))}点）",
-            key="tray_rep_switcher_prod",
-        )
-        if sel_rep != active_rep:
-            st.session_state["pcs_active_rep"] = sel_rep
-            st.rerun()
-
-        tray_p_ids = _get_rep_items(rep_raw, sel_rep)
         item_map = {it["prop_id"]: it for it in items}
+        tray_p_ids_preview = [pid for pid in _get_rep_items(rep_raw, active_rep) if pid in item_map]
 
-        st.markdown(
-            f"""
-            <div class="tray-header" style="padding:10px 12px;">
-              <div style="font-size:0.72rem; color:#a7f3d0; font-weight:700;">PROPOSAL TRAY ｜ {_html.escape(sel_rep)}</div>
-              <div style="font-size:1.05rem; font-weight:900; margin-top:2px;">
-                🛍️ 選択中の企画：{len(tray_p_ids)}点
-              </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        if st.button(
-            "📖 提案カタログを開く（全画面）",
-            key="top_open_flipbook_prod",
-            use_container_width=True,
-            type="primary",
-            disabled=not tray_p_ids,
-        ):
-            st.session_state["studio_nav_mode"] = "slide"
-            st.rerun()
-
-        if not tray_p_ids:
-            st.markdown(
-                """
-                <div class="empty-guide" style="padding:10px 12px; font-size:0.80rem;">
-                  <b>✨ かんたん2ステップ</b><br>
-                  ① 右の一覧から企画を <b>＋トレイ</b><br>
-                  ② 下のボタンでHTML保存＆メール送信！
-                </div>
-                """,
-                unsafe_allow_html=True,
+        with st.expander(f"🛒 提案トレイ（{len(tray_p_ids_preview)}件）", expanded=(not is_mobile_opt)):
+            sel_rep = st.selectbox(
+                "👤 担当マイカタログ",
+                rep_names,
+                index=rep_names.index(active_rep),
+                format_func=lambda r: f"👤 {r}（{sum(1 for pid in _get_rep_items(rep_raw, r) if pid in item_map)}点）",
+                key="tray_rep_switcher_prod",
             )
+            if sel_rep != active_rep:
+                st.session_state["pcs_active_rep"] = sel_rep
+                st.rerun()
 
-        if tray_p_ids:
-            st.caption(f"選んだ企画（{len(tray_p_ids)}点）")
-            for idx, pid in enumerate(list(tray_p_ids)):
-                it = item_map.get(pid)
-                if not it:
-                    continue
-                with st.container(border=True):
-                    tc1, tc2 = st.columns([3.8, 1.0])
-                    tc1.markdown(f"<div style='font-size:0.82rem; font-weight:800; line-height:1.3;'>{idx + 1}. {_html.escape(it['title'][:15])}</div>", unsafe_allow_html=True)
-                    if tc2.button("✕", key=f"rm_p_prod_{pid}", use_container_width=True):
-                        nxt = [x for x in tray_p_ids if x != pid]
-                        _save_rep_items(paths, sel_rep, nxt)
-                        st.rerun()
-                    cm = st.text_input(
-                        "ひとこと",
-                        value=st.session_state["pcs_prop_comments"].get(pid, ""),
-                        placeholder="お客様へのひとこと（任意）",
-                        key=f"cmt_prod_{pid}",
-                        label_visibility="collapsed",
-                    )
-                    st.session_state["pcs_prop_comments"][pid] = cm
+            tray_p_ids = [pid for pid in _get_rep_items(rep_raw, sel_rep) if pid in item_map]
 
-        with st.expander("⚙️ 送付設定（宛先・タイトル・価格）", expanded=False):
-            to_email = st.text_input("宛先メール（お客様）", value=st.session_state["pcs_to_email"], placeholder="buyer@example.co.jp", key="tray_to_mail_in")
-            buyer_name = st.text_input("ご担当者様名", value=st.session_state["pcs_buyer_name"], key="tray_buyer_in")
-            sales_rep_lbl = st.text_input("自社営業担当", value=f"旭電機化成 営業部 {sel_rep}", key="tray_srep_in")
-            reply_email = st.text_input("返信先メール（自社）", value=st.session_state["pcs_reply_email"], key="tray_mail_in")
-            cat_title = st.text_input("カタログタイトル", value=st.session_state["pcs_cat_title"], key="tray_title_in")
-            price_mode = st.selectbox(
-                "価格表示ルール",
-                list(PRICE_MODES.keys()),
-                index=list(PRICE_MODES.keys()).index(st.session_state["pcs_price_mode"]),
-                format_func=lambda k: PRICE_MODES[k],
-                key="tray_pmode_in",
+            if not tray_p_ids:
+                st.markdown(
+                    """
+                    <div class="empty-guide">
+                      <b>✨ かんたん2ステップ</b>：右から <b>＋トレイ</b> → 下でHTML保存＆メール送信
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f"""
+                    <div class="tray-header">
+                      <div style="font-size:0.71rem; color:#a7f3d0; font-weight:700;">PROPOSAL TRAY ｜ {_html.escape(sel_rep)}</div>
+                      <div style="font-size:1.0rem; font-weight:900; margin-top:2px;">
+                        🛍️ 選択中の企画：{len(tray_p_ids)}点
+                      </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                if st.button(
+                    "📖 提案カタログを開く（全画面）",
+                    key="top_open_flipbook_prod",
+                    use_container_width=True,
+                    type="primary",
+                ):
+                    st.session_state["studio_nav_mode"] = "slide"
+                    st.rerun()
+
+                st.caption(f"選んだ企画（{len(tray_p_ids)}点）")
+                for idx, pid in enumerate(list(tray_p_ids)):
+                    it = item_map.get(pid)
+                    if not it:
+                        continue
+                    with st.container(border=True):
+                        tc1, tc2 = st.columns([4.0, 1.0], vertical_alignment="center")
+                        tc1.markdown(
+                            f"<div class='tray-item-title' title='{_html.escape(it['title'])}'>{idx + 1}. {_html.escape(it['title'])}</div>",
+                            unsafe_allow_html=True,
+                        )
+                        if tc2.button("✕", key=f"rm_p_prod_{pid}", use_container_width=True):
+                            nxt = [x for x in tray_p_ids if x != pid]
+                            _save_rep_items(paths, sel_rep, nxt)
+                            st.rerun()
+                        cm = st.text_input(
+                            "ひとこと",
+                            value=st.session_state["pcs_prop_comments"].get(pid, ""),
+                            placeholder="お客様へのひとこと（任意）",
+                            key=f"cmt_prod_{pid}",
+                            label_visibility="collapsed",
+                        )
+                        st.session_state["pcs_prop_comments"][pid] = cm
+
+            with st.expander("⚙️ 送付設定（宛先・タイトル・価格）", expanded=False):
+                to_email = st.text_input("宛先メール（お客様）", value=st.session_state["pcs_to_email"], placeholder="buyer@example.co.jp", key="tray_to_mail_in")
+                buyer_name = st.text_input("ご担当者様名", value=st.session_state["pcs_buyer_name"], key="tray_buyer_in")
+                sales_rep_lbl = st.text_input("自社営業担当", value=f"旭電機化成 営業部 {sel_rep}", key="tray_srep_in")
+                reply_email = st.text_input("返信先メール（自社）", value=st.session_state["pcs_reply_email"], key="tray_mail_in")
+                cat_title = st.text_input("カタログタイトル", value=st.session_state["pcs_cat_title"], key="tray_title_in")
+                price_mode = st.selectbox(
+                    "価格表示ルール",
+                    list(PRICE_MODES.keys()),
+                    index=list(PRICE_MODES.keys()).index(st.session_state["pcs_price_mode"]),
+                    format_func=lambda k: PRICE_MODES[k],
+                    key="tray_pmode_in",
+                )
+                st.session_state["pcs_to_email"] = to_email
+                st.session_state["pcs_buyer_name"] = buyer_name
+                st.session_state["pcs_reply_email"] = reply_email
+                st.session_state["pcs_cat_title"] = cat_title
+                st.session_state["pcs_price_mode"] = price_mode
+
+            to_email = st.session_state["pcs_to_email"]
+            buyer_name = st.session_state["pcs_buyer_name"]
+            sales_rep_lbl = st.session_state.get("tray_srep_in") or f"旭電機化成 営業部 {sel_rep}"
+            reply_email = st.session_state["pcs_reply_email"]
+            cat_title = st.session_state["pcs_cat_title"]
+            price_mode = st.session_state["pcs_price_mode"]
+
+            clean_payload = build_clean_hybrid_catalog_payload(
+                items=items,
+                selected_prop_ids=tray_p_ids,
+                prop_comments=st.session_state["pcs_prop_comments"],
+                oem_sets=[],
+                selected_oem_ids=[],
+                price_mode=price_mode,
             )
-            st.session_state["pcs_to_email"] = to_email
-            st.session_state["pcs_buyer_name"] = buyer_name
-            st.session_state["pcs_reply_email"] = reply_email
-            st.session_state["pcs_cat_title"] = cat_title
-            st.session_state["pcs_price_mode"] = price_mode
-
-        to_email = st.session_state["pcs_to_email"]
-        buyer_name = st.session_state["pcs_buyer_name"]
-        sales_rep_lbl = st.session_state.get("tray_srep_in") or f"旭電機化成 営業部 {sel_rep}"
-        reply_email = st.session_state["pcs_reply_email"]
-        cat_title = st.session_state["pcs_cat_title"]
-        price_mode = st.session_state["pcs_price_mode"]
-
-        clean_payload = build_clean_hybrid_catalog_payload(
-            items=items,
-            selected_prop_ids=tray_p_ids,
-            prop_comments=st.session_state["pcs_prop_comments"],
-            oem_sets=[],
-            selected_oem_ids=[],
-            price_mode=price_mode,
-        )
-        if clean_payload["proposals"]:
-            m_subj, m_body = build_sales_email_draft(
-                cust_name, buyer_name, sales_rep_lbl, cat_title, "", clean_payload
-            )
-            mailto_res = build_safe_mailto_payload(
-                to=to_email.strip(),
-                subject=m_subj,
-                items=clean_payload["proposals"],
-                full_body=m_body,
-                customer_name=cust_name,
-                buyer_name=buyer_name,
-                sales_rep=sales_rep_lbl,
-                catalog_title=cat_title,
-                max_url_len=1800,
-            )
-
-            # ① HTMLカタログ出力
-            if st.button("📄 ① 企画カタログHTMLを作成", type="primary", use_container_width=True, key="prep_html_prod"):
-                hd_dir = _resolve_hd_thumbs_dir(paths)
-                html_doc, html_len = build_hybrid_catalog_html(
+            if clean_payload["proposals"]:
+                m_subj, m_body = build_sales_email_draft(
+                    cust_name, buyer_name, sales_rep_lbl, cat_title, "", clean_payload
+                )
+                mailto_res = build_safe_mailto_payload(
+                    to=to_email.strip(),
+                    subject=m_subj,
+                    items=clean_payload["proposals"],
+                    full_body=m_body,
                     customer_name=cust_name,
                     buyer_name=buyer_name,
                     sales_rep=sales_rep_lbl,
                     catalog_title=cat_title,
-                    greeting="",
-                    clean_payload=clean_payload,
-                    thumbs_dir=hd_dir,
-                    reply_email=reply_email,
-                )
-                st.session_state["_pcs_ready_html"] = (html_doc, html_len)
-                _append_sent_history_locked(
-                    paths,
-                    {
-                        "date": datetime.now().strftime("%Y-%m-%d"),
-                        "staff": sel_rep,
-                        "customer": cust_name,
-                        "proposal_ids": list(tray_p_ids),
-                    },
-                )
-                st.toast("社外秘ゼロの企画カタログHTMLを作成し、送付履歴を記録しました！")
-
-            if st.session_state.get("_pcs_ready_html"):
-                h_doc, h_len = st.session_state["_pcs_ready_html"]
-                st.caption(f"📎 圧縮済：**約 {h_len / 1024:.0f} KB**（社外秘ゼロ）")
-                st.download_button(
-                    "⬇️ HTMLカタログを保存",
-                    data=h_doc.encode("utf-8"),
-                    file_name=f"企画カタログ_{cust_name[:12]}_{datetime.now().strftime('%Y%m%d')}.html",
-                    mime="text/html",
-                    use_container_width=True,
-                    type="primary",
-                    key="dl_html_prod",
+                    max_url_len=1800,
                 )
 
-            # ② ワンクリックでメール作成画面を起動（エンコード後1,800文字厳密ガード済）
-            st.link_button(
-                "✉️ ② メールを送る（作成画面を開く）",
-                url=mailto_res["mailto_url"],
-                use_container_width=True,
-                help="既定のメールソフト（Outlook/Gmail等）を宛先・件名・本文入りで開きます。保存したHTMLを添付して送信できます。",
-            )
-            if mailto_res["was_truncated"]:
-                st.caption("ℹ️ 企画数が多いためメール起動本文を短縮しました（全文は下のコピー枠から貼り付けできます）")
-
-            # ③ メール本文（全文）コピー ＆ まとめPNG（常設・短縮時は自動展開）
-            with st.expander("📋 メール本文（全文）をコピー ／ 🖼️ まとめPNG", expanded=bool(mailto_res["was_truncated"])):
-                st.caption("件名（1クリックコピー）")
-                st.code(mailto_res["subject"], language=None)
-                st.caption("本文・全文（1クリックコピー）")
-                st.code(mailto_res["full_body"], language=None)
-                if st.button("🖼️ まとめPNGを作成", use_container_width=True, key="prep_png_prod"):
-                    st.session_state["_pcs_digest_png"] = build_digest_summary_png(
-                        cust_name, cat_title, clean_payload, thumbs_dir=list_thumbs_dir
+                # ① HTMLカタログ出力
+                if st.button("📄 ① 企画カタログHTMLを作成", type="primary", use_container_width=True, key="prep_html_prod"):
+                    hd_dir = _resolve_hd_thumbs_dir(paths)
+                    html_doc, html_len = build_hybrid_catalog_html(
+                        customer_name=cust_name,
+                        buyer_name=buyer_name,
+                        sales_rep=sales_rep_lbl,
+                        catalog_title=cat_title,
+                        greeting="",
+                        clean_payload=clean_payload,
+                        thumbs_dir=hd_dir,
+                        reply_email=reply_email,
                     )
-                if st.session_state.get("_pcs_digest_png"):
-                    st.image(st.session_state["_pcs_digest_png"], use_container_width=True)
+                    st.session_state["_pcs_ready_html"] = (html_doc, html_len)
+                    _append_sent_history_locked(
+                        paths,
+                        {
+                            "date": datetime.now().strftime("%Y-%m-%d"),
+                            "staff": sel_rep,
+                            "customer": cust_name,
+                            "proposal_ids": list(tray_p_ids),
+                        },
+                    )
+                    st.toast("社外秘ゼロの企画カタログHTMLを作成し、送付履歴を記録しました！")
+
+                if st.session_state.get("_pcs_ready_html"):
+                    h_doc, h_len = st.session_state["_pcs_ready_html"]
+                    st.caption(f"📎 圧縮済：**約 {h_len / 1024:.0f} KB**（社外秘ゼロ）")
                     st.download_button(
-                        "⬇️ まとめPNGを保存",
-                        data=st.session_state["_pcs_digest_png"],
-                        file_name=f"ダイジェスト_{cust_name[:12]}.png",
-                        mime="image/png",
+                        "⬇️ HTMLカタログを保存",
+                        data=h_doc.encode("utf-8"),
+                        file_name=f"企画カタログ_{cust_name[:12]}_{datetime.now().strftime('%Y%m%d')}.html",
+                        mime="text/html",
                         use_container_width=True,
-                        key="dl_png_prod",
+                        type="primary",
+                        key="dl_html_prod",
                     )
+
+                # ② ワンクリックでメール作成画面を起動（エンコード後1,800文字厳密ガード済）
+                st.link_button(
+                    "✉️ ② メールを送る（作成画面を開く）",
+                    url=mailto_res["mailto_url"],
+                    use_container_width=True,
+                    help="既定のメールソフト（Outlook/Gmail等）を宛先・件名・本文入りで開きます。保存したHTMLを添付して送信できます。",
+                )
+                if mailto_res["was_truncated"]:
+                    st.caption("ℹ️ 企画数が多いためメール起動本文を短縮しました（全文は下のコピー枠から貼り付けできます）")
+
+                # ③ メール本文（全文）コピー ＆ まとめPNG（常設・短縮時は自動展開）
+                with st.expander("📋 メール本文（全文）をコピー ／ 🖼️ まとめPNG", expanded=bool(mailto_res["was_truncated"])):
+                    st.caption("件名（1クリックコピー）")
+                    st.code(mailto_res["subject"], language=None)
+                    st.caption("本文・全文（1クリックコピー）")
+                    st.code(mailto_res["full_body"], language=None)
+                    if st.button("🖼️ まとめPNGを作成", use_container_width=True, key="prep_png_prod"):
+                        st.session_state["_pcs_digest_png"] = build_digest_summary_png(
+                            cust_name, cat_title, clean_payload, thumbs_dir=list_thumbs_dir
+                        )
+                    if st.session_state.get("_pcs_digest_png"):
+                        st.image(st.session_state["_pcs_digest_png"], use_container_width=True)
+                        st.download_button(
+                            "⬇️ まとめPNGを保存",
+                            data=st.session_state["_pcs_digest_png"],
+                            file_name=f"ダイジェスト_{cust_name[:12]}.png",
+                            mime="image/png",
+                            use_container_width=True,
+                            key="dl_png_prod",
+                        )
 
     # ================================================================
-    # 右ペイン（70%）：3列ビジュアルギャラリー（18件ページング）
+    # 右ペイン（77%）：1行フィルタ＋popover詳細絞り込み＋3列ギャラリー（18件ページング）
     # ================================================================
     with right_gallery:
         _trigger_scroll_to_top_if_needed()
@@ -1172,32 +1433,58 @@ def render_gallery_and_tray(
             ym_v = str(p.get("target_ym") or "年月不明")
             ym_counts_g[ym_v] = ym_counts_g.get(ym_v, 0) + 1
         ym_opts_g = ["すべての年月"] + sorted(ym_counts_g.keys(), reverse=True)
+        if st.session_state.get("gal_ym_prod") not in ym_opts_g:
+            st.session_state["gal_ym_prod"] = "すべての年月"
 
-        f1, f2, f3, f4, f5, f6 = st.columns([1.9, 1.15, 0.85, 0.95, 0.9, 0.85])
-        kw = f1.text_input("検索", placeholder="🔍 スペースAND検索（商品名・仕様・担当）", label_visibility="collapsed", key="gal_kw_prod")
-        f_ym = f2.selectbox(
-            "提案年月",
-            ym_opts_g,
-            format_func=lambda v: f"📅 全期間({len(items)})" if v == "すべての年月" else f"📅 {v} ({ym_counts_g.get(v, 0)})",
-            label_visibility="collapsed",
-            key="gal_ym_prod",
+        # 現在の詳細絞り込み適用件数を算出（popoverラベルにバッジ反映）
+        active_detail_cnt = count_active_detail_filters(
+            f_ym=str(st.session_state.get("gal_ym_prod", "すべての年月")),
+            f_dept=str(st.session_state.get("gal_dept_prod", "全部署")),
+            only_hot=bool(st.session_state.get("gal_hot_prod", False)),
+            show_archived=bool(st.session_state.get("gal_arch_prod", False)),
+            only_stale30=bool(st.session_state.get("gal_stale_prod", False)),
+            only_mine=bool(st.session_state.get("gal_mine_prod", False)),
+            only_with_img=bool(st.session_state.get("gal_img_only_prod", False)),
+            only_with_mkt=bool(st.session_state.get("gal_mkt_only_prod", False)),
         )
-        f_dept = f3.selectbox("部署", ["全部署"] + DEPT_OPTIONS, label_visibility="collapsed", key="gal_dept_prod")
-        f_ch = f4.selectbox("販路", ["全販路"] + CHANNEL_OPTIONS, label_visibility="collapsed", key="gal_ch_prod")
-        only_hot = f5.toggle("🔥 優先のみ", value=False, key="gal_hot_prod")
-        show_archived = f6.toggle("🗃️ 見送り", value=False, key="gal_arch_prod")
+        detail_pop_lbl = f"⚙️ 詳細絞り込み ({active_detail_cnt})" if active_detail_cnt > 0 else "⚙️ 詳細絞り込み"
 
-        qf1, qf2, qf3, qf4, qf5, qf6 = st.columns([1.05, 1.05, 1.0, 1.05, 1.15, 1.1], vertical_alignment="center")
-        only_stale30 = qf1.toggle(f"🔥 滞留30日超 ({stale30_cnt})", value=False, key="gal_stale_prod")
-        only_mine = qf2.toggle(f"👤 自分の担当 ({sel_rep})", value=False, key="gal_mine_prod")
-        only_with_img = qf3.toggle("🖼️ 画像あり", value=False, key="gal_img_only_prod")
-        only_with_mkt = qf4.toggle(f"🛒 売れ数あり ({mkt_cnt})", value=False, key="gal_mkt_only_prod")
-        sort_by = qf5.selectbox(
+        # 常時表示は主要3項目（検索・販路・並び順）＋詳細絞り込みpopoverの1行のみ！
+        f1, f2, f3, f4 = st.columns([2.25, 1.0, 1.25, 1.2], vertical_alignment="center")
+        kw = f1.text_input("検索", placeholder="🔍 スペースAND検索（商品名・仕様・担当）", label_visibility="collapsed", key="gal_kw_prod")
+        f_ch = f2.selectbox("販路", ["全販路"] + CHANNEL_OPTIONS, label_visibility="collapsed", key="gal_ch_prod")
+        sort_by = f3.selectbox(
             "並び順",
             ["📅 新着・更新順", "🛒 Amazon売れ数順", "⏰ 滞留日数が多い順", "🏅 ポイント順", "🔤 タイトル順"],
             label_visibility="collapsed",
             key="gal_sort_prod",
         )
+        with f4:
+            with st.popover(detail_pop_lbl, use_container_width=True):
+                p_c1, p_c2 = st.columns(2)
+                f_ym = p_c1.selectbox(
+                    "提案年月",
+                    ym_opts_g,
+                    format_func=lambda v: f"📅 全期間({len(items)})" if v == "すべての年月" else f"📅 {v} ({ym_counts_g.get(v, 0)})",
+                    key="gal_ym_prod",
+                )
+                f_dept = p_c2.selectbox("部署", ["全部署"] + DEPT_OPTIONS, key="gal_dept_prod")
+
+                pt1, pt2 = st.columns(2)
+                only_hot = pt1.toggle("🔥 優先のみ", key="gal_hot_prod")
+                show_archived = pt2.toggle("🗃️ 見送り表示", key="gal_arch_prod")
+
+                pt3, pt4 = st.columns(2)
+                only_stale30 = pt3.toggle(f"⏰ 滞留30日超 ({stale30_cnt})", key="gal_stale_prod")
+                only_mine = pt4.toggle(f"👤 自分の担当 ({sel_rep})", key="gal_mine_prod")
+
+                pt5, pt6 = st.columns(2)
+                only_with_img = pt5.toggle("🖼️ 画像あり", key="gal_img_only_prod")
+                only_with_mkt = pt6.toggle(f"🛒 売れ数あり ({mkt_cnt})", key="gal_mkt_only_prod")
+
+                if st.button("🧹 詳細条件だけクリア", use_container_width=True, key="gal_clear_detail_btn"):
+                    st.session_state["_pcs_pending_filter_reset"] = "detail"
+                    st.rerun()
 
         filtered: list[dict[str, Any]] = []
         for p in items:
@@ -1228,7 +1515,148 @@ def render_gallery_and_tray(
                     continue
             filtered.append(p)
 
-        # 🧹 重複・不要データの一括削除＆復元パネル（原本Excelは消さず _deleted フラグで安全管理）
+        if sort_by == "🛒 Amazon売れ数順":
+            filtered.sort(key=lambda x: (-int(x.get("market_annual_qty") or 0), -int(x.get("market_monthly_qty") or 0), x["prop_id"]))
+        elif sort_by == "⏰ 滞留日数が多い順":
+            filtered.sort(key=lambda x: (-x["stale_days"], x["prop_id"]))
+        elif sort_by == "🏅 ポイント順":
+            filtered.sort(key=lambda x: (-x["points"], -x["pickup_count"]))
+        elif sort_by == "🔤 タイトル順":
+            filtered.sort(key=lambda x: x["title"])
+        else:
+            filtered.sort(key=lambda x: x["updated_at"], reverse=True)
+
+        per_page = 18
+        filter_sig = (
+            kw.strip().lower(),
+            f_ym,
+            f_dept,
+            f_ch,
+            bool(only_hot),
+            bool(show_archived),
+            bool(only_stale30),
+            bool(only_mine),
+            bool(only_with_img),
+            bool(only_with_mkt),
+            sort_by,
+        )
+        cur_pg, total_pages = resolve_gallery_page(
+            current_page=int(st.session_state.get("pcs_page", 1)),
+            total_items=len(filtered),
+            per_page=per_page,
+            filter_signature=filter_sig,
+            prev_signature=st.session_state.get("_pcs_gal_filter_sig"),
+        )
+        st.session_state["_pcs_gal_filter_sig"] = filter_sig
+        st.session_state["pcs_page"] = cur_pg
+
+        st.markdown("<span class='pcs-pager-marker'></span>", unsafe_allow_html=True)
+        pg1, pg_add, pg2, pg3 = st.columns([2.2, 1.15, 0.75, 0.75], vertical_alignment="center")
+        pg1.caption(f"展示中：**{len(filtered)}企画**（{cur_pg} / {total_pages} ページ ｜ 提案先：**{cust_name}**）")
+        if pg_add.button("⚡ 上位4件を追加", use_container_width=True, key="gal_add4_prod", disabled=not filtered):
+            nxt = list(tray_p_ids)
+            added = 0
+            for p in filtered[:4]:
+                if p["prop_id"] not in nxt:
+                    nxt.append(p["prop_id"])
+                    added += 1
+            _save_rep_items(paths, sel_rep, nxt)
+            st.toast(f"上位から {added}件 を {sel_rep} のトレイへ追加しました！")
+            st.rerun()
+        if pg2.button("◀ 前へ", disabled=(cur_pg <= 1), use_container_width=True, key="gal_prev_pg"):
+            st.session_state["pcs_page"] = cur_pg - 1
+            st.rerun()
+        if pg3.button("次へ ▶", disabled=(cur_pg >= total_pages), use_container_width=True, key="gal_next_pg"):
+            st.session_state["pcs_page"] = cur_pg + 1
+            st.rerun()
+
+        if not filtered:
+            st.info("条件に合う企画がありません。検索条件をリセットするか緩めてみてください。")
+            if st.button("🔄 絞り込みをすべてリセット", type="primary", key="gal_reset_all_zero_btn"):
+                st.session_state["_pcs_pending_filter_reset"] = "all"
+                st.rerun()
+        else:
+            filtered_ids = [it["prop_id"] for it in filtered]
+            filtered_map = {it["prop_id"]: it for it in filtered}
+            page_slice = filtered[(cur_pg - 1) * per_page : cur_pg * per_page]
+            cards_per_row = 1 if is_mobile_opt else 3
+            for row_start in range(0, len(page_slice), cards_per_row):
+                row_items = page_slice[row_start : row_start + cards_per_row]
+                gcols = [st.container()] if cards_per_row == 1 else st.columns(3, gap="medium")
+                for c_idx, item in enumerate(row_items):
+                    pid = item["prop_id"]
+                    in_tray = pid in tray_p_ids
+                    sent_dt = sent_map.get(pid)
+                    extra_n = len(item.get("extra_sheets") or [])
+                    point_src = item["push_point"] or item["catch_default"]
+                    point_short = point_src[:25] + ("…" if len(point_src) > 25 else "")
+
+                    chips = [f"<span class='mini-badge badge-prog'>{_html.escape(item['status'])} {item['points']}pt</span>"]
+                    m_mo = int(item.get("market_monthly_qty") or 0)
+                    m_yr = int(item.get("market_annual_qty") or 0)
+                    if m_mo > 0:
+                        chips.append(f"<span class='mini-badge badge-mkt'>🛒 月{m_mo:,}個／年{m_yr:,}個</span>")
+                    if extra_n > 0:
+                        chips.append(f"<span class='mini-badge badge-sheet'>📑 他{extra_n}シートあり</span>")
+                    if item["stale_days"] >= 30 and item["action_tag"] != "🗃️ 見送り":
+                        chips.append(f"<span class='mini-badge badge-stale'>⏰ {item['stale_days']}日</span>")
+                    if sent_dt:
+                        chips.append(f"<span class='mini-badge badge-sent'>✓ {_html.escape(sent_dt)} 提案済</span>")
+
+                    with gcols[c_idx]:
+                        with st.container(border=True):
+                            img_uri = _img_bytes_to_data_uri(_get_item_img_bytes(item, list_thumbs_dir, prefer_hd=False))
+                            st.markdown(
+                                f"""
+                                <div class="pcs-card-thumb">
+                                  <img src="{img_uri}" alt="{_html.escape(item['title'])}" loading="lazy" />
+                                </div>
+                                <div class="card-title-1line" title="{_html.escape(item['title'])}">{_html.escape(item['title'])}</div>
+                                <div class="card-meta-row">
+                                  <div class="card-chips">{"".join(chips)}</div>
+                                  <span class="by-owner">by {_html.escape(item['staff'])}</span>
+                                </div>
+                                <div class="card-point-1line" title="{_html.escape(point_src)}">💡 {_html.escape(point_short)}</div>
+                                """,
+                                unsafe_allow_html=True,
+                            )
+                            b1, b2 = st.columns([1, 1.35])
+                            if b1.button("🔍 詳細", key=f"open_prod_{pid}_{row_start}_{c_idx}", use_container_width=True):
+                                st.session_state["_pcs_dlg_prop_id"] = pid
+                                st.session_state["_pcs_dlg_live_overrides"] = {}
+                                open_proposal_detail_dialog(
+                                    item,
+                                    paths,
+                                    cust_name,
+                                    sel_rep,
+                                    nav_item_ids=filtered_ids,
+                                    items_by_id=filtered_map,
+                                )
+                            if b2.button(
+                                "✓ 追加済" if in_tray else "＋ トレイ",
+                                key=f"tray_prod_{pid}_{row_start}_{c_idx}",
+                                use_container_width=True,
+                                type="primary" if in_tray else "secondary",
+                            ):
+                                nxt = [x for x in tray_p_ids if x != pid] if in_tray else (list(tray_p_ids) + [pid])
+                                _save_rep_items(paths, sel_rep, nxt)
+                                st.rerun()
+
+            # 下部ページネーション（一覧をスクロールした最下部でも押下後にTOPへ自動スクロール）
+            st.divider()
+            st.markdown("<span class='pcs-pager-marker'></span>", unsafe_allow_html=True)
+            bp1, bp2, bp3 = st.columns([2.6, 0.9, 0.9], vertical_alignment="center")
+            bp1.caption(f"ページ **{cur_pg} / {total_pages}**（全 {len(filtered)}企画）")
+            if bp2.button("◀ 前へ", disabled=(cur_pg <= 1), use_container_width=True, key="gal_prev_pg_bottom"):
+                st.session_state["pcs_page"] = cur_pg - 1
+                st.session_state["_pcs_scroll_top"] = True
+                st.rerun()
+            if bp3.button("次へ ▶", disabled=(cur_pg >= total_pages), use_container_width=True, key="gal_next_pg_bottom"):
+                st.session_state["pcs_page"] = cur_pg + 1
+                st.session_state["_pcs_scroll_top"] = True
+                st.rerun()
+
+        # 🧹 重複・不要データの一括削除＆復元パネル（ファーストビューを圧迫しないよう最下部へ配置）
         dup_groups = detect_duplicate_proposals(items)
         dup_cand_ids = [d["prop_id"] for g in dup_groups for d in g["duplicates"]]
         raw_saved_all = _load_json_file(paths["saved_proposals"], [])
@@ -1323,130 +1751,6 @@ def render_gallery_and_tray(
                         st.toast(f"{len(sel_res_ids)}件 を一覧へ復元しました")
                         st.rerun()
 
-        if sort_by == "🛒 Amazon売れ数順":
-            filtered.sort(key=lambda x: (-int(x.get("market_annual_qty") or 0), -int(x.get("market_monthly_qty") or 0), x["prop_id"]))
-        elif sort_by == "⏰ 滞留日数が多い順":
-            filtered.sort(key=lambda x: (-x["stale_days"], x["prop_id"]))
-        elif sort_by == "🏅 ポイント順":
-            filtered.sort(key=lambda x: (-x["points"], -x["pickup_count"]))
-        elif sort_by == "🔤 タイトル順":
-            filtered.sort(key=lambda x: x["title"])
-        else:
-            filtered.sort(key=lambda x: x["updated_at"], reverse=True)
-
-        with qf6:
-            if st.button("⚡ 上位4件を一括追加", use_container_width=True, key="gal_add4_prod"):
-                nxt = list(tray_p_ids)
-                added = 0
-                for p in filtered[:4]:
-                    if p["prop_id"] not in nxt:
-                        nxt.append(p["prop_id"])
-                        added += 1
-                _save_rep_items(paths, sel_rep, nxt)
-                st.toast(f"上位から {added}件 を {sel_rep} のトレイへ追加しました！")
-                st.rerun()
-
-        per_page = 18
-        filter_sig = (
-            kw.strip().lower(),
-            f_ym,
-            f_dept,
-            f_ch,
-            bool(only_hot),
-            bool(show_archived),
-            bool(only_stale30),
-            bool(only_mine),
-            bool(only_with_img),
-            bool(only_with_mkt),
-            sort_by,
-        )
-        cur_pg, total_pages = resolve_gallery_page(
-            current_page=int(st.session_state.get("pcs_page", 1)),
-            total_items=len(filtered),
-            per_page=per_page,
-            filter_signature=filter_sig,
-            prev_signature=st.session_state.get("_pcs_gal_filter_sig"),
-        )
-        st.session_state["_pcs_gal_filter_sig"] = filter_sig
-        st.session_state["pcs_page"] = cur_pg
-
-        pg1, pg2, pg3 = st.columns([2.6, 0.8, 0.8], vertical_alignment="center")
-        pg1.caption(f"展示中：**{len(filtered)}企画**（{cur_pg} / {total_pages} ページ ｜ 提案先：**{cust_name}**）")
-        if pg2.button("◀ 前へ", disabled=(cur_pg <= 1), use_container_width=True, key="gal_prev_pg"):
-            st.session_state["pcs_page"] = cur_pg - 1
-            st.rerun()
-        if pg3.button("次へ ▶", disabled=(cur_pg >= total_pages), use_container_width=True, key="gal_next_pg"):
-            st.session_state["pcs_page"] = cur_pg + 1
-            st.rerun()
-
-        if not filtered:
-            st.info("条件に合う企画がありません。検索条件を緩めてみてください。")
-            return
-
-        page_slice = filtered[(cur_pg - 1) * per_page : cur_pg * per_page]
-        for row_start in range(0, len(page_slice), 3):
-            row_items = page_slice[row_start : row_start + 3]
-            gcols = st.columns(3, gap="medium")
-            for c_idx, item in enumerate(row_items):
-                pid = item["prop_id"]
-                in_tray = pid in tray_p_ids
-                sent_dt = sent_map.get(pid)
-                extra_n = len(item.get("extra_sheets") or [])
-                point_src = item["push_point"] or item["catch_default"]
-                point_short = point_src[:25] + ("…" if len(point_src) > 25 else "")
-
-                chips = [f"<span class='mini-badge badge-prog'>{_html.escape(item['status'])} {item['points']}pt</span>"]
-                m_mo = int(item.get("market_monthly_qty") or 0)
-                m_yr = int(item.get("market_annual_qty") or 0)
-                if m_mo > 0:
-                    chips.append(f"<span class='mini-badge badge-mkt'>🛒 月{m_mo:,}個／年{m_yr:,}個</span>")
-                if extra_n > 0:
-                    chips.append(f"<span class='mini-badge badge-sheet'>📑 他{extra_n}シートあり</span>")
-                if item["stale_days"] >= 30 and item["action_tag"] != "🗃️ 見送り":
-                    chips.append(f"<span class='mini-badge badge-stale'>⏰ {item['stale_days']}日</span>")
-                if sent_dt:
-                    chips.append(f"<span class='mini-badge badge-sent'>✓ {_html.escape(sent_dt)} 提案済</span>")
-
-                with gcols[c_idx]:
-                    with st.container(border=True):
-                        st.image(_get_item_img_bytes(item, list_thumbs_dir, prefer_hd=False), use_container_width=True)
-                        st.markdown(
-                            f"""
-                            <div class="card-title-1line" title="{_html.escape(item['title'])}">{_html.escape(item['title'])}</div>
-                            <div style="margin-bottom:2px;">
-                              {"".join(chips)}
-                              <span class="by-owner">by {_html.escape(item['staff'])}</span>
-                            </div>
-                            <div class="card-point-1line" title="{_html.escape(point_src)}">💡 {_html.escape(point_short)}</div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
-                        b1, b2 = st.columns([1, 1.35])
-                        if b1.button("🔍 詳細", key=f"open_prod_{pid}_{row_start}_{c_idx}", use_container_width=True):
-                            open_proposal_detail_dialog(item, paths, cust_name, sel_rep)
-                        if b2.button(
-                            "✓ 追加済" if in_tray else "＋ トレイ",
-                            key=f"tray_prod_{pid}_{row_start}_{c_idx}",
-                            use_container_width=True,
-                            type="primary" if in_tray else "secondary",
-                        ):
-                            nxt = [x for x in tray_p_ids if x != pid] if in_tray else (list(tray_p_ids) + [pid])
-                            _save_rep_items(paths, sel_rep, nxt)
-                            st.rerun()
-
-        # 下部ページネーション（一覧をスクロールした最下部でも押下後にTOPへ自動スクロール）
-        st.divider()
-        bp1, bp2, bp3 = st.columns([2.6, 0.9, 0.9], vertical_alignment="center")
-        bp1.caption(f"ページ **{cur_pg} / {total_pages}**（全 {len(filtered)}企画）")
-        if bp2.button("◀ 前へ", disabled=(cur_pg <= 1), use_container_width=True, key="gal_prev_pg_bottom"):
-            st.session_state["pcs_page"] = cur_pg - 1
-            st.session_state["_pcs_scroll_top"] = True
-            st.rerun()
-        if bp3.button("次へ ▶", disabled=(cur_pg >= total_pages), use_container_width=True, key="gal_next_pg_bottom"):
-            st.session_state["pcs_page"] = cur_pg + 1
-            st.session_state["_pcs_scroll_top"] = True
-            st.rerun()
-
 
 # =========================================================================
 # 5. 📋 スピード仕分けモード（1タップ進捗＆動き更新＋営業マイカタログ編成）
@@ -1457,66 +1761,92 @@ def render_speed_triage_mode(
     list_thumbs_dir: Path,
     paths: dict[str, Path],
 ) -> None:
-    st.markdown("### 📋 スピード仕分け（企画提案リスト・1タップ進捗更新 ＆ マイカタログ編成）")
+    st.markdown("<div class='pcs-sec-title'>📋 スピード仕分け</div>", unsafe_allow_html=True)
+    st.caption("1タップ進捗更新 ＆ マイカタログ編成")
     if not items:
         st.info("対象企画がありません。")
         return
 
+    item_map = {it["prop_id"]: it for it in items}
     rep_names = list(rep_raw.keys())
     active_rep = st.session_state.get("pcs_active_rep", rep_names[0])
     if active_rep not in rep_names:
         active_rep = rep_names[0]
         st.session_state["pcs_active_rep"] = active_rep
 
+    # 編集中カタログ（多列st.columnsを廃止し、自動折り返し st.pills へ変更・再タップNone時は直前営業名を維持）
+    if st.session_state.get("sp_rep_pills_v1") not in rep_names:
+        st.session_state["sp_rep_pills_v1"] = active_rep
     with st.container(border=True):
-        rc = st.columns([1.8] + [1.0] * len(rep_names) + [1.5])
-        rc[0].markdown("<div style='padding-top:7px; font-weight:800; font-size:0.86rem; color:#065f46;'>📂 編集中カタログ：</div>", unsafe_allow_html=True)
-        for i, rname in enumerate(rep_names):
-            rcnt = len(_get_rep_items(rep_raw, rname))
-            if rc[i + 1].button(
-                f"{rname} ({rcnt})",
-                key=f"sp_rep_{rname}",
-                use_container_width=True,
-                type="primary" if active_rep == rname else "secondary",
-            ):
-                st.session_state["pcs_active_rep"] = rname
+        rep_c1, rep_c2 = st.columns([3.0, 1.3], vertical_alignment="bottom")
+        with rep_c1:
+            picked_rep = st.pills(
+                "📂 編集中カタログ（営業担当）",
+                options=rep_names,
+                format_func=lambda r: f"{r} ({sum(1 for pid in _get_rep_items(rep_raw, r) if pid in item_map)})",
+                selection_mode="single",
+                key="sp_rep_pills_v1",
+            )
+            eff_rep = picked_rep if (picked_rep in rep_names) else active_rep
+            if eff_rep != active_rep:
+                st.session_state["pcs_active_rep"] = eff_rep
                 st.rerun()
-        if rc[-1].button(f"📖 {active_rep}のカタログ", key="sp_open_fb", use_container_width=True, type="primary"):
-            st.session_state["studio_nav_mode"] = "slide"
-            st.rerun()
+        with rep_c2:
+            if st.button(f"📖 {active_rep}のカタログ", key="sp_open_fb", use_container_width=True, type="primary"):
+                st.session_state["studio_nav_mode"] = "slide"
+                st.rerun()
 
-    active_tray = _get_rep_items(rep_raw, active_rep)
+    active_tray = [pid for pid in _get_rep_items(rep_raw, active_rep) if pid in item_map]
     cur_dept = st.session_state.setdefault("pcs_list_dept", "すべて")
     cur_staff = st.session_state.setdefault("pcs_list_staff", "全員")
     cur_ym = st.session_state.setdefault("pcs_list_ym", "すべての年月")
 
-    f_row1 = st.columns([0.9, 1.0, 1.0, 1.0, 0.3, 2.2])
-    for i, d_lbl in enumerate(["すべて"] + DEPT_OPTIONS):
-        cnt = len(items) if d_lbl == "すべて" else sum(1 for p in items if p["dept"] == d_lbl)
-        if f_row1[i].button(f"{d_lbl} ({cnt})", key=f"sp_dept_{d_lbl}", use_container_width=True, type="primary" if cur_dept == d_lbl else "secondary"):
-            st.session_state["pcs_list_dept"] = d_lbl
-            st.session_state["pcs_speed_idx"] = 0
-            st.rerun()
+    # 部署フィルタ：自動折り返し st.pills（再タップで None になった場合は安全に "すべて" へフォールバック）
+    dept_opts = ["すべて"] + DEPT_OPTIONS
+    if cur_dept not in dept_opts:
+        cur_dept = "すべて"
+        st.session_state["pcs_list_dept"] = "すべて"
+    if st.session_state.get("sp_dept_pills_v1") not in dept_opts:
+        st.session_state["sp_dept_pills_v1"] = cur_dept
+    picked_dept = st.pills(
+        "🏢 部署で絞り込み",
+        options=dept_opts,
+        format_func=lambda d: f"{d} ({len(items) if d == 'すべて' else sum(1 for p in items if p['dept'] == d)})",
+        selection_mode="single",
+        key="sp_dept_pills_v1",
+    )
+    eff_dept = picked_dept if (picked_dept in dept_opts) else "すべて"
+    if eff_dept != cur_dept:
+        st.session_state["pcs_list_dept"] = eff_dept
+        st.session_state["pcs_speed_idx"] = 0
+        st.rerun()
 
+    # 提案者＆提案年月：8列ボタンを廃止し、コンパクトな selectbox 2列（スマホでは自動で縦積み）
+    staff_opts = ["全員"] + sorted({str(p["staff"] or "未設定") for p in items})
+    if cur_staff not in staff_opts:
+        cur_staff = "全員"
     yms = ["すべての年月"] + sorted({str(p["target_ym"]) for p in items}, reverse=True)
     if cur_ym not in yms:
         cur_ym = "すべての年月"
-    sel_ym = f_row1[5].selectbox("提案年月", yms, index=yms.index(cur_ym), label_visibility="collapsed", key="sp_ym_sel")
+
+    sf1, sf2 = st.columns(2)
+    sel_staff = sf1.selectbox(
+        "👤 提案者",
+        staff_opts,
+        index=staff_opts.index(cur_staff),
+        format_func=lambda s: f"{s} ({len(items) if s == '全員' else sum(1 for p in items if p['staff'] == s)})",
+        key="sp_stf_sel_v1",
+    )
+    if sel_staff != cur_staff:
+        st.session_state["pcs_list_staff"] = sel_staff
+        st.session_state["pcs_speed_idx"] = 0
+        st.rerun()
+
+    sel_ym = sf2.selectbox("📅 提案年月", yms, index=yms.index(cur_ym), key="sp_ym_sel")
     if sel_ym != cur_ym:
         st.session_state["pcs_list_ym"] = sel_ym
         st.session_state["pcs_speed_idx"] = 0
         st.rerun()
-
-    staff_opts = ["全員"] + sorted({str(p["staff"] or "未設定") for p in items})
-    if cur_staff not in staff_opts:
-        cur_staff = "全員"
-    s_cols = st.columns(min(8, len(staff_opts)))
-    for i, sn in enumerate(staff_opts[:8]):
-        scnt = len(items) if sn == "全員" else sum(1 for p in items if p["staff"] == sn)
-        if s_cols[i].button(f"{sn} ({scnt})", key=f"sp_stf_{sn}", use_container_width=True, type="primary" if cur_staff == sn else "secondary"):
-            st.session_state["pcs_list_staff"] = sn
-            st.session_state["pcs_speed_idx"] = 0
-            st.rerun()
 
     props = [
         p for p in items
@@ -1534,19 +1864,30 @@ def render_speed_triage_mode(
 
     st.progress(
         (idx + 1) / len(props),
-        text=f"表示中：{idx + 1} / {len(props)} 件目（`{pid}` ｜ {item['target_ym']} ｜ 部署：{item['dept']} ｜ 提案者：{item['staff']} ｜ {item['status']} {item['points']}pt）",
+        text=f"{idx + 1} / {len(props)} 件目（{item['target_ym']} ｜ {item['dept']} ｜ {item['staff']} ｜ {item['status']} {item['points']}pt）",
     )
 
-    c_img, c_ctrl = st.columns([1.3, 1.05], gap="large")
+    is_mobile_opt = bool(st.session_state.get("mobile_opt_toggle", False))
+    if is_mobile_opt:
+        c_img = st.container()
+        c_ctrl = st.container()
+    else:
+        c_img, c_ctrl = st.columns([1.3, 1.05], gap="large")
+
     with c_img:
-        st.image(_get_item_img_bytes(item, list_thumbs_dir, prefer_hd=False), use_container_width=True)
+        sp_img_uri = _img_bytes_to_data_uri(_get_item_img_bytes(item, list_thumbs_dir, prefer_hd=False))
+        st.markdown(
+            f'<div class="pcs-speed-thumb"><img src="{sp_img_uri}" alt="{_html.escape(item["title"])}" /></div>',
+            unsafe_allow_html=True,
+        )
         st.caption(f"📂 元ファイル：`{item['drive_rel_path']}` ／ シート：`{item['sheet_name'] or '代表'}`")
         _render_original_file_download_ui(paths, item, key_prefix="spd")
         _render_sellersprite_market_panel(item)
         if item.get("clean_text"):
-            st.text_area("マスク済仕様プレビュー", value=item["clean_text"][:1400], height=160, key=f"sp_cln_{pid}")
+            with st.expander("📝 マスク済仕様プレビュー", expanded=False):
+                st.text_area("マスク済仕様プレビュー", value=item["clean_text"][:1400], height=160, label_visibility="collapsed", key=f"sp_cln_{pid}")
     with c_ctrl:
-        st.markdown(f"#### {item['title']}")
+        st.markdown(f"<div class='pcs-sec-title'>{_html.escape(item['title'])}</div>", unsafe_allow_html=True)
         in_rep = pid in active_tray
         if st.button(
             f"✓ {active_rep} の提案カタログに追加済（解除）" if in_rep else f"⭐ 『{active_rep}』の提案カタログへ追加",
@@ -1600,23 +1941,25 @@ def render_speed_triage_mode(
             st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)
             st.rerun()
 
-        # スピード仕分けからの1タップ不要・重複削除（2段階確認付）
-        sp_del_k = f"_sp_del_cfm_{pid}"
-        if not st.session_state.get(sp_del_k):
-            if st.button("🗑️ この企画を削除（不要・重複）", use_container_width=True, key=f"sp_del_req_{pid}"):
-                st.session_state[sp_del_k] = True
-                st.rerun()
-        else:
-            st.warning("この企画を一覧から削除しますか？（原本Excelは消えません）")
-            sd1, sd2 = st.columns(2)
-            if sd1.button("⚠️ 削除確定して次へ", type="primary", use_container_width=True, key=f"sp_del_yes_{pid}"):
-                _delete_proposals_safe(paths, [pid], {pid: item}, rep_raw=rep_raw)
-                st.session_state.pop(sp_del_k, None)
-                st.toast(f"『{item['title']}』を削除しました")
-                st.rerun()
-            if sd2.button("キャンセル", use_container_width=True, key=f"sp_del_no_{pid}"):
-                st.session_state.pop(sp_del_k, None)
-                st.rerun()
+        # スピード仕分けからの不要・重複削除も最下部折りたたみへ隔離（スマホ誤タップ防止）
+        st.write("")
+        with st.expander("🗑️ この企画を削除・整理", expanded=False):
+            sp_del_k = f"_sp_del_cfm_{pid}"
+            if not st.session_state.get(sp_del_k):
+                if st.button("🗑️ この企画を削除（不要・重複）", use_container_width=True, key=f"sp_del_req_{pid}"):
+                    st.session_state[sp_del_k] = True
+                    st.rerun()
+            else:
+                st.warning("この企画を一覧から削除しますか？（原本Excelは消えません）")
+                sd1, sd2 = st.columns(2)
+                if sd1.button("⚠️ 削除確定して次へ", type="primary", use_container_width=True, key=f"sp_del_yes_{pid}"):
+                    _delete_proposals_safe(paths, [pid], {pid: item}, rep_raw=rep_raw)
+                    st.session_state.pop(sp_del_k, None)
+                    st.toast(f"『{item['title']}』を削除しました")
+                    st.rerun()
+                if sd2.button("キャンセル", use_container_width=True, key=f"sp_del_no_{pid}"):
+                    st.session_state.pop(sp_del_k, None)
+                    st.rerun()
 
 
 # =========================================================================

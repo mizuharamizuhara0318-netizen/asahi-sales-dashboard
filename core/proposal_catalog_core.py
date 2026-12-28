@@ -1123,6 +1123,115 @@ def resolve_gallery_page(
     return clamped, total_pages
 
 
+DEFAULT_GALLERY_FILTER_VALUES: dict[str, Any] = {
+    "gal_kw_prod": "",
+    "gal_ym_prod": "すべての年月",
+    "gal_dept_prod": "全部署",
+    "gal_ch_prod": "全販路",
+    "gal_hot_prod": False,
+    "gal_arch_prod": False,
+    "gal_stale_prod": False,
+    "gal_mine_prod": False,
+    "gal_img_only_prod": False,
+    "gal_mkt_only_prod": False,
+    "gal_sort_prod": "📅 新着・更新順",
+}
+
+DETAIL_FILTER_KEYS: tuple[str, ...] = (
+    "gal_ym_prod",
+    "gal_dept_prod",
+    "gal_hot_prod",
+    "gal_arch_prod",
+    "gal_stale_prod",
+    "gal_mine_prod",
+    "gal_img_only_prod",
+    "gal_mkt_only_prod",
+)
+
+
+def count_active_detail_filters(
+    *,
+    f_ym: str = "すべての年月",
+    f_dept: str = "全部署",
+    only_hot: bool = False,
+    show_archived: bool = False,
+    only_stale30: bool = False,
+    only_mine: bool = False,
+    only_with_img: bool = False,
+    only_with_mkt: bool = False,
+) -> int:
+    """st.popover『⚙️ 詳細絞り込み』内でONになっている条件数を返す純粋関数。"""
+    cnt = 0
+    if str(f_ym or "すべての年月") != "すべての年月":
+        cnt += 1
+    if str(f_dept or "全部署") != "全部署":
+        cnt += 1
+    if bool(only_hot):
+        cnt += 1
+    if bool(show_archived):
+        cnt += 1
+    if bool(only_stale30):
+        cnt += 1
+    if bool(only_mine):
+        cnt += 1
+    if bool(only_with_img):
+        cnt += 1
+    if bool(only_with_mkt):
+        cnt += 1
+    return cnt
+
+
+def reset_gallery_filters_in_state(
+    state: dict[str, Any],
+    *,
+    detail_only: bool = False,
+) -> dict[str, Any]:
+    """
+    ギャラリーの絞り込み条件を初期化し、ページ番号を必ず 1 へ戻す純粋関数。
+    detail_only=True のときは詳細絞り込み8項目のみ初期化し、検索語・販路・並び順は維持する。
+    """
+    keys = DETAIL_FILTER_KEYS if detail_only else tuple(DEFAULT_GALLERY_FILTER_VALUES.keys())
+    for k in keys:
+        state[k] = DEFAULT_GALLERY_FILTER_VALUES[k]
+    state["pcs_page"] = 1
+    state["_pcs_gal_filter_sig"] = None
+    return state
+
+
+def compute_modal_nav_state(
+    item_ids: list[str],
+    current_id: str,
+) -> dict[str, Any]:
+    """
+    詳細モーダルの『◀ 前の企画 / 次の企画 ▶』ナビゲーション状態を境界安全に計算する純粋関数。
+    戻り値: {"index", "total", "prev_id", "next_id", "pos_label"}
+    """
+    ids = [str(x) for x in (item_ids or []) if str(x)]
+    total = len(ids)
+    if total == 0:
+        return {
+            "index": -1,
+            "total": 0,
+            "prev_id": None,
+            "next_id": None,
+            "pos_label": "0 / 0",
+        }
+    cur_s = str(current_id or "")
+    try:
+        idx = ids.index(cur_s)
+    except ValueError:
+        idx = 0
+    prev_id = ids[idx - 1] if idx > 0 else None
+    next_id = ids[idx + 1] if idx < total - 1 else None
+    return {
+        "index": idx,
+        "total": total,
+        "prev_id": prev_id,
+        "next_id": next_id,
+        "pos_label": f"{idx + 1} / {total}",
+    }
+
+
 def build_safe_mailto_payload(
     to: str,
     subject: str,

@@ -26,7 +26,9 @@ from core.proposal_catalog_core import (
     build_flipbook_catalog_html,
     build_hybrid_catalog_html,
     build_safe_mailto_payload,
+    compute_modal_nav_state,
     convert_image_to_clean_jpeg,
+    count_active_detail_filters,
     detect_duplicate_proposals,
     encode_jpeg_b64_with_budget,
     extract_and_mask_worksheet,
@@ -38,6 +40,7 @@ from core.proposal_catalog_core import (
     mark_proposals_deleted,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
+    reset_gallery_filters_in_state,
     resolve_gallery_page,
     resolve_item_image_bytes,
     restore_deleted_proposals,
@@ -539,6 +542,107 @@ class TestProposalProductionSuite(unittest.TestCase):
         # 条件不変でも総件数が減ったら最終ページへクランプ（全25件＝2頁）
         pg_clamp, tot3 = resolve_gallery_page(5, 25, 18, sig_a, sig_a)
         self.assertEqual((pg_clamp, tot3), (2, 2))
+
+    def test_15_detail_filter_active_count(self):
+        """UI磨き上げ①: 詳細絞り込み適用件数カウント（デフォルト=0、2条件ON=2）"""
+        self.assertEqual(count_active_detail_filters(), 0)
+        self.assertEqual(
+            count_active_detail_filters(f_ym="2026-12", only_with_img=True),
+            2,
+        )
+        self.assertEqual(
+            count_active_detail_filters(
+                f_ym="2026-12",
+                f_dept="1課",
+                only_hot=True,
+                show_archived=True,
+                only_stale30=True,
+                only_mine=True,
+                only_with_img=True,
+                only_with_mkt=True,
+            ),
+            8,
+        )
+
+    def test_16_gallery_filter_full_and_detail_reset(self):
+        """UI磨き上げ③: フィルタ全リセットで全条件初期化＆ページ1へ戻る（詳細のみリセットも検証）"""
+        state = {
+            "gal_kw_prod": "存在しないキーワード",
+            "gal_ym_prod": "2026-12",
+            "gal_dept_prod": "2課",
+            "gal_ch_prod": "Amazon・EC",
+            "gal_hot_prod": True,
+            "gal_arch_prod": True,
+            "gal_stale_prod": True,
+            "gal_mine_prod": True,
+            "gal_img_only_prod": True,
+            "gal_mkt_only_prod": True,
+            "gal_sort_prod": "🛒 Amazon売れ数順",
+            "pcs_page": 7,
+            "_pcs_gal_filter_sig": ("dummy",),
+        }
+        # まず詳細条件のみクリア：検索語・販路・並び順は維持し、詳細8項目初期化＋ページ1へ
+        s_detail = dict(state)
+        reset_gallery_filters_in_state(s_detail, detail_only=True)
+        self.assertEqual(s_detail["gal_kw_prod"], "存在しないキーワード")
+        self.assertEqual(s_detail["gal_ch_prod"], "Amazon・EC")
+        self.assertEqual(s_detail["gal_sort_prod"], "🛒 Amazon売れ数順")
+        self.assertEqual(s_detail["gal_ym_prod"], "すべての年月")
+        self.assertEqual(s_detail["gal_dept_prod"], "全部署")
+        self.assertFalse(s_detail["gal_hot_prod"])
+        self.assertFalse(s_detail["gal_mkt_only_prod"])
+        self.assertEqual(s_detail["pcs_page"], 1)
+
+        # 全リセット：全11条件初期化＋ページ1＋シグネチャリセット
+        s_all = dict(state)
+        reset_gallery_filters_in_state(s_all, detail_only=False)
+        self.assertEqual(s_all["gal_kw_prod"], "")
+        self.assertEqual(s_all["gal_ym_prod"], "すべての年月")
+        self.assertEqual(s_all["gal_dept_prod"], "全部署")
+        self.assertEqual(s_all["gal_ch_prod"], "全販路")
+        self.assertFalse(s_all["gal_hot_prod"])
+        self.assertFalse(s_all["gal_arch_prod"])
+        self.assertFalse(s_all["gal_stale_prod"])
+        self.assertFalse(s_all["gal_mine_prod"])
+        self.assertFalse(s_all["gal_img_only_prod"])
+        self.assertFalse(s_all["gal_mkt_only_prod"])
+        self.assertEqual(s_all["gal_sort_prod"], "📅 新着・更新順")
+        self.assertEqual(s_all["pcs_page"], 1)
+        self.assertIsNone(s_all["_pcs_gal_filter_sig"])
+
+    def test_17_modal_nav_state_boundaries(self):
+        """UI磨き上げ③: 詳細モーダル前後移動計算が先頭・中間・末尾・単一・空で境界エラーを出さないこと"""
+        ids = ["P-01", "P-02", "P-03", "P-04"]
+
+        # 先頭
+        first = compute_modal_nav_state(ids, "P-01")
+        self.assertIsNone(first["prev_id"])
+        self.assertEqual(first["next_id"], "P-02")
+        self.assertEqual(first["pos_label"], "1 / 4")
+
+        # 中間
+        mid = compute_modal_nav_state(ids, "P-03")
+        self.assertEqual(mid["prev_id"], "P-02")
+        self.assertEqual(mid["next_id"], "P-04")
+        self.assertEqual(mid["pos_label"], "3 / 4")
+
+        # 末尾
+        last = compute_modal_nav_state(ids, "P-04")
+        self.assertEqual(last["prev_id"], "P-03")
+        self.assertIsNone(last["next_id"])
+        self.assertEqual(last["pos_label"], "4 / 4")
+
+        # 単一要素
+        single = compute_modal_nav_state(["ONLY-1"], "ONLY-1")
+        self.assertIsNone(single["prev_id"])
+        self.assertIsNone(single["next_id"])
+        self.assertEqual(single["pos_label"], "1 / 1")
+
+        # 空リスト・未知ID
+        empty = compute_modal_nav_state([], "P-99")
+        self.assertIsNone(empty["prev_id"])
+        self.assertIsNone(empty["next_id"])
+        self.assertEqual(empty["pos_label"], "0 / 0")
 
 
 if __name__ == "__main__":

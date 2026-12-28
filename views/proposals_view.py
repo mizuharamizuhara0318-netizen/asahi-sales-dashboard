@@ -2214,7 +2214,7 @@ def render_proposals_view(ctx):
     render_universal_table = ctx["render_universal_table"]
     _df_to_md_table = ctx.get("_df_to_md_table") or _default_df_to_md_table
 
-    st.markdown("#### 💡 商品提案・進捗管理ダッシュボード")
+    st.markdown("<div class='pcs-main-title'>💡 商品提案・進捗管理</div>", unsafe_allow_html=True)
 
     # ✦ 新・商品提案カタログ＆進捗スタジオ切替（既存機能も1クリックでそのまま利用可能）
     _prop_top_mode = st.radio(
@@ -2228,14 +2228,46 @@ def render_proposals_view(ctx):
         from views.proposal_studio_view import render_proposal_studio_workspace
 
         st.session_state.setdefault("studio_nav_mode", "gallery")
+        # URLクエリパラメータ直通（?mode=slide&staff=〇〇）
+        if not st.session_state.get("_pcs_qp_applied"):
+            st.session_state["_pcs_qp_applied"] = True
+            try:
+                _qp_mode = str(st.query_params.get("mode", "") or "").strip().lower()
+                _qp_staff = str(st.query_params.get("staff", "") or "").strip()
+                _qp_cust = str(st.query_params.get("customer", "") or "").strip()
+                if _qp_mode in ("gallery", "speed", "slide"):
+                    st.session_state["studio_nav_mode"] = _qp_mode
+                if _qp_staff:
+                    st.session_state["pcs_active_rep"] = _qp_staff
+                    st.session_state["_pcs_bmk_staff_applied"] = True
+                if _qp_cust:
+                    st.session_state["pcs_main_customer_name"] = _qp_cust
+            except Exception:
+                pass
         if active_bookmark_staff and not st.session_state.get("_pcs_bmk_staff_applied"):
             st.session_state["pcs_active_rep"] = active_bookmark_staff
             st.session_state["_pcs_bmk_staff_applied"] = True
         st.session_state.setdefault("pcs_main_customer_name", "ご提案先企業様")
 
         cur_nav = st.session_state.get("studio_nav_mode", "gallery")
+        open_ins = False
         if cur_nav != "slide":
-            sn1, sn2, sn3, sn4, sn5 = st.columns([1.85, 1.25, 1.15, 1.1, 0.8], vertical_alignment="center")
+            # 状態遷移の3択のみ st.pills（自動折り返し・文字切れゼロ）＋ 🏆 成績 は1回限り発火の独立ボタンへ分離
+            _nav_labels = {
+                "gallery": "🏠 一覧",
+                "speed": "📋 仕分け",
+                "slide": "📖 商談",
+            }
+            _rev_nav = {v: k for k, v in _nav_labels.items()}
+            _nav_opts = list(_nav_labels.values())
+            _cur_pill_def = _nav_labels.get(cur_nav, "🏠 一覧")
+
+            # 外部操作（フリップブック戻り・トレイからの商談遷移等）や再タップ解除(None)時にも表示を現在地へ同期
+            if st.session_state.get("_pcs_last_synced_nav") != cur_nav or st.session_state.get("pm_nav_pills_v1") not in _nav_opts:
+                st.session_state["pm_nav_pills_v1"] = _cur_pill_def
+                st.session_state["_pcs_last_synced_nav"] = cur_nav
+
+            sn1, sn2, sn3 = st.columns([1.55, 2.25, 0.78], vertical_alignment="center")
             with sn1:
                 st.session_state["pcs_main_customer_name"] = st.text_input(
                     "提案先会社名",
@@ -2245,23 +2277,23 @@ def render_proposals_view(ctx):
                     key="pcs_main_cust_in",
                 )
             with sn2:
-                if st.button("🏠 ギャラリー＆トレイ", use_container_width=True, type="primary" if cur_nav == "gallery" else "secondary", key="pm_nav_gal"):
-                    st.session_state["studio_nav_mode"] = "gallery"
-                    st.rerun()
+                _picked_nav_lbl = st.pills(
+                    "画面切替",
+                    options=_nav_opts,
+                    selection_mode="single",
+                    label_visibility="collapsed",
+                    key="pm_nav_pills_v1",
+                )
             with sn3:
-                if st.button("📋 スピード仕分け", use_container_width=True, type="primary" if cur_nav == "speed" else "secondary", key="pm_nav_spd"):
-                    st.session_state["studio_nav_mode"] = "speed"
-                    st.rerun()
-            with sn4:
-                if st.button("📖 フリップブック", use_container_width=True, type="secondary", key="pm_nav_fb"):
-                    st.session_state["studio_nav_mode"] = "slide"
-                    st.rerun()
-            open_ins = False
-            with sn5:
-                if st.button("🏆 成績", use_container_width=True, key="pm_nav_ins"):
+                if st.button("🏆 成績", use_container_width=True, key="pm_nav_ins_btn"):
                     open_ins = True
-        else:
-            open_ins = False
+
+            if _picked_nav_lbl is not None:
+                _picked_mode = _rev_nav.get(_picked_nav_lbl, cur_nav)
+                if _picked_mode != cur_nav:
+                    st.session_state["studio_nav_mode"] = _picked_mode
+                    st.session_state["_pcs_last_synced_nav"] = _picked_mode
+                    st.rerun()
 
         c_nm_active = str(st.session_state.get("pcs_main_customer_name") or "").strip() or "ご提案先企業様"
         render_proposal_studio_workspace(
