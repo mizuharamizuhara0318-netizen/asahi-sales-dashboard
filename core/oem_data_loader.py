@@ -16,7 +16,10 @@ import io
 import json
 import math
 import os
+import pickle
 import re
+import shutil
+import tempfile
 import threading
 import unicodedata
 import zipfile
@@ -470,17 +473,34 @@ def load_order_r_for_oem(master_path: str) -> dict:
 
     is_calamine = False
     wb = None
+    tmp_copy_path = None
+    open_path = master_path
     try:
-        from python_calamine import CalamineWorkbook
-        wb = CalamineWorkbook.from_path(master_path)
-        s_names = list(wb.sheet_names)
-        is_calamine = True
-        res["engine"] = "calamine"
+        try:
+            from python_calamine import CalamineWorkbook
+            wb = CalamineWorkbook.from_path(open_path)
+            s_names = list(wb.sheet_names)
+            is_calamine = True
+            res["engine"] = "calamine"
+        except Exception:
+            try:
+                wb = openpyxl.load_workbook(open_path, read_only=True, data_only=True)
+            except (PermissionError, OSError):
+                # Excel開放中・Gドライブ同期ロック時は一時ファイルへコピーして再試行
+                fd, tmp_copy_path = tempfile.mkstemp(prefix="oem_order_r_", suffix=".xlsx")
+                os.close(fd)
+                shutil.copyfile(master_path, tmp_copy_path)
+                wb = openpyxl.load_workbook(tmp_copy_path, read_only=True, data_only=True)
+            s_names = list(wb.sheetnames)
+            is_calamine = False
+            res["engine"] = "openpyxl"
     except Exception:
-        wb = openpyxl.load_workbook(master_path, read_only=True, data_only=True)
-        s_names = list(wb.sheetnames)
-        is_calamine = False
-        res["engine"] = "openpyxl"
+        if tmp_copy_path and os.path.exists(tmp_copy_path):
+            try:
+                os.remove(tmp_copy_path)
+            except Exception:
+                pass
+        raise
 
     res["sheets"] = s_names
     try:
@@ -588,11 +608,133 @@ def load_order_r_for_oem(master_path: str) -> dict:
                         res["cust_rank_map"][norm_c] = rk
     finally:
         try:
-            wb.close()
+            if wb is not None:
+                wb.close()
         except Exception:
             pass
+        if tmp_copy_path and os.path.exists(tmp_copy_path):
+            try:
+                os.remove(tmp_copy_path)
+            except Exception:
+                pass
 
     return res
+
+
+def _load_order_r_from_pickle_cache(search_dirs=None, include_project_root: bool = False) -> tuple[dict | None, str]:
+    """
+    order_r（マスター）.xlsx が Excel 開放中等でロックされている場合の安全フォールバック：
+    既存ダッシュボードが生成済みの _order_r_master_cache_v2.pkl から同形式の辞書を高速復元する。
+    """
+    cand_dirs = list(search_dirs or [])
+    if include_project_root:
+        for extra in (
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_gdrive_sync_cache"),
+            os.getcwd(),
+        ):
+            if extra and extra not in cand_dirs:
+                cand_dirs.append(extra)
+
+    pkl_path = None
+    for d in cand_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        p = os.path.join(d, "_order_r_master_cache_v2.pkl")
+        if os.path.exists(p):
+            pkl_path = p
+            break
+    if not pkl_path:
+        return None, ""
+
+    try:
+        with open(pkl_path, "rb") as fp:
+            cached = pickle.load(fp)
+    except Exception:
+        return None, ""
+
+    c_data = cached.get("data") if isinstance(cached, dict) and isinstance(cached.get("data"), dict) else cached
+    if not isinstance(c_data, dict):
+        return None, ""
+    if not (c_data.get("cost_dict") or c_data.get("full_title_dict") or c_data.get("default_min_map")):
+        return None, ""
+
+    res = {
+        "cost_dict": {},
+        "default_min_map": {},
+        "std_price_dict": {},
+        "title_dict": {},
+        "jan_dict": {},
+        "cust_special_prices": {},
+        "cust_display_names": {},
+        "cust_rank_map": {},
+        "rank_price_map": {},
+        "engine": "pickle_cache",
+        "sheets": list(c_data.get("_sheet_names", []) or []),
+    }
+
+    for k, v in (c_data.get("cost_dict") or {}).items():
+        sk = clean_code_str(k)
+        co = int(round(clean_num(v)))
+        if sk and co > 0:
+            res["cost_dict"][sk] = co
+    for k, v in (c_data.get("default_min_map") or {}).items():
+        sk = clean_code_str(k)
+        pr = int(round(clean_num(v)))
+        if sk and 50 <= pr < 90000:
+            res["default_min_map"][sk] = pr
+    for k, v in (c_data.get("std_price_dict") or {}).items():
+        sk = clean_code_str(k)
+        pr = int(round(clean_num(v)))
+        if sk and pr > 0:
+            res["std_price_dict"][sk] = pr
+    for k, v in (c_data.get("jan_dict") or {}).items():
+        sk = clean_code_str(k)
+        if sk and v:
+            res["jan_dict"][sk] = str(v).strip()
+
+    titles_src = c_data.get("full_title_dict") or c_data.get("raw_title_dict") or {}
+    for k, v in titles_src.items():
+        sk = clean_code_str(k)
+        if sk and v:
+            res["title_dict"][sk] = str(v).strip()
+
+    for key_pair, v in (c_data.get("rank_price_map") or {}).items():
+        if isinstance(key_pair, (tuple, list)) and len(key_pair) == 2:
+            sk = clean_code_str(key_pair[0])
+            rk = normalize_rank_label(key_pair[1])
+            pr = int(round(clean_num(v)))
+            if sk and rk and 50 <= pr < 90000:
+                res["rank_price_map"][(sk, rk)] = pr
+
+    for opt in (c_data.get("cust_options") or []):
+        c_nm = _clean_s(opt)
+        if not c_nm or c_nm == "（手動入力）":
+            continue
+        norm_c = _norm_comp_key(c_nm)
+        if norm_c:
+            res["cust_display_names"].setdefault(norm_c, c_nm)
+
+    extra_rks = {rk for (_, rk) in res["rank_price_map"].keys()}
+    for c_key, rk_raw in (c_data.get("cust_rank_map") or {}).items():
+        norm_c = _norm_comp_key(c_key)
+        rk = normalize_rank_label(rk_raw, extra_valid_ranks=extra_rks)
+        if norm_c and rk:
+            res["cust_rank_map"][norm_c] = rk
+            res["cust_display_names"].setdefault(norm_c, _clean_s(c_key))
+
+    for key_pair, v in (c_data.get("cust_sku_map") or {}).items():
+        if isinstance(key_pair, (tuple, list)) and len(key_pair) == 2:
+            c_raw, sk_raw = key_pair
+            c_nm = _clean_s(c_raw)
+            norm_c = _norm_comp_key(c_nm)
+            sk = clean_code_str(sk_raw)
+            pr = int(round(clean_num(v)))
+            if norm_c and sk and 50 <= pr < 90000:
+                res["cust_display_names"].setdefault(norm_c, c_nm)
+                res["cust_special_prices"].setdefault(norm_c, {})[sk] = pr
+
+    return res, pkl_path
 
 
 # ==========================================================
@@ -831,13 +973,33 @@ def build_real_oem_dataset(
 
     files = find_local_master_files(search_dirs=search_dirs)
     order_r_path = files.get("order_r")
-    if not order_r_path or not os.path.exists(order_r_path):
-        ds_d = build_dummy_oem_dataset("order_r（マスター）.xlsx が見つからないためダミーデータで起動")
-        if extra_diag:
-            ds_d["diagnostics"].update(extra_diag)
-        return ds_d
-
-    parsed = load_order_r_for_oem(order_r_path)
+    parsed = None
+    fallback_note = ""
+    if order_r_path and os.path.exists(order_r_path):
+        try:
+            parsed = load_order_r_for_oem(order_r_path)
+        except (PermissionError, OSError) as exc:
+            fallback_note = f"order_rロック中のため高速キャッシュ参照（{type(exc).__name__}）"
+            parsed, pkl_used = _load_order_r_from_pickle_cache(files.get("search_dirs"), include_project_root=True)
+            if parsed is not None:
+                order_r_path = pkl_used
+            else:
+                ds_d = build_dummy_oem_dataset(
+                    f"order_r（マスター）.xlsx が他アプリで開かれているため読込不可（{type(exc).__name__}）→ ダミーデータで起動"
+                )
+                if extra_diag:
+                    ds_d["diagnostics"].update(extra_diag)
+                return ds_d
+    else:
+        parsed, pkl_used = _load_order_r_from_pickle_cache(files.get("search_dirs"), include_project_root=(search_dirs is None))
+        if parsed is not None:
+            order_r_path = pkl_used
+            fallback_note = "order_r高速キャッシュから起動"
+        else:
+            ds_d = build_dummy_oem_dataset("order_r（マスター）.xlsx が見つからないためダミーデータで起動")
+            if extra_diag:
+                ds_d["diagnostics"].update(extra_diag)
+            return ds_d
     stock_map, stock_diag = load_free_stock_map(
         logi_aoyama=files.get("logi_aoyama"),
         logi_nagoya=files.get("logi_nagoya"),
@@ -944,6 +1106,8 @@ def build_real_oem_dataset(
         if source_origin == "gdrive"
         else "会社PCローカルの実マスターを読み込みました（読み取り専用）"
     )
+    if fallback_note:
+        origin_reason = f"{origin_reason}（{fallback_note}）"
     diag_out = {
         "source": "real",
         "source_origin": source_origin,

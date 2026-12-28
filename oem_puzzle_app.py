@@ -209,8 +209,8 @@ def _save_uploaded_evidence_file(evidence_dir: str, primary_sku: str, field_labe
 # ==========================================================
 def main():
     st.set_page_config(
-        page_title="OEM防災パズル＆法人提案スタジオ",
-        page_icon="🧩",
+        page_title="PROPOSAL & OEM STUDIO（企画カタログ × OEM防災パズル）",
+        page_icon="✦",
         layout="wide",
         initial_sidebar_state="collapsed",
     )
@@ -218,6 +218,7 @@ def main():
 
 
 def _run_oem_app():
+    st.session_state.setdefault("studio_nav_mode", "gallery")  # "gallery" | "speed" | "slide" | "oem"
     st.session_state.setdefault("oem_force_dummy", False)
     st.session_state.setdefault("oem_reload_nonce", 0)
     st.session_state.setdefault("oem_internal_mode", False)  # フェイルセーフ：初期は常にお客様画面
@@ -503,7 +504,71 @@ def _run_oem_app():
         return item_dict
 
     # ==========================================================
-    # 3. SaaS洗練CSS・サイドバー・白ヘッダー（本番引き算：スマホトグル除去）
+    # 3. URLパラメータ直通契約（?mode=slide|gallery|speed|oem & ?staff= & ?customer=）
+    # ==========================================================
+    if not st.session_state.get("_studio_qp_applied"):
+        _qp_mode = st.query_params.get("mode", "")
+        _qp_mode = _qp_mode[0] if isinstance(_qp_mode, list) else str(_qp_mode or "").strip().lower()
+        if _qp_mode in ("gallery", "speed", "slide", "oem"):
+            st.session_state["studio_nav_mode"] = _qp_mode
+        _qp_staff = st.query_params.get("staff", "")
+        _qp_staff = _qp_staff[0] if isinstance(_qp_staff, list) else str(_qp_staff or "").strip()
+        if _qp_staff:
+            st.session_state["pcs_active_rep"] = _qp_staff
+        _qp_cust = st.query_params.get("customer", "")
+        _qp_cust = _qp_cust[0] if isinstance(_qp_cust, list) else str(_qp_cust or "").strip()
+        if _qp_cust:
+            for c_obj in companies_list:
+                if _qp_cust in str(c_obj.get("name", "")):
+                    st.session_state["oem_company_id"] = c_obj["id"]
+                    active_company = c_obj
+                    break
+        st.session_state["_studio_qp_applied"] = True
+
+    def _build_oem_sets_for_studio_bridge() -> list[dict]:
+        """現在OEMパズルで編集中のセット案を、企画カタログChapter 2へ安全ブリッジする。"""
+        out_b = []
+        for s_obj in st.session_state.get("oem_sets", []):
+            m_s = calc_set_metrics_pro(
+                s_obj,
+                active_company,
+                catalog_map,
+                target_margin=int(st.session_state.get("oem_target_mgn", 30)),
+                order_qty=int(st.session_state.get("oem_order_qty", 100)),
+                price_cache=price_cache,
+            )
+            comp_lines = [
+                f"{(catalog_map.get(x['sku']) or {}).get('name', x['sku'])} × {int(x['qty'])}"
+                for x in (s_obj.get("items") or [])
+            ]
+            out_b.append({
+                "id": s_obj.get("id", ""),
+                "name": s_obj.get("name", "オリジナルセット"),
+                "memo": s_obj.get("memo", ""),
+                "order_qty": int(st.session_state.get("oem_order_qty", 100)),
+                "sell_price": int(m_s.get("price", 0)),
+                "構成リスト": comp_lines,
+            })
+        return out_b
+
+    _app_base_dir = os.path.dirname(os.path.abspath(__file__))
+    _app_base_share = os.environ.get("ASAHI_DATA_DIR", "").strip() or r"G:\マイドライブ\売上ダッシュボード"
+
+    # 📖 全画面フリップブック商談モード（?mode=slide&staff=〇〇 直通時は最速描画・社外秘物理遮断）
+    if st.session_state.get("studio_nav_mode") == "slide":
+        from views.proposal_studio_view import render_proposal_studio_workspace
+        render_proposal_studio_workspace(
+            nav_mode="slide",
+            base_dir=_app_base_dir,
+            base_share=_app_base_share,
+            active_company=active_company,
+            oem_sets_for_bridge=_build_oem_sets_for_studio_bridge(),
+            open_insights_trigger=False,
+        )
+        return
+
+    # ==========================================================
+    # 3B. SaaS洗練CSS・サイドバー・土曜モックv2.7準拠 上部1行ナビ
     # ==========================================================
     is_internal = bool(st.session_state["oem_internal_mode"])
     accent_col = "#1e293b" if is_internal else "#0f766e"
@@ -591,7 +656,74 @@ def _run_oem_app():
         st.markdown("---")
         st.caption("既存マスターは読み取り専用です。案件・定番・部材・仕様DBは `_oem_local_data/` へ安全保存（楽観ロック `rev`＋`_backup` 退避）されます。")
 
-    # 白ヘッダー帯
+    # 土曜モック v2.7 準拠：最上段1行ナビ（[提案先会社] | [🏠 ギャラリー＆トレイ] | [📋 スピード仕分け] | [📖 フリップブック] | [🧩 OEMパズル] | [🏆 成績]）
+    cur_nav = st.session_state.get("studio_nav_mode", "gallery")
+    sn0, sn1, sn2, sn3, sn4, sn5, sn6 = st.columns([1.45, 1.45, 1.25, 1.15, 1.1, 1.0, 0.78], vertical_alignment="center")
+    with sn0:
+        st.markdown(
+            "<div style='font-size:1.05rem; font-weight:900; color:#065f46; line-height:1.2;'>✦ PROPOSAL &amp; OEM</div>"
+            "<div style='font-size:0.70rem; color:#64748b; font-weight:700;'>企画カタログ × OEMスタジオ</div>",
+            unsafe_allow_html=True,
+        )
+    with sn1:
+        comp_ids_top = [c["id"] for c in companies_list]
+        c_idx_top = comp_ids_top.index(st.session_state["oem_company_id"]) if st.session_state["oem_company_id"] in comp_ids_top else 0
+        sel_cid_top = _safe_selectbox(
+            "提案先会社",
+            comp_ids_top,
+            index=c_idx_top,
+            format_func=lambda cid: (
+                f"{company_map[cid]['name']}【{company_map[cid]['rank']}】"
+                if (is_internal or cur_nav != "oem") else company_map[cid]["client_label"]
+            ),
+            label_visibility="collapsed",
+            key="studio_top_comp_sel",
+        )
+        if sel_cid_top != st.session_state["oem_company_id"]:
+            st.session_state["oem_company_id"] = sel_cid_top
+            st.rerun()
+    with sn2:
+        if st.button("🏠 ギャラリー＆トレイ", use_container_width=True, type="primary" if cur_nav == "gallery" else "secondary", key="studio_nav_gal"):
+            st.session_state["studio_nav_mode"] = "gallery"
+            st.rerun()
+    with sn3:
+        if st.button("📋 スピード仕分け", use_container_width=True, type="primary" if cur_nav == "speed" else "secondary", key="studio_nav_spd"):
+            st.session_state["studio_nav_mode"] = "speed"
+            st.rerun()
+    with sn4:
+        if st.button("📖 フリップブック", use_container_width=True, type="secondary", key="studio_nav_fb"):
+            st.session_state["studio_nav_mode"] = "slide"
+            st.rerun()
+    with sn5:
+        if st.button("🧩 OEMパズル", use_container_width=True, type="primary" if cur_nav == "oem" else "secondary", key="studio_nav_oem"):
+            st.session_state["studio_nav_mode"] = "oem"
+            st.rerun()
+    _open_insights_now = False
+    with sn6:
+        if st.button("🏆 成績", use_container_width=True, key="studio_nav_ins"):
+            _open_insights_now = True
+
+    st.divider()
+
+    # ギャラリー＆トレイ / スピード仕分け / 成績モーダルは土曜モック v2.7 統合ビューへディスパッチ
+    if cur_nav in ("gallery", "speed"):
+        from views.proposal_studio_view import render_proposal_studio_workspace
+        render_proposal_studio_workspace(
+            nav_mode=cur_nav,
+            base_dir=_app_base_dir,
+            base_share=_app_base_share,
+            active_company=active_company,
+            oem_sets_for_bridge=_build_oem_sets_for_studio_bridge(),
+            open_insights_trigger=_open_insights_now,
+        )
+        return
+    elif _open_insights_now:
+        from views.proposal_studio_view import open_insights_dialog, resolve_studio_data_paths, _load_studio_state
+        _p_ins = resolve_studio_data_paths(base_dir=_app_base_dir, base_share=_app_base_share)
+        _it_ins, _, _hist_ins, _ = _load_studio_state(_p_ins)
+        open_insights_dialog(_it_ins, _hist_ins)
+
+    # 白ヘッダー帯（OEMパズル専用サブヘッダー）
     src_badge = f"自社商品 {diag_info['sku_total']:,}品" if (data_source == "real" and is_internal) else ("ダミー試作" if is_internal else "")
     dirty_dot = '<span style="color:#d97706; font-weight:800; font-size:11.5px; margin-left:6px;">● 未保存</span>' if (_is_proposal_dirty() and is_internal) else ""
     pmeta_hdr = {**DEFAULT_PROPOSAL_META, **st.session_state.get("oem_proposal_meta", {})}
