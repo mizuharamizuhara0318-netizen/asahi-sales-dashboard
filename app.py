@@ -1816,7 +1816,8 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
                 continue
             if fname.lower().startswith("order_") and "order_r" not in fname.lower() and "マスター" not in fname:
                 continue
-            if not fname.lower().endswith((".csv", ".xlsx", ".xls", ".json", ".png", ".jpg", ".jpeg", ".pdf")):
+            is_prop_thumb_list_zip = (fname.lower() == "proposal_thumbs_list.zip")
+            if not (fname.lower().endswith((".csv", ".xlsx", ".xls", ".json", ".png", ".jpg", ".jpeg", ".pdf")) or is_prop_thumb_list_zip):
                 continue
 
             is_order_r_master = ("order_r" in fname.lower() or "マスター" in fname)
@@ -1824,7 +1825,7 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
                 master_detected_name = fname
 
             target_path = os.path.join(GDRIVE_SYNC_DIR, fname)
-            is_inventory_or_master = ("ロジザード" in fname or "在庫" in fname or "ランク" in fname or fname.lower().endswith((".xlsx", ".xls", ".json", ".png", ".jpg", ".jpeg", ".pdf")))
+            is_inventory_or_master = ("ロジザード" in fname or "在庫" in fname or "ランク" in fname or fname.lower().endswith((".xlsx", ".xls", ".json", ".png", ".jpg", ".jpeg", ".pdf")) or is_prop_thumb_list_zip)
 
             try:
                 if fname.lower().endswith(".csv") and not is_inventory_or_master:
@@ -1837,7 +1838,7 @@ def _run_gdrive_sync_core(creds_info, folder_id, force=False, mode_lbl="自動�
                     if mtime:
                         local_meta[f"__name__:{fname}"] = mtime
                     if force or not os.path.exists(target_path) or local_meta.get(fid) != mtime:
-                        _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=True, is_gsheet=is_gsheet, drive_mtime=mtime)
+                        _download_gdrive_file_atomic(service, fid, target_path, copy_to_base=(not is_prop_thumb_list_zip), is_gsheet=is_gsheet, drive_mtime=mtime)
                         local_meta[fid] = mtime
                         downloaded_files.append(fname)
                     if is_order_r_master and os.path.exists(target_path):
