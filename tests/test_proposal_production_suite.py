@@ -8,6 +8,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unicodedata
 import unittest
 import zipfile
@@ -24,6 +25,7 @@ from core.proposal_catalog_core import (
     build_empty_valid_zip_bytes,
     build_flipbook_catalog_html,
     build_hybrid_catalog_html,
+    build_safe_mailto_payload,
     convert_image_to_clean_jpeg,
     detect_duplicate_proposals,
     encode_jpeg_b64_with_budget,
@@ -36,8 +38,10 @@ from core.proposal_catalog_core import (
     mark_proposals_deleted,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
+    resolve_gallery_page,
     resolve_item_image_bytes,
     restore_deleted_proposals,
+    run_locked_read_merge_write,
     sync_miokuri_fields,
     write_empty_drive_init_files,
 )
@@ -407,6 +411,134 @@ class TestProposalProductionSuite(unittest.TestCase):
         html_doc, _ = build_hybrid_catalog_html("テスト社", "担当", "営業", "企画書", "", payload)
         self.assertNotIn("山崎実業", html_doc)
         self.assertNotIn("セラースプライト", html_doc)
+
+    def test_11_p0_locked_drive_pull_concurrent_merge(self):
+        """P0-1: Drive最新Pullモック＋threading.LockでスタッフAのステータス変更とBのコメント追加が両方残ること"""
+        with tempfile.TemporaryDirectory() as td:
+            local_p = Path(td) / "saved_proposals.json"
+            # リモート（Googleドライブ側）を模擬する共有ストア
+            remote_store = {
+                "saved_proposals.json": [
+                    {"prop_id": "P500", "status": "起案中", "action_tag": "🔥 優先提案", "comments": [], "likes": []}
+                ]
+            }
+            # ローカルには古いキャッシュしかない状態を作る
+            atomic_write_json(local_p, [{"prop_id": "P500", "status": "起案中", "comments": []}])
+            lock = threading.Lock()
+
+            def pull_fn(fn: str):
+                return json.loads(json.dumps(remote_store.get(fn), ensure_ascii=False))
+
+            def push_fn(p: Path):
+                remote_store[p.name] = json.loads(p.read_text(encoding="utf-8"))
+
+            errs = []
+
+            def worker_a():
+                try:
+                    run_locked_read_merge_write(
+                        lock=lock,
+                        local_path=local_p,
+                        default_factory=list,
+                        pull_remote_fn=pull_fn,
+                        merge_op=lambda lf, sf: merge_and_save_saved_proposals(
+                            lf, sf, "P500", field_updates={"status": "採用・商品化"}
+                        ),
+                        post_write_fn=push_fn,
+                    )
+                except Exception as e:
+                    errs.append(e)
+
+            def worker_b():
+                try:
+                    run_locked_read_merge_write(
+                        lock=lock,
+                        local_path=local_p,
+                        default_factory=list,
+                        pull_remote_fn=pull_fn,
+                        merge_op=lambda lf, sf: merge_and_save_saved_proposals(
+                            lf, sf, "P500", append_comment={"user": "佐藤", "text": "サンプル確認済"}
+                        ),
+                        post_write_fn=push_fn,
+                    )
+                except Exception as e:
+                    errs.append(e)
+
+            ta = threading.Thread(target=worker_a)
+            tb = threading.Thread(target=worker_b)
+            ta.start()
+            tb.start()
+            ta.join()
+            tb.join()
+
+            self.assertEqual(errs, [])
+            final_rec = remote_store["saved_proposals.json"][0]
+            self.assertEqual(final_rec["status"], "採用・商品化")
+            self.assertEqual(len(final_rec["comments"]), 1)
+            self.assertEqual(final_rec["comments"][0]["text"], "サンプル確認済")
+
+    def test_12_p0_mailto_1800_char_guard_with_10_long_japanese_items(self):
+        """P0-2: 日本語の長い商品名10件でもエンコード後 len(mailto_url) <= 1800 かつ was_truncated=True"""
+        items = [
+            {"企画ID": f"P-{i:02d}", "企画名": f"超高輝度ソーラー＆手回し充電式防災多機能ランタン特別仕様モデル第{i}弾"}
+            for i in range(1, 11)
+        ]
+        full_body = "テスト株式会社 ご担当者様\n\n" + "\n".join(f"{i}. [{x['企画ID']}] {x['企画名']}" for i, x in enumerate(items, 1))
+        res = build_safe_mailto_payload(
+            to="buyer@example.co.jp",
+            subject="【ご提案カタログ】2027年春 先行企画ご提案（全10案のご案内）",
+            items=items,
+            full_body=full_body,
+            customer_name="テスト株式会社",
+            buyer_name="ご担当者様",
+            sales_rep="旭電機化成 水原",
+            max_url_len=1800,
+        )
+        self.assertLessEqual(len(res["mailto_url"]), 1800)
+        self.assertTrue(res["was_truncated"])
+        for x in items:
+            self.assertIn(x["企画名"], res["full_body"])
+
+    def test_13_p1_tmp_old_versioned_zip_dir_cleanup(self):
+        """P1-1: 同一 kind で異なるハッシュのZIPを2回展開すると旧フォルダが自動削除され最新のみ残る"""
+        with tempfile.TemporaryDirectory() as td:
+            z1 = Path(td) / "v1.zip"
+            z2 = Path(td) / "v2.zip"
+            with zipfile.ZipFile(z1, "w") as zf:
+                zf.writestr("a.jpg", b"jpg-v1")
+            with zipfile.ZipFile(z2, "w") as zf:
+                zf.writestr("b.jpg", b"jpg-v2")
+
+            kind_tok = "unittest_cleanup"
+            d1 = extract_zip_to_versioned_tempdir(z1, kind=kind_tok, mtime_token="ver_100")
+            self.assertTrue(d1.is_dir())
+            self.assertTrue((d1 / "a.jpg").is_file())
+
+            d2 = extract_zip_to_versioned_tempdir(z2, kind=kind_tok, mtime_token="ver_200")
+            self.assertTrue(d2.is_dir())
+            self.assertTrue((d2 / "b.jpg").is_file())
+            self.assertFalse(d1.exists())
+
+            # 後始末
+            import shutil as _sh_clean
+            _sh_clean.rmtree(d2, ignore_errors=True)
+
+    def test_14_p1_gallery_page_reset_on_filter_change(self):
+        """P1-2: ページ5の状態から検索/フィルタ変更でページ1へリセット、不変ならページ5維持・範囲クランプ"""
+        sig_a = ("", "すべての年月", "全部署", "全販路", False, False, False, False, False, False, "📅 新着・更新順")
+        sig_b = ("防災", "すべての年月", "全部署", "全販路", False, False, False, False, False, False, "📅 新着・更新順")
+
+        # 条件不変ならページ5を維持（全200件・18件/頁＝12頁）
+        pg_keep, tot1 = resolve_gallery_page(5, 200, 18, sig_a, sig_a)
+        self.assertEqual((pg_keep, tot1), (5, 12))
+
+        # 検索語変更でページ1へ自動リセット
+        pg_reset, tot2 = resolve_gallery_page(5, 200, 18, sig_b, sig_a)
+        self.assertEqual((pg_reset, tot2), (1, 12))
+
+        # 条件不変でも総件数が減ったら最終ページへクランプ（全25件＝2頁）
+        pg_clamp, tot3 = resolve_gallery_page(5, 25, 18, sig_a, sig_a)
+        self.assertEqual((pg_clamp, tot3), (2, 2))
 
 
 if __name__ == "__main__":

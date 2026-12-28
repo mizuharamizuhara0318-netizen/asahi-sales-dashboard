@@ -2274,8 +2274,9 @@ def render_proposals_view(ctx):
             open_insights_trigger=open_ins,
             upload_file_to_gdrive=upload_file_to_gdrive,
             get_gdrive_service_and_folder=ctx.get("get_gdrive_service_and_folder"),
+            fetch_latest_json_from_gdrive=ctx.get("_fetch_latest_json_from_gdrive"),
         )
-        st.stop()
+        return
 
     # ローカルGドライブ直結時に未取込の新規提案ファイル（12月分など）があれば自動で初回1回取り込む
     if not st.session_state.get("_prop_auto_scan_checked"):

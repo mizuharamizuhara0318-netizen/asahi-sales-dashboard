@@ -21,13 +21,16 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
+import threading
 import unicodedata
 import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote as _url_quote
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -291,6 +294,7 @@ def extract_zip_to_versioned_tempdir(
     """
     ZIPを tempfile.gettempdir() 配下の modifiedTime ハッシュ付きディレクトリへ安全解凍する。
     - 同時アクセス時の上書き衝突をゼロ化
+    - 展開完了後に同じ kind の旧バージョンフォルダ（asahi_prop_thumbs_{kind}_*）を自動掃除
     - 0バイト・破損ZIP・非ZIPでも zipfile.is_zipfile() ガードで絶対に落とさず空ディレクトリを返す
     """
     zp = Path(zip_path) if zip_path else None
@@ -304,18 +308,32 @@ def extract_zip_to_versioned_tempdir(
         else:
             mtime_token = "empty"
 
+    tmp_root = Path(tempfile.gettempdir())
     ver_hash = hashlib.sha1(f"{kind}:{mtime_token}".encode("utf-8")).hexdigest()[:10]
-    target_dir = Path(tempfile.gettempdir()) / f"asahi_prop_thumbs_{kind}_{ver_hash}"
+    target_dir = tmp_root / f"asahi_prop_thumbs_{kind}_{ver_hash}"
     done_marker = target_dir / ".extracted_ok"
+
+    def _cleanup_old_dirs() -> None:
+        prefix = f"asahi_prop_thumbs_{kind}_"
+        try:
+            for cand in tmp_root.glob(f"{prefix}*"):
+                if cand.is_dir() and cand.name != target_dir.name:
+                    shutil.rmtree(cand, ignore_errors=True)
+        except Exception:
+            pass
+
     if done_marker.is_file():
+        _cleanup_old_dirs()
         return target_dir
 
     target_dir.mkdir(parents=True, exist_ok=True)
     if not zp or not zp.is_file():
+        _cleanup_old_dirs()
         return target_dir
 
     try:
         if zp.stat().st_size < 22 or not zipfile.is_zipfile(zp):
+            _cleanup_old_dirs()
             return target_dir
         with zipfile.ZipFile(zp, "r") as zf:
             for member in zf.infolist():
@@ -330,7 +348,8 @@ def extract_zip_to_versioned_tempdir(
                     dst.write_bytes(zf.read(member.filename))
         done_marker.write_text(mtime_token, encoding="utf-8")
     except Exception:
-        return target_dir
+        pass
+    _cleanup_old_dirs()
     return target_dir
 
 
@@ -1043,6 +1062,140 @@ def merge_and_save_catalog_overrides(
     latest[catalog_id] = rec
     save_fn(latest)
     return rec
+
+
+def run_locked_read_merge_write(
+    lock: threading.Lock,
+    local_path: str | Path,
+    default_factory: Callable[[], Any],
+    merge_op: Callable[[Callable[[], Any], Callable[[Any], None]], Any],
+    pull_remote_fn: Optional[Callable[[str], Any]] = None,
+    post_write_fn: Optional[Callable[[Path], None]] = None,
+) -> Any:
+    """
+    P0-1 同時編集ガード：
+      1) プロセス共通 threading.Lock で排他保護
+      2) pull_remote_fn（Googleドライブ最新直接Pull）が成功すれば最新を採用、失敗/ローカル時は local_path 読込
+      3) merge_op(load_fn, save_fn) で差分マージ → atomic_write_json
+      4) post_write_fn(local_path) でローカルミラー＆ upload_file_to_gdrive（既存file_id上書き専用）を実行
+    """
+    target_p = Path(local_path)
+
+    def _load_latest() -> Any:
+        if callable(pull_remote_fn):
+            try:
+                remote_val = pull_remote_fn(target_p.name)
+                if remote_val is not None:
+                    return remote_val
+            except Exception:
+                pass
+        if target_p.is_file():
+            try:
+                return json.loads(target_p.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return default_factory()
+
+    def _save_atomic(updated_payload: Any) -> None:
+        atomic_write_json(target_p, updated_payload)
+        if callable(post_write_fn):
+            post_write_fn(target_p)
+
+    with lock:
+        return merge_op(_load_latest, _save_atomic)
+
+
+def resolve_gallery_page(
+    current_page: int,
+    total_items: int,
+    per_page: int,
+    filter_signature: tuple,
+    prev_signature: Optional[tuple],
+) -> tuple[int, int]:
+    """
+    P1-2 フィルタ・検索変更時の自動1ページ目リセット＋範囲クランプ（純粋関数）。
+    戻り値: (決定ページ番号, 総ページ数)
+    """
+    total_pages = max(1, (max(0, int(total_items)) + max(1, int(per_page)) - 1) // max(1, int(per_page)))
+    if prev_signature is not None and filter_signature != prev_signature:
+        return 1, total_pages
+    clamped = max(1, min(total_pages, int(current_page or 1)))
+    return clamped, total_pages
+
+
+def build_safe_mailto_payload(
+    to: str,
+    subject: str,
+    items: list[dict[str, Any]],
+    full_body: str,
+    *,
+    customer_name: str = "",
+    buyer_name: str = "",
+    sales_rep: str = "",
+    catalog_title: str = "",
+    max_url_len: int = 1800,
+) -> dict[str, Any]:
+    """
+    P0-2 mailto: エンコード後URL長 <= max_url_len（既定1,800文字）を厳密保証するビルダー。
+    日本語UTF-8の9倍URL膨張を考慮し、超過時は：
+      第1段階：先頭から収まる件数（3→2→1件）＋「ほか〇件（詳細は添付カタログをご確認ください）」
+      第2段階：短縮定型文のみ
+      第3段階：本文空・件名のみ（件名超過時は件名も安全短縮）
+    """
+    to_enc = _url_quote(str(to or "").strip(), safe="@._+-")
+
+    def _make_url(subj_s: str, body_s: str) -> str:
+        s_enc = _url_quote(subj_s, safe="")
+        if body_s:
+            b_crlf = body_s.replace("\r\n", "\n").replace("\n", "\r\n")
+            b_enc = _url_quote(b_crlf, safe="")
+            return f"mailto:{to_enc}?subject={s_enc}&body={b_enc}"
+        return f"mailto:{to_enc}?subject={s_enc}"
+
+    subj_clean = str(subject or "").strip()
+    full_clean = str(full_body or "")
+
+    # まず全文で収まるか判定
+    u_full = _make_url(subj_clean, full_clean)
+    if len(u_full) <= max_url_len:
+        return {"mailto_url": u_full, "was_truncated": False, "full_body": full_clean, "subject": subj_clean}
+
+    # 第1段階：先頭から収まる件数（最大3件→2件→1件）＋「ほか〇件」へ自動短縮
+    total_n = len(items or [])
+    for keep_n in (3, 2, 1):
+        if total_n <= 0:
+            break
+        take_n = min(keep_n, total_n)
+        rest_n = max(0, total_n - take_n)
+        head_lines = []
+        for idx_i, p in enumerate(items[:take_n], 1):
+            nm = str(p.get("企画名") or p.get("title") or p.get("prop_id") or "")[:24]
+            head_lines.append(f"{idx_i}. {nm}")
+        if rest_n > 0:
+            head_lines.append(f"ほか{rest_n}件（詳細は添付カタログをご確認ください）")
+        short_body = (
+            f"{customer_name} {buyer_name} 様\n\n"
+            f"ご提案カタログをお送りします。\n"
+            + "\n".join(head_lines)
+            + (f"\n\n担当：{sales_rep}" if sales_rep else "")
+        ).strip()
+        u_try = _make_url(subj_clean, short_body)
+        if len(u_try) <= max_url_len:
+            return {"mailto_url": u_try, "was_truncated": True, "full_body": full_clean, "subject": subj_clean}
+
+    # 第2段階：短縮定型文のみ
+    tiny_body = "ご提案企画カタログを添付いたします。詳細は添付ファイルをご確認ください。"
+    u_tiny = _make_url(subj_clean, tiny_body)
+    if len(u_tiny) <= max_url_len:
+        return {"mailto_url": u_tiny, "was_truncated": True, "full_body": full_clean, "subject": subj_clean}
+
+    # 第3段階：本文空・件名のみ（件名も安全長へトリミング）
+    subj_cut = subj_clean
+    u_empty = _make_url(subj_cut, "")
+    while len(u_empty) > max_url_len and len(subj_cut) > 4:
+        subj_cut = subj_cut[:-2]
+        u_empty = _make_url(subj_cut, "")
+    return {"mailto_url": u_empty, "was_truncated": True, "full_body": full_clean, "subject": subj_clean}
 
 
 # =========================================================================

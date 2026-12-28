@@ -14,10 +14,10 @@ from __future__ import annotations
 import html as _html
 import json
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote as _url_quote
 
 import pandas as pd
 import streamlit as st
@@ -29,11 +29,11 @@ from core.proposal_catalog_core import (
     PRICE_MODES,
     PROGRESS_OPTIONS,
     append_sent_history,
-    atomic_write_json,
     build_clean_hybrid_catalog_payload,
     build_digest_summary_png,
     build_flipbook_catalog_html,
     build_hybrid_catalog_html,
+    build_safe_mailto_payload,
     build_sales_email_draft,
     detect_duplicate_proposals,
     extract_zip_to_versioned_tempdir,
@@ -43,9 +43,57 @@ from core.proposal_catalog_core import (
     merge_and_save_catalog_overrides,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
+    resolve_gallery_page,
     resolve_item_image_bytes,
     restore_deleted_proposals,
+    run_locked_read_merge_write,
 )
+
+
+@st.cache_resource(show_spinner=False)
+def _get_proposal_write_lock() -> threading.Lock:
+    """プロセス共通の書き込み排他ロック（P0-1 同時編集保護）。"""
+    return threading.Lock()
+
+
+def _pull_latest_json_from_drive(paths: dict[str, Path], filename: str) -> Any:
+    """
+    P0-1：クラウド環境等で Drive 接続が可能な場合、書き込み直前に最新JSONを1回直接取得（Pull）する。
+    取得不可・ローカル環境時は None を返してローカルJSON読込へフォールバック。
+    """
+    fetch_cb = paths.get("_fetch_json_cb")
+    if callable(fetch_cb):
+        try:
+            val = fetch_cb(filename)
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    gdrive_cb = paths.get("_gdrive_cb")
+    if callable(gdrive_cb):
+        try:
+            svc, root_fid = gdrive_cb()
+            if svc and root_fid:
+                esc_nm = str(filename).replace("'", "\\'")
+                res = svc.files().list(
+                    q=f"'{root_fid}' in parents and name = '{esc_nm}' and trashed = false",
+                    fields="files(id, name)",
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                ).execute().get("files", [])
+                if res:
+                    from googleapiclient.http import MediaIoBaseDownload
+                    import io as _io_pull
+                    req = svc.files().get_media(fileId=res[0]["id"], supportsAllDrives=True)
+                    fh = _io_pull.BytesIO()
+                    dl = MediaIoBaseDownload(fh, req)
+                    done = False
+                    while not done:
+                        _, done = dl.next_chunk()
+                    return json.loads(fh.getvalue().decode("utf-8"))
+        except Exception:
+            pass
+    return None
 
 SALES_REPS_DEFAULT = ["水原", "佐藤", "鈴木", "高橋", "田中"]
 
@@ -335,13 +383,20 @@ def _get_rep_items(rep_raw: dict[str, Any], rep_name: str) -> list[str]:
 def _save_rep_items(paths: dict[str, Path], rep_name: str, item_ids: list[str], upload_cb=None) -> None:
     if upload_cb is None:
         upload_cb = paths.get("_upload_cb")
-    merge_and_save_rep_catalog(
-        load_fn=lambda: _load_json_file(paths["rep_catalogs"], {}),
-        save_fn=lambda d: atomic_write_json(paths["rep_catalogs"], d),
-        staff_name=rep_name,
-        item_ids=item_ids,
+    run_locked_read_merge_write(
+        lock=_get_proposal_write_lock(),
+        local_path=paths["rep_catalogs"],
+        default_factory=dict,
+        pull_remote_fn=lambda fn: _pull_latest_json_from_drive(paths, fn),
+        merge_op=lambda load_fn, save_fn: merge_and_save_rep_catalog(
+            load_fn=load_fn,
+            save_fn=save_fn,
+            staff_name=rep_name,
+            item_ids=item_ids,
+        ),
+        post_write_fn=lambda p: _sync_saved_json_to_cloud_and_mirror(p, paths, upload_cb=upload_cb),
     )
-    _sync_saved_json_to_cloud_and_mirror(paths["rep_catalogs"], paths, upload_cb=upload_cb)
+    _cached_item_image_bytes.clear()
 
 
 def _save_proposal_edit(
@@ -373,17 +428,61 @@ def _save_proposal_edit(
         "likes": list(item.get("likes") or []),
         "pickup_count": int(item.get("pickup_count") or 0),
     }
-    merge_and_save_saved_proposals(
-        load_fn=lambda: _load_json_file(paths["saved_proposals"], []),
-        save_fn=lambda d: atomic_write_json(paths["saved_proposals"], d),
-        prop_id=pid,
-        field_updates=field_updates,
-        append_comment=append_comment,
-        toggle_like_user=toggle_like_user,
-        upsert_new_record=fallback_new,
+    run_locked_read_merge_write(
+        lock=_get_proposal_write_lock(),
+        local_path=paths["saved_proposals"],
+        default_factory=list,
+        pull_remote_fn=lambda fn: _pull_latest_json_from_drive(paths, fn),
+        merge_op=lambda load_fn, save_fn: merge_and_save_saved_proposals(
+            load_fn=load_fn,
+            save_fn=save_fn,
+            prop_id=pid,
+            field_updates=field_updates,
+            append_comment=append_comment,
+            toggle_like_user=toggle_like_user,
+            upsert_new_record=fallback_new,
+        ),
+        post_write_fn=lambda p: _sync_saved_json_to_cloud_and_mirror(p, paths, upload_cb=upload_cb),
     )
-    _sync_saved_json_to_cloud_and_mirror(paths["saved_proposals"], paths, upload_cb=upload_cb)
     _cached_item_image_bytes.clear()
+
+
+def _save_catalog_overrides_locked(
+    paths: dict[str, Path],
+    catalog_id: str,
+    overrides_patch: dict[str, Any],
+    lock_all: Optional[bool] = None,
+) -> None:
+    run_locked_read_merge_write(
+        lock=_get_proposal_write_lock(),
+        local_path=paths["catalog"],
+        default_factory=dict,
+        pull_remote_fn=lambda fn: _pull_latest_json_from_drive(paths, fn),
+        merge_op=lambda load_fn, save_fn: merge_and_save_catalog_overrides(
+            load_fn=load_fn,
+            save_fn=save_fn,
+            catalog_id=catalog_id,
+            overrides_patch=overrides_patch,
+            lock_all=lock_all,
+        ),
+        post_write_fn=lambda p: _sync_saved_json_to_cloud_and_mirror(p, paths, upload_cb=paths.get("_upload_cb")),
+    )
+    _cached_item_image_bytes.clear()
+
+
+def _append_sent_history_locked(paths: dict[str, Path], entry: dict[str, Any]) -> None:
+    run_locked_read_merge_write(
+        lock=_get_proposal_write_lock(),
+        local_path=paths["sent_history"],
+        default_factory=list,
+        pull_remote_fn=lambda fn: _pull_latest_json_from_drive(paths, fn),
+        merge_op=lambda load_fn, save_fn: append_sent_history(
+            load_fn=load_fn,
+            save_fn=save_fn,
+            entry=entry,
+        ),
+        post_write_fn=lambda p: _sync_saved_json_to_cloud_and_mirror(p, paths, upload_cb=paths.get("_upload_cb")),
+    )
 
 
 def _delete_proposals_safe(
@@ -392,15 +491,21 @@ def _delete_proposals_safe(
     items_map: dict[str, dict[str, Any]],
     rep_raw: Optional[dict[str, Any]] = None,
 ) -> int:
-    """不要・重複企画を `_deleted: True` で安全削除（原本Excelは消さない・トレイからも除外・Gドライブ即同期）。"""
-    cnt = mark_proposals_deleted(
-        load_fn=lambda: _load_json_file(paths["saved_proposals"], []),
-        save_fn=lambda d: atomic_write_json(paths["saved_proposals"], d),
-        prop_ids=prop_ids,
-        fallback_items_map=items_map,
+    """不要・重複企画を `_deleted: True` で排他ロック＋Drive最新Pull後マージ削除。"""
+    cnt = run_locked_read_merge_write(
+        lock=_get_proposal_write_lock(),
+        local_path=paths["saved_proposals"],
+        default_factory=list,
+        pull_remote_fn=lambda fn: _pull_latest_json_from_drive(paths, fn),
+        merge_op=lambda load_fn, save_fn: mark_proposals_deleted(
+            load_fn=load_fn,
+            save_fn=save_fn,
+            prop_ids=prop_ids,
+            fallback_items_map=items_map,
+        ),
+        post_write_fn=lambda p: _sync_saved_json_to_cloud_and_mirror(p, paths, upload_cb=paths.get("_upload_cb")),
     )
     if cnt > 0:
-        _sync_saved_json_to_cloud_and_mirror(paths["saved_proposals"], paths, upload_cb=paths.get("_upload_cb"))
         del_set = {str(x) for x in prop_ids}
         if isinstance(rep_raw, dict):
             for rname in list(rep_raw.keys()):
@@ -413,13 +518,19 @@ def _delete_proposals_safe(
 
 
 def _restore_proposals_safe(paths: dict[str, Path], prop_ids: list[str]) -> int:
-    cnt = restore_deleted_proposals(
-        load_fn=lambda: _load_json_file(paths["saved_proposals"], []),
-        save_fn=lambda d: atomic_write_json(paths["saved_proposals"], d),
-        prop_ids=prop_ids,
+    cnt = run_locked_read_merge_write(
+        lock=_get_proposal_write_lock(),
+        local_path=paths["saved_proposals"],
+        default_factory=list,
+        pull_remote_fn=lambda fn: _pull_latest_json_from_drive(paths, fn),
+        merge_op=lambda load_fn, save_fn: restore_deleted_proposals(
+            load_fn=load_fn,
+            save_fn=save_fn,
+            prop_ids=prop_ids,
+        ),
+        post_write_fn=lambda p: _sync_saved_json_to_cloud_and_mirror(p, paths, upload_cb=paths.get("_upload_cb")),
     )
     if cnt > 0:
-        _sync_saved_json_to_cloud_and_mirror(paths["saved_proposals"], paths, upload_cb=paths.get("_upload_cb"))
         _cached_item_image_bytes.clear()
     return cnt
 
@@ -695,11 +806,10 @@ def open_proposal_detail_dialog(
                             "comments": [],
                             "likes": [],
                         }
-                        merge_and_save_saved_proposals(
-                            load_fn=lambda: _load_json_file(paths["saved_proposals"], []),
-                            save_fn=lambda d: atomic_write_json(paths["saved_proposals"], d),
-                            prop_id=new_child_id,
-                            upsert_new_record=child_rec,
+                        _save_proposal_edit(
+                            paths,
+                            {"prop_id": new_child_id},
+                            upsert_new=child_rec,
                         )
                         st.toast(f"シート『{sh_nm}』を個別案件として展開しました！")
                         st.rerun()
@@ -777,14 +887,12 @@ def open_proposal_detail_dialog(
                 },
             )
             if item.get("catalog_id"):
-                merge_and_save_catalog_overrides(
-                    load_fn=lambda: _load_json_file(paths["catalog"], {}),
-                    save_fn=lambda d: atomic_write_json(paths["catalog"], d),
-                    catalog_id=item["catalog_id"],
+                _save_catalog_overrides_locked(
+                    paths,
+                    item["catalog_id"],
                     overrides_patch={"title": clean_title, "catch_default": ov_catch.strip()},
                     lock_all=ov_lock,
                 )
-                _sync_saved_json_to_cloud_and_mirror(paths["catalog"], paths, upload_cb=paths.get("_upload_cb"))
             st.toast(f"『{clean_title}』を安全マージ保存しました！")
             st.rerun()
 
@@ -971,11 +1079,16 @@ def render_gallery_and_tray(
             m_subj, m_body = build_sales_email_draft(
                 cust_name, buyer_name, sales_rep_lbl, cat_title, "", clean_payload
             )
-            mailto_body_crlf = m_body.replace("\r\n", "\n").replace("\n", "\r\n")
-            mailto_href = (
-                f"mailto:{_url_quote(to_email.strip())}"
-                f"?subject={_url_quote(m_subj)}"
-                f"&body={_url_quote(mailto_body_crlf)}"
+            mailto_res = build_safe_mailto_payload(
+                to=to_email.strip(),
+                subject=m_subj,
+                items=clean_payload["proposals"],
+                full_body=m_body,
+                customer_name=cust_name,
+                buyer_name=buyer_name,
+                sales_rep=sales_rep_lbl,
+                catalog_title=cat_title,
+                max_url_len=1800,
             )
 
             # ① HTMLカタログ出力
@@ -992,17 +1105,15 @@ def render_gallery_and_tray(
                     reply_email=reply_email,
                 )
                 st.session_state["_pcs_ready_html"] = (html_doc, html_len)
-                append_sent_history(
-                    load_fn=lambda: _load_json_file(paths["sent_history"], []),
-                    save_fn=lambda d: atomic_write_json(paths["sent_history"], d),
-                    entry={
+                _append_sent_history_locked(
+                    paths,
+                    {
                         "date": datetime.now().strftime("%Y-%m-%d"),
                         "staff": sel_rep,
                         "customer": cust_name,
                         "proposal_ids": list(tray_p_ids),
                     },
                 )
-                _sync_saved_json_to_cloud_and_mirror(paths["sent_history"], paths, upload_cb=paths.get("_upload_cb"))
                 st.toast("社外秘ゼロの企画カタログHTMLを作成し、送付履歴を記録しました！")
 
             if st.session_state.get("_pcs_ready_html"):
@@ -1018,16 +1129,22 @@ def render_gallery_and_tray(
                     key="dl_html_prod",
                 )
 
-            # ② ワンクリックでメール作成画面を起動（宛先・件名・提案企画リスト自動入力）
+            # ② ワンクリックでメール作成画面を起動（エンコード後1,800文字厳密ガード済）
             st.link_button(
                 "✉️ ② メールを送る（作成画面を開く）",
-                url=mailto_href,
+                url=mailto_res["mailto_url"],
                 use_container_width=True,
                 help="既定のメールソフト（Outlook/Gmail等）を宛先・件名・本文入りで開きます。保存したHTMLを添付して送信できます。",
             )
+            if mailto_res["was_truncated"]:
+                st.caption("ℹ️ 企画数が多いためメール起動本文を短縮しました（全文は下のコピー枠から貼り付けできます）")
 
-            # ③ まとめPNG＆文面コピー（折りたたみでスッキリ）
-            with st.expander("🖼️ まとめPNG ／ 📋 メール本文コピー", expanded=False):
+            # ③ メール本文（全文）コピー ＆ まとめPNG（常設・短縮時は自動展開）
+            with st.expander("📋 メール本文（全文）をコピー ／ 🖼️ まとめPNG", expanded=bool(mailto_res["was_truncated"])):
+                st.caption("件名（1クリックコピー）")
+                st.code(mailto_res["subject"], language=None)
+                st.caption("本文・全文（1クリックコピー）")
+                st.code(mailto_res["full_body"], language=None)
                 if st.button("🖼️ まとめPNGを作成", use_container_width=True, key="prep_png_prod"):
                     st.session_state["_pcs_digest_png"] = build_digest_summary_png(
                         cust_name, cat_title, clean_payload, thumbs_dir=list_thumbs_dir
@@ -1042,8 +1159,6 @@ def render_gallery_and_tray(
                         use_container_width=True,
                         key="dl_png_prod",
                     )
-                st.code(m_subj, language=None)
-                st.code(m_body, language=None)
 
     # ================================================================
     # 右ペイン（70%）：3列ビジュアルギャラリー（18件ページング）
@@ -1232,8 +1347,27 @@ def render_gallery_and_tray(
                 st.rerun()
 
         per_page = 18
-        total_pages = max(1, (len(filtered) + per_page - 1) // per_page)
-        cur_pg = max(1, min(total_pages, int(st.session_state.get("pcs_page", 1))))
+        filter_sig = (
+            kw.strip().lower(),
+            f_ym,
+            f_dept,
+            f_ch,
+            bool(only_hot),
+            bool(show_archived),
+            bool(only_stale30),
+            bool(only_mine),
+            bool(only_with_img),
+            bool(only_with_mkt),
+            sort_by,
+        )
+        cur_pg, total_pages = resolve_gallery_page(
+            current_page=int(st.session_state.get("pcs_page", 1)),
+            total_items=len(filtered),
+            per_page=per_page,
+            filter_signature=filter_sig,
+            prev_signature=st.session_state.get("_pcs_gal_filter_sig"),
+        )
+        st.session_state["_pcs_gal_filter_sig"] = filter_sig
         st.session_state["pcs_page"] = cur_pg
 
         pg1, pg2, pg3 = st.columns([2.6, 0.8, 0.8], vertical_alignment="center")
@@ -1454,13 +1588,11 @@ def render_speed_triage_mode(
                 },
             )
             if item.get("catalog_id"):
-                merge_and_save_catalog_overrides(
-                    load_fn=lambda: _load_json_file(paths["catalog"], {}),
-                    save_fn=lambda d: atomic_write_json(paths["catalog"], d),
-                    catalog_id=item["catalog_id"],
+                _save_catalog_overrides_locked(
+                    paths,
+                    item["catalog_id"],
                     overrides_patch={"title": clean_sp_title},
                 )
-                _sync_saved_json_to_cloud_and_mirror(paths["catalog"], paths, upload_cb=paths.get("_upload_cb"))
             st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)
             st.toast(f"『{clean_sp_title}』を保存しました！")
             st.rerun()
@@ -1556,12 +1688,14 @@ def render_proposal_studio_workspace(
     gdrive_sync_dir: str = "",
     upload_file_to_gdrive=None,
     get_gdrive_service_and_folder=None,
+    fetch_latest_json_from_gdrive=None,
 ) -> None:
     _inject_studio_css()
     paths = resolve_studio_data_paths(base_dir=base_dir, base_share=base_share, gdrive_sync_dir=gdrive_sync_dir)
-    # クラウド保存・遅延DLコールバックを paths 辞書に安全添付（既存シグネチャ互換維持）
+    # クラウド保存・遅延DL・最新Pullコールバックを paths 辞書に安全添付（既存シグネチャ互換維持）
     paths["_upload_cb"] = upload_file_to_gdrive  # type: ignore[assignment]
     paths["_gdrive_cb"] = get_gdrive_service_and_folder  # type: ignore[assignment]
+    paths["_fetch_json_cb"] = fetch_latest_json_from_gdrive  # type: ignore[assignment]
     items, rep_raw, sent_history, list_thumbs_dir = _load_studio_state(paths)
 
     if open_insights_trigger:
