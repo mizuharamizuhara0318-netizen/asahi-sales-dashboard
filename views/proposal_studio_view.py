@@ -17,6 +17,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote as _url_quote
 
 import pandas as pd
 import streamlit as st
@@ -561,18 +562,18 @@ def render_gallery_and_tray(
 
     st.session_state.setdefault("pcs_active_rep", SALES_REPS_DEFAULT[0])
     st.session_state.setdefault("pcs_prop_comments", {})
-    st.session_state.setdefault("pcs_tray_oems", [])
     st.session_state.setdefault("pcs_page", 1)
     st.session_state.setdefault("pcs_buyer_name", "ご担当者様")
+    st.session_state.setdefault("pcs_to_email", "")
     st.session_state.setdefault("pcs_reply_email", "sales@example.co.jp")
-    st.session_state.setdefault("pcs_cat_title", "先行企画＆オリジナルご提案カタログ")
+    st.session_state.setdefault("pcs_cat_title", "商品企画ご提案カタログ")
     st.session_state.setdefault("pcs_price_mode", "retail_only")
-    st.session_state.setdefault("pcs_greeting", "御社売り場に合わせて厳選した先行企画を1冊のデジタルカタログにまとめました。")
 
-    left_tray, right_gallery = st.columns([3, 7], gap="large")
+    # 左トレイをスリムに抑え（23% : 77%）、右の企画ギャラリーを広く表示
+    left_tray, right_gallery = st.columns([2.3, 7.7], gap="medium")
 
     # ================================================================
-    # 左ペイン（30%）：常時固定「CATALOG TRAY ｜ お客様送付トレイ」
+    # 左ペイン（スリム23%）：商品提案・企画カタログ送付トレイ
     # ================================================================
     with left_tray:
         rep_names = list(rep_raw.keys())
@@ -582,10 +583,10 @@ def render_gallery_and_tray(
             st.session_state["pcs_active_rep"] = active_rep
 
         sel_rep = st.selectbox(
-            "👤 営業別マイカタログ切替",
+            "👤 担当マイカタログ",
             rep_names,
             index=rep_names.index(active_rep),
-            format_func=lambda r: f"👤 {r} の提案カタログ（{len(_get_rep_items(rep_raw, r))}点）",
+            format_func=lambda r: f"👤 {r}（{len(_get_rep_items(rep_raw, r))}点）",
             key="tray_rep_switcher_prod",
         )
         if sel_rep != active_rep:
@@ -593,15 +594,14 @@ def render_gallery_and_tray(
             st.rerun()
 
         tray_p_ids = _get_rep_items(rep_raw, sel_rep)
-        tray_o_ids: list[str] = list(st.session_state.get("pcs_tray_oems") or [])
         item_map = {it["prop_id"]: it for it in items}
 
         st.markdown(
             f"""
-            <div class="tray-header">
-              <div style="font-size:0.74rem; color:#a7f3d0; font-weight:700;">CATALOG TRAY ｜ {_html.escape(sel_rep)} の提案カタログ</div>
-              <div style="font-size:1.10rem; font-weight:900; margin-top:2px;">
-                🛍️ 企画 {len(tray_p_ids)}点 ＋ OEM {len(tray_o_ids)}案
+            <div class="tray-header" style="padding:10px 12px;">
+              <div style="font-size:0.72rem; color:#a7f3d0; font-weight:700;">PROPOSAL TRAY ｜ {_html.escape(sel_rep)}</div>
+              <div style="font-size:1.05rem; font-weight:900; margin-top:2px;">
+                🛍️ 選択中の企画：{len(tray_p_ids)}点
               </div>
             </div>
             """,
@@ -609,97 +609,103 @@ def render_gallery_and_tray(
         )
 
         if st.button(
-            f"📖 {sel_rep} の提案カタログを開く（全画面）",
+            "📖 提案カタログを開く（全画面）",
             key="top_open_flipbook_prod",
             use_container_width=True,
             type="primary",
-            disabled=not (tray_p_ids or tray_o_ids),
+            disabled=not tray_p_ids,
         ):
             st.session_state["studio_nav_mode"] = "slide"
             st.rerun()
 
-        if not tray_p_ids and not tray_o_ids:
+        if not tray_p_ids:
             st.markdown(
                 """
-                <div class="empty-guide">
-                  <b>✨ 3ステップで10秒カタログ作成</b><br>
-                  ① 右のギャラリーから企画を <b>＋トレイ</b><br>
-                  ② 必要ならOEMセット案を添える<br>
-                  ③ 下のボタンで社外秘ゼロHTMLカタログ出力！
+                <div class="empty-guide" style="padding:10px 12px; font-size:0.80rem;">
+                  <b>✨ かんたん2ステップ</b><br>
+                  ① 右の一覧から企画を <b>＋トレイ</b><br>
+                  ② 下のボタンでHTML保存＆メール送信！
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
         if tray_p_ids:
-            st.caption("Chapter 1：選んだ企画（バイヤー様向けひとこと）")
+            st.caption(f"選んだ企画（{len(tray_p_ids)}点）")
             for idx, pid in enumerate(list(tray_p_ids)):
                 it = item_map.get(pid)
                 if not it:
                     continue
                 with st.container(border=True):
-                    tc1, tc2 = st.columns([3.4, 1.0])
-                    tc1.markdown(f"**{idx + 1}. {it['title'][:16]}**")
+                    tc1, tc2 = st.columns([3.8, 1.0])
+                    tc1.markdown(f"<div style='font-size:0.82rem; font-weight:800; line-height:1.3;'>{idx + 1}. {_html.escape(it['title'][:15])}</div>", unsafe_allow_html=True)
                     if tc2.button("✕", key=f"rm_p_prod_{pid}", use_container_width=True):
                         nxt = [x for x in tray_p_ids if x != pid]
                         _save_rep_items(paths, sel_rep, nxt)
                         st.rerun()
                     cm = st.text_input(
-                        "お客様へのひとこと",
+                        "ひとこと",
                         value=st.session_state["pcs_prop_comments"].get(pid, ""),
-                        placeholder="バイヤー様へのひとこと（任意）",
+                        placeholder="お客様へのひとこと（任意）",
                         key=f"cmt_prod_{pid}",
                         label_visibility="collapsed",
                     )
                     st.session_state["pcs_prop_comments"][pid] = cm
 
-        if oem_sets_for_bridge:
-            st.caption("Chapter 2：合体するOEMセット案")
-            new_o_ids = []
-            for s in oem_sets_for_bridge:
-                sid = str(s["id"])
-                if st.checkbox(f"🧩 {s['name'][:20]}", value=(sid in tray_o_ids), key=f"tray_oem_prod_{sid}"):
-                    new_o_ids.append(sid)
-            st.session_state["pcs_tray_oems"] = new_o_ids
-            tray_o_ids = new_o_ids
+        with st.expander("⚙️ 送付設定（宛先・タイトル・価格）", expanded=False):
+            to_email = st.text_input("宛先メール（お客様）", value=st.session_state["pcs_to_email"], placeholder="buyer@example.co.jp", key="tray_to_mail_in")
+            buyer_name = st.text_input("ご担当者様名", value=st.session_state["pcs_buyer_name"], key="tray_buyer_in")
+            sales_rep_lbl = st.text_input("自社営業担当", value=f"旭電機化成 営業部 {sel_rep}", key="tray_srep_in")
+            reply_email = st.text_input("返信先メール（自社）", value=st.session_state["pcs_reply_email"], key="tray_mail_in")
+            cat_title = st.text_input("カタログタイトル", value=st.session_state["pcs_cat_title"], key="tray_title_in")
+            price_mode = st.selectbox(
+                "価格表示ルール",
+                list(PRICE_MODES.keys()),
+                index=list(PRICE_MODES.keys()).index(st.session_state["pcs_price_mode"]),
+                format_func=lambda k: PRICE_MODES[k],
+                key="tray_pmode_in",
+            )
+            st.session_state["pcs_to_email"] = to_email
+            st.session_state["pcs_buyer_name"] = buyer_name
+            st.session_state["pcs_reply_email"] = reply_email
+            st.session_state["pcs_cat_title"] = cat_title
+            st.session_state["pcs_price_mode"] = price_mode
 
-        st.divider()
-        buyer_name = st.text_input("ご担当者様名", value=st.session_state["pcs_buyer_name"], key="tray_buyer_in")
-        sales_rep_lbl = st.text_input("自社営業担当", value=f"旭電機化成 営業部 {sel_rep}", key="tray_srep_in")
-        reply_email = st.text_input("返信先メール（1タップ返信ボタン用）", value=st.session_state["pcs_reply_email"], key="tray_mail_in")
-        cat_title = st.text_input("カタログ表紙タイトル", value=st.session_state["pcs_cat_title"], key="tray_title_in")
-        price_mode = st.selectbox(
-            "価格表示ルール",
-            list(PRICE_MODES.keys()),
-            index=list(PRICE_MODES.keys()).index(st.session_state["pcs_price_mode"]),
-            format_func=lambda k: PRICE_MODES[k],
-            key="tray_pmode_in",
-        )
-        greeting = st.text_area("挨拶文", value=st.session_state["pcs_greeting"], height=60, key="tray_greet_in")
-        st.session_state["pcs_buyer_name"] = buyer_name
-        st.session_state["pcs_reply_email"] = reply_email
-        st.session_state["pcs_cat_title"] = cat_title
-        st.session_state["pcs_price_mode"] = price_mode
-        st.session_state["pcs_greeting"] = greeting
+        to_email = st.session_state["pcs_to_email"]
+        buyer_name = st.session_state["pcs_buyer_name"]
+        sales_rep_lbl = st.session_state.get("tray_srep_in") or f"旭電機化成 営業部 {sel_rep}"
+        reply_email = st.session_state["pcs_reply_email"]
+        cat_title = st.session_state["pcs_cat_title"]
+        price_mode = st.session_state["pcs_price_mode"]
 
         clean_payload = build_clean_hybrid_catalog_payload(
             items=items,
             selected_prop_ids=tray_p_ids,
             prop_comments=st.session_state["pcs_prop_comments"],
-            oem_sets=oem_sets_for_bridge,
-            selected_oem_ids=tray_o_ids,
+            oem_sets=[],
+            selected_oem_ids=[],
             price_mode=price_mode,
         )
-        has_any = bool(clean_payload["proposals"] or clean_payload["oem_sets"])
-        if has_any:
-            if st.button("📄 ① 双方向HTMLカタログを準備（1.8MB自動圧縮）", type="primary", use_container_width=True, key="prep_html_prod"):
+        if clean_payload["proposals"]:
+            m_subj, m_body = build_sales_email_draft(
+                cust_name, buyer_name, sales_rep_lbl, cat_title, "", clean_payload
+            )
+            mailto_body_crlf = m_body.replace("\r\n", "\n").replace("\n", "\r\n")
+            mailto_href = (
+                f"mailto:{_url_quote(to_email.strip())}"
+                f"?subject={_url_quote(m_subj)}"
+                f"&body={_url_quote(mailto_body_crlf)}"
+            )
+
+            # ① HTMLカタログ出力
+            if st.button("📄 ① 企画カタログHTMLを作成", type="primary", use_container_width=True, key="prep_html_prod"):
                 hd_dir = _resolve_hd_thumbs_dir(paths)
                 html_doc, html_len = build_hybrid_catalog_html(
                     customer_name=cust_name,
                     buyer_name=buyer_name,
                     sales_rep=sales_rep_lbl,
                     catalog_title=cat_title,
-                    greeting=greeting,
+                    greeting="",
                     clean_payload=clean_payload,
                     thumbs_dir=hd_dir,
                     reply_email=reply_email,
@@ -715,40 +721,45 @@ def render_gallery_and_tray(
                         "proposal_ids": list(tray_p_ids),
                     },
                 )
-                st.toast("社外秘ゼロHTMLカタログを準備し、送付履歴を記録しました！")
+                st.toast("社外秘ゼロの企画カタログHTMLを作成し、送付履歴を記録しました！")
 
             if st.session_state.get("_pcs_ready_html"):
                 h_doc, h_len = st.session_state["_pcs_ready_html"]
-                st.success(f"📎 JPEG自動圧縮済：**約 {h_len / 1024:.0f} KB**（縦一覧⇄スライド切替・社外秘ゼロ）")
+                st.caption(f"📎 圧縮済：**約 {h_len / 1024:.0f} KB**（社外秘ゼロ）")
                 st.download_button(
-                    "⬇️ 双方向HTMLカタログをダウンロード",
+                    "⬇️ HTMLカタログを保存",
                     data=h_doc.encode("utf-8"),
-                    file_name=f"提案カタログ_{cust_name[:12]}_{datetime.now().strftime('%Y%m%d')}.html",
+                    file_name=f"企画カタログ_{cust_name[:12]}_{datetime.now().strftime('%Y%m%d')}.html",
                     mime="text/html",
                     use_container_width=True,
                     type="primary",
                     key="dl_html_prod",
                 )
 
-            if st.button("🖼️ ② まとめPNG作成（本文貼付用）", use_container_width=True, key="prep_png_prod"):
-                st.session_state["_pcs_digest_png"] = build_digest_summary_png(
-                    cust_name, cat_title, clean_payload, thumbs_dir=list_thumbs_dir
-                )
-            if st.session_state.get("_pcs_digest_png"):
-                st.image(st.session_state["_pcs_digest_png"], use_container_width=True)
-                st.download_button(
-                    "⬇️ まとめPNGを保存",
-                    data=st.session_state["_pcs_digest_png"],
-                    file_name=f"ダイジェスト_{cust_name[:12]}.png",
-                    mime="image/png",
-                    use_container_width=True,
-                    key="dl_png_prod",
-                )
+            # ② ワンクリックでメール作成画面を起動（宛先・件名・提案企画リスト自動入力）
+            st.link_button(
+                "✉️ ② メールを送る（作成画面を開く）",
+                url=mailto_href,
+                use_container_width=True,
+                help="既定のメールソフト（Outlook/Gmail等）を宛先・件名・本文入りで開きます。保存したHTMLを添付して送信できます。",
+            )
 
-            with st.expander("✉️ ③ そのまま送れるメール文面", expanded=False):
-                m_subj, m_body = build_sales_email_draft(
-                    cust_name, buyer_name, sales_rep_lbl, cat_title, greeting, clean_payload
-                )
+            # ③ まとめPNG＆文面コピー（折りたたみでスッキリ）
+            with st.expander("🖼️ まとめPNG ／ 📋 メール本文コピー", expanded=False):
+                if st.button("🖼️ まとめPNGを作成", use_container_width=True, key="prep_png_prod"):
+                    st.session_state["_pcs_digest_png"] = build_digest_summary_png(
+                        cust_name, cat_title, clean_payload, thumbs_dir=list_thumbs_dir
+                    )
+                if st.session_state.get("_pcs_digest_png"):
+                    st.image(st.session_state["_pcs_digest_png"], use_container_width=True)
+                    st.download_button(
+                        "⬇️ まとめPNGを保存",
+                        data=st.session_state["_pcs_digest_png"],
+                        file_name=f"ダイジェスト_{cust_name[:12]}.png",
+                        mime="image/png",
+                        use_container_width=True,
+                        key="dl_png_prod",
+                    )
                 st.code(m_subj, language=None)
                 st.code(m_body, language=None)
 
@@ -1045,14 +1056,13 @@ def render_fullscreen_flipbook_mode(
     tray_p_ids = _get_rep_items(rep_raw, active_rep)
     if not tray_p_ids:
         tray_p_ids = [it["prop_id"] for it in items[:6]]
-    tray_o_ids = list(st.session_state.get("pcs_tray_oems") or [])
 
     clean_payload = build_clean_hybrid_catalog_payload(
         items=items,
         selected_prop_ids=tray_p_ids,
         prop_comments=st.session_state.get("pcs_prop_comments", {}),
-        oem_sets=oem_sets_for_bridge,
-        selected_oem_ids=tray_o_ids,
+        oem_sets=[],
+        selected_oem_ids=[],
         price_mode=st.session_state.get("pcs_price_mode", "retail_only"),
     )
 
@@ -1064,7 +1074,7 @@ def render_fullscreen_flipbook_mode(
     with c_title:
         st.markdown(
             f"<div style='font-size:0.95rem; font-weight:800; color:#065f46; padding-top:7px; text-align:right;'>"
-            f"✦ {_html.escape(cust_name)} 様 ｜ {_html.escape(active_rep)} の提案カタログ（お客様商談モード・社外秘物理遮断）</div>",
+            f"✦ {_html.escape(cust_name)} 様 ｜ {_html.escape(active_rep)} の企画提案カタログ（商談モード・社外秘物理遮断）</div>",
             unsafe_allow_html=True,
         )
 
@@ -1073,8 +1083,8 @@ def render_fullscreen_flipbook_mode(
         customer_name=cust_name,
         buyer_name=st.session_state.get("pcs_buyer_name", "ご担当者様"),
         sales_rep=f"旭電機化成 営業部 {active_rep}",
-        catalog_title=st.session_state.get("pcs_cat_title", "先行企画＆オリジナルご提案カタログ"),
-        greeting=st.session_state.get("pcs_greeting", "厳選した先行企画をまとめました。"),
+        catalog_title=st.session_state.get("pcs_cat_title", "商品企画ご提案カタログ"),
+        greeting="",
         clean_payload=clean_payload,
         thumbs_dir=hd_dir,
         reply_email=st.session_state.get("pcs_reply_email", "sales@example.co.jp"),

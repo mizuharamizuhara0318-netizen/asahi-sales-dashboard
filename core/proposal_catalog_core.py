@@ -1180,6 +1180,7 @@ def build_hybrid_catalog_html(
     b64_list = encode_jpeg_b64_with_budget(raw_jpegs, total_budget_bytes=size_limit_bytes)
 
     slides_html: list[str] = []
+    msg_block = f'<div class="msg">{esc(greeting)}</div>' if str(greeting or "").strip() else ""
     slides_html.append(
         f"""
         <section class="slide-page">
@@ -1187,7 +1188,7 @@ def build_hybrid_catalog_html(
             <div class="eyebrow">SPECIAL PROPOSAL BOOK ｜ 発行日：{today} ｜ 担当：{esc(sales_rep)}</div>
             <h1>{esc(catalog_title)}</h1>
             <div class="to">{esc(customer_name)}　{esc(buyer_name)} 様</div>
-            <div class="msg">{esc(greeting)}</div>
+            {msg_block}
             <div class="cover-toc">
               収録内容：おすすめ企画 {len(clean_props)}点{" ／ オリジナルセット案 " + str(len(clean_oems)) + "案" if clean_oems else ""}
             </div>
@@ -1412,6 +1413,7 @@ def build_flipbook_catalog_html(
     clean_oems = clean_payload.get("oem_sets", [])
 
     pages: list[str] = []
+    fb_msg_block = f'<p class="c-msg">{esc(greeting)}</p>' if str(greeting or "").strip() else ""
     pages.append(
         f"""
         <div class="page cover-page">
@@ -1419,7 +1421,7 @@ def build_flipbook_catalog_html(
             <div class="c-eyebrow">SPECIAL CATALOG ｜ {today}</div>
             <div class="c-to">{esc(customer_name)} 様</div>
             <h1 class="c-title">{esc(catalog_title)}</h1>
-            <p class="c-msg">{esc(greeting)}</p>
+            {fb_msg_block}
             <div class="c-toc">厳選企画 {len(clean_props)}点{" ／ オリジナルセット " + str(len(clean_oems)) + "案" if clean_oems else ""}</div>
             <div class="c-swipe-hint">👈 左へスワイプ、または下の ▶ でページをめくる</div>
           </div>
@@ -1721,13 +1723,14 @@ def build_sales_email_draft(
             os_s = f" ／ 一式目安 ¥{int(o['一式ご提案価格']):,}" if "一式ご提案価格" in o else ""
             lines.append(f"  ・[{o['セットID']}] {o['セット名']}{os_s}")
 
+    greet_part = f"{str(greeting).strip()}\n\n" if str(greeting or "").strip() else ""
     body = (
         f"{customer_name}\n"
         f"{buyer_name} 様\n\n"
         f"いつも大変お世話になっております。{sales_rep}でございます。\n\n"
-        f"{greeting}\n\n"
-        f"御社向けに厳選したデジタルカタログ（HTMLファイル）を添付いたしました。\n"
-        f"ファイル内の気になる企画にチェックを入れて最下部のボタンを押していただくと、そのままご返信いただけます。\n\n"
+        f"{greet_part}"
+        f"ご提案企画カタログ（HTMLファイル）をお送りいたします。\n"
+        f"気になる企画がございましたら、ファイル内からそのままご返信いただけます。\n\n"
         + "\n".join(lines)
         + "\n\nサンプル手配・詳細お見積りとも迅速にご対応いたします。よろしくお願いいたします。\n\n"
         f"担当：{sales_rep}"

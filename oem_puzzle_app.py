@@ -654,15 +654,19 @@ def _run_oem_app():
                 st.rerun()
 
         st.markdown("---")
+        _side_to_oem = (st.session_state.get("studio_nav_mode") != "oem")
+        if st.button("🧩 OEM防災パズル画面を開く" if _side_to_oem else "🏠 商品提案カタログへ戻る", use_container_width=True, key="side_switch_oem_studio"):
+            st.session_state["studio_nav_mode"] = "oem" if _side_to_oem else "gallery"
+            st.rerun()
         st.caption("既存マスターは読み取り専用です。案件・定番・部材・仕様DBは `_oem_local_data/` へ安全保存（楽観ロック `rev`＋`_backup` 退避）されます。")
 
-    # 土曜モック v2.7 準拠：最上段1行ナビ（[提案先会社] | [🏠 ギャラリー＆トレイ] | [📋 スピード仕分け] | [📖 フリップブック] | [🧩 OEMパズル] | [🏆 成績]）
+    # 商品提案・進捗管理専用 上部1行ナビ（OEMパズルは混ぜずシンプル統一）
     cur_nav = st.session_state.get("studio_nav_mode", "gallery")
-    sn0, sn1, sn2, sn3, sn4, sn5, sn6 = st.columns([1.45, 1.45, 1.25, 1.15, 1.1, 1.0, 0.78], vertical_alignment="center")
+    sn0, sn1, sn2, sn3, sn4, sn5 = st.columns([1.55, 1.6, 1.3, 1.2, 1.15, 0.85], vertical_alignment="center")
     with sn0:
         st.markdown(
-            "<div style='font-size:1.05rem; font-weight:900; color:#065f46; line-height:1.2;'>✦ PROPOSAL &amp; OEM</div>"
-            "<div style='font-size:0.70rem; color:#64748b; font-weight:700;'>企画カタログ × OEMスタジオ</div>",
+            "<div style='font-size:1.05rem; font-weight:900; color:#065f46; line-height:1.2;'>✦ 商品提案・企画カタログ</div>"
+            "<div style='font-size:0.70rem; color:#64748b; font-weight:700;'>企画検索 × 進捗管理 × 商談送付</div>",
             unsafe_allow_html=True,
         )
     with sn1:
@@ -694,12 +698,8 @@ def _run_oem_app():
         if st.button("📖 フリップブック", use_container_width=True, type="secondary", key="studio_nav_fb"):
             st.session_state["studio_nav_mode"] = "slide"
             st.rerun()
-    with sn5:
-        if st.button("🧩 OEMパズル", use_container_width=True, type="primary" if cur_nav == "oem" else "secondary", key="studio_nav_oem"):
-            st.session_state["studio_nav_mode"] = "oem"
-            st.rerun()
     _open_insights_now = False
-    with sn6:
+    with sn5:
         if st.button("🏆 成績", use_container_width=True, key="studio_nav_ins"):
             _open_insights_now = True
 
