@@ -2997,8 +2997,11 @@ def main() -> None:
             st.rerun()
 
     if st.session_state.get("oem3_lost_dialog_pid"):
-        _lost_reason_dialog(st.session_state["oem3_lost_dialog_pid"])
+        _lost_pid = st.session_state["oem3_lost_dialog_pid"]
+        st.session_state["oem3_lost_dialog_pid"] = None
+        _lost_reason_dialog(_lost_pid)
     if st.session_state.get("oem3_open_compare"):
+        st.session_state["oem3_open_compare"] = False
         _compare_plans_dialog()
 
     if ws == "parts":
