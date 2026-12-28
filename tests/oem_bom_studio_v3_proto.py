@@ -45,6 +45,7 @@ from typing import Any
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+import pandas as pd
 import streamlit as st
 
 # =========================================================================
@@ -1971,7 +1972,7 @@ def build_default_proposals(master_bundle: dict[str, Any], evidences: list[dict[
 
 
 # =========================================================================
-# 8. Streamlit UI（3タブ固定 ＋ 右上 ⚙️ マスタ・試験DB）
+# 8. Streamlit UI（PCフルワイド SaaS 2ペイン ＋ 以前の社内編集機能を完全継承）
 # =========================================================================
 def _init_state() -> None:
     if "oem3_init" not in st.session_state:
@@ -1983,15 +1984,48 @@ def _init_state() -> None:
         st.session_state["oem3_proposals"] = props
         st.session_state["oem3_active_prop_id"] = "OEM-202612-001"
         st.session_state["oem3_staff"] = "水原"
-        st.session_state["oem3_show_master"] = False
-        st.session_state["oem3_puzzle_mode"] = "🧪 部材BOM（オリジナル品）"
+        st.session_state["oem3_workspace"] = "parts"  # set | parts | history | schedule | master
+        st.session_state["oem3_is_internal"] = True   # True=社内編集(紺) / False=お客様ご提案(緑)
+        st.session_state["oem3_cart_ver"] = 0
         st.session_state["oem3_set_cart"] = [
-            {"sku": "AST-LED01", "name": "乾電池式コンパクトLEDランタン", "cost": 480.0, "sell": 1100.0, "qty": 1, "is_bom": False, "base_lot": 0},
-            {"sku": "AST-BLK02", "name": "静音アルミブランケット", "cost": 165.0, "sell": 420.0, "qty": 1, "is_bom": False, "base_lot": 0},
+            {"sku": "AST-LED01", "name": "乾電池式コンパクトLEDランタン", "cost": 480.0, "sell": 1100.0, "qty": 1, "is_bom": False, "base_lot": 0, "cat": "💡 明かり"},
+            {"sku": "AST-BLK02", "name": "静音アルミブランケット", "cost": 165.0, "sell": 420.0, "qty": 1, "is_bom": False, "base_lot": 0, "cat": "🛏️ 防寒"},
+            {"sku": "AST-WTR05", "name": "10年保存水 500ml×2本", "cost": 190.0, "sell": 460.0, "qty": 1, "is_bom": False, "base_lot": 0, "cat": "🍙 水・食料"},
         ]
         st.session_state["oem3_set_lots"] = 1000
+        st.session_state["oem3_set_target_margin"] = 35
+        st.session_state["oem3_set_pack_cost"] = 120
+        st.session_state["oem3_set_labor_cost"] = 85
+        st.session_state["oem3_set_ship_cost"] = 75
         st.session_state["oem3_lost_dialog_pid"] = None
+        st.session_state["oem3_open_compare"] = False
         st.session_state["oem3_init"] = True
+
+
+def _bump_cart_ver() -> None:
+    st.session_state["oem3_cart_ver"] = int(st.session_state.get("oem3_cart_ver", 0)) + 1
+
+
+def _simulate_part_swap_delta(
+    plan: dict[str, Any],
+    line_idx: int,
+    new_part_id: str,
+    prop: dict[str, Any],
+    pmap: dict[str, dict[str, Any]],
+    evs: list[dict[str, Any]],
+) -> tuple[float, float]:
+    """同区分部材を差し替えた際の「1個原価差額」と「固定費差額」を即計算する。"""
+    base_c = calc_bom_plan(
+        plan["lines"], prop["target_sets"], plan["sell_price"], plan.get("setup_sell_price"),
+        prop["fixed_fee_mode"], prop["delivery"], pmap, evs,
+    )
+    alt_lines = copy.deepcopy(plan["lines"])
+    alt_lines[line_idx]["part_id"] = new_part_id
+    alt_c = calc_bom_plan(
+        alt_lines, prop["target_sets"], plan["sell_price"], plan.get("setup_sell_price"),
+        prop["fixed_fee_mode"], prop["delivery"], pmap, evs,
+    )
+    return round(alt_c["var_cost_per_set"] - base_c["var_cost_per_set"], 1), round(alt_c["setup_cost_total"] - base_c["setup_cost_total"], 0)
 
 
 @st.dialog("📦 見送り理由の記録（2タップで資産化）")
@@ -2011,451 +2045,644 @@ def _lost_reason_dialog(prop_id: str) -> None:
             lane="schedule",
         )
         st.session_state["oem3_lost_dialog_pid"] = None
-        st.toast("見送り理由を記録しました（タブ2からいつでも掘り出せます！）")
+        st.toast("見送り理由を記録しました（『過去案』からいつでも掘り出せます！）")
         st.rerun()
     if c2.button("キャンセル", use_container_width=True):
         st.session_state["oem3_lost_dialog_pid"] = None
         st.rerun()
 
 
-def _render_master_screen() -> None:
-    st.markdown("### ⚙️ マスタ・試験DB・6本JSONヘルスチェック（管理エリア）")
-    if st.button("← 見積・スケジュール画面へ戻る", type="primary"):
-        st.session_state["oem3_show_master"] = False
+@st.dialog("⚖️ A案・B案・C案 見比べ（松竹梅比較）", width="large")
+def _compare_plans_dialog() -> None:
+    mb = st.session_state["oem3_master"]
+    pmap = _parts_index(mb)
+    evs = st.session_state["oem3_evidences"]
+    prop = st.session_state["oem3_proposals"][st.session_state["oem3_active_prop_id"]]
+    is_internal = bool(st.session_state["oem3_is_internal"])
+    fin_d = date.fromisoformat(prop["schedule"]["final_delivery_date"]) if prop.get("schedule", {}).get("final_delivery_date") else (date.today() + timedelta(days=34))
+
+    calcs = {
+        pk: calc_bom_plan(pl["lines"], prop["target_sets"], pl["sell_price"], pl.get("setup_sell_price"), prop["fixed_fee_mode"], prop["delivery"], pmap, evs, final_delivery_date=fin_d)
+        for pk, pl in prop["plans"].items()
+    }
+
+    if is_internal:
+        st.caption("社内編集モード：3案の売価・原価・粗利2指標・MOQ買切・納期を横並びで比較し、そのまま編集画面へ切り替えられます。")
+        cols = st.columns(len(calcs))
+        for idx, (pk, calc) in enumerate(calcs.items()):
+            pl = prop["plans"][pk]
+            is_act = (pk == prop["active_plan_key"])
+            with cols[idx]:
+                with st.container(border=True):
+                    st.markdown(f"#### {'★ ' if is_act else ''}{pl['label']}")
+                    st.metric("提案売価（税別）", f"¥{int(pl['sell_price']):,}/個", f"初回別途 ¥{int(pl.get('setup_sell_price') or 0):,}" if prop["fixed_fee_mode"] == "separate" else "固定費按分込")
+                    st.markdown(f"- 変動・買切原価：**¥{calc['var_cost_per_set']:.1f}** / 個（固定費計 ¥{int(calc['setup_cost_total']):,}）")
+                    st.markdown(f"- 本体粗利率：**{calc['repeat_margin_rate']*100:.1f}%** ／ 初回合算：**{calc['initial_combined_margin_rate']*100:.1f}%**")
+                    st.markdown(f"- 最長LT：**{calc['max_material_lt_days']}日**（発注リミット `{calc['schedule_preview']['order_limit']}`）")
+                    if calc["moq_warnings"]:
+                        st.warning(calc["moq_warnings"][0]["message"])
+                    if calc["schedule_preview"]["is_past_due_order"]:
+                        st.error("🔥 発注リミット超過")
+                    if st.button(f"{'現在編集中' if is_act else f'{pk}案を編集する'}", key=f"cmp_sw_{pk}", type="primary" if is_act else "secondary", use_container_width=True):
+                        prop["active_plan_key"] = pk
+                        st.session_state["oem3_open_compare"] = False
+                        _bump_cart_ver()
+                        st.rerun()
+    else:
+        st.caption("お客様ご提案モード（原価・粗利・社内メモは物理カット済）")
+        try:
+            payload = build_client_payload(prop, calcs, pmap, evs, include_lot_tiers=False)
+            cols = st.columns(len(payload["plans"]))
+            for idx, cp in enumerate(payload["plans"]):
+                with cols[idx]:
+                    with st.container(border=True):
+                        st.markdown(f"#### {'★ ' if cp['is_recommended'] else ''}{cp['label']}")
+                        st.metric("ご提供単価（税別）", f"¥{cp['unit_price']:,}/個", f"初回初期費 ¥{cp['initial_fee_price']:,}" if payload["fixed_fee_mode"] == "separate" else "初期費込")
+                        st.caption(f"目安納期：{cp['lead_time_approx']}")
+                        st.info(cp["recommend_reason"])
+            if payload["diff_rows"]:
+                st.markdown("**仕様の違い（差分のみ）**")
+                diff_df = pd.DataFrame([{"比較項目": dr["item"], **{cp["label"]: dr["values"][i] for i, cp in enumerate(payload["plans"])}} for dr in payload["diff_rows"]])
+                st.dataframe(diff_df, hide_index=True, use_container_width=True)
+        except ClientLeakError as e:
+            st.error(f"🛑 {e}")
+
+    if st.button("閉じる", use_container_width=True):
+        st.session_state["oem3_open_compare"] = False
         st.rerun()
 
-    t1, t2, t3 = st.tabs(["🔩 部材単価マスタ（ライブ連動）", "🏅 試験DB（原本／黒塗り分離）", "🩺 6本JSONヘルスチェック"])
-    mb = st.session_state["oem3_master"]
 
-    with t1:
-        st.info("💡 ここで部材単価を変更すると、**タブ2『過去案・勝ちレシピ』の「最新単価再計算（±¥〇〇）」がリアルタイムで変化**します！ぜひ凝固剤Sや白無地箱の単価をいじって確認してみてください。")
-        for p in mb["parts"]:
-            if p["status"] != "active":
-                continue
-            with st.container(border=True):
-                c1, c2, c3, c4 = st.columns([3.2, 1.5, 1.5, 1.5])
-                c1.markdown(f"**{p['name']}** `{p['part_id']}`\n\nロール:`{p['tier_role']}` / MOQ:`{p['moq']:,}` / 特注:`{'はい' if p['is_dedicated'] else 'いいえ'}`")
-                base_t = p["tier_prices"][1] if len(p["tier_prices"]) > 1 else p["tier_prices"][0]
-                new_u = c2.number_input("主力ロット単価(¥)", value=float(base_t["unit_cost"]), step=1.0, key=f"mu_{p['part_id']}")
-                new_lt = c3.number_input("LT(日)", value=int(p["lead_time_days"]), step=1, key=f"mlt_{p['part_id']}")
-                new_set = c4.number_input("固定費(¥)", value=int(p["setup_cost"]), step=5000, key=f"mset_{p['part_id']}")
-                base_t["unit_cost"] = new_u
-                p["lead_time_days"] = int(new_lt)
-                p["setup_cost"] = int(new_set)
+def _render_client_presentation_view(prop: dict[str, Any], plan_calcs: dict[str, dict[str, Any]], pmap: dict[str, dict[str, Any]], evs: list[dict[str, Any]]) -> None:
+    """緑帯のお客様ご提案モード（原価・粗利・社内ワザを100%物理カットした1本レール提示画面）。"""
+    try:
+        payload = build_client_payload(prop, plan_calcs, pmap, evs, include_lot_tiers=True)
+    except ClientLeakError as e:
+        st.error(f"🛑 {e}")
+        if st.button("← 社内編集へ戻って修正する", type="primary"):
+            st.session_state["oem3_is_internal"] = True
+            st.rerun()
+        return
 
-    with t2:
-        st.caption("`file_ref_raw`（社内原本）と `file_ref_masked`（黒塗り済・社外提出用）を物理分離しています。`masked_required` で黒塗り版が空の試験書はZIP添付から自動除外されます。")
-        for ev in st.session_state["oem3_evidences"]:
-            with st.container(border=True):
-                c1, c2 = st.columns([3, 2])
-                c1.markdown(
-                    f"**{ev['title']}** (`{ev['evidence_id']}`)\n\n"
-                    f"範囲：`{ev['evidence_scope']}` ／ 対象：`{ev['target_part_ids']}` ／ 必須ペア：`{ev['required_co_part_ids']}` ／ 開示区分：**`{ev['disclosure_level']}`**"
-                )
-                new_masked = c2.text_input(
-                    "黒塗り済・社外用ファイル参照（空欄だとmasked_requiredは添付除外）",
-                    value=str(ev.get("file_ref_masked", "")),
-                    key=f"evmask_{ev['evidence_id']}",
-                )
-                ev["file_ref_masked"] = new_masked
+    html_out = render_client_a4_html(payload)
+    xlsx_out = render_client_excel_bytes(payload)
+    subj, body = render_client_follow_email(payload)
+    zip_out = render_client_zip_bytes(payload)
 
-    with t3:
-        st.markdown("#### 🩺 柱②スタジオ 6本JSON 接続ヘルスチェック（ダミー模擬）")
-        health_rows = [
-            {"区分": "企画カタログ", "ファイル名": "proposal_ai_catalog.json", "状態": "🟢 接続OK・書込可", "更新方式": "既存file_id上書き専用"},
-            {"区分": "企画カタログ", "ファイル名": "rep_catalogs.json", "状態": "🟢 接続OK・書込可", "更新方式": "営業キー部分マージ"},
-            {"区分": "企画カタログ", "ファイル名": "catalog_sent_history.json", "状態": "🟢 接続OK・書込可", "更新方式": "追記マージ"},
-            {"区分": "OEMパズル", "ファイル名": "oem_parts_and_recipes.json", "状態": "🟢 接続OK・書込可", "更新方式": "セクション別部分マージ"},
-            {"区分": "OEMパズル", "ファイル名": "oem_spec_evidence.json", "状態": "🟢 接続OK・書込可", "更新方式": "原本/黒塗り分離管理"},
-            {"区分": "OEMパズル", "ファイル名": "oem_proposals.json", "状態": "🟢 接続OK・書込可", "更新方式": "quote_rev/schedule_rev 2系統"},
-        ]
-        st.table(health_rows)
+    # 上部1本レール操作バー（見せる・比べる・提出する）
+    b1, b2, b3, b4, b5, b6 = st.columns([1.2, 1.0, 1.15, 1.15, 1.1, 1.15])
+    if b1.button("← 社内編集へ戻る", use_container_width=True):
+        st.session_state["oem3_is_internal"] = True
+        st.rerun()
+    if b2.button("⚖️ 3案見比べ", use_container_width=True):
+        st.session_state["oem3_open_compare"] = True
+        st.rerun()
+    b3.download_button("📄 A4企画書HTML", data=html_out.encode("utf-8"), file_name=f"A4企画提案書_{prop['title'][:15]}.html", mime="text/html", type="primary", use_container_width=True)
+    b4.download_button("📊 3案比較Excel", data=xlsx_out, file_name=f"3案比較提案書_{prop['title'][:15]}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+    b5.download_button("📦 提出一式ZIP", data=zip_out, file_name=f"提出一式_{prop['title'][:15]}.zip", mime="application/zip", use_container_width=True)
+    with b6.popover("✉️ フォローメール", use_container_width=True):
+        st.text_input("件名", value=subj)
+        st.code(body, language="text")
+
+    for ew in payload["excluded_evidence_warnings"]:
+        st.warning(ew)
+
+    # お客様ご提案ヒーロー（PCワイド3列／スマホ縦1列）
+    st.markdown(
+        f"<div class='saas-card' style='padding:16px 22px; margin:8px 0 14px; border-left:5px solid #0f766e;'>"
+        f"<div style='color:#0f766e; font-size:13px; font-weight:700;'>{html.escape(payload['customer_display'])}</div>"
+        f"<div style='font-size:22px; font-weight:900; color:#0f172a;'>{html.escape(payload['title'])}（ご想定数量：{payload['sets']:,}セット）</div>"
+        f"<div style='font-size:12px; color:#475569; margin-top:4px;'>ご提案日：{payload['proposal_date']} ／ 担当：{html.escape(payload['staff'])} ／ {html.escape(payload['delivery_note'])}</div>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    cols = st.columns(len(payload["plans"]), gap="medium")
+    for idx, cp in enumerate(payload["plans"]):
+        with cols[idx]:
+            bd_css = "2px solid #0f766e; background:#f0fdfa;" if cp["is_recommended"] else "1px solid #cbd5e1; background:#ffffff;"
+            rec_tag = '<span style="background:#0f766e;color:#fff;font-size:11px;padding:2px 8px;border-radius:999px;font-weight:700;">★ おすすめ</span>' if cp["is_recommended"] else ""
+            fee_line = (
+                f"初回初期費用：<strong>¥{cp['initial_fee_price']:,}</strong>（初回のみ）／ 合計 ¥{cp['total_initial_amount']:,}"
+                if payload["fixed_fee_mode"] == "separate"
+                else f"初期版代・型代込み ／ 合計 ¥{cp['total_initial_amount']:,}"
+            )
+            ev_html = " ".join(f'<span style="background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;padding:2px 7px;border-radius:6px;font-size:11px;">🏅 {html.escape(e["title"])}</span>' for e in cp["evidences"])
+            st.markdown(
+                f"<div style='border:{bd_css} border-radius:12px; padding:16px; min-height:230px;'>"
+                f"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;'><strong style='font-size:16px;'>{html.escape(cp['label'])}</strong>{rec_tag}</div>"
+                f"<div style='font-size:30px;font-weight:900;color:#0f172a;'>¥{cp['unit_price']:,}<span style='font-size:13px;font-weight:600;color:#475569;'> / 個（税別）</span></div>"
+                f"<div style='font-size:12.5px;color:#334155;margin-top:4px;'>{fee_line}</div>"
+                f"<div style='font-size:12px;color:#0f766e;font-weight:700;margin-top:4px;'>目安納期：{html.escape(cp['lead_time_approx'])}</div>"
+                f"<div style='margin-top:10px;padding:8px 10px;background:#ffffff;border-left:3px solid #0f766e;font-size:12.5px;border-radius:4px;'>{html.escape(cp['recommend_reason'])}</div>"
+                f"<div style='margin-top:10px;display:flex;flex-wrap:wrap;gap:4px;'>{ev_html}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+    c_diff, c_lot = st.columns([1.4, 1.0], gap="medium")
+    with c_diff:
+        st.markdown("#### ■ 仕様差分ハイライト（3案の違い）")
+        if payload["diff_rows"]:
+            df_diff = pd.DataFrame([{"比較項目": dr["item"], **{cp["label"]: dr["values"][i] for i, cp in enumerate(payload["plans"])}} for dr in payload["diff_rows"]])
+            st.dataframe(df_diff, hide_index=True, use_container_width=True)
+    with c_lot:
+        st.markdown("#### ■ 数量別 3段階お見積り（おすすめ案）")
+        if payload["lot_rows"]:
+            df_lot = pd.DataFrame([{"ご発注数量": f"{r['lot']:,}個", "初回ご提供単価": r["price_text"], "リピート参考": r["repeat_text"]} for r in payload["lot_rows"]])
+            st.dataframe(df_lot, hide_index=True, use_container_width=True)
+
+    with st.expander("🖨️ A4横 印刷用HTMLプレビュー（このままPDF保存OK）"):
+        st.components.v1.html(html_out, height=580, scrolling=True)
 
 
-def _render_tab1_puzzle() -> None:
+def _render_bom_cockpit() -> None:
+    """PCフルワイド・以前の快適な社内編集2ペインUI＋5回壁打ち新機能全部入り。"""
     mb = st.session_state["oem3_master"]
     pmap = _parts_index(mb)
     evs = st.session_state["oem3_evidences"]
     props = st.session_state["oem3_proposals"]
-
-    st.caption("💻 見積・BOMパズル編集はPC推奨（締切確認・過去案・A4プレビューはスマホ375px対応済み）")
-
-    m_col1, m_col2 = st.columns([2.2, 2.8])
-    mode = m_col1.pills(
-        "パズルモード",
-        ["🧪 部材BOM（オリジナル品）", "🎒 防災セット組み"],
-        default=st.session_state["oem3_puzzle_mode"],
-        label_visibility="collapsed",
-    )
-    if mode:
-        st.session_state["oem3_puzzle_mode"] = mode
-
-    if st.session_state["oem3_puzzle_mode"] == "🎒 防災セット組み":
-        _render_set_puzzle_submode(mb)
-        return
-
-    # 案件切替・新規
-    prop_ids = list(props.keys())
-    cur_pid = st.session_state["oem3_active_prop_id"]
-    if cur_pid not in props:
-        cur_pid = prop_ids[0]
-        st.session_state["oem3_active_prop_id"] = cur_pid
-
-    sel_pid = m_col2.selectbox(
-        "編集中案件",
-        prop_ids,
-        index=prop_ids.index(cur_pid),
-        format_func=lambda pid: f"{STATUS_LABELS.get(props[pid]['status'], '')} {props[pid]['customer_name']}｜{props[pid]['title']}（{props[pid]['target_sets']:,}個）",
-        label_visibility="collapsed",
-    )
-    if sel_pid != cur_pid:
-        st.session_state["oem3_active_prop_id"] = sel_pid
-        st.rerun()
-
+    sel_pid = st.session_state["oem3_active_prop_id"]
     prop = props[sel_pid]
 
-    # 案件条件バー
-    with st.container(border=True):
-        c1, c2, c3, c4, c5 = st.columns([1.8, 2.0, 1.0, 1.0, 1.3])
-        prop["customer_name"] = c1.text_input("提案先会社名", value=prop["customer_name"], key=f"pcust_{sel_pid}")
-        prop["title"] = c2.text_input("案件名", value=prop["title"], key=f"ptit_{sel_pid}")
-        prop["target_sets"] = int(c3.number_input("数量(セット)", min_value=50, value=int(prop["target_sets"]), step=100, key=f"psets_{sel_pid}"))
-        prop["target_sell_price"] = int(c4.number_input("目標売価(¥)", min_value=300, value=int(prop["target_sell_price"]), step=50, key=f"psell_{sel_pid}"))
-        def_d = date.fromisoformat(prop["schedule"]["final_delivery_date"]) if prop.get("schedule", {}).get("final_delivery_date") else (date.today() + timedelta(days=34))
-        fin_d = c5.date_input("希望納期", value=def_d, key=f"pfdate_{sel_pid}")
-        prop["schedule"]["final_delivery_date"] = fin_d.isoformat()
-
-    # 折りたたみ：逆算・自動3案ジェネレーター
-    with st.expander("⚡ 逆算・自動3案ジェネレーター（『〇〇円で1,000個』→ A/B/C 一括生成）", expanded=True):
-        gc1, gc2, gc3 = st.columns([2.2, 1.2, 1.6])
-        rec_opts = {r["recipe_id"]: r["name"] for r in mb["base_recipes"]}
-        chosen_rec = gc1.selectbox("ベースレシピ", list(rec_opts.keys()), format_func=lambda x: rec_opts[x], label_visibility="collapsed")
-        prop["target_margin_rate"] = gc2.slider("目標粗利率(%)", 20, 55, int(round(prop["target_margin_rate"] * 100)), key=f"pmar_{sel_pid}") / 100.0
-        if gc3.button("✨ A / B / C 3案を自動生成", type="primary", use_container_width=True):
-            prop["plans"] = generate_three_bom_plans(chosen_rec, prop["target_sets"], prop["target_sell_price"], prop["target_margin_rate"], mb)
-            prop["active_plan_key"] = "A"
-            st.toast("A（王道）・B（コスト攻め）・C（品質UP）の3案を自動生成しました！")
-            st.rerun()
+    def_d = date.fromisoformat(prop["schedule"]["final_delivery_date"]) if prop.get("schedule", {}).get("final_delivery_date") else (date.today() + timedelta(days=34))
 
     # 全案計算
-    plan_calcs: dict[str, dict[str, Any]] = {}
-    for pk, pl in prop["plans"].items():
-        plan_calcs[pk] = calc_bom_plan(
-            pl["lines"],
-            prop["target_sets"],
-            pl["sell_price"],
-            pl.get("setup_sell_price"),
-            prop["fixed_fee_mode"],
-            prop["delivery"],
-            pmap,
-            evs,
-            final_delivery_date=fin_d,
-        )
+    plan_calcs = {
+        pk: calc_bom_plan(pl["lines"], prop["target_sets"], pl["sell_price"], pl.get("setup_sell_price"), prop["fixed_fee_mode"], prop["delivery"], pmap, evs, final_delivery_date=def_d)
+        for pk, pl in prop["plans"].items()
+    }
 
-    # 3案横並びミニ比較バー
-    mcols = st.columns(len(plan_calcs))
-    for idx, (pk, calc) in enumerate(plan_calcs.items()):
-        pl = prop["plans"][pk]
-        is_act = pk == prop["active_plan_key"]
-        margin_show = calc["repeat_margin_rate"] if prop["fixed_fee_mode"] == "separate" else calc["amortized_margin_rate"]
-        lt_bad = bool(calc["schedule_preview"] and calc["schedule_preview"]["is_past_due_order"])
-        with mcols[idx]:
-            with st.container(border=True):
-                st.markdown(f"**{'★ ' if is_act else ''}{pl['label']}**")
-                st.markdown(f"売価 **¥{int(pl['sell_price']):,}** ／ 粗利率 **{margin_show*100:.1f}%** {'🟢' if margin_show >= prop['target_margin_rate'] else '🟠'}")
-                tags = []
-                if calc["moq_warnings"]:
-                    tags.append("⚠️MOQ買切")
-                if lt_bad:
-                    tags.append("🔥納期危険")
-                if any(e["evidence_id"] == "EV-10YR-TOILET" for e in calc["matched_evidences"]):
-                    tags.append("🏅10年保存◎")
-                st.caption(" ".join(tags) if tags else "🟢 MOQ・納期クリア")
-                if st.button(f"{'編集中' if is_act else f'{pk}案を開く'}", key=f"sw_{sel_pid}_{pk}", use_container_width=True, type="primary" if is_act else "secondary"):
-                    prop["active_plan_key"] = pk
-                    st.rerun()
+    # お客様ご提案モード（緑帯）なら専用提示画面を表示
+    if not st.session_state["oem3_is_internal"]:
+        _render_client_presentation_view(prop, plan_calcs, pmap, evs)
+        return
 
     ak = prop["active_plan_key"] if prop["active_plan_key"] in prop["plans"] else next(iter(prop["plans"]))
     active_plan = prop["plans"][ak]
     active_calc = plan_calcs[ak]
+    sp = active_calc["schedule_preview"]
 
-    # 左右2ペイン（左58%：構成パズル / 右42%：粗利2指標・納期・ワザ・出力）
-    left, right = st.columns([5.8, 4.2], gap="medium")
+    # =====================================================================
+    # 1枚の白い横長4区画 KPIバー（以前の大好評デザインを完全再現＋新指標統合）
+    # =====================================================================
+    fmode = prop["fixed_fee_mode"]
+    target_m = prop["target_margin_rate"] * 100.0
+    mgn_pct = (active_calc["repeat_margin_rate"] if fmode == "separate" else active_calc["amortized_margin_rate"]) * 100.0
+    mgn_ok = mgn_pct >= target_m
+    mgn_col = "#065f46" if mgn_ok else "#dc2626"
+    prog_w = min(100.0, max(0.0, (mgn_pct / max(1.0, target_m)) * 100.0))
+    lt_col = "#dc2626" if (sp and sp["is_past_due_order"]) else "#065f46"
+    lt_txt = f"🔥 発注超過({sp['order_limit']})" if (sp and sp["is_past_due_order"]) else (f"🟢 発注期限 {sp['order_limit']}（あと{sp['days_until_order_limit']}日）" if sp else "—")
+    cost_sub = (
+        f"固定費 ¥{int(active_calc['setup_cost_total']):,}（初回別途） ／ 送料 ¥{active_calc['delivery_cost_per_set']:.1f}({active_calc['total_cartons']}c/s)"
+        if fmode == "separate"
+        else f"内訳：変動¥{active_calc['var_cost_per_set']:.1f}＋固定按分¥{active_calc['setup_cost_per_set']:.1f} ／ 送料({active_calc['total_cartons']}c/s)"
+    )
+    sell_sub = (
+        f"初回別途 ¥{int(active_plan.get('setup_sell_price') or 0):,} ／ 初回合算粗利 {active_calc['initial_combined_margin_rate']*100:.1f}%"
+        if fmode == "separate"
+        else f"固定費按分込 ／ 目標売価 ¥{int(prop['target_sell_price']):,}"
+    )
 
-    with left:
-        st.markdown(f"#### 🧩 構成パズル（{active_plan['label']}）")
-        sp_c1, sp_c2 = st.columns(2)
-        active_plan["sell_price"] = int(sp_c1.number_input("この案の提案売価(¥/個)", min_value=300, value=int(active_plan["sell_price"]), step=20, key=f"ps_{sel_pid}_{ak}"))
-        if prop["fixed_fee_mode"] == "separate":
-            cur_ss = active_plan.get("setup_sell_price")
-            ss_val = sp_c2.number_input("初回初期費用・請求額(¥)", min_value=0, value=int(cur_ss or 0), step=5000, key=f"pss_{sel_pid}_{ak}")
-            active_plan["setup_sell_price"] = float(ss_val)
-        else:
-            sp_c2.metric("固定費合計（単価按分）", f"¥{int(active_calc['setup_cost_total']):,}", f"¥{active_calc['setup_cost_per_set']:.1f}/個")
+    st.markdown(
+        f"""
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <div class="kpi-lbl">1個 原価（{active_plan['label']}・{prop['target_sets']:,}セット）</div>
+            <div class="kpi-val">¥{active_calc['var_cost_per_set'] if fmode == 'separate' else active_calc['amortized_cost_per_set']:,.1f}</div>
+            <div class="kpi-sub">{cost_sub}</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-lbl">1個 提案売価（税別）</div>
+            <div class="kpi-val">¥{int(active_plan['sell_price']):,}</div>
+            <div class="kpi-sub">{sell_sub}</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-lbl">{'本体(リピート)' if fmode == 'separate' else '按分込'} 粗利率（目標 {target_m:.0f}%）</div>
+            <div class="kpi-val" style="color:{mgn_col};">¥{int(active_calc['repeat_profit_per_set'] if fmode == 'separate' else active_calc['amortized_profit_per_set']):,} <span style="font-size:15px;">({mgn_pct:.1f}%)</span></div>
+            <div style="height:5px;background:#e2e8f0;border-radius:999px;margin-top:4px;overflow:hidden;"><div style="width:{prog_w:.0f}%;height:100%;background:{mgn_col};"></div></div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-lbl">ロット合計採算 ＆ 納期逆算（最長LT {active_calc['max_material_lt_days']}日）</div>
+            <div class="kpi-val" style="font-size:17px;">売上 ¥{int(active_calc['initial_total_sales']):,} <span style="font-size:12px;color:#64748b;">/ 粗利 ¥{int(active_calc['initial_total_profit']):,}</span></div>
+            <div class="kpi-sub" style="color:{lt_col};font-weight:700;">{lt_txt}</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-        # 部材行一覧（差し替え・削除可能）
-        rm_idx = None
-        for i, (raw_ln, det) in enumerate(zip(active_plan["lines"], active_calc["lines"])):
-            with st.container(border=True):
-                rc1, rc2, rc3, rc4 = st.columns([3.3, 1.0, 1.3, 0.6])
-                if raw_ln.get("is_spot"):
-                    rc1.markdown(f"**🆕 [スポット] {det['public_name']}**\n\n社内メモ：{det['internal_memo'] or 'なし'}")
-                else:
-                    rc1.markdown(f"**{det['name']}**\n\n総手配:`{det['total_qty']:,}` / LT:`{det['lead_time_days']}日` / 単価:`¥{det['unit_cost']:g}`")
-                new_q = rc2.number_input("入数", min_value=1, value=int(raw_ln.get("qty_per_set", 1)), step=1, key=f"lq_{sel_pid}_{ak}_{i}", label_visibility="collapsed")
-                raw_ln["qty_per_set"] = int(new_q)
-                rc3.markdown(f"**¥{det['line_cost_per_set']:.1f}**/個")
-                if rc4.button("✕", key=f"lrm_{sel_pid}_{ak}_{i}"):
-                    rm_idx = i
-                if det["moq_alert"]:
-                    st.warning(det["moq_alert"])
-        if rm_idx is not None:
-            active_plan["lines"].pop(rm_idx)
-            st.rerun()
+    # 納期赤帯 / MOQ買切警告（発生時だけ1行でスマート表示）
+    if sp and sp["is_past_due_order"]:
+        st.error(f"🔥 **納期危険**：最長部材『{active_calc['max_material_lt_name']}（LT{active_calc['max_material_lt_days']}日）』の発注リミットが **{sp['order_limit']}（超過）** です！納期調整または短納期仕様（B案：白無地箱＋帯）を推奨します。")
+    if active_calc["moq_warnings"]:
+        st.warning(" ／ ".join(w["message"] for w in active_calc["moq_warnings"]))
 
-        # マスタ部材追加 ＆ スポット部材1行追加（社外表示名/社内メモ分離）
-        a1, a2 = st.columns(2)
-        with a1.popover("➕ マスタ部材を追加", use_container_width=True):
-            act_parts = [p for p in mb["parts"] if p["status"] == "active"]
-            add_pid = st.selectbox("追加する部材", [p["part_id"] for p in act_parts], format_func=lambda x: f"{pmap[x]['name']} (LT{pmap[x]['lead_time_days']}日)")
-            add_qty = st.number_input("1セット入数", min_value=1, value=1, step=1, key="add_m_qty")
-            if st.button("追加する", type="primary", key="btn_add_m"):
-                active_plan["lines"].append({"line_id": f"L-{len(active_plan['lines'])+1}", "is_spot": False, "part_id": add_pid, "qty_per_set": int(add_qty)})
+    # =====================================================================
+    # PCフルワイド 左右2ペイン（左44%：選ぶ・差し替える・ワザ棚 × 右56%：編集カート＆1本レール）
+    # =====================================================================
+    left_col, right_col = st.columns([4.4, 5.6], gap="medium")
+
+    with left_col:
+        # 1) ⚡ 予算×数量→3案自動生成（スリム1行）
+        with st.container(border=True):
+            st.markdown('<div class="pane-title">⚡ 逆算・自動3案ジェネレーター（〇〇円で1,000個 → A/B/C一発作成）</div>', unsafe_allow_html=True)
+            g1, g2, g3, g4 = st.columns([1.7, 0.9, 0.9, 1.3])
+            rec_opts = {r["recipe_id"]: r["name"] for r in mb["base_recipes"]}
+            chosen_rec = g1.selectbox("レシピ", list(rec_opts.keys()), format_func=lambda x: rec_opts[x], label_visibility="collapsed", key=f"rec_{sel_pid}")
+            new_sets = g2.number_input("数量", min_value=50, value=int(prop["target_sets"]), step=100, key=f"qs_{sel_pid}", label_visibility="collapsed", help="製造数量(セット)")
+            new_tsell = g3.number_input("目標¥", min_value=300, value=int(prop["target_sell_price"]), step=50, key=f"qt_{sel_pid}", label_visibility="collapsed", help="目標売価(¥)")
+            prop["target_sets"] = int(new_sets)
+            prop["target_sell_price"] = int(new_tsell)
+            if g4.button("✨ 3案生成", type="primary", use_container_width=True):
+                prop["plans"] = generate_three_bom_plans(chosen_rec, prop["target_sets"], prop["target_sell_price"], prop["target_margin_rate"], mb)
+                prop["active_plan_key"] = "A"
+                _bump_cart_ver()
+                st.toast("A（王道）・B（コスト攻め）・C（品質UP）を一括生成しました！")
                 st.rerun()
 
-        with a2.popover("🆕 スポット部材を1行追加（社外秘ブロック実験OK）", use_container_width=True):
-            st.caption("試しに社外表示名へ『〇〇工場 原価40円』と入れて出力ボタンを押すと、物理ブロックを体感できます！")
-            sp_pub = st.text_input("社外表示名（企画書に出る名前）", placeholder="例：オリジナル防災ステッカー")
-            sp_memo = st.text_input("社内メモ（仕入先・原価メモ／社外非出力）", placeholder="例：〇〇印刷・特値交渉済")
-            sp_c = st.number_input("単価(¥)", min_value=0.0, value=35.0, step=5.0)
-            sp_s = st.number_input("版代等固定費(¥)", min_value=0, value=10000, step=5000)
-            if st.button("スポット行を追加", type="primary", key="btn_add_sp"):
-                if sp_pub.strip():
-                    active_plan["lines"].append(
-                        {
-                            "line_id": f"SP-{len(active_plan['lines'])+1}",
-                            "is_spot": True,
-                            "part_id": "SPOT",
-                            "public_name": sp_pub.strip(),
-                            "internal_memo": sp_memo.strip(),
-                            "qty_per_set": 1,
-                            "unit_cost": float(sp_c),
-                            "setup_cost": float(sp_s),
-                            "lead_time_days": 14,
-                        }
-                    )
+        # 2) 🔁 同区分部材ワンクリック差し替え（1個原価差額プレビュー付！以前のBOM神機能）
+        with st.container(border=True):
+            st.markdown('<div class="pane-title">🔁 同区分部材ワンクリック差し替え（1個原価差額プレビュー）</div>', unsafe_allow_html=True)
+            swappable = []
+            for idx_l, raw_ln in enumerate(active_plan["lines"]):
+                if raw_ln.get("is_spot"):
+                    continue
+                cur_p = pmap.get(raw_ln.get("part_id", ""))
+                if not cur_p or not cur_p.get("alt_group"):
+                    continue
+                alts = [p for p in mb["parts"] if p["status"] == "active" and p.get("alt_group") == cur_p["alt_group"]]
+                if len(alts) > 1:
+                    swappable.append((idx_l, cur_p, alts))
+            for idx_l, cur_p, alts in swappable[:4]:
+                sc1, sc2 = st.columns([1.2, 2.8], vertical_alignment="center")
+                sc1.caption(f"**{cur_p['alt_group'].replace('toilet_', '')}**")
+                alt_ids = [a["part_id"] for a in alts]
+                def _fmt_swap(cid: str, _idx: int = idx_l, _cur: str = cur_p["part_id"]) -> str:
+                    nm = pmap[cid]["name"]
+                    if cid == _cur:
+                        return f"● {nm}（現在）"
+                    d_unit, d_setup = _simulate_part_swap_delta(active_plan, _idx, cid, prop, pmap, evs)
+                    st_str = f" / 固定費{d_setup:+,.0f}円" if d_setup != 0 else ""
+                    return f"{nm}（{d_unit:+.1f}円/個{st_str}）"
+                picked = sc2.selectbox(
+                    "差し替え",
+                    alt_ids,
+                    index=alt_ids.index(cur_p["part_id"]),
+                    format_func=_fmt_swap,
+                    key=f"swp_{sel_pid}_{ak}_{idx_l}_{st.session_state['oem3_cart_ver']}",
+                    label_visibility="collapsed",
+                )
+                if picked != cur_p["part_id"]:
+                    active_plan["lines"][idx_l]["part_id"] = picked
+                    _bump_cart_ver()
                     st.rerun()
 
-    with right:
-        # 1) 見積サマリー（固定費切替＆2指標）
+        # 3) 📦 部材を選ぶ棚（st.form + st.data_editor でチェック中はリランゼロ → 一括追加！）
         with st.container(border=True):
-            st.markdown("#### 📊 採算サマリー（社内専用）")
-            fm = st.radio(
-                "固定費（版代・型代）の扱い",
-                ["separate", "amortized"],
-                index=0 if prop["fixed_fee_mode"] == "separate" else 1,
-                format_func=lambda x: "初回別途請求（リピート安）" if x == "separate" else "単価コミコミ按分",
-                horizontal=True,
-                key=f"fm_{sel_pid}",
-            )
-            if fm != prop["fixed_fee_mode"]:
-                prop["fixed_fee_mode"] = fm
-                st.rerun()
-
-            k1, k2 = st.columns(2)
-            if prop["fixed_fee_mode"] == "separate":
-                k1.metric("本体（リピート）粗利率", f"{active_calc['repeat_margin_rate']*100:.1f}%", f"粗利 ¥{active_calc['repeat_profit_per_set']:.0f}/個")
-                k2.metric("初回合算 粗利率", f"{active_calc['initial_combined_margin_rate']*100:.1f}%", f"総粗利 ¥{int(active_calc['initial_total_profit']):,}")
-            else:
-                k1.metric("按分込み 粗利率", f"{active_calc['amortized_margin_rate']*100:.1f}%", f"原価 ¥{active_calc['amortized_cost_per_set']:.1f}/個")
-                target_cost_lim = prop["target_sell_price"] * (1.0 - prop["target_margin_rate"])
-                gap = target_cost_lim - active_calc["amortized_cost_per_set"]
-                k2.metric("目標原価まで", f"{'+' if gap >= 0 else ''}{gap:.1f}円", "達成 🟢" if gap >= 0 else "オーバー 🟠")
-
-            # 配送条件（案件ヘッダー側）
-            with st.popover(f"🚚 配送条件：{DELIVERY_MODE_LABELS[prop['delivery']['mode']]}（{active_calc['total_cartons']}c/s・¥{active_calc['delivery_cost_per_set']:.1f}/個）", use_container_width=True):
-                dm = st.selectbox("送料方式", list(DELIVERY_MODE_LABELS.keys()), index=list(DELIVERY_MODE_LABELS.keys()).index(prop["delivery"]["mode"]), format_func=lambda x: DELIVERY_MODE_LABELS[x], key=f"dm_{sel_pid}")
-                dr = st.number_input("単価 / チャーター1台料金(¥)", min_value=0.0, value=float(prop["delivery"]["rate"]), step=100.0, key=f"dr_{sel_pid}")
-                prop["delivery"]["mode"] = dm
-                prop["delivery"]["rate"] = float(dr)
-            if active_calc["delivery_warning"]:
-                st.warning(active_calc["delivery_warning"])
-
-        # 2) 納期逆算プレビュー（手遅れ赤帯）
-        sp = active_calc["schedule_preview"]
-        if sp:
-            if sp["is_past_due_order"]:
-                st.error(
-                    f"🔥 **納期危険**：最長部材『{active_calc['max_material_lt_name']}（LT{active_calc['max_material_lt_days']}日）』の発注リミットが **{sp['order_limit']}（超過）** です！納期調整または短納期仕様（B案：白無地箱＋帯）を推奨します。"
-                )
-            else:
-                st.success(
-                    f"🟢 **納期クリア**：最長LT {active_calc['max_material_lt_days']}日 ／ 部材発注リミット **{sp['order_limit']}**（あと{sp['days_until_order_limit']}日）"
-                )
-
-        # 3) 社内ワザ自動レコメンド ＋ 3秒ワザ登録
-        with st.container(border=True):
-            st.markdown("#### 💡 社内ワザ提案（自動レコメンド）")
-            tips = recommend_cost_tips(
-                active_plan["lines"],
-                prop["target_sets"],
-                mb["cost_tips"],
-                prioritize_lt=bool(sp and sp["is_past_due_order"]),
-            )
-            if tips:
-                for t in tips:
-                    st.markdown(f"- **{t['memo']}**（目安 `{t['effective_unit_delta']:+g}円/個`・LT `{t['lead_time_delta_days']:+d}日`）")
-            else:
-                st.caption("現在適用可能な追加ワザはありません。")
-            with st.popover("➕ 今の気付きを3秒ワザ登録（メモ1行だけでOK）", use_container_width=True):
-                tmemo = st.text_input("ワザ本文（必須・1行）", placeholder="例：〇〇生協は取説10pt以上必須")
-                tdelta = st.number_input("1個あたり削減目安(¥・任意)", value=0, step=10)
-                if st.button("ワザ帳へ保存", type="primary"):
-                    if tmemo.strip():
-                        mb["cost_tips"].append(
-                            {
-                                "tip_id": f"TIP-{len(mb['cost_tips'])+10:03d}",
-                                "category": "防災トイレ",
-                                "trigger_part_ids": list(active_calc["used_part_ids"][:1]),
-                                "min_qty": 0,
-                                "unit_cost_delta": int(tdelta),
-                                "setup_fee_delta": 0,
-                                "lead_time_delta_days": 0,
-                                "caution_tags": [],
-                                "memo": tmemo.strip(),
-                                "author": st.session_state["oem3_staff"],
-                                "updated_at": date.today().isoformat(),
-                            }
-                        )
-                        st.toast("ワザ帳へ即保存しました！")
+            th1, th2 = st.columns([2.2, 1.8], vertical_alignment="center")
+            th1.markdown('<div class="pane-title">📦 部材棚（チェックして一括追加）</div>', unsafe_allow_html=True)
+            with th2.popover("🆕 スポット部材1行追加", use_container_width=True):
+                st.caption("社外表示名に『〇〇工場 原価40円』と入れると社外秘ブロックを実験できます！")
+                sp_pub = st.text_input("社外表示名（企画書に出る名前）", placeholder="例：オリジナル防災ステッカー")
+                sp_memo = st.text_input("社内メモ（仕入先・原価／非出力）", placeholder="例：〇〇印刷・特値")
+                sc_a, sc_b = st.columns(2)
+                sp_c = sc_a.number_input("単価(¥)", min_value=0.0, value=35.0, step=5.0)
+                sp_s = sc_b.number_input("固定費(¥)", min_value=0, value=10000, step=5000)
+                if st.button("スポット行を追加", type="primary", use_container_width=True):
+                    if sp_pub.strip():
+                        active_plan["lines"].append({
+                            "line_id": f"SP-{len(active_plan['lines'])+1}", "is_spot": True, "part_id": "SPOT",
+                            "public_name": sp_pub.strip(), "internal_memo": sp_memo.strip(), "qty_per_set": 1,
+                            "unit_cost": float(sp_c), "setup_cost": float(sp_s), "lead_time_days": 14,
+                        })
+                        _bump_cart_ver()
                         st.rerun()
 
-        # 4) 自動連動試験書
+            used_pids = {ln.get("part_id") for ln in active_plan["lines"]}
+            shelf_rows = []
+            for p in mb["parts"]:
+                if p["status"] != "active":
+                    continue
+                u_disp = p["tier_prices"][1]["unit_cost"] if len(p["tier_prices"]) > 1 else p["tier_prices"][0]["unit_cost"]
+                shelf_rows.append({
+                    "選択": False,
+                    "入数": 1,
+                    "部材名": f"{'[入] ' if p['part_id'] in used_pids else ''}{p['name']}",
+                    "単価目安": float(u_disp),
+                    "LT日": int(p["lead_time_days"]),
+                    "part_id": p["part_id"],
+                })
+            with st.form(f"shelf_form_{sel_pid}_{ak}_{st.session_state['oem3_cart_ver']}", border=False):
+                ed_shelf = st.data_editor(
+                    pd.DataFrame(shelf_rows),
+                    hide_index=True,
+                    use_container_width=True,
+                    height=210,
+                    column_order=["選択", "入数", "部材名", "単価目安", "LT日"],
+                    disabled=["部材名", "単価目安", "LT日"],
+                    column_config={
+                        "選択": st.column_config.CheckboxColumn("選", width="small"),
+                        "入数": st.column_config.NumberColumn("入数", min_value=1, step=1, width="small"),
+                        "単価目安": st.column_config.NumberColumn("単価¥", format="¥%.1f", width="small"),
+                        "LT日": st.column_config.NumberColumn("LT", format="%d日", width="small"),
+                    },
+                )
+                if st.form_submit_button("➕ チェックした部材をまとめて追加", use_container_width=True):
+                    sel_df = ed_shelf[ed_shelf["選択"] == True]  # noqa: E712
+                    if not sel_df.empty:
+                        for _, rr in sel_df.iterrows():
+                            active_plan["lines"].append({
+                                "line_id": f"L-{len(active_plan['lines'])+1}", "is_spot": False,
+                                "part_id": str(rr["part_id"]), "qty_per_set": int(rr["入数"]),
+                            })
+                        _bump_cart_ver()
+                        st.rerun()
+
+        # 4) 💡 社内ワザ提案（自動レコメンド）＋ 3秒ワザ登録
         with st.container(border=True):
-            st.markdown("#### 🏅 自動連動試験書（複合条件チェック済）")
-            if active_calc["matched_evidences"]:
-                for ev in active_calc["matched_evidences"]:
-                    tag = "🟢社外OK" if ev["disclosure_level"] == "client_ok" else ("🟡要黒塗り" if ev["disclosure_level"] == "masked_required" else "🔒社内専用(非出力)")
-                    st.markdown(f"- `{tag}` **{ev['title']}** — {ev['public_note']}")
-            else:
-                st.caption("この構成に紐づく試験書はありません（凝固剤A＋高バリア袋で10年保存試験が自動点灯します）。")
+            wh1, wh2 = st.columns([2.2, 1.8], vertical_alignment="center")
+            wh1.markdown('<div class="pane-title">💡 社内ワザ提案（自動レコメンド）</div>', unsafe_allow_html=True)
+            with wh2.popover("➕ 3秒ワザ登録", use_container_width=True):
+                tmemo = st.text_input("ワザ本文（必須・1行）", placeholder="例：〇〇生協は取説10pt以上必須")
+                tdelta = st.number_input("1個削減目安(¥・任意)", value=0, step=10)
+                if st.button("ワザ帳へ保存", type="primary", use_container_width=True):
+                    if tmemo.strip():
+                        mb["cost_tips"].append({
+                            "tip_id": f"TIP-{len(mb['cost_tips'])+10:03d}", "category": "防災トイレ",
+                            "trigger_part_ids": list(active_calc["used_part_ids"][:1]), "min_qty": 0,
+                            "unit_cost_delta": int(tdelta), "setup_fee_delta": 0, "lead_time_delta_days": 0,
+                            "caution_tags": [], "memo": tmemo.strip(), "author": st.session_state["oem3_staff"],
+                            "updated_at": date.today().isoformat(),
+                        })
+                        st.toast("ワザ帳へ保存しました！")
+                        st.rerun()
+            tips = recommend_cost_tips(active_plan["lines"], prop["target_sets"], mb["cost_tips"], prioritize_lt=bool(sp and sp["is_past_due_order"]))
+            for t in tips:
+                st.markdown(f"- **{t['memo']}**（`{t['effective_unit_delta']:+g}円/個`・LT`{t['lead_time_delta_days']:+d}日`）")
 
-        # 5) 社外出力（ホワイトリスト物理遮断）
-        with st.container(border=True):
-            st.markdown("#### 📤 社外向け提案出力（原価・ワザ物理遮断）")
-            try:
-                payload = build_client_payload(prop, plan_calcs, pmap, evs, include_lot_tiers=True)
-                for ew in payload["excluded_evidence_warnings"]:
-                    st.warning(ew)
-                html_out = render_client_a4_html(payload)
-                xlsx_out = render_client_excel_bytes(payload)
-                subj, body = render_client_follow_email(payload)
-                zip_out = render_client_zip_bytes(payload)
-
-                o1, o2 = st.columns(2)
-                o1.download_button("📄 A4企画書HTML", data=html_out.encode("utf-8"), file_name=f"A4企画提案書_{prop['title'][:15]}.html", mime="text/html", use_container_width=True, type="primary")
-                o2.download_button("📊 3案比較Excel", data=xlsx_out, file_name=f"3案比較提案書_{prop['title'][:15]}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-                o3, o4 = st.columns(2)
-                o3.download_button("📦 提出一式ZIP", data=zip_out, file_name=f"提出一式_{prop['title'][:15]}.zip", mime="application/zip", use_container_width=True)
-                with o4.popover("✉️ フォローメール", use_container_width=True):
-                    st.text_input("件名", value=subj)
-                    st.code(body, language="text")
-                with st.expander("👁️ A4企画提案書プレビュー（スマホでは縦1列カード）"):
-                    st.components.v1.html(html_out, height=560, scrolling=True)
-            except ClientLeakError as e:
-                st.error(f"🛑 {e}")
-
-        # 6) 案件アクション＆防災セット登録
-        ac1, ac2, ac3 = st.columns(3)
-        if ac1.button("🚀 受注・進行へ", use_container_width=True):
-            new_sched = calc_reverse_schedule(fin_d, active_calc["max_material_lt_days"], active_calc["labor_lt_days"])
-            proc_list = [
-                {"part_id": d["part_id"], "name": d["name"], "status": "to_order", "eta_date": ""}
-                for d in active_calc["lines"]
-                if d["part_role"] == "component"
-            ]
-            merge_proposal_patch(
-                props,
-                sel_pid,
-                {"status": "in_progress", "schedule": {"final_delivery_date": fin_d.isoformat(), "milestones": new_sched["milestones"], "part_procurement": proc_list}},
-                lane="schedule",
-            )
-            st.toast("受注・進行中へ昇格し、5マイルストーンを自動逆算しました（タブ3で確認）！")
+    with right_col:
+        # 1) 案タブ切替（A/B/C）＋ 新規案 ＋ 価格・固定費・配送ポップオーバー
+        rc1, rc2, rc3 = st.columns([2.6, 1.3, 1.6], vertical_alignment="center")
+        plan_keys = list(prop["plans"].keys())
+        picked_pk = rc1.segmented_control(
+            "案切替",
+            plan_keys,
+            default=ak,
+            format_func=lambda k: f"{'★' if k == prop['active_plan_key'] else ''}{k}案 ¥{int(prop['plans'][k]['sell_price']):,}",
+            label_visibility="collapsed",
+            key=f"pk_seg_{sel_pid}_{st.session_state['oem3_cart_ver']}",
+        )
+        if picked_pk and picked_pk != ak:
+            prop["active_plan_key"] = picked_pk
+            _bump_cart_ver()
             st.rerun()
-        if ac2.button("📦 見送り記録", use_container_width=True):
+
+        with rc2.popover("➕ 新規案", use_container_width=True):
+            if st.button("今の案を複製して別案作成", use_container_width=True):
+                next_k = next((ch for ch in ("A", "B", "C", "D") if ch not in prop["plans"]), f"P{len(prop['plans'])+1}")
+                prop["plans"][next_k] = copy.deepcopy(active_plan)
+                prop["plans"][next_k]["label"] = f"{next_k}：別案（コピー）"
+                prop["active_plan_key"] = next_k
+                _bump_cart_ver()
+                st.rerun()
+
+        with rc3.popover("⚙️ 価格・固定費・配送", use_container_width=True):
+            active_plan["sell_price"] = int(st.number_input("この案の提案売価(¥/個)", min_value=300, value=int(active_plan["sell_price"]), step=20, key=f"ps_{sel_pid}_{ak}"))
+            fm = st.radio(
+                "固定費（版代・型代）の扱い", ["separate", "amortized"],
+                index=0 if prop["fixed_fee_mode"] == "separate" else 1,
+                format_func=lambda x: "初回別途請求（リピート安）" if x == "separate" else "単価コミコミ按分",
+                key=f"fm_{sel_pid}",
+            )
+            prop["fixed_fee_mode"] = fm
+            if fm == "separate":
+                ss_v = st.number_input("初回初期費用・請求額(¥)", min_value=0, value=int(active_plan.get("setup_sell_price") or 0), step=5000, key=f"pss_{sel_pid}_{ak}")
+                active_plan["setup_sell_price"] = float(ss_v)
+            prop["target_margin_rate"] = st.slider("目標粗利率(%)", 20, 55, int(round(prop["target_margin_rate"] * 100)), key=f"tm_{sel_pid}") / 100.0
+            st.divider()
+            dm = st.selectbox("配送・送料方式", list(DELIVERY_MODE_LABELS.keys()), index=list(DELIVERY_MODE_LABELS.keys()).index(prop["delivery"]["mode"]), format_func=lambda x: DELIVERY_MODE_LABELS[x], key=f"dm_{sel_pid}")
+            dr = st.number_input("単価 / チャーター1台料金(¥)", min_value=0.0, value=float(prop["delivery"]["rate"]), step=100.0, key=f"dr_{sel_pid}")
+            prop["delivery"]["mode"] = dm
+            prop["delivery"]["rate"] = float(dr)
+            if st.button("設定を反映", type="primary", use_container_width=True):
+                st.rerun()
+
+        # 2) 構成カート st.data_editor（入数を直接編集・0にすると自動削除！）
+        with st.container(border=True):
+            st.markdown(f'<div class="pane-title">🛒 構成カート：{active_plan["label"]}（入数を直接編集・0で削除）</div>', unsafe_allow_html=True)
+            cart_rows = []
+            for idx_c, (raw_ln, det) in enumerate(zip(active_plan["lines"], active_calc["lines"])):
+                cart_rows.append({
+                    "_idx": idx_c,
+                    "部材名": f"🆕 {det['public_name']}" if raw_ln.get("is_spot") else det["name"],
+                    "入数": int(raw_ln.get("qty_per_set", 1)),
+                    "総手配数": f"{det['total_qty']:,}",
+                    "単価¥": float(det["unit_cost"]),
+                    "1個原価¥": round(float(det["line_cost_per_set"]), 1),
+                    "LT日": int(det["lead_time_days"]),
+                    "注記": det["moq_alert"] or (f"社内:{det['internal_memo']}" if det.get("internal_memo") else ""),
+                })
+            ed_cart = st.data_editor(
+                pd.DataFrame(cart_rows),
+                hide_index=True,
+                use_container_width=True,
+                height=310,
+                column_order=["部材名", "入数", "総手配数", "単価¥", "1個原価¥", "LT日", "注記"],
+                disabled=["部材名", "総手配数", "単価¥", "1個原価¥", "LT日", "注記"],
+                column_config={
+                    "入数": st.column_config.NumberColumn("入数(0=削除)", min_value=0, step=1, width="small"),
+                    "単価¥": st.column_config.NumberColumn("単価", format="¥%.1f", width="small"),
+                    "1個原価¥": st.column_config.NumberColumn("原価/個", format="¥%.1f", width="small"),
+                    "LT日": st.column_config.NumberColumn("LT", format="%d日", width="small"),
+                },
+                key=f"cart_ed_{sel_pid}_{ak}_{st.session_state['oem3_cart_ver']}",
+            )
+            # 変更検知（入数変更または0削除を即反映）
+            changed_cart = False
+            new_lines = []
+            for _, rr in ed_cart.iterrows():
+                orig_idx = int(rr["_idx"])
+                new_q = int(rr["入数"])
+                orig_ln = active_plan["lines"][orig_idx]
+                if new_q <= 0:
+                    changed_cart = True
+                    continue
+                if new_q != int(orig_ln.get("qty_per_set", 1)):
+                    orig_ln["qty_per_set"] = new_q
+                    changed_cart = True
+                new_lines.append(orig_ln)
+            if changed_cart:
+                active_plan["lines"] = new_lines
+                _bump_cart_ver()
+                st.rerun()
+
+            # 連動試験書バッジ（1行コンパクト）
+            ev_badges = []
+            for ev in active_calc["matched_evidences"]:
+                t_ico = "🟢" if ev["disclosure_level"] == "client_ok" else ("🟡要黒塗" if ev["disclosure_level"] == "masked_required" else "🔒社内専用")
+                ev_badges.append(f"`{t_ico} {ev['title']}`")
+            st.markdown("**🏅 連動試験書**：" + (" ".join(ev_badges) if ev_badges else "なし（凝固剤A＋高バリア袋で10年保存試験が自動点灯）"))
+
+        # 3) 1行仕上げバー（★おすすめ選定ポイント）
+        f_c1, f_c2 = st.columns([1.2, 3.8], vertical_alignment="center")
+        f_c1.markdown("**★ 選定ポイント**")
+        active_plan["recommend_reason"] = f_c2.text_input(
+            "お客様向け選定ポイント",
+            value=str(active_plan.get("recommend_reason", "")),
+            key=f"rr_{sel_pid}_{ak}",
+            label_visibility="collapsed",
+            placeholder="お客様へ伝える一言（企画書＆メールへ自動連動）",
+        )
+
+        # 4) 1本レール下部バー（保存・昇格・見送り・セット登録 → お客様ご提案画面へ →）
+        b1, b2, b3, b4 = st.columns([1.15, 1.0, 1.15, 1.7])
+        if b1.button("🚀 受注・進行へ", use_container_width=True):
+            new_sched = calc_reverse_schedule(def_d, active_calc["max_material_lt_days"], active_calc["labor_lt_days"])
+            proc_list = [{"part_id": d["part_id"], "name": d["name"], "status": "to_order", "eta_date": ""} for d in active_calc["lines"] if d["part_role"] == "component"]
+            merge_proposal_patch(props, sel_pid, {"status": "in_progress", "schedule": {"final_delivery_date": def_d.isoformat(), "milestones": new_sched["milestones"], "part_procurement": proc_list}}, lane="schedule")
+            st.toast("受注・進行中へ昇格しました（『締切ボード』で確認できます！）")
+            st.rerun()
+        if b2.button("📦 見送り", use_container_width=True):
             st.session_state["oem3_lost_dialog_pid"] = sel_pid
             st.rerun()
-        if ac3.button("🎒 セット品登録", use_container_width=True):
+        if b3.button("🎒 セット品登録", use_container_width=True):
             new_item = {
                 "catalog_item_id": f"BOMITEM-{len(mb['bom_set_catalog'])+1:03d}",
                 "name": f"自作：{prop['title']}（{active_plan['label']}）",
-                "source_proposal_id": sel_pid,
-                "source_plan_key": ak,
-                "base_lot_sets": prop["target_sets"],
-                "unit_cost_at_base_lot": active_calc["var_cost_per_set"],
-                "setup_cost": active_calc["setup_cost_total"],
-                "lead_time_days": active_calc["max_material_lt_days"],
+                "source_proposal_id": sel_pid, "source_plan_key": ak,
+                "base_lot_sets": prop["target_sets"], "unit_cost_at_base_lot": active_calc["var_cost_per_set"],
+                "setup_cost": active_calc["setup_cost_total"], "lead_time_days": active_calc["max_material_lt_days"],
                 "evidence_ids": [e["evidence_id"] for e in active_calc["matched_evidences"]],
                 "updated_at": date.today().isoformat(),
             }
             mb["bom_set_catalog"].append(new_item)
             st.toast(f"『{new_item['name']}』を防災セット用アイテムへ登録しました！")
+        if b4.button("👁️ お客様ご提案画面へ →", type="primary", use_container_width=True):
+            st.session_state["oem3_is_internal"] = False
+            st.rerun()
 
 
-def _render_set_puzzle_submode(mb: dict[str, Any]) -> None:
-    st.markdown("#### 🎒 防災セット組みパズル（自作BOM品1クリック投入＆基準ロット割れ警告デモ）")
-    lots = st.number_input("防災セット受注数量", min_value=50, value=int(st.session_state["oem3_set_lots"]), step=100)
-    st.session_state["oem3_set_lots"] = int(lots)
+def _render_set_cockpit() -> None:
+    """🎒 防災セット組みパズル（PCフルワイド 4区画KPI＋左棚テーブル×右カート直接編集＋BOM基準ロット割れ警告）。"""
+    mb = st.session_state["oem3_master"]
+    cart = st.session_state["oem3_set_cart"]
+    lots = int(st.session_state["oem3_set_lots"])
+    t_mgn = int(st.session_state["oem3_set_target_margin"])
+    extra_c = int(st.session_state["oem3_set_pack_cost"]) + int(st.session_state["oem3_set_labor_cost"]) + int(st.session_state["oem3_set_ship_cost"])
 
-    c_l, c_r = st.columns([1.2, 1.3])
-    with c_l:
-        st.markdown("**🧪 自作BOM品（タブ1で登録したオリジナルトイレ等）**")
-        for bi in mb["bom_set_catalog"]:
-            with st.container(border=True):
-                st.markdown(f"**{bi['name']}**\n\n基準ロット:`{bi['base_lot_sets']:,}個` / 基準原価:`¥{bi['unit_cost_at_base_lot']:.1f}`")
-                if st.button("➕ セットへ投入", key=f"put_{bi['catalog_item_id']}", type="primary"):
-                    st.session_state["oem3_set_cart"].append(
-                        {
-                            "sku": bi["catalog_item_id"],
-                            "name": bi["name"],
-                            "cost": float(bi["unit_cost_at_base_lot"]),
-                            "sell": round(float(bi["unit_cost_at_base_lot"]) / 0.62, -1),
-                            "qty": 1,
-                            "is_bom": True,
-                            "base_lot": int(bi["base_lot_sets"]),
-                        }
-                    )
+    item_cost = sum(x["cost"] * x["qty"] for x in cart)
+    tot_cost = item_cost + extra_c
+    tot_sell = sum(x["sell"] * x["qty"] for x in cart)
+    profit = tot_sell - tot_cost
+    margin = (profit / tot_sell * 100.0) if tot_sell else 0.0
+    m_col = "#065f46" if margin >= t_mgn else "#dc2626"
+
+    st.markdown(
+        f"""
+        <div class="kpi-strip">
+          <div class="kpi-cell"><div class="kpi-lbl">1セット 原価合計（諸掛¥{extra_c}込）</div><div class="kpi-val">¥{int(tot_cost):,}</div><div class="kpi-sub">商品原価 ¥{int(item_cost):,} ／ 登録品目 {len(cart)}点</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">1セット ご提供単価（税別）</div><div class="kpi-val">¥{int(tot_sell):,}</div><div class="kpi-sub">希望数量 {lots:,}セット</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">1セット 粗利 ／ 粗利率（目標 {t_mgn}%）</div><div class="kpi-val" style="color:{m_col};">¥{int(profit):,} <span style="font-size:15px;">({margin:.1f}%)</span></div><div class="kpi-sub">{'目標粗利クリア 🟢' if margin >= t_mgn else '目標未達 🟠'}</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">案件合計（{lots:,}セット）</div><div class="kpi-val" style="font-size:17px;">売上 ¥{int(tot_sell*lots):,}</div><div class="kpi-sub">合計粗利 ¥{int(profit*lots):,}</div></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    left, right = st.columns([4.4, 5.6], gap="medium")
+    with left:
+        with st.container(border=True):
+            st.markdown('<div class="pane-title">🧪 自作BOM品（部材BOMで作ったオリジナル品を1クリック投入）</div>', unsafe_allow_html=True)
+            for bi in mb["bom_set_catalog"]:
+                bc1, bc2 = st.columns([3.0, 1.2], vertical_alignment="center")
+                bc1.markdown(f"**{bi['name']}**\n\n基準ロット:`{bi['base_lot_sets']:,}個` ／ 基準原価:`¥{bi['unit_cost_at_base_lot']:.1f}`")
+                if bc2.button("➕ 投入", key=f"put_{bi['catalog_item_id']}", type="primary", use_container_width=True):
+                    cart.append({"sku": bi["catalog_item_id"], "name": bi["name"], "cost": float(bi["unit_cost_at_base_lot"]), "sell": round(float(bi["unit_cost_at_base_lot"]) / 0.62, -1), "qty": 1, "is_bom": True, "base_lot": int(bi["base_lot_sets"]), "cat": "🚽 自作BOM"})
+                    _bump_cart_ver()
                     st.rerun()
-        st.markdown("**📦 自社定番商品（ダミー）**")
-        for si in SET_STANDARD_ITEMS:
-            if st.button(f"➕ {si['cat']} {si['name']}（原価¥{si['cost']}）", key=f"std_{si['sku']}", use_container_width=True):
-                st.session_state["oem3_set_cart"].append({**si, "qty": 1, "is_bom": False, "base_lot": 0})
+
+        with st.container(border=True):
+            st.markdown('<div class="pane-title">📦 自社定番商品棚（チェックして一括追加）</div>', unsafe_allow_html=True)
+            rows = [{"選択": False, "個数": 1, "区分": s["cat"], "商品名": s["name"], "原価¥": s["cost"], "売価¥": s["sell"], "在庫": s["stock"], "sku": s["sku"]} for s in SET_STANDARD_ITEMS]
+            with st.form(f"set_shelf_{st.session_state['oem3_cart_ver']}", border=False):
+                ed_s = st.data_editor(
+                    pd.DataFrame(rows), hide_index=True, use_container_width=True, height=230,
+                    column_order=["選択", "個数", "区分", "商品名", "原価¥", "在庫"],
+                    disabled=["区分", "商品名", "原価¥", "在庫"],
+                )
+                if st.form_submit_button("➕ チェックした商品をまとめて追加", use_container_width=True):
+                    for _, rr in ed_s[ed_s["選択"] == True].iterrows():  # noqa: E712
+                        src = next(s for s in SET_STANDARD_ITEMS if s["sku"] == rr["sku"])
+                        cart.append({**src, "qty": int(rr["個数"]), "is_bom": False, "base_lot": 0})
+                    _bump_cart_ver()
+                    st.rerun()
+
+    with right:
+        with st.container(border=True):
+            sc1, sc2 = st.columns([2.6, 1.4], vertical_alignment="center")
+            sc1.markdown('<div class="pane-title">🛒 作成中の防災セット（個数0で自動削除）</div>', unsafe_allow_html=True)
+            with sc2.popover("⚙️ 数量・包材・工賃", use_container_width=True):
+                st.session_state["oem3_set_lots"] = int(st.number_input("受注セット数", min_value=50, value=lots, step=100))
+                st.session_state["oem3_set_pack_cost"] = int(st.number_input("包材費(¥)", min_value=0, value=int(st.session_state["oem3_set_pack_cost"]), step=20))
+                st.session_state["oem3_set_labor_cost"] = int(st.number_input("セット工賃(¥)", min_value=0, value=int(st.session_state["oem3_set_labor_cost"]), step=10))
+                st.session_state["oem3_set_ship_cost"] = int(st.number_input("送料目安(¥)", min_value=0, value=int(st.session_state["oem3_set_ship_cost"]), step=10))
+                if st.button("反映", type="primary", use_container_width=True):
+                    st.rerun()
+
+            c_rows = [{"_i": i, "区分": x.get("cat", ""), "商品名": x["name"], "個数": int(x["qty"]), "原価¥": float(x["cost"]), "売価¥": float(x["sell"])} for i, x in enumerate(cart)]
+            ed_sc = st.data_editor(
+                pd.DataFrame(c_rows), hide_index=True, use_container_width=True, height=280,
+                column_order=["区分", "商品名", "個数", "原価¥", "売価¥"],
+                disabled=["区分", "商品名", "原価¥"],
+                key=f"set_cart_ed_{st.session_state['oem3_cart_ver']}",
+            )
+            upd = []
+            ch = False
+            for _, rr in ed_sc.iterrows():
+                orig = cart[int(rr["_i"])]
+                nq = int(rr["個数"])
+                ns = float(rr["売価¥"])
+                if nq <= 0:
+                    ch = True
+                    continue
+                if nq != int(orig["qty"]) or ns != float(orig["sell"]):
+                    orig["qty"] = nq
+                    orig["sell"] = ns
+                    ch = True
+                upd.append(orig)
+            if ch:
+                st.session_state["oem3_set_cart"] = upd
+                _bump_cart_ver()
                 st.rerun()
 
-    with c_r:
-        st.markdown("**🛒 作成中の防災セット**")
-        tot_cost = sum(x["cost"] * x["qty"] for x in st.session_state["oem3_set_cart"])
-        tot_sell = sum(x["sell"] * x["qty"] for x in st.session_state["oem3_set_cart"])
-        margin = (tot_sell - tot_cost) / tot_sell * 100 if tot_sell else 0.0
-        k1, k2, k3 = st.columns(3)
-        k1.metric("セット売価目安", f"¥{int(tot_sell):,}")
-        k2.metric("セット原価計", f"¥{int(tot_cost):,}")
-        k3.metric("粗利率", f"{margin:.1f}%")
-
-        for idx, it in enumerate(st.session_state["oem3_set_cart"]):
-            with st.container(border=True):
-                st.markdown(f"**{it['name']}** — 原価 ¥{it['cost']:.1f} × {it['qty']}")
-                if it["is_bom"] and lots < it["base_lot"] * 0.5:
-                    st.warning(f"⚠️ BOM基準ロット（{it['base_lot']:,}個）の半分未満（現在{lots:,}セット）：単価再確認が必要です！")
+            for it in cart:
+                if it.get("is_bom") and lots < it.get("base_lot", 0) * 0.5:
+                    st.warning(f"⚠️ 『{it['name']}』はBOM基準ロット（{it['base_lot']:,}個）の半分未満（現在{lots:,}セット）：単価再確認が必要です！")
 
 
-def _render_tab2_history() -> None:
-    st.markdown("### 🔎 過去案・勝ちレシピ発掘（当時原価 vs 最新部材単価 自動再計算）")
+def _render_history_workspace() -> None:
     mb = st.session_state["oem3_master"]
     pmap = _parts_index(mb)
     props = st.session_state["oem3_proposals"]
 
-    f1, f2, f3 = st.columns([2.2, 1.5, 2.3])
+    cnt_all = len(props)
+    cnt_won = sum(1 for p in props.values() if p["status"] in ("completed", "in_progress"))
+    cnt_sub = sum(1 for p in props.values() if p["status"] == "submission_due")
+    cnt_lost = sum(1 for p in props.values() if p["status"] == "lost")
+    st.markdown(
+        f"""
+        <div class="kpi-strip">
+          <div class="kpi-cell"><div class="kpi-lbl">登録・過去提案（総数）</div><div class="kpi-val">{cnt_all} 件</div><div class="kpi-sub">当時の確定スナップショット保存済</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">成約・受注進行中</div><div class="kpi-val" style="color:#065f46;">{cnt_won} 件</div><div class="kpi-sub">勝ちレシピを1クリックで最新単価流用</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">⭐ 提出締切あり商談</div><div class="kpi-val" style="color:#1d4ed8;">{cnt_sub} 件</div><div class="kpi-sub">締切ボードと自動連動</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">📦 見送り（リベンジ候補）</div><div class="kpi-val" style="color:#b45309;">{cnt_lost} 件</div><div class="kpi-sub">価格NG・納期NG等の理由チップから発掘</div></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    f1, f2, f3 = st.columns([2.2, 1.3, 2.5])
     kw = f1.text_input("キーワード検索", placeholder="例：トイレ / 自治体 / 白無地 / 生協")
     st_f = f2.selectbox("ステータス", ["すべて", "completed", "lost", "submission_due", "in_progress"], format_func=lambda x: "すべて" if x == "すべて" else STATUS_LABELS[x])
     lost_f = f3.pills("見送り理由で絞り込み", LOST_REASON_OPTIONS, selection_mode="multi")
@@ -2474,12 +2701,9 @@ def _render_tab2_history() -> None:
         diff_badge = f"📈 +{diff:.1f}円" if diff > 0 else (f"📉 {diff:.1f}円" if diff < 0 else "±0円")
 
         with st.container(border=True):
-            c1, c2 = st.columns([3.5, 1.5])
+            c1, c2 = st.columns([4.0, 1.4], vertical_alignment="center")
             c1.markdown(
-                f"**{STATUS_LABELS.get(prop['status'], '')} {prop['customer_name']}｜{prop['title']}** (`{pid}`)\n\n"
-                f"数量：`{prop['target_sets']:,}個` ／ 当時売価：`¥{prop['target_sell_price']:,}` ／ 担当：{prop['staff']}"
-            )
-            c1.markdown(
+                f"**{STATUS_LABELS.get(prop['status'], '')} {prop['customer_name']}｜{prop['title']}** (`{pid}`) — 数量 `{prop['target_sets']:,}個` ／ 当時売価 `¥{prop['target_sell_price']:,}` ／ 担当:{prop['staff']}\n\n"
                 f"当時の部材原価：**¥{recalc['orig_cost_per_set']:.1f}** → 最新単価再計算：**¥{recalc['latest_cost_per_set']:.1f}**（**{diff_badge}**）"
             )
             for b in recalc["badges"]:
@@ -2487,7 +2711,7 @@ def _render_tab2_history() -> None:
             if prop.get("lost_reasons"):
                 c1.warning(f"見送り理由：{', '.join(prop['lost_reasons'])} ／ メモ：{prop.get('lost_memo', '')}")
 
-            if c2.button("📋 最新単価でタブ1へ流用", key=f"clone_{pid}", type="primary", use_container_width=True):
+            if c2.button("📋 最新単価で流用して開く", key=f"clone_{pid}", type="primary", use_container_width=True):
                 new_id = f"OEM-{datetime.now().strftime('%Y%m')}-{len(props)+1:03d}"
                 cloned = copy.deepcopy(prop)
                 cloned["proposal_id"] = new_id
@@ -2495,7 +2719,6 @@ def _render_tab2_history() -> None:
                 cloned["title"] = f"【流用】{prop['title']}"
                 cloned["lost_reasons"] = []
                 cloned["lost_memo"] = ""
-                # 廃盤部材があれば後継品へ自動差し替え
                 for pl in cloned["plans"].values():
                     for ln in pl["lines"]:
                         old_p = pmap.get(ln.get("part_id", ""))
@@ -2503,166 +2726,291 @@ def _render_tab2_history() -> None:
                             ln["part_id"] = old_p["replaced_by_part_id"]
                 props[new_id] = cloned
                 st.session_state["oem3_active_prop_id"] = new_id
-                st.toast(f"最新単価・後継部材へ更新して新規案件 `{new_id}` としてタブ1へコピーしました！")
+                st.session_state["oem3_workspace"] = "parts"
+                st.session_state["oem3_is_internal"] = True
+                _bump_cart_ver()
+                st.toast(f"最新単価・後継部材で新規案件 `{new_id}` を作成し、編集画面を開きました！")
                 st.rerun()
 
 
-def _render_tab3_schedule() -> None:
-    st.markdown("### 🚨 進行案件・危険締切ボード（2層管理＆3色手配信号機）")
+def _render_schedule_workspace() -> None:
     props = st.session_state["oem3_proposals"]
     board = build_schedule_board(props)
 
-    with st.expander("📋 朝チャット用リマインド文（1クリックコピー）", expanded=False):
-        st.code(build_morning_chat_reminder(board), language="text")
-
-    # ①層：提出締切あり商談
-    st.markdown(f"#### ⭐ ① 提出締切あり商談（{len(board['submission_active'])}件）")
-    if not board["submission_active"]:
-        st.caption("現在、提出待ちの商談はありません。")
-    for item in board["submission_active"]:
-        pid = item["proposal_id"]
-        color = "#dc2626" if item["days_left"] <= 0 else ("#ea580c" if item["days_left"] <= 3 else "#0f766e")
-        with st.container(border=True):
-            st.markdown(
-                f"<div style='border-left:5px solid {color}; padding-left:10px;'>"
-                f"<strong>{item['due_date']}（あと{item['days_left']}日）</strong>｜{html.escape(item['customer_name'])}『{html.escape(item['title'])}』<br/>"
-                f"<span style='color:#475569;font-size:13px;'>提出物：{html.escape(item['note'])}（担当：{html.escape(item['staff'])}）</span></div>",
-                unsafe_allow_html=True,
-            )
-            b1, b2, b3 = st.columns(3)
-            if b1.button("✅ 提出済", key=f"subdone_{pid}", use_container_width=True):
-                props[pid]["submission_due"]["done"] = True
-                st.rerun()
-            if b2.button("🚀 受注へ昇格", key=f"subwin_{pid}", type="primary", use_container_width=True):
-                sched = calc_reverse_schedule(date.today() + timedelta(days=30), 14, 7)
-                merge_proposal_patch(props, pid, {"status": "in_progress", "schedule": {"final_delivery_date": sched["final_delivery_date"], "milestones": sched["milestones"], "part_procurement": []}}, lane="schedule")
-                st.rerun()
-            if b3.button("📦 見送り", key=f"sublost_{pid}", use_container_width=True):
-                st.session_state["oem3_lost_dialog_pid"] = pid
-                st.rerun()
-
-    if board["submission_zombie"]:
-        with st.expander(f"💤 要結果確認：提出日から7日以上超過して自動退避中（{len(board['submission_zombie'])}件）"):
-            for z in board["submission_zombie"]:
-                st.markdown(f"- **{z['due_date']}**｜{z['customer_name']}『{z['title']}』：{z['note']}")
-                if st.button("📦 見送り理由を記録して整理", key=f"zlost_{z['proposal_id']}"):
-                    st.session_state["oem3_lost_dialog_pid"] = z["proposal_id"]
-                    st.rerun()
-
-    # ②層：受注・進行中案件（マイルストーン＋1行追記＋先方催促＋3色手配信号機）
-    st.markdown("#### 🚀 ② 受注・進行中案件（いつまでに何が必要 ＋ 部材手配信号機）")
-    in_prog_props = [p for p in props.values() if p["status"] == "in_progress"]
-    if not in_prog_props:
-        st.caption("現在、受注進行中の案件はありません。")
-
-    for prop in in_prog_props:
-        pid = prop["proposal_id"]
-        with st.container(border=True):
-            st.markdown(f"**🚀 {prop['customer_name']}｜{prop['title']}**（{prop['target_sets']:,}セット ／ 納品日：**{prop['schedule'].get('final_delivery_date', '未定')}**）")
-            st.caption("各工程のボール持ち（自社 ⇄ 先方）を1タップ切替。先方ボール行は赤警告の代わりに『📩 催促メール文コピー』になります。")
-            for ms in prop["schedule"].get("milestones", []):
-                mc1, mc2, mc3, mc4 = st.columns([0.5, 2.7, 1.2, 1.6])
-                done_v = mc1.checkbox("完", value=bool(ms["done"]), key=f"msd_{pid}_{ms['ms_id']}", label_visibility="collapsed")
-                ms["done"] = done_v
-                due_d = date.fromisoformat(ms["due_date"])
-                dl = (due_d - date.today()).days
-                if done_v:
-                    mc2.markdown(f"~~{ms['due_date']}｜{ms['name']}~~ ✅")
-                elif ms["ball"] == "client":
-                    mc2.markdown(f"📩 **【先方ボール】{ms['due_date']}｜{ms['name']}**")
-                else:
-                    mk = "🔴" if dl <= 0 else ("🟠" if dl <= 3 else "🟢")
-                    mc2.markdown(f"{mk} **{ms['due_date']}（あと{dl}日）｜{ms['name']}**")
-
-                ball_lbl = "先方ボール ⇄" if ms["ball"] == "client" else "自社ボール ⇄"
-                if mc3.button(ball_lbl, key=f"msb_{pid}_{ms['ms_id']}", use_container_width=True):
-                    ms["ball"] = "self" if ms["ball"] == "client" else "client"
-                    st.rerun()
-                if ms["ball"] == "client" and not done_v:
-                    with mc4.popover("📩 催促メール", use_container_width=True):
-                        st.code(build_client_nudge_email(prop["customer_name"], prop["title"], ms["name"], ms["due_date"], prop["staff"]), language="text")
-
-            # 1行自由追記
-            ac1, ac2, ac3 = st.columns([2.5, 1.3, 1.0])
-            new_ms_name = ac1.text_input("必要事項を1行追加", placeholder="例：JANコード新規取得／名入れロゴ受領", key=f"nms_{pid}", label_visibility="collapsed")
-            new_ms_date = ac2.date_input("期限日", value=date.today() + timedelta(days=5), key=f"nmsd_{pid}", label_visibility="collapsed")
-            if ac3.button("＋ 期限追加", key=f"addms_{pid}", use_container_width=True):
-                if new_ms_name.strip():
-                    prop["schedule"]["milestones"].append(
-                        {"ms_id": f"MS-C{len(prop['schedule']['milestones'])+1}", "name": new_ms_name.strip(), "due_date": new_ms_date.isoformat(), "ball": "self", "done": False, "custom": True}
-                    )
-                    st.rerun()
-
-            # 部材3色手配信号機
-            if prop["schedule"].get("part_procurement"):
-                st.markdown("**📦 部材手配信号機（実在庫台帳の代わりに3状態だけ管理）**")
-                pcols = st.columns(min(3, len(prop["schedule"]["part_procurement"])))
-                for idx, pr in enumerate(prop["schedule"]["part_procurement"]):
-                    with pcols[idx % len(pcols)]:
-                        cur_st = pr["status"]
-                        nxt_map = {"to_order": "ordered", "ordered": "secured", "secured": "to_order"}
-                        if st.button(f"{PROCUREMENT_LABELS[cur_st]}\n{pr['name']}", key=f"proc_{pid}_{idx}", use_container_width=True):
-                            pr["status"] = nxt_map[cur_st]
-                            st.rerun()
-
-
-def main() -> None:
-    st.set_page_config(page_title="OEM防災セット＆部材BOMパズル v3（ダミー試作）", page_icon="🧩", layout="wide")
-    _init_state()
-
     st.markdown(
-        """
-        <style>
-        .stApp { background-color: #f8fafc; }
-        .block-container, [data-testid="stMainBlockContainer"] {
-            max-width: 1440px;
-            padding-top: 3.6rem !important;
-            padding-bottom: 3rem;
-        }
-        input, select, textarea { font-size: 16px !important; }
-        .v3-bar {
-            background: #ffffff;
-            border-top: 4px solid #0f766e;
-            border-radius: 10px;
-            padding: 12px 18px;
-            margin-bottom: 12px;
-            box-shadow: 0 1px 6px rgba(15,23,42,.06);
-        }
-        </style>
+        f"""
+        <div class="kpi-strip">
+          <div class="kpi-cell"><div class="kpi-lbl">⭐ 提出締切あり商談</div><div class="kpi-val" style="color:#ea580c;">{len(board['submission_active'])} 件</div><div class="kpi-sub">見積中のノイズを除外</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">🚀 進行中タスク（未完了）</div><div class="kpi-val" style="color:#0f172a;">{len(board['in_progress'])} 件</div><div class="kpi-sub">5マイルストーン＋1行自由追記</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">📩 先方ボール（催促対象）</div><div class="kpi-val" style="color:#1d4ed8;">{sum(1 for x in board['in_progress'] if x['ball']=='client')} 件</div><div class="kpi-sub">赤警告の代わりに催促メールコピー</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">💤 7日超過 自動退避</div><div class="kpi-val" style="color:#64748b;">{len(board['submission_zombie'])} 件</div><div class="kpi-sub">ゾンビ商談を自動隔離して視界を清潔維持</div></div>
+        </div>
         """,
         unsafe_allow_html=True,
     )
 
-    h1, h2, h3 = st.columns([3.8, 1.1, 1.3])
-    h1.markdown('<div class="v3-bar"><strong style="font-size:19px;">🧩 OEM防災セット＆部材BOMパズル v3</strong> <span style="color:#0f766e;font-size:12px;font-weight:700;">5回壁打ち確定版・ダミー試作</span></div>', unsafe_allow_html=True)
-    st.session_state["oem3_staff"] = h2.selectbox("担当", ["水原", "佐藤", "高橋"], index=["水原", "佐藤", "高橋"].index(st.session_state["oem3_staff"]), label_visibility="collapsed")
-    if h3.button("⚙️ マスタ・試験DB", use_container_width=True, type="primary" if st.session_state["oem3_show_master"] else "secondary"):
-        st.session_state["oem3_show_master"] = not st.session_state["oem3_show_master"]
-        st.rerun()
+    with st.expander("📋 朝チャット用リマインド文（1クリックコピー）", expanded=False):
+        st.code(build_morning_chat_reminder(board), language="text")
+
+    col_sub, col_prog = st.columns([4.2, 5.8], gap="medium")
+    with col_sub:
+        st.markdown(f"#### ⭐ ① 提出締切あり商談（{len(board['submission_active'])}件）")
+        for item in board["submission_active"]:
+            pid = item["proposal_id"]
+            color = "#dc2626" if item["days_left"] <= 0 else ("#ea580c" if item["days_left"] <= 3 else "#0f766e")
+            with st.container(border=True):
+                st.markdown(
+                    f"<div style='border-left:5px solid {color}; padding-left:10px;'>"
+                    f"<strong>{item['due_date']}（あと{item['days_left']}日）</strong>｜{html.escape(item['customer_name'])}『{html.escape(item['title'])}』<br/>"
+                    f"<span style='color:#475569;font-size:13px;'>提出物：{html.escape(item['note'])}（担当:{html.escape(item['staff'])}）</span></div>",
+                    unsafe_allow_html=True,
+                )
+                b1, b2, b3 = st.columns(3)
+                if b1.button("✅ 提出済", key=f"subdone_{pid}", use_container_width=True):
+                    props[pid]["submission_due"]["done"] = True
+                    st.rerun()
+                if b2.button("🚀 受注昇格", key=f"subwin_{pid}", type="primary", use_container_width=True):
+                    sched = calc_reverse_schedule(date.today() + timedelta(days=30), 14, 7)
+                    merge_proposal_patch(props, pid, {"status": "in_progress", "schedule": {"final_delivery_date": sched["final_delivery_date"], "milestones": sched["milestones"], "part_procurement": []}}, lane="schedule")
+                    st.rerun()
+                if b3.button("📦 見送り", key=f"sublost_{pid}", use_container_width=True):
+                    st.session_state["oem3_lost_dialog_pid"] = pid
+                    st.rerun()
+
+        if board["submission_zombie"]:
+            with st.expander(f"💤 要結果確認：7日超過退避中（{len(board['submission_zombie'])}件）"):
+                for z in board["submission_zombie"]:
+                    st.markdown(f"- **{z['due_date']}**｜{z['customer_name']}『{z['title']}』")
+                    if st.button("📦 見送り記録で整理", key=f"zlost_{z['proposal_id']}"):
+                        st.session_state["oem3_lost_dialog_pid"] = z["proposal_id"]
+                        st.rerun()
+
+    with col_prog:
+        st.markdown("#### 🚀 ② 受注・進行中案件（いつまでに何が必要 ＋ 3色手配信号機）")
+        for prop in [p for p in props.values() if p["status"] == "in_progress"]:
+            pid = prop["proposal_id"]
+            with st.container(border=True):
+                st.markdown(f"**🚀 {prop['customer_name']}｜{prop['title']}**（{prop['target_sets']:,}セット ／ 納品日：**{prop['schedule'].get('final_delivery_date', '未定')}**）")
+                for ms in prop["schedule"].get("milestones", []):
+                    mc1, mc2, mc3, mc4 = st.columns([0.4, 2.8, 1.15, 1.45], vertical_alignment="center")
+                    done_v = mc1.checkbox("完", value=bool(ms["done"]), key=f"msd_{pid}_{ms['ms_id']}", label_visibility="collapsed")
+                    ms["done"] = done_v
+                    dl = (date.fromisoformat(ms["due_date"]) - date.today()).days
+                    if done_v:
+                        mc2.markdown(f"~~{ms['due_date']}｜{ms['name']}~~ ✅")
+                    elif ms["ball"] == "client":
+                        mc2.markdown(f"📩 **【先方】{ms['due_date']}｜{ms['name']}**")
+                    else:
+                        mk = "🔴" if dl <= 0 else ("🟠" if dl <= 3 else "🟢")
+                        mc2.markdown(f"{mk} **{ms['due_date']}（あと{dl}日）｜{ms['name']}**")
+                    if mc3.button("先方 ⇄" if ms["ball"] == "client" else "自社 ⇄", key=f"msb_{pid}_{ms['ms_id']}", use_container_width=True):
+                        ms["ball"] = "self" if ms["ball"] == "client" else "client"
+                        st.rerun()
+                    if ms["ball"] == "client" and not done_v:
+                        with mc4.popover("📩 催促メール", use_container_width=True):
+                            st.code(build_client_nudge_email(prop["customer_name"], prop["title"], ms["name"], ms["due_date"], prop["staff"]), language="text")
+
+                ac1, ac2, ac3 = st.columns([2.6, 1.3, 1.1])
+                new_ms_name = ac1.text_input("必要事項を追加", placeholder="例：JANコード取得／ロゴデータ受領", key=f"nms_{pid}", label_visibility="collapsed")
+                new_ms_date = ac2.date_input("期限", value=date.today() + timedelta(days=5), key=f"nmsd_{pid}", label_visibility="collapsed")
+                if ac3.button("＋ 期限追加", key=f"addms_{pid}", use_container_width=True):
+                    if new_ms_name.strip():
+                        prop["schedule"]["milestones"].append({"ms_id": f"MS-C{len(prop['schedule']['milestones'])+1}", "name": new_ms_name.strip(), "due_date": new_ms_date.isoformat(), "ball": "self", "done": False, "custom": True})
+                        st.rerun()
+
+                if prop["schedule"].get("part_procurement"):
+                    st.markdown("**📦 部材手配信号機（クリックで 🟡要手配 → 🔵発注済 → 🟢確保済）**")
+                    pcols = st.columns(min(3, len(prop["schedule"]["part_procurement"])))
+                    for idx, pr in enumerate(prop["schedule"]["part_procurement"]):
+                        with pcols[idx % len(pcols)]:
+                            nxt = {"to_order": "ordered", "ordered": "secured", "secured": "to_order"}[pr["status"]]
+                            if st.button(f"{PROCUREMENT_LABELS[pr['status']]}\n{pr['name']}", key=f"proc_{pid}_{idx}", use_container_width=True):
+                                pr["status"] = nxt
+                                st.rerun()
+
+
+def _render_master_workspace() -> None:
+    mb = st.session_state["oem3_master"]
+    t1, t2, t3 = st.tabs(["🔩 部材単価マスタ（ライブ連動）", "🏅 試験DB（原本／黒塗り分離）", "🩺 6本JSONヘルスチェック"])
+    with t1:
+        st.info("💡 ここで部材単価を変更すると、『過去案』タブの「最新単価再計算（±¥〇〇）」と見積画面が即連動します。")
+        rows = []
+        active_parts = [p for p in mb["parts"] if p["status"] == "active"]
+        for p in active_parts:
+            bt = p["tier_prices"][1] if len(p["tier_prices"]) > 1 else p["tier_prices"][0]
+            rows.append({"part_id": p["part_id"], "部材名": p["name"], "ロール": p["tier_role"], "主力単価¥": float(bt["unit_cost"]), "LT日": int(p["lead_time_days"]), "固定費¥": int(p["setup_cost"]), "MOQ": int(p["moq"]), "特注": bool(p["is_dedicated"])})
+        ed_m = st.data_editor(pd.DataFrame(rows), hide_index=True, use_container_width=True, disabled=["part_id", "部材名", "ロール", "特注"])
+        for _, rr in ed_m.iterrows():
+            target_p = next(p for p in active_parts if p["part_id"] == rr["part_id"])
+            bt = target_p["tier_prices"][1] if len(target_p["tier_prices"]) > 1 else target_p["tier_prices"][0]
+            bt["unit_cost"] = float(rr["主力単価¥"])
+            target_p["lead_time_days"] = int(rr["LT日"])
+            target_p["setup_cost"] = int(rr["固定費¥"])
+            target_p["moq"] = int(rr["MOQ"])
+    with t2:
+        for ev in st.session_state["oem3_evidences"]:
+            with st.container(border=True):
+                c1, c2 = st.columns([3, 2])
+                c1.markdown(f"**{ev['title']}** (`{ev['evidence_id']}`) — 範囲:`{ev['evidence_scope']}` / 開示:**`{ev['disclosure_level']}`**")
+                ev["file_ref_masked"] = c2.text_input("黒塗り済・社外提出用ファイル参照", value=str(ev.get("file_ref_masked", "")), key=f"evmask_{ev['evidence_id']}")
+    with t3:
+        st.dataframe(
+            pd.DataFrame([
+                {"区分": "企画カタログ", "ファイル名": "proposal_ai_catalog.json", "状態": "🟢 接続OK・書込可", "更新方式": "既存file_id上書き専用"},
+                {"区分": "企画カタログ", "ファイル名": "rep_catalogs.json", "状態": "🟢 接続OK・書込可", "更新方式": "営業キー部分マージ"},
+                {"区分": "企画カタログ", "ファイル名": "catalog_sent_history.json", "状態": "🟢 接続OK・書込可", "更新方式": "追記マージ"},
+                {"区分": "OEMパズル", "ファイル名": "oem_parts_and_recipes.json", "状態": "🟢 接続OK・書込可", "更新方式": "セクション別部分マージ"},
+                {"区分": "OEMパズル", "ファイル名": "oem_spec_evidence.json", "状態": "🟢 接続OK・書込可", "更新方式": "原本/黒塗り分離管理"},
+                {"区分": "OEMパズル", "ファイル名": "oem_proposals.json", "状態": "🟢 接続OK・書込可", "更新方式": "quote_rev/schedule_rev 2系統"},
+            ]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+
+def main() -> None:
+    st.set_page_config(page_title="OEMパズル v3（PCフルワイド・社内編集＆進行管理）", page_icon="🧩", layout="wide")
+    _init_state()
+
+    ws = st.session_state["oem3_workspace"]
+    is_internal = bool(st.session_state["oem3_is_internal"])
+    top_line_color = "#0f766e" if (not is_internal and ws in ("set", "parts")) else ("#6d28d9" if ws == "master" else "#1e293b")
+
+    st.markdown(
+        f"""
+        <style>
+            .stApp {{ background-color: #f8fafc; }}
+            header[data-testid="stHeader"] {{ background: rgba(248, 250, 252, 0.85) !important; height: 2.6rem !important; }}
+            .block-container, [data-testid="stMainBlockContainer"] {{
+                max-width: 100% !important;
+                width: 100% !important;
+                background-color: #f8fafc;
+                padding-top: 3.1rem !important;
+                padding-left: 1.5rem !important;
+                padding-right: 1.5rem !important;
+                padding-bottom: 2.0rem !important;
+            }}
+            .top-accent-line {{ height: 4px; background: {top_line_color}; border-radius: 999px; margin: 0 0 10px 0; }}
+            .saas-card {{ background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 2px rgba(15,23,42,.04); }}
+            .kpi-strip {{
+                display: grid;
+                grid-template-columns: repeat(4, minmax(0, 1fr));
+                background: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 12px;
+                box-shadow: 0 1px 3px rgba(15,23,42,.04);
+                margin: 4px 0 12px 0;
+                overflow: hidden;
+            }}
+            .kpi-cell {{ padding: 11px 15px; border-right: 1px solid #e2e8f0; font-variant-numeric: tabular-nums; }}
+            .kpi-cell:last-child {{ border-right: none; }}
+            .kpi-lbl {{ font-size: 11px; font-weight: 700; color: #64748b; }}
+            .kpi-val {{ font-size: 21px; font-weight: 800; color: #0f172a; line-height: 1.25; margin-top: 2px; }}
+            .kpi-sub {{ font-size: 11px; color: #64748b; margin-top: 3px; }}
+            @media (max-width: 900px) {{
+                .kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+                .kpi-cell {{ border-bottom: 1px solid #e2e8f0; }}
+            }}
+            .pane-title {{ font-size: 13px; font-weight: 800; color: #0f172a; margin-bottom: 6px; }}
+            input, select, textarea {{ font-size: 15px !important; }}
+        </style>
+        <div class="top-accent-line"></div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    props = st.session_state["oem3_proposals"]
+    board = build_schedule_board(props)
+    danger_cnt = len(board["submission_active"]) + len([x for x in board["in_progress"] if x["days_left"] <= 3])
+    cur_pid = st.session_state["oem3_active_prop_id"]
+    if cur_pid not in props:
+        cur_pid = next(iter(props))
+        st.session_state["oem3_active_prop_id"] = cur_pid
+    prop = props[cur_pid]
+
+    # 1行スリム白ヘッダー（以前の oem_stylish_ui_mock.py と同じPCフルワイド操作感！）
+    h1, h_ws, h_prop, h_karte, h_cmp, h_mode = st.columns([1.15, 2.75, 1.85, 0.85, 0.72, 0.95], vertical_alignment="center")
+    with h1:
+        badge_bg, badge_tx, badge_bd, badge_lbl = (
+            ("#ecfdf5", "#065f46", "#6ee7b7", "ご提案")
+            if (not is_internal and ws in ("set", "parts"))
+            else ("#f1f5f9", "#1e293b", "#cbd5e1", "社内編集")
+        )
+        st.markdown(
+            f'<div style="display:flex;align-items:center;gap:6px;">'
+            f'<span style="font-size:16px;font-weight:900;color:#0f172a;white-space:nowrap;">OEMパズル</span>'
+            f'<span style="background:{badge_bg};color:{badge_tx};border:1px solid {badge_bd};padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;">{badge_lbl}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    with h_ws:
+        ws_sel = st.segmented_control(
+            "ワークスペース",
+            ["parts", "set", "history", "schedule", "master"],
+            default=ws,
+            format_func=lambda v: {
+                "parts": "部材BOM",
+                "set": "セット",
+                "history": f"過去案({len(props)})",
+                "schedule": f"締切({danger_cnt})",
+                "master": "マスタ・試験DB",
+            }[v],
+            label_visibility="collapsed",
+            key="oem3_ws_seg",
+        )
+        if ws_sel and ws_sel != ws:
+            st.session_state["oem3_workspace"] = ws_sel
+            st.rerun()
+    with h_prop:
+        sel_pid = st.selectbox(
+            "案件",
+            list(props.keys()),
+            index=list(props.keys()).index(cur_pid),
+            format_func=lambda pid: f"{props[pid]['customer_name']}｜{props[pid]['title']}",
+            label_visibility="collapsed",
+            key="oem3_hdr_prop",
+        )
+        if sel_pid != cur_pid:
+            st.session_state["oem3_active_prop_id"] = sel_pid
+            _bump_cart_ver()
+            st.rerun()
+    with h_karte:
+        with st.popover("案件カルテ", use_container_width=True):
+            prop["customer_name"] = st.text_input("提案先会社名", value=prop["customer_name"], key=f"kc_{cur_pid}")
+            prop["title"] = st.text_input("案件名", value=prop["title"], key=f"kt_{cur_pid}")
+            prop["staff"] = st.selectbox("担当営業", ["水原", "佐藤", "高橋"], index=["水原", "佐藤", "高橋"].index(prop["staff"]) if prop["staff"] in ("水原", "佐藤", "高橋") else 0, key=f"ks_{cur_pid}")
+            def_d = date.fromisoformat(prop["schedule"]["final_delivery_date"]) if prop.get("schedule", {}).get("final_delivery_date") else (date.today() + timedelta(days=34))
+            fin_d = st.date_input("希望納期", value=def_d, key=f"kd_{cur_pid}")
+            prop["schedule"]["final_delivery_date"] = fin_d.isoformat()
+            sub_d = st.date_input("提出締切日（⭐ボード連動）", value=date.fromisoformat(prop["submission_due"]["date"]) if prop.get("submission_due", {}).get("date") else (date.today() + timedelta(days=3)), key=f"ksd_{cur_pid}")
+            sub_n = st.text_input("提出物メモ", value=prop.get("submission_due", {}).get("note", ""), key=f"ksn_{cur_pid}")
+            if st.button("カルテを反映", type="primary", use_container_width=True):
+                prop["submission_due"] = {"date": sub_d.isoformat(), "note": sub_n, "done": False}
+                st.rerun()
+    with h_cmp:
+        if st.button("⚖️ 見比べ", use_container_width=True, disabled=(ws != "parts")):
+            st.session_state["oem3_open_compare"] = True
+            st.rerun()
+    with h_mode:
+        if st.button("ご提案画面" if is_internal else "社内編集へ", type="primary" if not is_internal else "secondary", use_container_width=True):
+            st.session_state["oem3_is_internal"] = not is_internal
+            st.rerun()
 
     if st.session_state.get("oem3_lost_dialog_pid"):
         _lost_reason_dialog(st.session_state["oem3_lost_dialog_pid"])
+    if st.session_state.get("oem3_open_compare"):
+        _compare_plans_dialog()
 
-    if st.session_state["oem3_show_master"]:
-        _render_master_screen()
-        return
-
-    board = build_schedule_board(st.session_state["oem3_proposals"])
-    danger_cnt = len(board["submission_active"]) + len([x for x in board["in_progress"] if x["days_left"] <= 3])
-
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "🧩 1. 見積・BOMパズル",
-            "🔎 2. 過去案・勝ちレシピ",
-            f"🚨 3. 進行案件・危険締切 ({danger_cnt})",
-        ]
-    )
-    with tab1:
-        _render_tab1_puzzle()
-    with tab2:
-        _render_tab2_history()
-    with tab3:
-        _render_tab3_schedule()
+    if ws == "parts":
+        _render_bom_cockpit()
+    elif ws == "set":
+        _render_set_cockpit()
+    elif ws == "history":
+        _render_history_workspace()
+    elif ws == "schedule":
+        _render_schedule_workspace()
+    else:
+        _render_master_workspace()
 
 
 if __name__ == "__main__":
