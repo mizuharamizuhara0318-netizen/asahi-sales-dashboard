@@ -491,9 +491,11 @@ def _render_oneclick_copy_box(
 ) -> None:
     """
     HTTP（LAN IP）・HTTPS（Streamlit Cloud）・iPhone Safari すべてで確実に動くワンクリックコピーUI。
-    navigator.clipboard が使えない非HTTPS環境では自動で execCommand('copy') へフォールバックする。
+    - </script> 混入によるHTML破損をエスケープで物理防止
+    - iOS Safari でユーザージェスチャー失効を防ぐため、タップ直後の同期 execCommand('copy') を優先試行し、
+      失敗時のみ navigator.clipboard.writeText() を試行・双方失敗時は明確に手動コピー案内を表示
     """
-    safe_json_txt = json.dumps(str(text or ""), ensure_ascii=False)
+    safe_json_txt = json.dumps(str(text or ""), ensure_ascii=False).replace("</", "<\\/")
     safe_btn_lbl = _html.escape(button_label)
     btn_id = f"pcs_cp_{abs(hash((key, len(text))))}"
     st.components.v1.html(
@@ -515,7 +517,7 @@ def _render_oneclick_copy_box(
               btn.textContent = "✅ コピーしました！そのまま貼り付けできます";
               btn.style.background = "#059669";
             }} else {{
-              btn.textContent = "⚠️ 自動コピー制限環境です（下の枠内を全選択してコピー）";
+              btn.textContent = "⚠️ 下の欄を長押し（または全選択）してコピーしてください";
               btn.style.background = "#d97706";
             }}
             setTimeout(() => {{
@@ -523,19 +525,19 @@ def _render_oneclick_copy_box(
               btn.style.background = "#2563eb";
             }}, 2600);
           }}
-          function fallbackCopy(val) {{
+          function syncExecCopy(val) {{
             try {{
               const ta = document.createElement("textarea");
               ta.value = val;
-              ta.setAttribute("readonly", "");
               ta.style.position = "fixed";
               ta.style.top = "0";
               ta.style.left = "-9999px";
+              ta.style.opacity = "0";
               ta.style.fontSize = "16px";
               document.body.appendChild(ta);
               ta.focus();
               ta.select();
-              ta.setSelectionRange(0, val.length);
+              ta.setSelectionRange(0, 999999);
               const ok = document.execCommand("copy");
               document.body.removeChild(ta);
               return !!ok;
@@ -544,13 +546,17 @@ def _render_oneclick_copy_box(
             }}
           }}
           btn.addEventListener("click", function() {{
+            if (syncExecCopy(text)) {{
+              markDone(true);
+              return;
+            }}
             if (navigator.clipboard && window.isSecureContext) {{
               navigator.clipboard.writeText(text).then(
                 () => markDone(true),
-                () => markDone(fallbackCopy(text))
+                () => markDone(false)
               );
             }} else {{
-              markDone(fallbackCopy(text));
+              markDone(false);
             }}
           }});
         }})();
@@ -2683,7 +2689,10 @@ def render_ai_ideation_mode(
             )
 
         with st.expander(f"📝 このお題のGemini回答をマイ案へ保存（保存先：{active_rep}）", expanded=False):
-            st.caption(f"👤 保存先マイ案：**[{_rep_dept_tag(active_rep)}] {active_rep}**（右上のプルダウンから別担当へ切替可 ／ 最大{REP_AI_IDEA_GEMINI_MAX_CHARS:,}文字まで保存）")
+            st.caption(
+                f"👤 保存先マイ案：**[{_rep_dept_tag(active_rep)}] {active_rep}**（右上のプルダウンから別担当へ切替可 ／ 最大{REP_AI_IDEA_GEMINI_MAX_CHARS:,}文字）\n\n"
+                "※上の①〜③の組み合わせを変更すると入力中の内容はリセットされます。"
+            )
             with st.form(key=f"shuf_save_form_{combo_sig}", clear_on_submit=True):
                 def_shuf_title = topic["default_idea_title"]
                 s_title = st.text_input("アイデア名（①売れ筋 × ②過去企画 × ③切り口・編集可）", value=def_shuf_title)
@@ -2870,13 +2879,8 @@ def render_ai_ideation_mode(
                             f"【狙うターゲット・販路】{target_s}（{'・'.join(chs_l)}）\n"
                             f"【自社の勝ち筋】{why_us}"
                         )
-                        st.caption("🧪 この案をさらに深掘りする（コピー→Geminiへ貼付）")
-                        _render_oneclick_copy_box(
-                            deep_prompt,
-                            button_label="📋 深掘り相談文をコピー",
-                            height=135,
-                            key=f"ai_deep_cp_{iid}",
-                        )
+                        st.caption("🧪 この案をさらに深掘りする（右上コピーアイコン→Geminiへ貼付）")
+                        st.code(deep_prompt, language=None)
 
 
 # =========================================================================
