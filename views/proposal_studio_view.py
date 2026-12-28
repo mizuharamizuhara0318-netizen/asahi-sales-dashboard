@@ -100,7 +100,18 @@ def _pull_latest_json_from_drive(paths: dict[str, Path], filename: str) -> Any:
             pass
     return None
 
-SALES_REPS_DEFAULT = ["水原", "佐藤", "鈴木", "高橋", "田中"]
+SALES_REPS_DEPT1 = ["小泉", "水原", "西山", "松平"]
+SALES_REPS_DEPT2 = ["鈴木", "穴山", "川村", "田中", "原"]
+SALES_REPS_DEFAULT = SALES_REPS_DEPT1 + SALES_REPS_DEPT2
+_LEGACY_DUMMY_REPS = {"佐藤", "高橋"}
+
+
+def _rep_dept_tag(rep_name: str) -> str:
+    if rep_name in SALES_REPS_DEPT1:
+        return "1課"
+    if rep_name in SALES_REPS_DEPT2:
+        return "2課"
+    return "他"
 
 
 # =========================================================================
@@ -457,12 +468,20 @@ def _load_studio_state(paths: dict[str, Path]) -> tuple[list[dict[str, Any]], di
         cat_raw = {}
     items = left_join_saved_and_catalog(saved_raw, cat_raw)
 
-    rep_raw = _load_json_file(paths["rep_catalogs"], {})
-    if not isinstance(rep_raw, dict):
-        rep_raw = {}
+    rep_raw_loaded = _load_json_file(paths["rep_catalogs"], {})
+    if not isinstance(rep_raw_loaded, dict):
+        rep_raw_loaded = {}
+    # 1課・2課の営業メンバー順で整列（旧ダミー名は空なら除外、データありのみ末尾保持）
+    rep_raw: dict[str, Any] = {}
     for rep in SALES_REPS_DEFAULT:
-        if rep not in rep_raw:
-            rep_raw[rep] = {"items": [], "updated_at": ""}
+        val = rep_raw_loaded.get(rep)
+        rep_raw[rep] = val if isinstance(val, dict) else {"items": [], "updated_at": ""}
+    for k, v in rep_raw_loaded.items():
+        if k in rep_raw or not isinstance(v, dict):
+            continue
+        if k in _LEGACY_DUMMY_REPS and not (v.get("items") or []):
+            continue
+        rep_raw[k] = v
 
     hist_raw = _load_json_file(paths["sent_history"], [])
     if not isinstance(hist_raw, list):
@@ -1195,7 +1214,7 @@ def render_gallery_and_tray(
     cust_name = active_company["name"]
     sent_map = _get_last_sent_map(sent_history, cust_name)
 
-    st.session_state.setdefault("pcs_active_rep", SALES_REPS_DEFAULT[0])
+    st.session_state.setdefault("pcs_active_rep", "水原" if "水原" in SALES_REPS_DEFAULT else SALES_REPS_DEFAULT[0])
     st.session_state.setdefault("pcs_prop_comments", {})
     st.session_state.setdefault("pcs_page", 1)
     st.session_state.setdefault("pcs_buyer_name", "ご担当者様")
@@ -1235,10 +1254,10 @@ def render_gallery_and_tray(
 
         with st.expander(f"🛒 提案トレイ（{len(tray_p_ids_preview)}件）", expanded=(not is_mobile_opt)):
             sel_rep = st.selectbox(
-                "👤 担当マイカタログ",
+                "👤 担当マイカタログ（1課・2課）",
                 rep_names,
                 index=rep_names.index(active_rep),
-                format_func=lambda r: f"👤 {r}（{sum(1 for pid in _get_rep_items(rep_raw, r) if pid in item_map)}点）",
+                format_func=lambda r: f"👤 [{_rep_dept_tag(r)}] {r}（{sum(1 for pid in _get_rep_items(rep_raw, r) if pid in item_map)}点）",
                 key="tray_rep_switcher_prod",
             )
             if sel_rep != active_rep:
