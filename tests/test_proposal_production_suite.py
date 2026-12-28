@@ -19,13 +19,18 @@ from openpyxl.drawing.image import Image as XLImage
 from PIL import Image
 
 from core.proposal_catalog_core import (
+    analyze_market_seasonality,
     append_sent_history,
     atomic_write_json,
     build_clean_hybrid_catalog_payload,
+    build_company_bestsellers_top50_from_df,
     build_empty_valid_zip_bytes,
     build_flipbook_catalog_html,
     build_hybrid_catalog_html,
+    build_idea_lab_prompts,
     build_safe_mailto_payload,
+    build_shuffle_topic_and_prompt,
+    build_tray_mashup_prompt,
     compute_modal_nav_state,
     convert_image_to_clean_jpeg,
     count_active_detail_filters,
@@ -34,21 +39,32 @@ from core.proposal_catalog_core import (
     extract_and_mask_worksheet,
     extract_sellersprite_market_data,
     extract_zip_to_versioned_tempdir,
+    find_secret_hits,
+    format_customer_honorific,
+    is_proposal_form_noise_text,
+    is_treasure_proposal,
     left_join_saved_and_catalog,
     make_proposal_sheet_key,
     make_sheet_join_key,
     mark_proposals_deleted,
+    merge_and_save_ai_ideas,
+    merge_and_save_rep_ai_ideas,
     merge_and_save_rep_catalog,
     merge_and_save_saved_proposals,
+    promote_my_idea_to_saved_proposals_idempotent,
     reset_gallery_filters_in_state,
     resolve_gallery_page,
     resolve_item_image_bytes,
     restore_deleted_proposals,
+    rule_based_polish_fields,
     run_locked_read_merge_write,
+    sanitize_text_for_ai_prompt,
+    strip_client_exclusive_tag,
     sync_miokuri_fields,
     write_empty_drive_init_files,
 )
 from scripts.extract_proposals_batch import (
+    export_idea_seed_bundle,
     export_polish_batches,
     import_polished_batch,
     run_batch,
@@ -643,6 +659,424 @@ class TestProposalProductionSuite(unittest.TestCase):
         self.assertIsNone(empty["prev_id"])
         self.assertIsNone(empty["next_id"])
         self.assertEqual(empty["pos_label"], "0 / 0")
+
+    def test_18_honorific_dedup_and_form_noise_removal(self):
+        """AI発想①: 敬称二重付与防止（ご提案先企業様様ゼロ）＋帳票ヘッダ＆氏名ノイズ除去"""
+        self.assertEqual(format_customer_honorific("ご提案先企業様"), "ご提案先企業様")
+        self.assertEqual(format_customer_honorific("ご担当者様"), "ご担当者様")
+        self.assertEqual(format_customer_honorific("テスト株式会社 御中"), "テスト株式会社 御中")
+        self.assertEqual(format_customer_honorific("テスト商事"), "テスト商事 様")
+
+        self.assertTrue(is_proposal_form_noise_text("新商品企画用紙"))
+        self.assertTrue(is_proposal_form_noise_text("横浜 鈴木一弘"))
+        self.assertTrue(is_proposal_form_noise_text("タイトル"))
+        self.assertFalse(is_proposal_form_noise_text("片手で簡単に貼れる軽量しっぷ補助具"))
+
+        raw_txt = "新商品企画用紙 / 横浜 鈴木一弘 / タイトル\nコンパクト折りたたみ式非常用トイレセット / 10年長期保存対応\n仕入原価：380円"
+        ai_f, _ = rule_based_polish_fields("2026/商品提案.xlsx", "提案1", raw_txt.splitlines())
+        joined = " ".join([ai_f["title"], ai_f["catch_default"], *ai_f["features"]])
+        self.assertNotIn("新商品企画用紙", joined)
+        self.assertNotIn("鈴木一弘", joined)
+        self.assertNotIn("380", joined)
+        san = sanitize_text_for_ai_prompt(raw_txt)
+        self.assertNotIn("新商品企画用紙", san)
+        self.assertNotIn("鈴木一弘", san)
+        self.assertNotIn("原価", san)
+
+    def test_19_treasure_filter_and_seasonality_peak_prep(self):
+        """AI発想②: 💎お宝発掘（市場大×未商品化）判定と📈3〜5ヶ月後ピーク仕込み時判定"""
+        md_apr = {
+            "tables": [{
+                "monthly_rows": [
+                    {"ym": "2026-01", "qty": 200},
+                    {"ym": "2026-04", "qty": 1800},
+                    {"ym": "2026-08", "qty": 400},
+                ]
+            }]
+        }
+        seas_dec = analyze_market_seasonality(md_apr, now_month=12)
+        self.assertEqual(seas_dec["peak_month"], 4)
+        self.assertEqual(seas_dec["months_until_peak"], 4)
+        self.assertTrue(seas_dec["is_prep_season"])
+        self.assertEqual(seas_dec["badge_label"], "📈 4月ピーク（仕込み時）")
+
+        seas_mar = analyze_market_seasonality(md_apr, now_month=3)
+        self.assertFalse(seas_mar["is_prep_season"])
+
+        self.assertTrue(is_treasure_proposal({"status": "起案中", "market_monthly_qty": 450, "market_annual_qty": 5400, "stale_days": 10}))
+        self.assertTrue(is_treasure_proposal({"status": "見送り", "market_monthly_qty": 320, "market_annual_qty": 3840, "stale_days": 5}))
+        self.assertFalse(is_treasure_proposal({"status": "採用・商品化", "market_monthly_qty": 900, "market_annual_qty": 10800, "stale_days": 90}))
+        self.assertFalse(is_treasure_proposal({"status": "起案中", "market_monthly_qty": 50, "market_annual_qty": 600, "stale_days": 90}))
+
+    def test_20_bestsellers_top50_recent_12m_and_strict_whitelist(self):
+        """AI発想④: 自社売れ筋TOP50が直近12ヶ月基準で旧廃番品を除外しホワイトリスト4項目のみ返すこと"""
+        import pandas as pd
+        df_dummy = pd.DataFrame([
+            {"日付_dt": pd.Timestamp("2022-05-01"), "商品コード": "OLD-99", "商品名": "昔の廃番メガヒット品", "数量": 999999, "販売金額": 50000000, "原価": 100, "得意先名": "秘密商事"},
+            {"日付_dt": pd.Timestamp("2026-11-15"), "商品コード": "ABO-3500", "商品名": "リュック防災セット35点", "数量": 5200, "販売金額": 10000000, "原価": 1164, "得意先名": "A社"},
+            {"日付_dt": pd.Timestamp("2026-12-10"), "商品コード": "ASH-10BL", "商品名": "しっぷ貼りひとりでペッタンコ", "数量": 3100, "販売金額": 2400000, "原価": 265, "得意先名": "B社"},
+        ])
+        res = build_company_bestsellers_top50_from_df(df_dummy, top_n=50, months=12)
+        self.assertEqual(len(res), 2)
+        self.assertEqual(res[0]["sku"], "ABO-3500")
+        self.assertEqual(res[0]["rank"], 1)
+        self.assertEqual(set(res[0].keys()), {"rank", "sku", "name", "category"})
+        # 昔の廃番品や原価・得意先名が含まれないこと
+        blob = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn("OLD-99", blob)
+        self.assertNotIn("秘密商事", blob)
+        self.assertNotIn("1164", blob)
+
+    def test_21_idea_lab_mashup_and_shuffle_prompts_zero_secrets(self):
+        """AI発想③④: 発想ラボ3種・掛け合わせ・シャッフルの全プロンプトに社外秘・個人名が0文字であること"""
+        item = {
+            "prop_id": "P-LAB-1",
+            "title": "防臭緊急トイレ50回分セット",
+            "category": "防災トイレ",
+            "channels": ["生協", "Amazon・EC"],
+            "features_text": "新商品企画用紙／横浜 鈴木一弘／10年長期保存の防臭袋付き",
+            "clean_text": "仕入原価：420円\n中国工場A製\n省スペースA4サイズ収納",
+            "memo": "下代が合わず見送り。サイズを薄型化すれば生協向き",
+            "status": "見送り",
+            "market_monthly_qty": 850,
+            "market_annual_qty": 10200,
+            "market_data": {"tables": [{"avg_unit_price": 2980, "monthly_rows": [{"ym": "2026-09", "qty": 1500}]}]},
+        }
+        prompts = build_idea_lab_prompts(item)
+        mashup = build_tray_mashup_prompt([item, dict(item, prop_id="P-LAB-2", title="薄型LEDランタン")], customer_name="ご提案先企業様")
+        shuf = build_shuffle_topic_and_prompt([{"rank": 1, "sku": "ABO-3500", "name": "リュック防災セット35点", "category": "防災セット"}], [item], seed=42)
+
+        all_texts = list(prompts.values()) + [mashup, shuf["prompt"]]
+        for txt in all_texts:
+            self.assertEqual(find_secret_hits(txt), [])
+            self.assertNotIn("420", txt)
+            self.assertNotIn("中国工場", txt)
+            self.assertNotIn("鈴木一弘", txt)
+            self.assertNotIn("ご提案先企業様様", txt)
+        self.assertIn("850個", prompts["arm"])
+        self.assertIn("2,980", prompts["arm"])
+
+    def test_22_export_idea_seed_archive_years_rejected_and_redaction(self):
+        """AI発想④: --export-idea-seed が2024年以前フォルダと没フォルダを安全検閲して種JSON化すること"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arch_dir = root / "old_proposals" / "2023"
+            rej_dir = root / "old_proposals" / "没"
+            arch_dir.mkdir(parents=True)
+            rej_dir.mkdir(parents=True)
+
+            # 2023年の過去企画（ファイル名に「商品提案」なし）
+            wb1 = openpyxl.Workbook()
+            ws1 = wb1.active
+            ws1.title = "シニア傘ホルダー"
+            ws1["A1"] = "新商品企画用紙"
+            ws1["A2"] = "横浜 鈴木一弘"
+            ws1["A3"] = "商品名"
+            ws1["B3"] = "片手ワンタッチ傘ホルダー"
+            ws1["A4"] = "特長"
+            ws1["B4"] = "玄関ドアにマグネットでピタッと固定"
+            ws1["A5"] = "仕入原価"
+            ws1["B5"] = "210円"
+            wb1.save(arch_dir / "2023_umbrella_idea.xlsx")
+
+            # 没フォルダ内のボツ企画
+            wb2 = openpyxl.Workbook()
+            ws2 = wb2.active
+            ws2.title = "車載ミニトイレ"
+            ws2["A1"] = "商品名"
+            ws2["B1"] = "渋滞用ワンタッチ車載トイレ"
+            ws2["A2"] = "工場名"
+            ws2["B2"] = "秘密工場X"
+            wb2.save(rej_dir / "car_toilet.xlsx")
+
+            out_seed = root / "idea_seed_bundle.json"
+            cat_empty = root / "proposal_ai_catalog.json"
+            cat_empty.write_text("{}", encoding="utf-8")
+
+            res = export_idea_seed_bundle(
+                catalog_json_path=cat_empty,
+                extra_dirs=[root / "old_proposals"],
+                include_archive_years=True,
+                include_rejected=True,
+                output_seed_path=out_seed,
+            )
+            self.assertEqual(res["proposals_count"], 2)
+            self.assertEqual(res["rejected_included"], 1)
+            raw_s = out_seed.read_text(encoding="utf-8")
+            self.assertIn("片手ワンタッチ傘ホルダー", raw_s)
+            self.assertIn("渋滞用ワンタッチ車載トイレ", raw_s)
+            self.assertNotIn("210円", raw_s)
+            self.assertNotIn("秘密工場X", raw_s)
+            self.assertNotIn("鈴木一弘", raw_s)
+
+    def test_23_ai_ideas_concurrent_like_and_comment_merge(self):
+        """AI発想④: ai_generated_ideas.json への同時いいね＆コメント追記が競合で消えないこと"""
+        with tempfile.TemporaryDirectory() as td:
+            ideas_p = Path(td) / "ai_generated_ideas.json"
+            initial = [{"idea_id": "AI-01", "title": "テスト新商品", "likes": [], "comments": []}]
+            atomic_write_json(ideas_p, initial)
+            lock = threading.Lock()
+            remote = {"ai_generated_ideas.json": json.loads(json.dumps(initial))}
+
+            def _pull(fn):
+                return json.loads(json.dumps(remote[fn]))
+
+            def _push(p):
+                remote[p.name] = json.loads(p.read_text(encoding="utf-8"))
+
+            def worker_like():
+                run_locked_read_merge_write(
+                    lock=lock,
+                    local_path=ideas_p,
+                    default_factory=list,
+                    pull_remote_fn=_pull,
+                    post_write_fn=_push,
+                    merge_op=lambda lf, sf: merge_and_save_ai_ideas(lf, sf, "AI-01", toggle_like_user="水原"),
+                )
+
+            def worker_cmt():
+                run_locked_read_merge_write(
+                    lock=lock,
+                    local_path=ideas_p,
+                    default_factory=list,
+                    pull_remote_fn=_pull,
+                    post_write_fn=_push,
+                    merge_op=lambda lf, sf: merge_and_save_ai_ideas(lf, sf, "AI-01", append_comment={"user": "鈴木", "text": "生協で売れそう"}),
+                )
+
+            t1 = threading.Thread(target=worker_like)
+            t2 = threading.Thread(target=worker_cmt)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            final = remote["ai_generated_ideas.json"][0]
+            self.assertEqual(final["likes"], ["水原"])
+            self.assertEqual(len(final["comments"]), 1)
+            self.assertEqual(final["comments"][0]["text"], "生協で売れそう")
+
+    def test_24_rep_ai_ideas_concurrent_merge_dedup_and_6000_trim(self):
+        """マイ案①: rep_ai_ideas.json 営業キー単位同時保存・ai_clip重複防止・6,000文字切り詰め"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rep_ai_ideas.json"
+            atomic_write_json(p, {})
+            lock = threading.Lock()
+            remote = {"rep_ai_ideas.json": {}}
+
+            def _pull(fn):
+                return json.loads(json.dumps(remote[fn]))
+
+            def _push(fp):
+                remote[fp.name] = json.loads(fp.read_text(encoding="utf-8"))
+
+            long_ans = "あ" * 6500
+            res_holder: dict[str, dict] = {}
+
+            def worker_mizuhara():
+                res_holder["m"] = run_locked_read_merge_write(
+                    lock=lock,
+                    local_path=p,
+                    default_factory=dict,
+                    pull_remote_fn=_pull,
+                    post_write_fn=_push,
+                    merge_op=lambda lf, sf: merge_and_save_rep_ai_ideas(
+                        lf,
+                        sf,
+                        "水原",
+                        add_entry={
+                            "source_type": "shuffle_gemini",
+                            "title": "防滴タフケース（こもり専用）",
+                            "gemini_answer": long_ans,
+                            "memo": "生協年末枠",
+                        },
+                    ),
+                )
+
+            def worker_suzuki():
+                res_holder["s1"] = run_locked_read_merge_write(
+                    lock=lock,
+                    local_path=p,
+                    default_factory=dict,
+                    pull_remote_fn=_pull,
+                    post_write_fn=_push,
+                    merge_op=lambda lf, sf: merge_and_save_rep_ai_ideas(
+                        lf,
+                        sf,
+                        "鈴木",
+                        add_entry={
+                            "source_type": "ai_clip",
+                            "ref_idea_id": "AI-01",
+                            "title": "車載防災4in1",
+                            "concept_snapshot": "車載特化",
+                        },
+                    ),
+                )
+
+            t1 = threading.Thread(target=worker_mizuhara)
+            t2 = threading.Thread(target=worker_suzuki)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+            # 鈴木さんが同じ AI-01 を2重クリップしても重複しないこと
+            res_dup = run_locked_read_merge_write(
+                lock=lock,
+                local_path=p,
+                default_factory=dict,
+                pull_remote_fn=_pull,
+                post_write_fn=_push,
+                merge_op=lambda lf, sf: merge_and_save_rep_ai_ideas(
+                    lf,
+                    sf,
+                    "鈴木",
+                    add_entry={
+                        "source_type": "ai_clip",
+                        "ref_idea_id": "AI-01",
+                        "title": "車載防災4in1",
+                    },
+                ),
+            )
+
+            self.assertTrue(res_holder["m"]["trimmed"])
+            self.assertEqual(len(res_holder["m"]["saved_entry"]["gemini_answer"]), 6000)
+            self.assertNotIn("こもり専用", res_holder["m"]["saved_entry"]["title"])
+            self.assertTrue(res_dup["duplicate"])
+            self.assertEqual(len(remote["rep_ai_ideas.json"]["水原"]), 1)
+            self.assertEqual(len(remote["rep_ai_ideas.json"]["鈴木"]), 1)
+
+    def test_25_promote_my_idea_idempotent_two_phase(self):
+        """マイ案②: 同一 my_idea_id で2回昇格しても saved_proposals に1件のみ作成され promoted_prop_id が紐づくこと"""
+        with tempfile.TemporaryDirectory() as td:
+            saved_p = Path(td) / "saved_proposals.json"
+            rep_p = Path(td) / "rep_ai_ideas.json"
+            atomic_write_json(saved_p, [])
+            atomic_write_json(rep_p, {
+                "水原": [{
+                    "my_idea_id": "MIA-20261228-abc123",
+                    "source_type": "shuffle_gemini",
+                    "title": "テスト昇格新商品",
+                    "promoted_prop_id": "",
+                }]
+            })
+            lock = threading.Lock()
+
+            def _do_promote():
+                r1 = run_locked_read_merge_write(
+                    lock=lock,
+                    local_path=saved_p,
+                    default_factory=list,
+                    merge_op=lambda lf, sf: promote_my_idea_to_saved_proposals_idempotent(
+                        saved_load_fn=lf,
+                        saved_save_fn=sf,
+                        my_idea_id="MIA-20261228-abc123",
+                        title="テスト昇格新商品（こもり専用）",
+                        staff="水原",
+                        dept="1課",
+                        memo="テストメモ",
+                        push_point="イチオシ",
+                        channels=["生協"],
+                    ),
+                )
+                run_locked_read_merge_write(
+                    lock=lock,
+                    local_path=rep_p,
+                    default_factory=dict,
+                    merge_op=lambda lf, sf: merge_and_save_rep_ai_ideas(
+                        lf, sf, "水原", promote_update=("MIA-20261228-abc123", r1["prop_id"])
+                    ),
+                )
+                return r1
+
+            first = _do_promote()
+            second = _do_promote()
+
+            self.assertTrue(first["created"])
+            self.assertFalse(second["created"])
+            self.assertEqual(first["prop_id"], second["prop_id"])
+
+            saved_all = json.loads(saved_p.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved_all), 1)
+            rec = saved_all[0]
+            # views/proposals_view.py 互換必須フィールド検証
+            for req_k in ("prop_id", "prod_name", "staff", "status", "target_date", "memo", "comments", "likes", "updated_at", "origin_my_idea_id"):
+                self.assertIn(req_k, rec)
+            self.assertEqual(rec["status"], "起案中")
+            self.assertNotIn("こもり専用", rec["prod_name"])
+
+            rep_all = json.loads(rep_p.read_text(encoding="utf-8"))
+            self.assertEqual(rep_all["水原"][0]["promoted_prop_id"], first["prop_id"])
+
+    def test_26_strip_client_exclusive_tag_and_bestseller_dedup(self):
+        """マイ案③: （〇〇専用）の安全除去（機能説明のみ保持・取引先名は除去＋TOP50ベース名集約）"""
+        self.assertEqual(
+            strip_client_exclusive_tag("燭台付き安心のろうそく小　茶　箱入（こもり専用）"),
+            "燭台付き安心のろうそく小　茶　箱入",
+        )
+        self.assertEqual(strip_client_exclusive_tag("非常用ライト（山田防災専用）"), "非常用ライト")
+        self.assertEqual(strip_client_exclusive_tag("防災トイレ（A社様向け）"), "防災トイレ")
+        # 機能説明の完全一致は保持されること
+        self.assertEqual(strip_client_exclusive_tag("LEDセンサーライト（屋内専用）"), "LEDセンサーライト（屋内専用）")
+        self.assertEqual(strip_client_exclusive_tag("防災ランタン（乾電池専用）"), "防災ランタン（乾電池専用）")
+        self.assertEqual(strip_client_exclusive_tag("非常用パック（防災専用）"), "非常用パック（防災専用）")
+
+        import pandas as pd
+        df_bs = pd.DataFrame([
+            {"日付_dt": pd.Timestamp("2026-12-01"), "商品コード": "A-1", "商品名": "安心のろうそく小（こもり専用）", "数量": 500},
+            {"日付_dt": pd.Timestamp("2026-12-05"), "商品コード": "A-2", "商品名": "安心のろうそく小（ルーツ専用）", "数量": 700},
+            {"日付_dt": pd.Timestamp("2026-12-10"), "商品コード": "B-1", "商品名": "LEDライト（屋内専用）", "数量": 900},
+        ])
+        top = build_company_bestsellers_top50_from_df(df_bs, top_n=50, months=12)
+        self.assertEqual(len(top), 2)
+        self.assertEqual(top[0]["name"], "安心のろうそく小")
+        self.assertEqual(top[1]["name"], "LEDライト（屋内専用）")
+
+    def test_27_studio_view_save_helpers_end_to_end(self):
+        """結合回帰: proposal_studio_view の3保存ヘルパーが NameError なく実ファイル保存＆昇格まで通ること"""
+        from views.proposal_studio_view import (
+            _promote_my_idea_two_phase_locked,
+            _save_ai_idea_interaction,
+            _save_rep_ai_ideas_locked,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sync_d = root / "sync"
+            sync_d.mkdir()
+            paths = {
+                "saved_proposals": root / "saved_proposals.json",
+                "ai_ideas": root / "ai_generated_ideas.json",
+                "rep_ai_ideas": root / "rep_ai_ideas.json",
+                "sync_dir": sync_d,
+                "share_dir": root / "missing_share",
+            }
+            atomic_write_json(paths["saved_proposals"], [])
+            atomic_write_json(paths["ai_ideas"], [{"idea_id": "AI-01", "title": "テスト案", "likes": [], "comments": []}])
+            atomic_write_json(paths["rep_ai_ideas"], {})
+
+            _save_ai_idea_interaction(paths, "AI-01", toggle_like_user="水原", append_comment={"user": "水原", "text": "良い"})
+            r_add = _save_rep_ai_ideas_locked(
+                paths,
+                "水原",
+                add_entry={"source_type": "shuffle_gemini", "title": "実結合テスト案", "gemini_answer": "回答本文"},
+            )
+            mid = r_add["saved_entry"]["my_idea_id"]
+            r_prom = _promote_my_idea_two_phase_locked(
+                paths,
+                owner_staff="水原",
+                my_idea_id=mid,
+                title="実結合テスト案",
+                staff="水原",
+                dept="1課",
+                memo="テスト",
+                push_point="推し",
+                channels=["生協"],
+            )
+            self.assertTrue(r_prom["created"])
+            self.assertTrue((sync_d / "ai_generated_ideas.json").is_file())
+            self.assertTrue((sync_d / "rep_ai_ideas.json").is_file())
+            self.assertTrue((sync_d / "saved_proposals.json").is_file())
 
 
 if __name__ == "__main__":

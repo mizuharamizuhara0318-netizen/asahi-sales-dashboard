@@ -2235,7 +2235,7 @@ def render_proposals_view(ctx):
                 _qp_mode = str(st.query_params.get("mode", "") or "").strip().lower()
                 _qp_staff = str(st.query_params.get("staff", "") or "").strip()
                 _qp_cust = str(st.query_params.get("customer", "") or "").strip()
-                if _qp_mode in ("gallery", "speed", "slide"):
+                if _qp_mode in ("gallery", "speed", "ideas", "slide"):
                     st.session_state["studio_nav_mode"] = _qp_mode
                 if _qp_staff:
                     st.session_state["pcs_active_rep"] = _qp_staff
@@ -2252,10 +2252,11 @@ def render_proposals_view(ctx):
         cur_nav = st.session_state.get("studio_nav_mode", "gallery")
         open_ins = False
         if cur_nav != "slide":
-            # 状態遷移の3択のみ st.pills（自動折り返し・文字切れゼロ）＋ 🏆 成績 は1回限り発火の独立ボタンへ分離
+            # 状態遷移の4択（一覧/仕分け/AI発想/商談）のみ st.pills（自動折り返し）＋ 🏆 成績 は1回限り発火の独立ボタンへ分離
             _nav_labels = {
                 "gallery": "🏠 一覧",
                 "speed": "📋 仕分け",
+                "ideas": "💡 AI発想",
                 "slide": "📖 商談",
             }
             _rev_nav = {v: k for k, v in _nav_labels.items()}
@@ -2267,7 +2268,7 @@ def render_proposals_view(ctx):
                 st.session_state["pm_nav_pills_v1"] = _cur_pill_def
                 st.session_state["_pcs_last_synced_nav"] = cur_nav
 
-            sn1, sn2, sn3 = st.columns([1.55, 2.25, 0.78], vertical_alignment="center")
+            sn1, sn2, sn3 = st.columns([1.45, 2.55, 0.78], vertical_alignment="center")
             with sn1:
                 st.session_state["pcs_main_customer_name"] = st.text_input(
                     "提案先会社名",
@@ -2307,6 +2308,7 @@ def render_proposals_view(ctx):
             upload_file_to_gdrive=upload_file_to_gdrive,
             get_gdrive_service_and_folder=ctx.get("get_gdrive_service_and_folder"),
             fetch_latest_json_from_gdrive=ctx.get("_fetch_latest_json_from_gdrive"),
+            get_company_bestsellers_top50=ctx.get("get_company_bestsellers_top50"),
         )
         return
 

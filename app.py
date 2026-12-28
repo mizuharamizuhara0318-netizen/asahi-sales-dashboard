@@ -6992,6 +6992,18 @@ def _get_code_to_name_fast(df_len, sig, jan_len):
             c2n[_sk] = str(_vt).strip()
     return c2n
 
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def _get_company_bestsellers_top50_cached(df_len, sig):
+    """直近12ヶ月の自社売れ筋TOP50（商品名・品番・順位・カテゴリのみ。原価・金額・取引先名は一切参照しない）。"""
+    _ = (df_len, sig)
+    try:
+        from core.proposal_catalog_core import build_company_bestsellers_top50_from_df
+        return build_company_bestsellers_top50_from_df(df, top_n=50, months=12)
+    except Exception:
+        return []
+
+
 _max_yayoi_dt, valid_ym, desc_valid_ym, min_date, max_date, cached_staff_list, cached_cust_to_staff_map = _get_sales_summary_meta(len(df), _data_sig)
 _max_dt_str = _max_yayoi_dt.strftime("%Y/%m/%d") if pd.notna(_max_yayoi_dt) else "未取得"
 
@@ -10063,6 +10075,7 @@ def _build_proposals_ctx():
         "render_universal_table": render_universal_table,
         "_clickable_prod_table_func": _clickable_prod_table_func,
         "_df_to_md_table": _df_to_md_table,
+        "get_company_bestsellers_top50": lambda: _get_company_bestsellers_top50_cached(len(df), _data_sig),
     }
 
 

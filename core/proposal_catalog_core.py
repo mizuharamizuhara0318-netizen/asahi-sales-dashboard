@@ -20,6 +20,7 @@ import html as _html
 import io
 import json
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -260,14 +261,15 @@ def build_empty_valid_zip_bytes() -> bytes:
     return buf.getvalue()
 
 
-def write_empty_drive_init_files(out_dir: str | Path) -> dict[str, str]:
+def write_empty_drive_init_files(out_dir: str | Path, include_ai_idea_files: bool = False) -> dict[str, str]:
     """
-    Googleドライブ事前配置用の空ファイル5本を出力する：
+    Googleドライブ事前配置用の空ファイル5本（AI発想JSON含む場合は7本）を出力する：
       - rep_catalogs.json ({})
       - catalog_sent_history.json ([])
       - proposal_ai_catalog.json ({})
       - proposal_thumbs_list.zip (22バイト有効空ZIP)
       - proposal_thumbs_out.zip (22バイト有効空ZIP)
+      - [任意] ai_generated_ideas.json ([]) / company_bestsellers_top50.json ([])
     """
     base = Path(out_dir)
     base.mkdir(parents=True, exist_ok=True)
@@ -278,6 +280,10 @@ def write_empty_drive_init_files(out_dir: str | Path) -> dict[str, str]:
         "proposal_thumbs_list.zip": build_empty_valid_zip_bytes(),
         "proposal_thumbs_out.zip": build_empty_valid_zip_bytes(),
     }
+    if include_ai_idea_files:
+        files_map["ai_generated_ideas.json"] = b"[]\n"
+        files_map["rep_ai_ideas.json"] = b"{}\n"
+        files_map["company_bestsellers_top50.json"] = b"[]\n"
     created: dict[str, str] = {}
     for fname, raw in files_map.items():
         p = base / fname
@@ -657,6 +663,731 @@ def post_redact_ai_output(ai_dict: dict[str, Any]) -> list[str]:
 # =========================================================================
 # 6. 完全無料（--mode local）ルールベース整形エンジン
 # =========================================================================
+PROPOSAL_FORM_NOISE_PATTERNS = [
+    "新商品企画用紙", "新商品企画・改善提案", "創り事用紙", "改善提案・創り事",
+    "商品企画用紙", "報奨金", "旭電機化成", "改訂",
+    "●タイトル", "●商品図", "●商品説明", "●商品予想実売", "●類似商品",
+    "販売個数（分かれば）", "課題の影響している人数", "分かる範囲の情報を記載",
+]
+
+PROPOSAL_FORM_EXACT_NOISE = {
+    "タイトル", "企画書", "提案書", "商品企画書", "新商品企画", "改善提案",
+    "商品名", "品名", "商品説明", "商品図", "類似商品", "参考", "備考", "メモ",
+    "提案者", "提出日", "日付", "部署", "担当", "担当者", "営業1課", "営業2課",
+}
+
+KNOWN_STAFF_SURNAMES = (
+    "小泉", "河端", "安部", "原", "西山", "萩原", "田中", "水原",
+    "川村", "穴山", "鈴木", "松平", "佐藤", "高橋", "伊藤", "渡辺", "山本", "中村", "小林",
+)
+
+OFFICE_BRANCH_WORDS = ("横浜", "大阪", "東京", "本社", "営業所", "営業部", "1課", "2課", "１課", "２課", "開発", "企画部")
+
+_BRACKET_EXCLUSIVE_RE = re.compile(
+    r"[（(\[［【][^）)\]］】]*(?:専用|様専用|様向け)[）)\]］】]"
+)
+
+# 機能説明として残す完全一致リスト（「山田防災専用」等は一致しないので除去される）
+_FUNCTIONAL_EXACT_RE = re.compile(
+    r"^(?:屋内|屋外|室内|車載|車内|電池|乾電池|単[1-4]電池|USB|AC|DC|防水|防滴|"
+    r"壁掛(?:け)?|卓上|携帯|男性|女性|子供|子ども|キッズ|シニア|介護|ペット|"
+    r"防災|緊急|非常|業務|家庭|左手|右手|片手|冷|温|夏|冬|スマホ|PC|玄関|風呂|浴室|キッチン)専用$"
+)
+
+REP_AI_IDEA_GEMINI_MAX_CHARS = 6000
+
+
+def strip_client_exclusive_tag(name: str) -> str:
+    """
+    商品名から取引先名っぽい『（こもり専用）』『（山田防災専用）』等を除去する。
+    機能説明の完全一致（『（屋内専用）』『（乾電池専用）』『（防災専用）』等）のみ保持する。
+    """
+    def _repl(m: re.Match) -> str:
+        raw = m.group(0)
+        inner = unicodedata.normalize("NFKC", raw[1:-1]).strip()
+        if "様" not in inner and _FUNCTIONAL_EXACT_RE.match(inner):
+            return raw
+        return ""
+
+    cleaned = _BRACKET_EXCLUSIVE_RE.sub(_repl, str(name or ""))
+    return re.sub(r"[\s　]{2,}", " ", cleaned).strip()
+
+
+def format_customer_honorific(name: str, suffix: str = "様") -> str:
+    """敬称の二重付与（例：『ご提案先企業様様』『ご担当者様 様』）を防止する共通ヘルパー。"""
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    if s.endswith(("様", "御中", "殿", "さん", "先生")):
+        return s
+    return f"{s} {suffix}" if suffix == "様" else f"{s}{suffix}"
+
+
+def is_proposal_form_noise_text(text: str) -> bool:
+    """帳票ヘッダ（新商品企画用紙・タイトル・拠点＋担当者名等）をノイズとして判定する。"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not s:
+        return True
+    s_clean = re.sub(r"^[・●◆■\-\*\s]+", "", s).strip()
+    if not s_clean or s_clean in PROPOSAL_FORM_EXACT_NOISE:
+        return True
+    if any(p in s_clean for p in PROPOSAL_FORM_NOISE_PATTERNS):
+        return True
+    # 拠点＋担当者名（例：「横浜 鈴木一弘」「大阪 水原」）や短い氏名行を除外
+    if len(s_clean) <= 18:
+        has_branch = any(b in s_clean for b in OFFICE_BRANCH_WORDS)
+        has_staff = any(nm in s_clean for nm in KNOWN_STAFF_SURNAMES)
+        if has_branch and has_staff:
+            return True
+        if has_staff and re.fullmatch(r"[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\s　・／/]{2,10}", s_clean):
+            # 短い漢字/カナ文字列が苗字で始まり、商品語彙を含まない場合は氏名ヘッダとみなす
+            if any(s_clean.startswith(nm) for nm in KNOWN_STAFF_SURNAMES):
+                return True
+    # 「2025/12/01」「2025年12月」「No.1」だけのヘッダ行
+    if re.fullmatch(r"(?:20\d{2}[/\-年]\d{1,2}(?:[/\-月]\d{1,2}日?)?|No\.?\s*\d+|Ver\.?\s*[\d.]+)", s_clean, re.IGNORECASE):
+        return True
+    return False
+
+
+def sanitize_text_for_ai_prompt(text: str, max_len: int = 800) -> str:
+    """
+    AI相談プロンプト・種ファイル出力用の二重検閲サニタイザ：
+      1) 帳票ヘッダノイズ行を除外
+      2) 社外秘ワード（原価・仕入先・粗利・外貨等）を含むセグメントを完全除外
+      3) 社員名＋拠点表記をマスク（個人名を一切出さない）
+    """
+    if not text:
+        return ""
+    clean_parts: list[str] = []
+    for raw_line in str(text).splitlines():
+        segs = [x.strip() for x in raw_line.split("/") if x.strip()]
+        kept_segs: list[str] = []
+        for seg in segs:
+            if is_proposal_form_noise_text(seg):
+                continue
+            if find_secret_hits(seg):
+                continue
+            # 文中の拠点＋氏名表記を念のため除去
+            s_out = seg
+            for br in OFFICE_BRANCH_WORDS:
+                for nm in KNOWN_STAFF_SURNAMES:
+                    s_out = re.sub(rf"{re.escape(br)}[\s　]*{re.escape(nm)}[\u4e00-\u9fff]{{0,3}}", "", s_out)
+            for nm in KNOWN_STAFF_SURNAMES:
+                s_out = re.sub(rf"(?:提案者|担当|作成)[：:\s]*{re.escape(nm)}[\u4e00-\u9fff]{{0,3}}", "", s_out)
+            s_out = s_out.strip(" /・　")
+            if s_out and not is_proposal_form_noise_text(s_out) and not find_secret_hits(s_out):
+                kept_segs.append(s_out)
+        if kept_segs:
+            line_joined = " / ".join(kept_segs)
+            if line_joined not in clean_parts:
+                clean_parts.append(line_joined)
+    joined = "\n".join(clean_parts).strip()
+    return joined[:max_len]
+
+
+def classify_product_category(text: str) -> str:
+    """商品名・企画テキストからカテゴリを推定する純粋関数。"""
+    s = str(text or "").lower()
+    for cat_nm, kws in CATEGORY_KEYWORDS:
+        if any(k.lower() in s for k in kws):
+            return cat_nm
+    return "生活便利"
+
+
+def analyze_market_seasonality(
+    market_data: Optional[dict[str, Any]],
+    now_month: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    セラースプライト月別推移データから最大ピーク月と『今仕込み時（現在月の3〜5ヶ月後ピーク）』を判定する。
+    """
+    md = market_data if isinstance(market_data, dict) else {}
+    tables = md.get("tables") or []
+    month_totals: dict[int, int] = {}
+    for tb in tables:
+        if not isinstance(tb, dict):
+            continue
+        for row in (tb.get("monthly_rows") or []):
+            if not isinstance(row, dict):
+                continue
+            ym = str(row.get("ym") or "").strip()
+            m_match = re.search(r"-(\d{1,2})$", ym)
+            if not m_match:
+                continue
+            mo = int(m_match.group(1))
+            if 1 <= mo <= 12:
+                month_totals[mo] = month_totals.get(mo, 0) + max(0, int(row.get("qty") or 0))
+
+    if not month_totals or max(month_totals.values()) <= 0:
+        return {
+            "peak_month": None,
+            "peak_qty": 0,
+            "months_until_peak": None,
+            "is_prep_season": False,
+            "badge_label": "",
+        }
+
+    peak_month = max(month_totals.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+    peak_qty = int(month_totals[peak_month])
+    cur_m = int(now_month) if now_month is not None else datetime.now().month
+    diff = (peak_month - cur_m) % 12
+    months_until = 12 if diff == 0 else diff
+    is_prep = 3 <= months_until <= 5
+    badge_label = f"📈 {peak_month}月ピーク（仕込み時）" if is_prep else ""
+    return {
+        "peak_month": peak_month,
+        "peak_qty": peak_qty,
+        "months_until_peak": months_until,
+        "is_prep_season": is_prep,
+        "badge_label": badge_label,
+    }
+
+
+def is_treasure_proposal(
+    item: dict[str, Any],
+    *,
+    min_monthly_qty: int = 300,
+    min_annual_qty: int = 3000,
+    stale_days_threshold: int = 60,
+) -> bool:
+    """
+    💎 お宝発掘（市場大×未商品化）判定：
+      - セラースプライトで月販300個以上（または年販3,000個以上）の市場規模があり、
+      - かつ進捗が『起案中』『見送り』または滞留60日超（採用・商品化／ヒット商品化は除く）
+    """
+    status = str(item.get("status") or "").strip()
+    if status in ("採用・商品化", "ヒット商品化"):
+        return False
+    m_mo = int(item.get("market_monthly_qty") or 0)
+    m_yr = int(item.get("market_annual_qty") or 0)
+    if m_mo < min_monthly_qty and m_yr < min_annual_qty:
+        return False
+    stale = int(item.get("stale_days") or 0)
+    action_tag = str(item.get("action_tag") or "")
+    return (status in ("起案中", "見送り")) or (action_tag == "🗃️ 見送り") or (stale >= stale_days_threshold)
+
+
+def build_company_bestsellers_top50_from_df(
+    df: Any,
+    *,
+    top_n: int = 50,
+    months: int = 12,
+) -> list[dict[str, Any]]:
+    """
+    既存売上DFから『直近12ヶ月（満たない場合は全期間）』の販売数量ベースTOP50を抽出する純粋関数。
+    【ホワイトリスト厳守】rank / sku / name / category の4項目のみ出力し、
+    原価・粗利・販売金額・単価・取引先名・担当者名は一切参照・出力しない。
+    """
+    if df is None or getattr(df, "empty", True):
+        return []
+    cols = set(getattr(df, "columns", []))
+    if "商品名" not in cols or "数量" not in cols:
+        return []
+
+    sub = df
+    try:
+        import pandas as _pd
+        if "日付_dt" in cols:
+            dt_s = _pd.to_datetime(sub["日付_dt"], errors="coerce")
+            max_dt = dt_s.max()
+            if _pd.notna(max_dt):
+                cutoff = max_dt - _pd.DateOffset(months=max(1, int(months)))
+                recent = sub[dt_s >= cutoff]
+                if not recent.empty:
+                    sub = recent
+        elif "年月" in cols:
+            ym_vals = sorted({str(x).strip() for x in sub["年月"].dropna().unique() if re.match(r"^20\d{2}[-/]\d{1,2}$", str(x).strip())})
+            if len(ym_vals) > months:
+                keep_yms = set(ym_vals[-months:])
+                recent = sub[sub["年月"].astype(str).str.strip().isin(keep_yms)]
+                if not recent.empty:
+                    sub = recent
+
+        need_cols = ["商品名", "数量"] + (["商品コード"] if "商品コード" in cols else [])
+        work = sub[need_cols].copy()
+        work["数量"] = _pd.to_numeric(work["数量"], errors="coerce").fillna(0)
+        work["商品名"] = work["商品名"].fillna("").astype(str).map(strip_client_exclusive_tag)
+        work = work[(work["商品名"] != "") & (work["数量"] > 0)]
+        if work.empty:
+            return []
+
+        if "商品コード" in work.columns:
+            work["商品コード"] = work["商品コード"].fillna("").astype(str).str.strip()
+            # ベース名（〇〇専用除去後）で合算し、取引先別バリエーションのTOP50偏りを防止
+            agg = (
+                work.groupby("商品名", as_index=False)
+                .agg(数量=("数量", "sum"), 商品コード=("商品コード", "first"))
+                .sort_values("数量", ascending=False)
+                .head(max(1, int(top_n)))
+            )
+            rows = agg.to_dict("records")
+        else:
+            agg = (
+                work.groupby("商品名", as_index=False)["数量"]
+                .sum()
+                .sort_values("数量", ascending=False)
+                .head(max(1, int(top_n)))
+            )
+            rows = [{"商品コード": "", "商品名": r["商品名"], "数量": r["数量"]} for r in agg.to_dict("records")]
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for idx_r, r in enumerate(rows, 1):
+        nm = strip_client_exclusive_tag(str(r.get("商品名") or ""))
+        sku = str(r.get("商品コード") or "").strip()
+        if not nm or find_secret_hits(nm):
+            continue
+        out.append({
+            "rank": idx_r,
+            "sku": sku,
+            "name": nm,
+            "category": classify_product_category(nm),
+        })
+    return out
+
+
+def _format_market_summary_for_prompt(item: dict[str, Any]) -> str:
+    """AI相談プロンプト埋め込み用の安全な市場データ要約（原価・社外秘ゼロ）。"""
+    m_mo = int(item.get("market_monthly_qty") or 0)
+    m_yr = int(item.get("market_annual_qty") or 0)
+    md = item.get("market_data") or {}
+    tables = md.get("tables") or []
+    avg_price = 0
+    if tables and isinstance(tables[0], dict):
+        avg_price = int(tables[0].get("avg_unit_price") or 0)
+    seas = analyze_market_seasonality(md)
+    parts: list[str] = []
+    if m_mo > 0:
+        parts.append(f"月平均販売数 約{m_mo:,}個")
+    if m_yr > 0:
+        parts.append(f"年間販売数 約{m_yr:,}個")
+    if avg_price > 0:
+        parts.append(f"市場平均実売単価 約¥{avg_price:,}")
+    if seas.get("peak_month"):
+        peak_note = f"最大ピーク {seas['peak_month']}月"
+        if seas.get("is_prep_season"):
+            peak_note += "（★今が3〜5ヶ月前の仕込み適期）"
+        parts.append(peak_note)
+    return " ／ ".join(parts) if parts else "（市場実売データ未登録）"
+
+
+def build_idea_lab_prompts(item: dict[str, Any]) -> dict[str, str]:
+    """
+    詳細モーダル『🧪 新商品発想・改良ラボ』用の3種ワンクリックコピー相談文を生成（完全無料・社外秘＆個人名ゼロ）。
+    """
+    title = sanitize_text_for_ai_prompt(str(item.get("title") or "新規商品企画"), max_len=60) or "新規商品企画"
+    cat = str(item.get("category") or "生活便利")
+    chs = "・".join(item.get("channels") or ["生協", "Amazon・EC", "量販"])
+    feats = sanitize_text_for_ai_prompt(str(item.get("features_text") or ""), max_len=240)
+    clean_excerpt = sanitize_text_for_ai_prompt(str(item.get("clean_text") or ""), max_len=360)
+    mkt_line = _format_market_summary_for_prompt(item)
+    memo_safe = sanitize_text_for_ai_prompt(str(item.get("memo") or ""), max_len=160)
+    status = str(item.get("status") or "起案中")
+
+    common_ctx = (
+        f"【対象企画】{title}\n"
+        f"【カテゴリ】{cat} ／ 【想定販路】{chs}\n"
+        f"【特長・仕様メモ】{feats or '（記載なし）'}\n"
+        f"【Amazon市場実売データ（参考）】{mkt_line}\n"
+        + (f"【補足仕様（抜粋）】{clean_excerpt}\n" if clean_excerpt else "")
+    )
+
+    improve = (
+        "あなたは生活雑貨・防災・シニア向け商品のヒットメーカー開発担当です。\n"
+        "以下の企画をもとに、競合商品に勝てる【改良・派生の新商品アイデアを3案】提案してください。\n\n"
+        f"{common_ctx}\n"
+        "【出力してほしい項目（各案ごと）】\n"
+        "1. 新商品名案（キャッチーに）\n"
+        "2. 競合レビューの不満を潰す『1点突破の改良ポイント』\n"
+        "3. ターゲットをずらした新しい売り方（シニア／子育て／車載／法人備蓄など）\n"
+        "4. 売場・ECで選ばれる決め手（1行キャッチ）"
+    )
+
+    revive = (
+        "あなたは眠っているボツ企画をヒット商品へ再生させる商品開発コンサルタントです。\n"
+        "以下の企画は現在『" + status + "』で止まっています。"
+        "見送り・停滞の壁を突破する【敗者復活リニューアル案を3案】提案してください。\n\n"
+        f"{common_ctx}"
+        + (f"【停滞・検討メモ（抜粋）】{memo_safe}\n" if memo_safe else "")
+        + "\n【出力してほしい項目（各案ごと）】\n"
+        "1. 復活コンセプト（なぜ今なら売れるのか）\n"
+        "2. 販路チェンジ提案（例：量販→生協カタログ／ECセット／法人防災ノベルティ）\n"
+        "3. 仕様・セット内容の引き算または足し算アイデア\n"
+        "4. 次の企画会議で通すための『ひとこと推し理由』"
+    )
+
+    arm = (
+        "あなたは生協・量販・ECバイヤーの心理を熟知したトップ営業企画担当です。\n"
+        "以下の企画をバイヤー・企画会議へ通すための【提案書・商談の武装セット】を作成してください。\n\n"
+        f"{common_ctx}\n"
+        "【出力してほしい項目】\n"
+        "1. 市場実売データから逆算した『狙うべき実売価格帯の目安』とその根拠\n"
+        "2. 企画書にそのまま貼れる『企画の狙い・差別化 3行サマリー』\n"
+        "3. バイヤーから飛んでくる厳しい想定ツッコミ3問と、データに基づく切り返しトーク"
+    )
+
+    return {"improve": improve, "revive": revive, "arm": arm}
+
+
+def build_tray_mashup_prompt(items: list[dict[str, Any]], customer_name: str = "") -> str:
+    """左トレイで選択中の企画（2〜5件）を掛け合わせた新商品・セット案発想プロンプト（社外秘＆個人名ゼロ）。"""
+    picked = list(items or [])[:5]
+    lines: list[str] = []
+    for idx_i, it in enumerate(picked, 1):
+        t = sanitize_text_for_ai_prompt(str(it.get("title") or ""), max_len=50) or f"企画{idx_i}"
+        c = str(it.get("category") or "生活便利")
+        f = sanitize_text_for_ai_prompt(str(it.get("features_text") or ""), max_len=120)
+        mkt = _format_market_summary_for_prompt(it)
+        lines.append(f"{idx_i}. {t}（{c}）｜ 特長：{f or '—'} ｜ 市場：{mkt}")
+
+    cust_hint = f"【想定提案先】{format_customer_honorific(customer_name)}\n" if str(customer_name or "").strip() and "ご提案先企業" not in str(customer_name) else ""
+    return (
+        "あなたは生活雑貨・防災メーカーの新商品企画ディレクターです。\n"
+        "以下の選択中企画を掛け合わせて、【新しいセット企画 または 機能融合の新商品アイデアを3案】考えてください。\n\n"
+        f"{cust_hint}"
+        "【掛け合わせる企画リスト】\n"
+        + "\n".join(lines)
+        + "\n\n【出力してほしい項目（各案ごと）】\n"
+        "1. 新セット／新商品名案\n"
+        "2. 組み合わせることで生まれる新しい利用シーン（単品では買わない人が欲しくなる理由）\n"
+        "3. おすすめ販路（生協／Amazon・EC／量販／法人ギフト）と売場POPコピー\n"
+        "4. パッケージ・同梱の工夫アイデア"
+    )
+
+
+IDEA_SHUFFLE_ANGLES: list[tuple[str, str]] = [
+    ("🎁 ギフト・敬老の日／母の日向け化", "自分用ではなく『親や家族に贈りたくなる』安心・高見え設計へ転換する"),
+    ("🎒 フェーズフリー（普段使い＋防災）", "しまい込まず毎日リビングや玄関で使えて、停電・災害時もそのまま役立つ仕様にする"),
+    ("👵 シニアのワンタッチ・迷わない操作", "小さな文字・複雑な操作・固いフタを撤廃し、片手・大ボタン・ひと目で分かる設計にする"),
+    ("🛠️ 競合レビューの不満1点潰し", "既存ヒット商品の『あとここが惜しい（重い・洗いにくい・すぐ壊れる・場所を取る）』を1点徹底改善する"),
+    ("📐 省スペース・隙間／マグネット収納化", "玄関・冷蔵庫・デスク脇・車のドアポケットにスッキリ収まる薄型・吊り下げ形状にする"),
+    ("🚗 車載・アウトドア・通勤バッグ兼用", "家の中だけでなく車中泊・ドライブ・持ち歩きでも使える振動・防水・軽量対応にする"),
+    ("🐾 ペット・小さな子ども安心設計", "誤飲・ケガ・転倒・におい対策など、家族とペットに優しい安全機能を前面に出す"),
+    ("🔁 消耗品リピート型（本体＋替えパック）", "初回導入しやすく、後から替えパック・補充用が継続購入されるリピート構造を作る"),
+    ("🏢 法人ノベルティ・オフィス備蓄向け", "A4ファイルサイズや名入れ対応など、企業・自治体がまとめて導入しやすい規格に合わせる"),
+    ("🌤️ 季節ピーク特化（夏猛暑／冬停電対策）", "猛暑・台風・冬の寒波など季節の困りごとピーク3ヶ月前にドンピシャで刺さる提案にする"),
+]
+
+
+def _strip_leading_emoji(text: str) -> str:
+    return re.sub(r"^[^\w\u3040-\u30ff\u4e00-\u9fff「『【]+", "", str(text or "")).strip()
+
+
+def build_topic_and_prompt_from_selection(
+    picked_bs: dict[str, Any],
+    picked_prop: dict[str, Any],
+    angle_title: str,
+    angle_desc: str = "",
+) -> dict[str, Any]:
+    """
+    選択またはシャッフルされた『①自社売れ筋 × ②過去企画 × ③発想の切り口』から、
+    表示カード情報・3要素が一目で分かる初期アイデア名・Gemini相談プロンプトを生成する純粋関数。
+    """
+    bs_name = sanitize_text_for_ai_prompt(strip_client_exclusive_tag(str(picked_bs.get("name") or "")), max_len=60) or "自社主力商品"
+    bs_cat = str(picked_bs.get("category") or classify_product_category(bs_name))
+    bs_rank = int(picked_bs.get("rank") or 1)
+    p_title = sanitize_text_for_ai_prompt(strip_client_exclusive_tag(str(picked_prop.get("title") or "")), max_len=60) or "新規商品企画"
+    p_cat = str(picked_prop.get("category") or "生活便利")
+    p_feat = sanitize_text_for_ai_prompt(str(picked_prop.get("features_text") or ""), max_len=160)
+    p_mkt = _format_market_summary_for_prompt(picked_prop)
+
+    ag_title_clean = sanitize_text_for_ai_prompt(str(angle_title or "").strip(), max_len=50) or "新しい価値の掛け合わせ"
+    ag_desc_clean = sanitize_text_for_ai_prompt(str(angle_desc or "").strip(), max_len=120) or "既存顧客の困りごとを1点突破で解決する独自設計"
+    ag_short = _strip_leading_emoji(ag_title_clean) or ag_title_clean
+    default_idea_title = f"{bs_name[:16]} × {p_title[:16]} × {ag_short[:18]}"
+
+    prompt = (
+        "あなたは生活雑貨・防災・介護便利グッズメーカーの新商品開発プロデューサーです。\n"
+        "以下の『自社売れ筋』×『過去企画』×『切り口』を掛け合わせて、"
+        "自社だからこそ売れる【オリジナル新商品アイデアを3案】提案してください。\n\n"
+        f"■ ① 自社で実際に売れている主力品（直近1年・販売数 {bs_rank}位）\n"
+        f"  ・商品名：{bs_name}（カテゴリ：{bs_cat}）\n\n"
+        f"■ ② 過去の自社企画・市場のタネ\n"
+        f"  ・企画名：{p_title}（カテゴリ：{p_cat}）\n"
+        f"  ・特長メモ：{p_feat or '—'}\n"
+        f"  ・市場データ：{p_mkt}\n\n"
+        f"■ ③ 今回の発想切り口\n"
+        f"  ・{ag_title_clean}：{ag_desc_clean}\n\n"
+        "【出力してほしい項目（各案ごと）】\n"
+        "1. オリジナル新商品名案（思わず買いたくなる名前）\n"
+        "2. 既存売れ筋の強みをどう活かすか（なぜ自社で売れるか）\n"
+        "3. 具体的な商品仕様・パッケージの工夫（3点）\n"
+        "4. 最も売れそうな販路（生協／Amazon・EC／量販／法人）と1行キャッチコピー"
+    )
+    return {
+        "bestseller": {"rank": bs_rank, "name": bs_name, "category": bs_cat, "sku": str(picked_bs.get("sku") or "")},
+        "proposal": {"prop_id": str(picked_prop.get("prop_id") or ""), "title": p_title, "category": p_cat, "market_summary": p_mkt},
+        "angle": {"title": ag_title_clean, "short": ag_short, "desc": ag_desc_clean},
+        "default_idea_title": default_idea_title,
+        "prompt": prompt,
+    }
+
+
+def build_shuffle_topic_and_prompt(
+    bestsellers: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    *,
+    seed: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    🎲 お題シャッフル（自社売れ筋1品 × 過去企画1件 × 切り口1種）＋1クリックGemini相談文を生成。
+    原価・金額・取引先名・個人名は一切含めない。
+    """
+    rng = random.Random(seed)
+    bs_pool = [b for b in (bestsellers or []) if isinstance(b, dict) and b.get("name")]
+    if not bs_pool:
+        bs_pool = [
+            {"rank": 1, "sku": "", "name": "リュック防災セット", "category": "防災セット"},
+            {"rank": 2, "sku": "", "name": "災害時の緊急トイレ（防臭・抗菌）", "category": "防災トイレ"},
+            {"rank": 3, "sku": "", "name": "防雨LEDセンサーライト", "category": "防災ライト"},
+            {"rank": 4, "sku": "", "name": "しっぷ貼りひとりでペッタンコ", "category": "介護・安全"},
+            {"rank": 5, "sku": "", "name": "耳かけ集音器", "category": "介護・安全"},
+        ]
+
+    # 過去企画プール：市場売れ数あり・お宝・ボツ/見送りを優先しつつ全企画から抽選
+    priority_items = [
+        it for it in (items or [])
+        if is_treasure_proposal(it) or int(it.get("market_monthly_qty") or 0) > 0 or it.get("status") == "見送り"
+    ]
+    prop_pool = priority_items if priority_items else list(items or [])
+
+    picked_bs = rng.choice(bs_pool[:30])
+    picked_prop = rng.choice(prop_pool) if prop_pool else {
+        "prop_id": "SAMPLE",
+        "title": "省スペース生活便利アイテム企画",
+        "category": "生活便利",
+        "features_text": "日常のちょっとした不便を解消するアイデア雑貨",
+        "market_monthly_qty": 0,
+        "market_annual_qty": 0,
+        "status": "起案中",
+    }
+    angle_title, angle_desc = rng.choice(IDEA_SHUFFLE_ANGLES)
+    return build_topic_and_prompt_from_selection(picked_bs, picked_prop, angle_title, angle_desc)
+
+
+def merge_and_save_ai_ideas(
+    load_fn: Callable[[], list[dict[str, Any]]],
+    save_fn: Callable[[list[dict[str, Any]]], None],
+    idea_id: str,
+    *,
+    toggle_like_user: Optional[str] = None,
+    append_comment: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """ai_generated_ideas.json への『👍 面白い！』『社内コメント』を同時競合ゼロでマージ保存する。"""
+    latest = list(load_fn() or [])
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    target: Optional[dict[str, Any]] = None
+    for rec in latest:
+        if isinstance(rec, dict) and str(rec.get("idea_id")) == str(idea_id):
+            target = rec
+            break
+    if target is None:
+        return None
+
+    if toggle_like_user:
+        likes = list(target.get("likes") or [])
+        if toggle_like_user in likes:
+            likes.remove(toggle_like_user)
+        else:
+            likes.append(toggle_like_user)
+        target["likes"] = likes
+
+    if append_comment:
+        comments = list(target.get("comments") or [])
+        c_obj = {
+            "user": str(append_comment.get("user") or "担当"),
+            "text": str(append_comment.get("text") or "").strip(),
+            "at": str(append_comment.get("at") or now_str),
+        }
+        if c_obj["text"]:
+            sig = (c_obj["user"], c_obj["text"], c_obj["at"])
+            existing = {(c.get("user"), c.get("text"), c.get("at")) for c in comments if isinstance(c, dict)}
+            if sig not in existing:
+                comments.append(c_obj)
+            target["comments"] = comments
+
+    target["updated_at"] = now_str
+    save_fn(latest)
+    return target
+
+
+def make_rep_my_idea_id(staff_name: str, title: str, salt: str = "") -> str:
+    now_tag = datetime.now().strftime("%Y%m%d")
+    seed = f"{staff_name}|{title}|{salt}|{datetime.now().isoformat()}"
+    h6 = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:6]
+    return f"MIA-{now_tag}-{h6}"
+
+
+def merge_and_save_rep_ai_ideas(
+    load_fn: Callable[[], dict[str, list[dict[str, Any]]]],
+    save_fn: Callable[[dict[str, list[dict[str, Any]]]], None],
+    staff_name: str,
+    *,
+    add_entry: Optional[dict[str, Any]] = None,
+    delete_my_idea_id: Optional[str] = None,
+    promote_update: Optional[tuple[str, str]] = None,
+    max_gemini_chars: int = REP_AI_IDEA_GEMINI_MAX_CHARS,
+) -> dict[str, Any]:
+    """
+    rep_ai_ideas.json（{"水原": [...], "鈴木": [...]}）の営業キー単位安全マージ保存。
+      - 他営業のキーは一切触らず上書き競合を防止
+      - gemini_answer は最大 max_gemini_chars（既定6,000文字）でトリム
+      - ai_clip は同一営業キー内で ref_idea_id 重複保存を防止
+    戻り値: {"saved_entry": dict|None, "duplicate": bool, "trimmed": bool, "deleted": bool}
+    """
+    raw_loaded = load_fn()
+    latest: dict[str, list[dict[str, Any]]] = dict(raw_loaded) if isinstance(raw_loaded, dict) else {}
+    key = str(staff_name or "").strip() or "未設定"
+    cur_list = [dict(x) for x in (latest.get(key) or []) if isinstance(x, dict)]
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    result: dict[str, Any] = {"saved_entry": None, "duplicate": False, "trimmed": False, "deleted": False}
+
+    if add_entry is not None:
+        src_type = str(add_entry.get("source_type") or "shuffle_gemini").strip()
+        ref_id = str(add_entry.get("ref_idea_id") or "").strip()
+        if src_type == "ai_clip" and ref_id:
+            dup = next((x for x in cur_list if str(x.get("source_type")) == "ai_clip" and str(x.get("ref_idea_id")) == ref_id), None)
+            if dup is not None:
+                result["saved_entry"] = dup
+                result["duplicate"] = True
+                return result
+
+        raw_ans = str(add_entry.get("gemini_answer") or "")
+        trimmed_flag = len(raw_ans) > max_gemini_chars
+        ans_clean = raw_ans[:max_gemini_chars]
+        title_clean = strip_client_exclusive_tag(str(add_entry.get("title") or "").strip()) or "無題のAIアイデア"
+        mid = str(add_entry.get("my_idea_id") or "").strip() or make_rep_my_idea_id(key, title_clean, ref_id)
+
+        entry_obj = {
+            "my_idea_id": mid,
+            "source_type": src_type,
+            "ref_idea_id": ref_id,
+            "title": title_clean,
+            "concept_snapshot": str(add_entry.get("concept_snapshot") or "").strip()[:400],
+            "memo": str(add_entry.get("memo") or "").strip()[:1000],
+            "topic_snapshot": dict(add_entry.get("topic_snapshot") or {}),
+            "gemini_answer": ans_clean,
+            "promoted_prop_id": str(add_entry.get("promoted_prop_id") or "").strip(),
+            "created_at": str(add_entry.get("created_at") or now_str),
+            "updated_at": now_str,
+        }
+        cur_list.insert(0, entry_obj)
+        latest[key] = cur_list
+        save_fn(latest)
+        result["saved_entry"] = entry_obj
+        result["trimmed"] = trimmed_flag
+        return result
+
+    if delete_my_idea_id:
+        before_n = len(cur_list)
+        cur_list = [x for x in cur_list if str(x.get("my_idea_id")) != str(delete_my_idea_id)]
+        if len(cur_list) != before_n:
+            latest[key] = cur_list
+            save_fn(latest)
+            result["deleted"] = True
+        return result
+
+    if promote_update:
+        target_mid, prop_id_val = promote_update
+        for x in cur_list:
+            if str(x.get("my_idea_id")) == str(target_mid):
+                x["promoted_prop_id"] = str(prop_id_val)
+                x["updated_at"] = now_str
+                result["saved_entry"] = x
+                break
+        latest[key] = cur_list
+        save_fn(latest)
+        return result
+
+    return result
+
+
+def find_similar_proposal_titles(items: list[dict[str, Any]], candidate_title: str) -> list[dict[str, Any]]:
+    """既存企画一覧から正規化タイトルが一致・近接する候補を返す（重複起案警告用）。"""
+    def _norm(s: str) -> str:
+        t = unicodedata.normalize("NFKC", strip_client_exclusive_tag(str(s or ""))).lower()
+        return re.sub(r"[\s　・\-_/【】\[\]()（）「」『』]+", "", t)
+
+    c_norm = _norm(candidate_title)
+    if len(c_norm) < 3:
+        return []
+    hits: list[dict[str, Any]] = []
+    for it in (items or []):
+        t_norm = _norm(str(it.get("title") or it.get("prod_name") or ""))
+        if not t_norm:
+            continue
+        if t_norm == c_norm or (len(c_norm) >= 6 and (c_norm in t_norm or t_norm in c_norm)):
+            hits.append(it)
+    return hits[:5]
+
+
+def promote_my_idea_to_saved_proposals_idempotent(
+    *,
+    saved_load_fn: Callable[[], list[dict[str, Any]] | dict[str, Any]],
+    saved_save_fn: Callable[[Any], None],
+    my_idea_id: str,
+    title: str,
+    staff: str,
+    dept: str,
+    memo: str = "",
+    push_point: str = "",
+    channels: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """
+    マイ案を saved_proposals.json（起案中 1pt）へ冪等に昇格させる第1段階関数。
+    - すでに同じ origin_my_idea_id が存在（非削除）すれば新規追加せず既存 prop_id を返す（1pt二重計上ゼロ）。
+    - views/proposals_view.py が参照する必須フィールド名と100%互換の辞書を生成。
+    """
+    latest = saved_load_fn()
+    if latest is None:
+        latest = []
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cur_ym = datetime.now().strftime("%Y-%m")
+
+    records_iter = list(latest.values()) if isinstance(latest, dict) else (latest if isinstance(latest, list) else [])
+    for rec in records_iter:
+        if isinstance(rec, dict) and not rec.get("_deleted") and str(rec.get("origin_my_idea_id") or "") == str(my_idea_id):
+            return {"prop_id": str(rec.get("prop_id") or ""), "created": False, "record": rec}
+
+    clean_title = strip_client_exclusive_tag(str(title or "").strip()) or "AI発想新商品案"
+    h4 = hashlib.sha1(f"{my_idea_id}|{clean_title}".encode("utf-8")).hexdigest()[:4].upper()
+    new_pid = f"AI-{datetime.now().strftime('%y%m%d')}-{h4}"
+
+    # 万一ID衝突時は連番付与
+    existing_ids = {str(r.get("prop_id") or "") for r in records_iter if isinstance(r, dict)}
+    seq = 1
+    while new_pid in existing_ids:
+        new_pid = f"AI-{datetime.now().strftime('%y%m%d')}-{h4}{seq}"
+        seq += 1
+
+    new_rec: dict[str, Any] = {
+        "prop_id": new_pid,
+        "prod_name": clean_title,
+        "custom_title": clean_title,
+        "staff": str(staff or "未設定").strip() or "未設定",
+        "dept": str(dept or "共通").strip() or "共通",
+        "status": "起案中",
+        "action_tag": "🔥 優先提案",
+        "target_date": cur_ym,
+        "memo": str(memo or "").strip()[:1500],
+        "push_point": str(push_point or "").strip()[:80],
+        "channels": list(channels or ["生協", "Amazon・EC"]),
+        "comments": [],
+        "likes": [],
+        "origin_my_idea_id": str(my_idea_id),
+        "updated_at": now_str,
+    }
+
+    if isinstance(latest, dict):
+        latest[new_pid] = new_rec
+    else:
+        latest.insert(0, new_rec)
+    saved_save_fn(latest)
+    return {"prop_id": new_pid, "created": True, "record": new_rec}
+
+
 def rule_based_polish_fields(
     source_file: str,
     sheet_name: str,
@@ -693,13 +1424,15 @@ def rule_based_polish_fields(
             m_t = re.search(r"(?:商品名|企画名|品名|タイトル)[：:\s/]+([^/]{3,34})", s)
             if m_t:
                 cand_t = m_t.group(1).strip()
-                if not find_secret_hits(cand_t):
+                if not find_secret_hits(cand_t) and not is_proposal_form_noise_text(cand_t):
                     detected_title = cand_t
                     continue
         for seg in [x.strip() for x in s.split("/") if x.strip()]:
             if len(seg) < 4 or len(seg) > 48:
                 continue
             if re.match(r"^[\d¥￥,.\-\s円個%％]+$", seg):
+                continue
+            if is_proposal_form_noise_text(seg):
                 continue
             if find_secret_hits(seg):
                 continue
@@ -1134,6 +1867,7 @@ DEFAULT_GALLERY_FILTER_VALUES: dict[str, Any] = {
     "gal_mine_prod": False,
     "gal_img_only_prod": False,
     "gal_mkt_only_prod": False,
+    "gal_treasure_prod": False,
     "gal_sort_prod": "📅 新着・更新順",
 }
 
@@ -1146,6 +1880,7 @@ DETAIL_FILTER_KEYS: tuple[str, ...] = (
     "gal_mine_prod",
     "gal_img_only_prod",
     "gal_mkt_only_prod",
+    "gal_treasure_prod",
 )
 
 
@@ -1159,6 +1894,7 @@ def count_active_detail_filters(
     only_mine: bool = False,
     only_with_img: bool = False,
     only_with_mkt: bool = False,
+    only_treasure: bool = False,
 ) -> int:
     """st.popover『⚙️ 詳細絞り込み』内でONになっている条件数を返す純粋関数。"""
     cnt = 0
@@ -1177,6 +1913,8 @@ def count_active_detail_filters(
     if bool(only_with_img):
         cnt += 1
     if bool(only_with_mkt):
+        cnt += 1
+    if bool(only_treasure):
         cnt += 1
     return cnt
 
@@ -1283,7 +2021,7 @@ def build_safe_mailto_payload(
         if rest_n > 0:
             head_lines.append(f"ほか{rest_n}件（詳細は添付カタログをご確認ください）")
         short_body = (
-            f"{customer_name} {buyer_name} 様\n\n"
+            f"{format_customer_honorific(customer_name)} {format_customer_honorific(buyer_name)}\n\n"
             f"ご提案カタログをお送りします。\n"
             + "\n".join(head_lines)
             + (f"\n\n担当：{sales_rep}" if sales_rep else "")
@@ -1419,7 +2157,14 @@ def left_join_saved_and_catalog(
             or prop_id
         )
         feats_raw = merged_ai.get("features") or []
-        feats_str = "／".join(str(x) for x in feats_raw) if isinstance(feats_raw, list) else str(feats_raw)
+        if isinstance(feats_raw, list):
+            feats_clean = [str(x).strip() for x in feats_raw if str(x).strip() and not is_proposal_form_noise_text(str(x))]
+        else:
+            feats_clean = [x.strip() for x in str(feats_raw).split("／") if x.strip() and not is_proposal_form_noise_text(x)]
+        feats_str = "／".join(feats_clean)
+        catch_raw = str(merged_ai.get("catch_default") or "").strip()
+        if is_proposal_form_noise_text(catch_raw):
+            catch_raw = feats_clean[0][:34] if feats_clean else f"{title}のご提案企画"
         channels_raw = base_saved.get("channels") or merged_ai.get("channels") or ["生協", "量販"]
         if isinstance(channels_raw, str):
             channels_list = [x.strip() for x in channels_raw.split(",") if x.strip()]
@@ -1428,6 +2173,8 @@ def left_join_saved_and_catalog(
 
         imgs = list((cat_rec or {}).get("img_candidates") or [])
         adopted = next((c for c in imgs if c.get("adopted")), None) or (imgs[0] if imgs else None)
+        mkt_dict = dict((cat_rec or {}).get("market_data") or {})
+        seas_info = analyze_market_seasonality(mkt_dict)
 
         return {
             "prop_id": prop_id,
@@ -1439,9 +2186,9 @@ def left_join_saved_and_catalog(
             "category": str(merged_ai.get("category") or "生活便利"),
             "msrp_text": str(merged_ai.get("msrp") or ""),
             "msrp_int": _parse_msrp_int(merged_ai.get("msrp")),
-            "catch_default": str(merged_ai.get("catch_default") or f"{title}のご提案企画"),
+            "catch_default": catch_raw or f"{title}のご提案企画",
             "catch_by_channel": dict(merged_ai.get("catch_by_channel") or {}),
-            "features_list": feats_raw if isinstance(feats_raw, list) else ([feats_str] if feats_str else []),
+            "features_list": feats_clean,
             "features_text": feats_str or "仕様・パッケージ調整相談可",
             "channels": channels_list or ["生協", "量販"],
             "dept": str(base_saved.get("dept") or "共通"),
@@ -1470,10 +2217,13 @@ def left_join_saved_and_catalog(
             "has_saved_record": bool(base_saved.get("prop_id")),
             "manual_overrides": ov_f,
             "lock_all": bool((cat_rec or {}).get("lock_all", False)),
-            "market_data": dict((cat_rec or {}).get("market_data") or {}),
-            "market_monthly_qty": int(((cat_rec or {}).get("market_data") or {}).get("avg_monthly_qty") or 0),
-            "market_annual_qty": int(((cat_rec or {}).get("market_data") or {}).get("annual_qty") or 0),
-            "market_annual_sales": int(((cat_rec or {}).get("market_data") or {}).get("annual_sales") or 0),
+            "market_data": mkt_dict,
+            "market_monthly_qty": int(mkt_dict.get("avg_monthly_qty") or 0),
+            "market_annual_qty": int(mkt_dict.get("annual_qty") or 0),
+            "market_annual_sales": int(mkt_dict.get("annual_sales") or 0),
+            "market_peak_month": seas_info.get("peak_month"),
+            "market_is_prep_season": bool(seas_info.get("is_prep_season")),
+            "market_peak_badge": str(seas_info.get("badge_label") or ""),
         }
 
     # 削除済みトゥームストーン（_deleted: True）および非企画書（売上数量・売上実績昨対表等）を完全除外
@@ -2241,7 +2991,7 @@ def build_digest_summary_png(
     f_sm = load_jp_font(13, bold=False)
 
     draw.rectangle([0, 0, W, 112], fill="#065f46")
-    draw.text((28, 22), f"{customer_name} 様向け ご提案ダイジェスト", font=f_sub, fill="#a7f3d0")
+    draw.text((28, 22), f"{format_customer_honorific(customer_name)}向け ご提案ダイジェスト", font=f_sub, fill="#a7f3d0")
     draw.text((28, 52), str(catalog_title)[:32], font=f_title, fill="#ffffff")
 
     y0 = 132
@@ -2306,8 +3056,8 @@ def build_sales_email_draft(
 
     greet_part = f"{str(greeting).strip()}\n\n" if str(greeting or "").strip() else ""
     body = (
-        f"{customer_name}\n"
-        f"{buyer_name} 様\n\n"
+        f"{format_customer_honorific(customer_name)}\n"
+        f"{format_customer_honorific(buyer_name)}\n\n"
         f"いつも大変お世話になっております。{sales_rep}でございます。\n\n"
         f"{greet_part}"
         f"ご提案企画カタログ（HTMLファイル）をお送りいたします。\n"

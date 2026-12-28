@@ -33,7 +33,9 @@ import openpyxl
 from PIL import Image
 
 from core.proposal_catalog_core import (
+    analyze_market_seasonality,
     atomic_write_json,
+    build_company_bestsellers_top50_from_df,
     build_empty_valid_zip_bytes,
     calc_bytes_md5,
     convert_image_to_clean_jpeg,
@@ -41,6 +43,7 @@ from core.proposal_catalog_core import (
     extract_drawing_texts_from_xlsx,
     extract_sellersprite_market_data,
     find_secret_hits,
+    is_non_proposal_sheet_or_title,
     is_valid_proposal_source,
     iter_target_proposal_sheets,
     make_proposal_sheet_key,
@@ -48,6 +51,8 @@ from core.proposal_catalog_core import (
     normalize_rel_path,
     post_redact_ai_output,
     rule_based_polish_fields,
+    sanitize_text_for_ai_prompt,
+    strip_client_exclusive_tag,
     write_empty_drive_init_files,
 )
 
@@ -588,6 +593,250 @@ def run_batch(
     }
 
 
+def _is_archive_year_or_rejected_excel(rel_path: str, include_archive_years: bool = False, include_rejected: bool = False) -> tuple[bool, bool]:
+    """
+    2024年以前の過去年フォルダ・没/ボツフォルダを --export-idea-seed 用に安全判定する。
+    戻り値: (対象か, is_rejectedフラグ)
+    """
+    norm = rel_path.replace("\\", "/").strip("/")
+    bn = os.path.basename(norm)
+    if not bn.lower().endswith(".xlsx") or bn.startswith("~$") or bn.startswith("."):
+        return False, False
+    if is_non_proposal_sheet_or_title(os.path.splitext(bn)[0]):
+        return False, False
+    parts = [p.strip().lower() for p in norm.split("/")[:-1] if p.strip()]
+    is_rej = any(any(kw in p for kw in ("没", "ボツ", "botu")) for p in parts)
+    if is_rej and not include_rejected:
+        return False, True
+    if any(any(kw in p for kw in ("_backup", "archive", "旧版")) for p in parts):
+        return False, is_rej
+    if is_valid_proposal_source(norm, bn):
+        return True, is_rej
+    if is_rej and include_rejected:
+        return True, True
+    if include_archive_years:
+        # 2018〜2024等の過去年フォルダ配下の企画書Excelを、売上系ファイルだけ除外して採用
+        if any(re.search(r"20(?:1\d|2[0-4])", p) for p in parts) or re.search(r"20(?:1\d|2[0-4])", bn):
+            return True, is_rej
+    return False, is_rej
+
+
+def export_idea_seed_bundle(
+    *,
+    catalog_json_path: Path,
+    saved_proposals_path: Optional[Path] = None,
+    sales_parquet_path: Optional[Path] = None,
+    bestsellers_json_path: Optional[Path] = None,
+    extra_dirs: Optional[list[Path]] = None,
+    include_archive_years: bool = False,
+    include_rejected: bool = False,
+    input_dir_for_rejected: Optional[Path] = None,
+    output_seed_path: Path,
+    write_bestsellers_out: Optional[Path] = None,
+) -> dict[str, Any]:
+    """
+    自社売れ筋TOP50（直近12ヶ月・ホワイトリスト4項目のみ）＋ 過去全企画サマリー（原価・個人名完全カット）を
+    1本の軽量種ファイル（idea_seed_bundle.json）へ書き出す。
+    """
+    # 1. 自社売れ筋TOP50（既存JSON優先、なければ Parquet からホワイトリスト4項目のみ集計）
+    bestsellers: list[dict[str, Any]] = []
+    if bestsellers_json_path and bestsellers_json_path.is_file():
+        try:
+            loaded_bs = json.loads(bestsellers_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_bs, list) and loaded_bs:
+                bestsellers = [
+                    {
+                        "rank": int(r.get("rank") or i),
+                        "sku": str(r.get("sku") or ""),
+                        "name": sanitize_text_for_ai_prompt(strip_client_exclusive_tag(str(r.get("name") or "")), max_len=60),
+                        "category": str(r.get("category") or "生活便利"),
+                    }
+                    for i, r in enumerate(loaded_bs[:50], 1)
+                    if isinstance(r, dict) and r.get("name") and not find_secret_hits(str(r.get("name") or ""))
+                ]
+        except Exception:
+            bestsellers = []
+
+    if not bestsellers and sales_parquet_path and sales_parquet_path.is_file():
+        try:
+            import pandas as _pd
+            df_sales = _pd.read_parquet(sales_parquet_path)
+            bestsellers = build_company_bestsellers_top50_from_df(df_sales, top_n=50, months=12)
+        except Exception:
+            bestsellers = []
+
+    if write_bestsellers_out and bestsellers:
+        atomic_write_json(write_bestsellers_out, bestsellers)
+
+    # 2. saved_proposals.json からステータス・見送りメモを補完マップ化（個人名は絶対に入れない）
+    saved_by_key: dict[str, dict[str, Any]] = {}
+    if saved_proposals_path and saved_proposals_path.is_file():
+        try:
+            sraw = json.loads(saved_proposals_path.read_text(encoding="utf-8"))
+            slist = list(sraw.values()) if isinstance(sraw, dict) else (sraw if isinstance(sraw, list) else [])
+            for rec in slist:
+                if not isinstance(rec, dict) or rec.get("_deleted"):
+                    continue
+                rk = make_sheet_join_key(str(rec.get("drive_rel_path") or ""), str(rec.get("sheet_name") or ""))
+                if rk:
+                    saved_by_key[rk] = rec
+        except Exception:
+            saved_by_key = {}
+
+    # 3. 既存 proposal_ai_catalog.json から安全要約を作成
+    seed_proposals: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    catalog = json.loads(catalog_json_path.read_text(encoding="utf-8")) if catalog_json_path.is_file() else {}
+    if isinstance(catalog, dict):
+        for pid, rec in catalog.items():
+            if not isinstance(rec, dict):
+                continue
+            src = str(rec.get("source_file") or "")
+            sh = str(rec.get("sheet_name") or "")
+            jk = make_sheet_join_key(src, sh)
+            if jk in seen_keys:
+                continue
+            seen_keys.add(jk)
+
+            ai_f = rec.get("ai_fields") or {}
+            ov_f = rec.get("manual_overrides") or {}
+            title_raw = str(ov_f.get("title") or ai_f.get("title") or sh or pid)
+            title_safe = sanitize_text_for_ai_prompt(title_raw, max_len=60)
+            if not title_safe or find_secret_hits(title_safe):
+                continue
+
+            feats_raw = ai_f.get("features") or []
+            feats_safe = sanitize_text_for_ai_prompt(
+                " / ".join(str(x) for x in feats_raw) if isinstance(feats_raw, list) else str(feats_raw),
+                max_len=160,
+            )
+            clean_safe = sanitize_text_for_ai_prompt(str(rec.get("ai_prompt_clean_text") or ""), max_len=180)
+            s_rec = saved_by_key.get(jk) or {}
+            memo_safe = sanitize_text_for_ai_prompt(str(s_rec.get("memo") or ""), max_len=100)
+            status = str(s_rec.get("status") or "起案中")
+
+            md = rec.get("market_data") or {}
+            seas = analyze_market_seasonality(md)
+            ym_match = re.search(r"(20\d{2})[/\-_]?(\d{2})?", src)
+            year_s = ym_match.group(1) if ym_match else ""
+
+            entry = {
+                "proposal_id": str(pid),
+                "year": year_s,
+                "title": title_safe,
+                "category": str(ai_f.get("category") or "生活便利"),
+                "channels": list(ai_f.get("channels") or [])[:3],
+                "status": status,
+                "is_rejected": status == "見送り",
+                "summary": feats_safe or clean_safe[:140],
+                "memo": memo_safe,
+                "market_monthly_qty": int(md.get("avg_monthly_qty") or 0),
+                "market_annual_qty": int(md.get("annual_qty") or 0),
+                "market_peak_month": seas.get("peak_month"),
+            }
+            if post_redact_ai_output(entry):
+                continue
+            seed_proposals.append(entry)
+
+    # 4. 追加の過去年フォルダ（--extra-dir）または没・ボツフォルダ（--include-rejected）から直接安全抽出
+    scan_roots: list[Path] = []
+    for ed in (extra_dirs or []):
+        if ed and ed.is_dir():
+            scan_roots.append(ed)
+    if (include_rejected or include_archive_years) and input_dir_for_rejected and input_dir_for_rejected.is_dir():
+        if input_dir_for_rejected not in scan_roots:
+            scan_roots.append(input_dir_for_rejected)
+
+    extra_added = 0
+    rejected_added = 0
+    for root_d in scan_roots:
+        for cur_r, dirs, files in os.walk(root_d):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not any(kw in d.lower() for kw in ("_backup", "旧版"))]
+            for fn in files:
+                full_p = Path(cur_r) / fn
+                try:
+                    rel_p = str(full_p.relative_to(root_d)).replace("\\", "/")
+                except ValueError:
+                    rel_p = fn
+                ok_flag, is_rej = _is_archive_year_or_rejected_excel(
+                    rel_p,
+                    include_archive_years=include_archive_years or (root_d in (extra_dirs or [])),
+                    include_rejected=include_rejected,
+                )
+                if not ok_flag:
+                    continue
+                try:
+                    raw_b = full_p.read_bytes()
+                    wb = openpyxl.load_workbook(io.BytesIO(raw_b), data_only=True)
+                    try:
+                        sheets, _ = iter_target_proposal_sheets(wb)
+                        for ws in sheets:
+                            sh_nm = str(ws.title or "").strip()
+                            jk = make_sheet_join_key(rel_p, sh_nm)
+                            if jk in seen_keys:
+                                continue
+                            seen_keys.add(jk)
+                            ext_res = extract_and_mask_worksheet(ws)
+                            clean_txt = "\n".join(ext_res["clean_lines"])
+                            ai_f, post_hits = rule_based_polish_fields(rel_p, sh_nm, ext_res["clean_lines"])
+                            if post_hits:
+                                continue
+                            title_safe = sanitize_text_for_ai_prompt(str(ai_f.get("title") or sh_nm), max_len=60)
+                            summary_safe = sanitize_text_for_ai_prompt(clean_txt, max_len=180)
+                            if not title_safe or find_secret_hits(title_safe) or find_secret_hits(summary_safe):
+                                continue
+                            mkt = extract_sellersprite_market_data(ws)
+                            seas = analyze_market_seasonality(mkt)
+                            ym_m = re.search(r"(20\d{2})", rel_p)
+                            entry = {
+                                "proposal_id": make_proposal_sheet_key(rel_p, sh_nm),
+                                "year": ym_m.group(1) if ym_m else "",
+                                "title": title_safe,
+                                "category": str(ai_f.get("category") or "生活便利"),
+                                "channels": list(ai_f.get("channels") or [])[:3],
+                                "status": "見送り" if is_rej else "過去企画",
+                                "is_rejected": bool(is_rej),
+                                "summary": summary_safe,
+                                "memo": "",
+                                "market_monthly_qty": int(mkt.get("avg_monthly_qty") or 0),
+                                "market_annual_qty": int(mkt.get("annual_qty") or 0),
+                                "market_peak_month": seas.get("peak_month"),
+                            }
+                            if post_redact_ai_output(entry):
+                                continue
+                            seed_proposals.append(entry)
+                            extra_added += 1
+                            if is_rej:
+                                rejected_added += 1
+                    finally:
+                        wb.close()
+                except Exception:
+                    continue
+
+    # 市場売れ数上位・ボツ企画が見やすい順にソート
+    seed_proposals.sort(key=lambda x: (-int(x.get("market_annual_qty") or 0), -int(x.get("market_monthly_qty") or 0), str(x.get("year") or "")))
+
+    bundle = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "privacy_guarantee": "原価・仕入先・粗利・販売金額・取引先名・個人名を完全除外したAI発想用種データ",
+        "bestsellers_count": len(bestsellers),
+        "proposals_count": len(seed_proposals),
+        "extra_archive_added": extra_added,
+        "rejected_included": rejected_added,
+        "company_bestsellers_top50": bestsellers,
+        "past_proposals": seed_proposals,
+    }
+    atomic_write_json(output_seed_path, bundle)
+    return {
+        "seed_path": str(output_seed_path),
+        "seed_kb": round(output_seed_path.stat().st_size / 1024, 1),
+        "bestsellers_count": len(bestsellers),
+        "proposals_count": len(seed_proposals),
+        "extra_archive_added": extra_added,
+        "rejected_included": rejected_added,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="企画書Excel 完全無料ローカル抽出バッチ")
     parser.add_argument("--mode", choices=["local"], default="local", help="抽出モード（完全無料 local 固定）")
@@ -598,13 +847,58 @@ def main():
     parser.add_argument("--export-polish", default="", help="30件単位の磨き込み用JSONを書き出すフォルダ")
     parser.add_argument("--batch-size", type=int, default=30, help="--export-polish の1ファイルあたり件数")
     parser.add_argument("--import-polish", default="", help="磨いたJSONを検閲付きでカタログへ取り込むパス")
-    parser.add_argument("--init-empty-drive-files", default="", help="Googleドライブ事前配置用の空ファイル5本を生成するフォルダ")
+    parser.add_argument("--init-empty-drive-files", default="", help="Googleドライブ事前配置用の空ファイル群を生成するフォルダ")
+    parser.add_argument("--export-idea-seed", default="", help="自社売れ筋TOP50＋過去全企画のAI発想用種JSONを出力するパス")
+    parser.add_argument("--extra-dir", action="append", default=[], help="2024年以前などの追加過去企画フォルダ（複数指定可）")
+    parser.add_argument("--include-archive-years", action="store_true", help="2024年以前の年別フォルダ配下も --export-idea-seed の対象にする")
+    parser.add_argument("--include-rejected", action="store_true", help="没・ボツフォルダも敗者復活種データとして --export-idea-seed へ含める")
+    parser.add_argument("--sales-parquet", default=str(_ROOT / "sales_cache.parquet"), help="自社売れ筋TOP50集計用の売上Parquetパス")
+    parser.add_argument("--bestsellers-out", default="", help="company_bestsellers_top50.json の同時書き出しパス")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
     if args.init_empty_drive_files:
-        created = write_empty_drive_init_files(args.init_empty_drive_files)
+        created = write_empty_drive_init_files(args.init_empty_drive_files, include_ai_idea_files=True)
         print(json.dumps({"action": "init_empty_drive_files", "created": created}, ensure_ascii=False, indent=2))
+        return
+
+    if args.export_idea_seed:
+        cat_p = next(
+            (p for p in (
+                out_dir / "proposal_ai_catalog.json",
+                _ROOT / "_gdrive_sync_cache" / "proposal_ai_catalog.json",
+                Path(r"G:\マイドライブ\売上ダッシュボード\proposal_ai_catalog.json"),
+            ) if p.is_file()),
+            out_dir / "proposal_ai_catalog.json",
+        )
+        saved_p = next(
+            (p for p in (
+                _ROOT / "_gdrive_sync_cache" / "saved_proposals.json",
+                Path(r"G:\マイドライブ\売上ダッシュボード\saved_proposals.json"),
+                _ROOT / "saved_proposals.json",
+            ) if p.is_file()),
+            None,
+        )
+        bs_in = next(
+            (p for p in (
+                _ROOT / "_gdrive_sync_cache" / "company_bestsellers_top50.json",
+                Path(r"G:\マイドライブ\売上ダッシュボード\company_bestsellers_top50.json"),
+            ) if p.is_file()),
+            None,
+        )
+        res = export_idea_seed_bundle(
+            catalog_json_path=cat_p,
+            saved_proposals_path=saved_p,
+            sales_parquet_path=Path(args.sales_parquet) if args.sales_parquet else None,
+            bestsellers_json_path=bs_in,
+            extra_dirs=[Path(x) for x in (args.extra_dir or []) if x],
+            include_archive_years=bool(args.include_archive_years),
+            include_rejected=bool(args.include_rejected),
+            input_dir_for_rejected=Path(args.input_dir),
+            output_seed_path=Path(args.export_idea_seed),
+            write_bestsellers_out=Path(args.bestsellers_out) if args.bestsellers_out else None,
+        )
+        print(json.dumps({"action": "export_idea_seed", **res}, ensure_ascii=False, indent=2))
         return
 
     if args.export_polish:
