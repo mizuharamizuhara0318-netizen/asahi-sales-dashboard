@@ -569,8 +569,8 @@ def render_gallery_and_tray(
     st.session_state.setdefault("pcs_cat_title", "商品企画ご提案カタログ")
     st.session_state.setdefault("pcs_price_mode", "retail_only")
 
-    # 左トレイをスリムに抑え（23% : 77%）、右の企画ギャラリーを広く表示
-    left_tray, right_gallery = st.columns([2.3, 7.7], gap="medium")
+    # 左トレイをさらにスリムに抑え（約18.5% : 81.5%）、右の企画ギャラリーを広く表示
+    left_tray, right_gallery = st.columns([1.85, 8.15], gap="medium")
 
     # ================================================================
     # 左ペイン（スリム23%）：商品提案・企画カタログ送付トレイ
