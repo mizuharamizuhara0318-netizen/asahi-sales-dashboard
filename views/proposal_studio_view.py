@@ -713,8 +713,12 @@ def open_proposal_detail_dialog(
                 st.text_area("clean", value=item["clean_text"][:2500], height=160, label_visibility="collapsed", key=f"dlg_cln_{pid}")
 
     with c_form:
-        st.markdown(f"#### {item['title']}")
         st.caption(f"ID：`{pid}` ｜ 年月：{item['target_ym']} ｜ シート：{item['sheet_name'] or '（代表）'}")
+        new_title = st.text_input(
+            "商品名（企画名）※「提案3」などの仮名もここで変更可",
+            value=item["title"],
+            key=f"dlg_title_main_{pid}",
+        )
 
         r1, r2 = st.columns(2)
         new_staff = r1.text_input("提案者", value=item["staff"], key=f"dlg_own_{pid}")
@@ -750,17 +754,19 @@ def open_proposal_detail_dialog(
         )
         new_memo = st.text_area("社内メモ（社外秘）", value=item["memo"], height=64, key=f"dlg_memo_{pid}")
 
-        with st.expander("✏️ お客様向けカタログ文言の手動上書き（manual_overrides）", expanded=False):
-            ov_title = st.text_input("カタログ表示タイトル", value=item["title"], key=f"dlg_ov_t_{pid}")
+        with st.expander("✏️ カタログ用キャッチコピー上書き（manual_overrides）", expanded=False):
             ov_catch = st.text_input("汎用キャッチコピー", value=item["catch_default"], key=f"dlg_ov_c_{pid}")
             ov_lock = st.checkbox("🔒 バッチ再実行で上書き禁止（lock_all）", value=bool(item.get("lock_all")), key=f"dlg_ov_lk_{pid}")
 
         b_save, b_like = st.columns([1.6, 1.0])
-        if b_save.button("💾 進捗＆編集を保存", type="primary", use_container_width=True, key=f"dlg_save_{pid}"):
+        if b_save.button("💾 商品名・進捗を保存", type="primary", use_container_width=True, key=f"dlg_save_{pid}"):
+            clean_title = new_title.strip() or item["title"]
             _save_proposal_edit(
                 paths,
                 item,
                 field_updates={
+                    "prod_name": clean_title,
+                    "custom_title": clean_title,
                     "staff": new_staff.strip() or item["staff"],
                     "status": new_prog,
                     "push_point": new_point.strip(),
@@ -775,11 +781,11 @@ def open_proposal_detail_dialog(
                     load_fn=lambda: _load_json_file(paths["catalog"], {}),
                     save_fn=lambda d: atomic_write_json(paths["catalog"], d),
                     catalog_id=item["catalog_id"],
-                    overrides_patch={"title": ov_title.strip(), "catch_default": ov_catch.strip()},
+                    overrides_patch={"title": clean_title, "catch_default": ov_catch.strip()},
                     lock_all=ov_lock,
                 )
                 _sync_saved_json_to_cloud_and_mirror(paths["catalog"], paths, upload_cb=paths.get("_upload_cb"))
-            st.toast(f"『{ov_title.strip() or item['title']}』を安全マージ保存しました！")
+            st.toast(f"『{clean_title}』を安全マージ保存しました！")
             st.rerun()
 
         liked_now = active_rep in (item.get("likes") or [])
@@ -1419,6 +1425,7 @@ def render_speed_triage_mode(
             st.rerun()
 
         st.divider()
+        sel_title = st.text_input("商品名（企画名）", value=item["title"], key=f"sp_title_{pid}")
         sel_prog = st.selectbox("進捗ステータス（9段階）", PROGRESS_OPTIONS, index=PROGRESS_OPTIONS.index(item["status"]) if item["status"] in PROGRESS_OPTIONS else 0, key=f"sp_prg_{pid}")
         sel_dept = st.radio("部署", DEPT_OPTIONS, index=DEPT_OPTIONS.index(item["dept"]) if item["dept"] in DEPT_OPTIONS else 0, horizontal=True, key=f"sp_d_{pid}")
         sel_ch = st.multiselect("販路", CHANNEL_OPTIONS, default=[c for c in item["channels"] if c in CHANNEL_OPTIONS], key=f"sp_ch_{pid}")
@@ -1431,10 +1438,13 @@ def render_speed_triage_mode(
             st.session_state["pcs_speed_idx"] = (idx - 1) % len(props)
             st.rerun()
         if n2.button("💾 保存して次へ ▶", type="primary", use_container_width=True, key=f"sp_save_next_{pid}"):
+            clean_sp_title = sel_title.strip() or item["title"]
             _save_proposal_edit(
                 paths,
                 item,
                 field_updates={
+                    "prod_name": clean_sp_title,
+                    "custom_title": clean_sp_title,
                     "status": sel_prog,
                     "dept": sel_dept,
                     "channels": sel_ch or ["生協"],
@@ -1443,8 +1453,16 @@ def render_speed_triage_mode(
                     "memo": sel_memo.strip(),
                 },
             )
+            if item.get("catalog_id"):
+                merge_and_save_catalog_overrides(
+                    load_fn=lambda: _load_json_file(paths["catalog"], {}),
+                    save_fn=lambda d: atomic_write_json(paths["catalog"], d),
+                    catalog_id=item["catalog_id"],
+                    overrides_patch={"title": clean_sp_title},
+                )
+                _sync_saved_json_to_cloud_and_mirror(paths["catalog"], paths, upload_cb=paths.get("_upload_cb"))
             st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)
-            st.toast(f"『{item['title']}』を保存しました！")
+            st.toast(f"『{clean_sp_title}』を保存しました！")
             st.rerun()
         if n3.button("スキップ ▶", use_container_width=True, key=f"sp_skip_{pid}"):
             st.session_state["pcs_speed_idx"] = (idx + 1) % len(props)

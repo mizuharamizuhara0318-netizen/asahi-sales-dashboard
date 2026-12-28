@@ -688,14 +688,15 @@ def rule_based_polish_fields(
                 feature_pool.append(seg)
 
     if not detected_title:
-        if sh_clean and not re.match(r"^(Sheet\d*|シート\d*|提案書?|表紙)$", sh_clean, re.IGNORECASE):
+        is_generic_sheet = bool(re.match(r"^(Sheet\d*|シート\d*|提案書?|提案\s*\d+|企画\s*\d+|案\s*\d+|商品\s*\d+|No\.?\s*\d+|表紙)$", sh_clean, re.IGNORECASE))
+        if sh_clean and not is_generic_sheet:
             detected_title = sh_clean[:32]
-        elif bn_clean:
-            detected_title = bn_clean[:32]
         elif feature_pool:
             detected_title = feature_pool[0][:32]
+        elif bn_clean:
+            detected_title = bn_clean[:32]
         else:
-            detected_title = "新規商品企画"
+            detected_title = sh_clean or "新規商品企画"
 
     joined = f"{detected_title} {' '.join(feature_pool[:12])}"
     category = "生活便利"
@@ -1143,9 +1144,15 @@ def left_join_saved_and_catalog(
         if status == "見送り":
             action_tag = "🗃️ 見送り"
 
+        saved_custom_title = str(base_saved.get("custom_title") or "").strip()
+        saved_prod_nm = str(base_saved.get("prod_name") or "").strip()
+        override_title = str(ov_f.get("title") or "").strip()
+        ai_title = str(ai_f.get("title") or "").strip()
         title = (
-            str(merged_ai.get("title") or "").strip()
-            or str(base_saved.get("prod_name") or "").strip()
+            override_title
+            or saved_custom_title
+            or ai_title
+            or saved_prod_nm
             or (sh_nm if sh_nm else os.path.splitext(os.path.basename(rel_p.replace("\\", "/")))[0])
             or prop_id
         )
