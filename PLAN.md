@@ -1018,6 +1018,35 @@
     5. `🏅 隠れMVP・名アシスト表彰ボード`：新規ねじ込み王・在庫レスキュー賞・粗利守護神・名アシスト企画賞を自動集計（社内スポーツ新聞1面枠）。
     6. `🗺️ 空白地帯マップ`（価格帯×ジャンルで自社定番・眠り企画・市場の穴を可視化）＆`📊 提案→実売上 答え合わせボード`（半年後の勝率振り返り）。
 
+### 2026-12-29（自宅PC・5回壁打ち確定版）：『OEM防災セット＆部材BOMパズル（柱②）完全確定版マスターブループリント』＆ v3 ダミー試作
+- **背景・解決した現場ニーズ（ジェミニ5往復壁打ちで全落とし穴を潰し切った最終仕様）**
+  - 防災トイレ50回分×1,000個のようなオリジナルOEM案件において、「予算×数量からA/B/C 3案を即生成」「『この価格なら材料費〇〇円・こう出来る』社内ワザメモ共有」「BOM側もA4企画書HTML＋3案Excel＋フォローメール一気通貫」「過去案の掘り出し＆最新部材単価自動再計算」「スケジュール管理に弱い会社でも放置されない2層締切ボード＆3色手配信号機」を、**メイン3タブ固定＋右上 `⚙️ マスタ・試験DB`** へ美しく収めた確定設計。
+- **全6本JSON最終固定（事前配置＆既存 `file_id` 上書き専用／`files().create()` 禁止）**
+  - **企画カタログ側（3本＋読取1本）**：`proposal_ai_catalog.json` / `rep_catalogs.json` / `catalog_sent_history.json`（※既存 `saved_proposals.json` は読み取り参照のみ・逆書込禁止）。
+  - **OEMパズル側（3本・格納先 `OEM_Puzzle_Data/json/`）**：`oem_parts_and_recipes.json`（部材・ベースレシピ・ワザ帳 `cost_tips`・BOM派生セット品 `bom_set_catalog`） / `oem_spec_evidence.json`（試験DB：`file_ref_raw` と `file_ref_masked` 物理分離＋複合条件 `combo_required`） / `oem_proposals.json`（案件・不変スナップショット・2層スケジュール）。
+  - **最上段 `🖼️ 企画カタログ ｜ 🧩 OEMパズル` は完全遅延ロード（Lazy Load）** として1GBメモリを防衛し、`?mode=slide` 商談ショートカットを完全保護。
+- **確定した計算・運用・セキュリティの絶対ルール**
+  1. **総手配数統一＆特注MOQ買切＆固定費2指標＆外箱連動送料**：
+     - 全マスタの `min_qty` / `moq` は総手配数（`ceil(sets * qty_per_set * (1 + loss_rate))`、外箱のみ `ceil(sets / sets_per_unit)`）に統一。特注品（`is_dedicated=True`）のMOQ割れは買切按分原価で赤字見積を自動防止。
+     - 固定費は「単価コミコミ按分 ⇄ 初回別途請求」1トグル切替＋社内2指標（本体リピート粗利率／初回合算粗利率）。送料は案件ヘッダー分離（ケース単価／チャーター便台数自動切上／1セット固定／着払い）。
+     - 見積時点で最長LTから逆算（土日→前金曜シフト）し、発注リミット過去日なら赤帯で事前警告＆短納期ワザ自動提案。
+  2. **10名同時編集の完全無衝突ロック**：
+     - `oem_proposals.json` は案件ID単位で **`quote_rev`（見積）と `schedule_rev`（進行）の2系統部分マージ**（営業と生産管理が同一案件を同時保存しても衝突ゼロ）。`oem_parts_and_recipes.json` もセクション別部分マージ＋Drive上書き直前の `modifiedTime` 照合リトライ2回。
+  3. **社外秘ホワイトリスト物理遮断（`build_client_payload()` ＋ `scan_client_leaks()` ＋ 必須境界テスト8本）**：
+     - スポット部材は「社外表示名／社内メモ」分離＋NGワード検知で赤ブロック。`masked_required` で `file_ref_masked` 空欄時はZIP自動除外。`setup_sell_price=None` 時は原価フォールバック禁止。敬称二重防止・XSSエスケープ。
+  4. **スケジュール管理の放置防止＆スマホ375px割り切り**：
+     - ボード対象は「①⭐提出締切あり商談（7日超過は自動折りたたみ退避）」と「②🚀受注進行中（5マイルストーン＋1行追記＋先方ボール行は赤警告の代わりに `📩 先方催促メール文コピー`＋🟢🟡🔵 3色手配信号機）」のみ。見積中案件や実在庫台帳・ガントチャートは置かない。
+     - スマホ375px対応は「①A4 HTMLプレビュー（`@media print` 3列／スマホ縦1列）」「②危険締切ボード」「③過去案チラ見」に絞り、BOM編集・Excel取込はPC専用へ割り切り。
+- **会社PCでの本番モジュール分割（既存 `core/oem_data_loader.py` 温存＋6モジュール＋薄い殻）**
+  - `core/oem_data_loader.py`（既存温存）／ `core/oem_schema_store.py` ／ `core/oem_bom_engine.py` ／ `core/oem_client_exporter.py` ／ `views/oem_puzzle_tab.py` ／ `views/oem_history_schedule_tabs.py` ／ `views/oem_master_modal.py` ／ `oem_puzzle_app.py`（200〜300行の薄い殻）。
+- **Phase 1〜3 実装ロードマップ（会社PC着工手順）**
+  - [ ] **初日5分セットアップ**：`OEM_Puzzle_Data/json/` へ空JSON 3本（`oem_parts_and_recipes.json` / `oem_spec_evidence.json` / `oem_proposals.json`）をUTF-8(BOMなし)で事前配置し、共有ドライブ権限（`supportsAllDrives=True`）と右上 ⚙️「6本JSONヘルスチェック表」全🟢を確認。
+  - [ ] **Phase 1（見積爆速＆BOM共通出力・最優先）**：`feat/oem-bousai-puzzle-proto` から退避＋`feat/oem-bom-phase1` 作成 → `oem_bom_engine.py`（防災トイレ50回×1,000検算一致）→ `oem_schema_store.py` → `oem_client_exporter.py`（社外秘境界テスト8本全PASS）→ タブ1（セット⇄BOM・3案・スポット部材・3秒ワザ・BOM→セット登録）＋右上マスタ（15部材初期投入・Excel差分取込）。
+  - [ ] **Phase 2（過去案資産化＆最新単価再計算）**：タブ2（種別・予算・数量・見送り理由チップ検索・当時vs最新再計算±¥〇〇・廃盤後継フォールバック・1クリック流用）・共通2タップ見送りダイアログ・企画カタログ→OEM一方向種渡し（`_oem_incoming_seed`）。
+  - [ ] **Phase 3（2層締切ボード＆手配信号機）**：タブ3（①提出締切7日退避／②受注5マイルストーン・`schedule_rev` 独立マージ・先方催促メール・3色手配信号機・朝チャットリマインド1クリックコピー）。
+- **自宅PCでの体感ダミー試作（作業ブランチ `feat/sports-news-hunter-proto`・100%ダミーデータ専用）**
+  - ファイル：`tests/oem_bom_studio_v3_proto.py` ＋ `tests/test_oem_bom_studio_v3_proto.py`（Round 3 検算＋社外秘境界テスト8本＋過去案再計算＋2系統同時保存・ゾンビ退避の全11件自動テスト搭載）。
+
 
 
 
