@@ -3149,13 +3149,12 @@ def _render_schedule_workspace() -> None:
                         day_evs = events_by_day.get(d_iso, [])
                         with wcols[idx]:
                             with st.container(border=True):
-                                # 隙間ゼロ＆背景色分け用マーカー
+                                # 隙間ゼロ＆背景色分け用マーカーは予定HTML側へ同梱（上部の透明余白を完全消去！）
                                 m_cls = '<span class="mtc-cal-cell"></span>'
                                 if not in_m:
                                     m_cls += '<span class="cal-out"></span>'
                                 elif is_today:
                                     m_cls += '<span class="cal-today"></span>'
-                                st.markdown(m_cls, unsafe_allow_html=True)
 
                                 # 左上スッキリ日付（月初・先頭マスは「12月 1」「1月 1」表記）
                                 if d.day == 1 or (w_idx == 0 and idx == 0):
@@ -3163,7 +3162,7 @@ def _render_schedule_workspace() -> None:
                                 else:
                                     btn_lbl = f"{d.day}"
                                 if is_today:
-                                    btn_lbl = f"{btn_lbl}  今日"
+                                    btn_lbl = f"{btn_lbl} 今日"
 
                                 if st.button(
                                     btn_lbl,
@@ -3175,16 +3174,16 @@ def _render_schedule_workspace() -> None:
                                     st.session_state["_oem3_open_day_iso"] = d_iso
                                     st.rerun()
 
-                                # パステル角丸ベタ塗り1行バー（最大3件＋青字「さらに N 件表示」）
-                                pills_html = "<div style='min-height:78px;'>"
+                                # パステル角丸ベタ塗り1行バー（日付のすぐ直下2pxから開始！）
+                                pills_html = f"<div style='min-height:84px;margin:0;padding:0;'>{m_cls}"
                                 for ev in day_evs[:3]:
                                     pills_html += (
                                         f"<div title='{html.escape(ev['tooltip'])}' style='background:{ev['bg']};color:{ev['tx']};"
-                                        f"border-radius:4px;padding:3px 6px;margin-top:3px;font-size:12px;font-weight:600;line-height:1.35;"
+                                        f"border-radius:3px;padding:2px 5px;margin-top:2px;font-size:12px;font-weight:600;line-height:1.35;"
                                         f"white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'>{html.escape(ev['label'])}</div>"
                                     )
                                 if len(day_evs) > 3:
-                                    pills_html += f"<div style='font-size:11px;color:#2563eb;margin-top:4px;padding-left:2px;font-weight:600;'>さらに {len(day_evs)-3} 件表示</div>"
+                                    pills_html += f"<div style='font-size:11px;color:#2563eb;margin-top:3px;padding-left:2px;font-weight:600;'>さらに {len(day_evs)-3} 件表示</div>"
                                 pills_html += "</div>"
                                 st.markdown(pills_html, unsafe_allow_html=True)
 
@@ -3580,21 +3579,45 @@ def main() -> None:
             [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) {{
                 border-radius: 0 !important;
                 border: 0.5px solid #cbd5e1 !important;
-                padding: 4px 5px !important;
+                padding: 3px 4px 4px 4px !important;
                 background: #ffffff !important;
                 margin: 0 !important;
             }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) > div,
             [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) [data-testid="stVerticalBlock"] {{
-                gap: 0.15rem !important;
+                gap: 0 !important;
+                padding: 0 !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) [data-testid="stElementContainer"],
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) [data-testid="stButton"],
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) [data-testid="stMarkdownContainer"] {{
+                margin: 0 !important;
+                padding: 0 !important;
             }}
             [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) button {{
                 justify-content: flex-start !important;
-                padding: 0px 3px !important;
-                min-height: 22px !important;
-                height: 22px !important;
+                text-align: left !important;
+                padding: 0 2px 2px 2px !important;
+                min-height: 0 !important;
+                height: auto !important;
+                line-height: 1.2 !important;
                 font-size: 12px !important;
                 font-weight: 600 !important;
                 color: #475569 !important;
+                margin: 0 !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) button > div {{
+                width: 100% !important;
+                display: flex !important;
+                justify-content: flex-start !important;
+                text-align: left !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) button p {{
+                margin: 0 !important;
+                padding: 0 !important;
+                font-size: 12px !important;
+                line-height: 1.2 !important;
+                text-align: left !important;
             }}
             [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-out) {{
                 background: #f3f4f6 !important;
