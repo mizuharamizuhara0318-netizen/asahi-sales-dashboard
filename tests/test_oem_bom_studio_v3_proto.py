@@ -27,9 +27,11 @@ from tests.oem_bom_studio_v3_proto import (
     build_default_master_bundle,
     build_default_proposals,
     build_default_set_plans,
+    build_default_single_proposal,
     build_green_shelf_payload,
     build_schedule_board,
     build_set_visual_catalog_payload,
+    build_single_catalog_payload,
     calc_bom_plan,
     dhash64,
     generate_three_bom_plans,
@@ -43,6 +45,8 @@ from tests.oem_bom_studio_v3_proto import (
     render_client_zip_bytes,
     render_multi_set_catalog_html,
     render_set_catalog_png_bytes,
+    render_single_catalog_html,
+    render_single_catalog_png_bytes,
 )
 
 
@@ -431,6 +435,37 @@ class TestOemBomStudioV3Proto(unittest.TestCase):
         self.assertIn("ABO-3410", idx)
         self.assertEqual(len(idx["ABO-3410"]["usage"]), 2)
         self.assertEqual(len(idx["ADH-100"]["usage"]), 0)
+
+    # --- 単品ピックアップ・商品提案カタログ（セット価格なし＆社外秘遮断＆PNG/HTML） ---
+    def test_single_pickup_catalog_payload_png_html_and_leak_guard(self) -> None:
+        sp = build_default_single_proposal("rain")
+        payload = build_single_catalog_payload(sp, "〇〇生協", "水原")
+        self.assertEqual(payload["item_count"], 6)
+        self.assertNotIn("unit_price", payload)
+        self.assertNotIn("total_price", payload)
+        for cd in payload["cards"]:
+            self.assertTrue({"cost", "sell", "stock", "unit_price"}.isdisjoint(cd.keys()))
+
+        png_bytes = render_single_catalog_png_bytes(payload)
+        self.assertGreater(len(png_bytes), 15000)
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertEqual(im.width, 1200)
+
+        html_out = render_single_catalog_html(payload)
+        self.assertIn("梅雨・台風・停電対策", html_out)
+        self.assertIn("ADL-006", html_out)
+        self.assertIn("https://asahi-electro-chemical.com/products/smile-kids/light/adl-006/", html_out)
+        self.assertIn("hide-detail-print", html_out)
+        self.assertLess(len(html_out.encode("utf-8")), 500_000)
+        for secret_word in ("原価", "粗利", "仕入先", "買切", "参考ご提供単価"):
+            self.assertNotIn(secret_word, html_out)
+
+        # おすすめ一言メモに社外秘NG語が入ったら即ブロック
+        bad_sp = copy.deepcopy(sp)
+        bad_sp["items"][0]["rep_note"] = "この商品は粗利45%取れます"
+        with self.assertRaises(ClientLeakError):
+            build_single_catalog_payload(bad_sp, "〇〇生協", "水原")
 
 
 if __name__ == "__main__":
