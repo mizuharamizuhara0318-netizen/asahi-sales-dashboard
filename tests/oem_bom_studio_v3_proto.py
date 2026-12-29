@@ -4866,6 +4866,13 @@ _MTC_CAL_CSS = """
     cursor: pointer;
 }
 .mtc-more:hover { text-decoration: underline; }
+@media (max-width: 640px) {
+    .mtc-tbl th { padding: 4px 0; font-size: 11px; }
+    .mtc-td { height: 62px; padding: 2px 2px 3px 2px; }
+    .mtc-dnum { font-size: 11px; margin: 0 0 2px 1px; }
+    .mtc-ev { padding: 1px 3px; margin-top: 2px; font-size: 9.5px; line-height: 1.25; border-radius: 2px; }
+    .mtc-more { font-size: 9px; margin-top: 1px; padding-left: 1px; }
+}
 """
 
 _MTC_CAL_JS = """
@@ -5749,7 +5756,6 @@ def main() -> None:
                     padding-left: 0.7rem !important;
                     padding-right: 0.7rem !important;
                 }}
-                [data-testid="stColumn"]:has(.oem-cal-grid) {{ display: none !important; }}
                 .set-vis-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }}
                 .set-gal-grid {{ grid-template-columns: 1fr !important; }}
                 .svc-thumb {{ height: 118px !important; }}
