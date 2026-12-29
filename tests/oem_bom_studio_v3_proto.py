@@ -660,6 +660,46 @@ BALANCE_5_CATS = [
 
 _SMILEKIDS_THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "smilekids_thumbs")
 
+_SMILEKIDS_PRODUCT_URLS: dict[str, str] = {
+    "ABO-094": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-094/",
+    "ABO-097": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-097/",
+    "ABO-099": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-099/",
+    "ABO-1100": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-1100/",
+    "ABO-181": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-181/",
+    "ABO-19": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-19/",
+    "ABO-1906": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-1906/",
+    "ABO-3410": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-3410/",
+    "ABO-3430": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-3430/",
+    "ABO-3504": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-3504/",
+    "ABO-4030": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-4030/",
+    "ABO-7010": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/abo-7010/",
+    "ACA-4307": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/aca-4307/",
+    "ADH-100": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/adh-100/",
+    "ADL-006": "https://asahi-electro-chemical.com/products/smile-kids/light/adl-006/",
+    "ASK-14": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/ask-14/",
+    "ATP-20": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/atp-20/",
+    "KBO-3530": "https://asahi-electro-chemical.com/products/smile-kids/disaster-prevention/kbo-3530/",
+    "KLA-3404SA": "https://asahi-electro-chemical.com/products/smile-kids/light/kla-3404sa/",
+}
+_GALLERY_B64_CACHE: dict[str, list[str]] = {}
+
+
+def _load_product_gallery_b64s(sku: str, max_items: int = 3) -> list[str]:
+    """スマイルキッズ公式の商品ページ内ギャラリー（使用シーン写真 最大3枚）を読み込む。"""
+    if sku in _GALLERY_B64_CACHE:
+        return _GALLERY_B64_CACHE[sku][:max_items]
+    res: list[str] = []
+    for idx in range(1, 4):
+        p = os.path.join(_SMILEKIDS_THUMB_DIR, f"{sku}_g{idx}.jpg")
+        if os.path.exists(p):
+            try:
+                with open(p, "rb") as fp:
+                    res.append(base64.b64encode(fp.read()).decode("ascii"))
+            except Exception:
+                pass
+    _GALLERY_B64_CACHE[sku] = res
+    return res[:max_items]
+
 SET_STANDARD_ITEMS = [
     # 💡 明かり
     {"sku": "ADL-006", "name": "手回し・ソーラー充電式ライト", "public_name": "手回し・ソーラー充電式ライト（ADL-006）", "short_feature": "電池切れでも手回し＆ソーラーで点灯", "cost": 980, "sell": 2200, "stock": 1450, "cat": "💡 明かり", "bal": "light", "accent": "#f59e0b", "icon_txt": "充電灯"},
@@ -942,14 +982,19 @@ def build_set_visual_catalog_payload(
             if not img_b64 and not is_bom and sku in smap:
                 s_src = smap[sku]
                 img_b64 = _generate_dummy_product_thumb_b64(sku, s_src["public_name"], s_src["icon_txt"], s_src["accent"])
+            gal_b64s = [] if is_bom else _load_product_gallery_b64s(sku, max_items=3)
+            prod_url = "" if is_bom else _SMILEKIDS_PRODUCT_URLS.get(sku, "")
             cards.append({
+                "sku": sku,
                 "public_name": pub_name,
                 "cat_short": str(it.get("cat", "")).split(" ", 1)[-1],
                 "qty": int(it.get("qty", 1)),
-                "short_feature": str(it.get("short_feature", ""))[:22],
+                "short_feature": str(it.get("short_feature", ""))[:28],
                 "is_bom_card": (is_bom and not img_b64),
                 "spec_lines": it.get("spec_lines") or ["オリジナル仕様（回数・箱デザイン調整可）", "※ご要望に合わせ個別設計"],
                 "img_b64": img_b64,
+                "gallery_b64s": gal_b64s,
+                "product_url": prod_url,
             })
 
         plans_out.append({
@@ -1123,6 +1168,8 @@ def render_multi_set_catalog_html(catalog_payload: dict[str, Any]) -> str:
         for cd in pl["cards"]:
             qty_badge = f"<span class='q-badge'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
             feat_html = f"<div class='c-feat'>{esc(cd['short_feature'])}</div>" if (pl["show_feature"] and cd["short_feature"]) else ""
+            purl = cd.get("product_url", "")
+            gals = cd.get("gallery_b64s") or []
             if cd["is_bom_card"]:
                 thumb_html = (
                     f"<div class='thumb bom-thumb'>{qty_badge}"
@@ -1130,13 +1177,41 @@ def render_multi_set_catalog_html(catalog_payload: dict[str, Any]) -> str:
                     f"<div class='bom-spec'>{esc(cd['spec_lines'][0])}</div>"
                     f"<div class='bom-sub'>{esc(cd['spec_lines'][-1])}</div></div>"
                 )
+                mini_gal_html = ""
             else:
-                thumb_html = f"<div class='thumb'>{qty_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' alt='{esc(cd['public_name'])}' /></div>"
+                img_inner = f"{qty_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' alt='{esc(cd['public_name'])}' />"
+                if purl:
+                    thumb_html = f"<a class='thumb thumb-lnk' href='{esc(purl)}' target='_blank' rel='noopener noreferrer' title='公式商品ページを開く'>{img_inner}</a>"
+                else:
+                    thumb_html = f"<div class='thumb'>{img_inner}</div>"
+                if gals:
+                    gal_imgs = "".join(
+                        f"<img src='data:image/jpeg;base64,{gb}' alt='使用イメージ' />"
+                        for gb in gals[:3]
+                    )
+                    mini_gal_html = (
+                        f"<a class='mini-gal' href='{esc(purl)}' target='_blank' rel='noopener noreferrer'>{gal_imgs}</a>"
+                        if purl
+                        else f"<div class='mini-gal'>{gal_imgs}</div>"
+                    )
+                else:
+                    mini_gal_html = ""
+            link_tag = (
+                f"<a class='c-link' href='{esc(purl)}' target='_blank' rel='noopener noreferrer'>↗ 商品ページ</a>"
+                if purl
+                else ""
+            )
+            name_html = (
+                f"<a class='c-name' href='{esc(purl)}' target='_blank' rel='noopener noreferrer'>{esc(cd['public_name'])}</a>"
+                if purl
+                else f"<div class='c-name'>{esc(cd['public_name'])}</div>"
+            )
             cards_html += f"""
             <div class="item-card">
               {thumb_html}
-              <div class="c-cat">{esc(cd['cat_short'])}</div>
-              <div class="c-name">{esc(cd['public_name'])}</div>
+              {mini_gal_html}
+              <div class="c-meta-row"><span class="c-cat">{esc(cd['cat_short'])}</span>{link_tag}</div>
+              {name_html}
               {feat_html}
             </div>
             """
@@ -1198,15 +1273,22 @@ def render_multi_set_catalog_html(catalog_payload: dict[str, Any]) -> str:
   .h-cnt {{ font-size: 12px; color: #0f766e; font-weight: 700; }}
   .item-grid {{ display: grid; gap: 10px; }}
   .item-card {{ border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; background: #ffffff; display: flex; flex-direction: column; }}
-  .thumb {{ position: relative; height: 142px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }}
+  .thumb {{ position: relative; height: 142px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; text-decoration: none; }}
+  .thumb-lnk:hover {{ border-color: #0f766e; }}
   .thumb img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
+  .mini-gal {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-top: 5px; text-decoration: none; }}
+  .mini-gal img {{ width: 100%; height: 42px; object-fit: contain; background: #fff; border: 1px solid #e2e8f0; border-radius: 4px; padding: 2px; }}
+  .c-meta-row {{ display: flex; justify-content: space-between; align-items: center; margin-top: 6px; gap: 4px; }}
+  .c-link {{ font-size: 10px; color: #0f766e; font-weight: 700; text-decoration: none; background: #f0fdfa; border: 1px solid #99f6e4; padding: 1px 6px; border-radius: 999px; white-space: nowrap; }}
+  .c-link:hover {{ background: #0f766e; color: #fff; }}
   .bom-thumb {{ background: #f0fdfa; border: 1.5px dashed #0f766e; flex-direction: column; text-align: center; gap: 4px; padding: 10px; }}
   .bom-tag {{ background: #0f766e; color: #fff; font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; }}
   .bom-spec {{ font-size: 12px; font-weight: 800; color: #065f46; }}
   .bom-sub {{ font-size: 10.5px; color: #475569; }}
   .q-badge {{ position: absolute; top: 5px; right: 5px; background: #0f766e; color: #fff; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 999px; }}
-  .c-cat {{ font-size: 10.5px; color: #0f766e; font-weight: 700; margin-top: 6px; }}
-  .c-name {{ font-size: 12.5px; font-weight: 800; color: #0f172a; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
+  .c-cat {{ font-size: 10.5px; color: #0f766e; font-weight: 700; }}
+  .c-name {{ font-size: 12.5px; font-weight: 800; color: #0f172a; line-height: 1.3; margin-top: 2px; text-decoration: none; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
+  a.c-name:hover {{ color: #0f766e; text-decoration: underline; }}
   .c-feat {{ font-size: 11px; color: #475569; margin-top: 2px; }}
   .page-foot {{ margin-top: auto; padding-top: 8px; font-size: 11px; color: #64748b; text-align: right; }}
   @media screen and (max-width: 768px) {{
@@ -1219,6 +1301,7 @@ def render_multi_set_catalog_html(catalog_payload: dict[str, Any]) -> str:
     @page {{ size: A4 landscape; margin: 8mm; }}
     body {{ background: #fff; padding: 0; }}
     .print-bar {{ display: none; }}
+    .mini-gal, .c-link {{ display: none; }}
     .cat-page {{ max-width: 100%; height: 190mm; overflow: hidden; break-after: page; page-break-after: always; display: flex; flex-direction: column; box-shadow: none; margin: 0; padding: 10px 14px; }}
     .cat-page.last-page {{ break-after: auto; page-break-after: auto; }}
     .grid-6 .thumb {{ height: 48mm; aspect-ratio: auto; }}
@@ -3378,38 +3461,136 @@ def _render_set_visual_catalog_client_view() -> None:
         unsafe_allow_html=True,
     )
 
-    # 動的ビジュアル商品写真グリッド（PC画面では1画面に収まるコンパクト列数＆固定高136〜148px・白マット額縁・個別単価ゼロ！）
-    n_cards = len(active_pl["cards"])
-    web_cols = 5 if n_cards <= 5 else (4 if n_cards <= 8 else (5 if n_cards <= 12 else 6))
-    thumb_h = 148 if n_cards <= 8 else 132
-    cards_html = ""
-    for cd in active_pl["cards"]:
-        q_badge = f"<span style='position:absolute;top:5px;right:5px;background:#0f766e;color:#fff;font-size:11px;font-weight:800;padding:2px 7px;border-radius:999px;'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
-        feat_div = f"<div style='font-size:11px;color:#475569;margin-top:3px;line-height:1.3;'>{html.escape(cd['short_feature'])}</div>" if (active_pl["show_feature"] and cd["short_feature"]) else ""
-        if cd["is_bom_card"]:
-            thumb_div = (
-                f"<div class='svc-thumb' style='position:relative;height:{thumb_h}px;background:#f0fdfa;border:1.5px dashed #0f766e;border-radius:8px;padding:10px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;'>"
-                f"{q_badge}<span style='background:#0f766e;color:#fff;font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;'>✨ オリジナル仕様</span>"
-                f"<div style='font-size:12px;font-weight:800;color:#065f46;line-height:1.25;'>{html.escape(cd['spec_lines'][0])}</div>"
-                f"<div style='font-size:10.5px;color:#475569;'>{html.escape(cd['spec_lines'][-1])}</div></div>"
-            )
-        else:
-            thumb_div = (
-                f"<div class='svc-thumb' style='position:relative;height:{thumb_h}px;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
-                f"{q_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' style='max-width:100%;max-height:100%;object-fit:contain;' /></div>"
-            )
-        cards_html += (
-            f"<div class='saas-card' style='padding:8px 9px;display:flex;flex-direction:column;'>"
-            f"{thumb_div}"
-            f"<div style='font-size:10.5px;color:#0f766e;font-weight:800;margin-top:6px;'>{html.escape(cd['cat_short'])}</div>"
-            f"<div style='font-size:12.5px;font-weight:800;color:#0f172a;line-height:1.3;margin-top:2px;'>{html.escape(cd['public_name'])}</div>"
-            f"{feat_div}</div>"
-        )
-
-    st.markdown(
-        f"<div class='set-vis-grid' style='display:grid;grid-template-columns:repeat({web_cols}, minmax(0, 1fr));gap:10px;'>{cards_html}</div>",
-        unsafe_allow_html=True,
+    # 表示モード切替（📷 使用写真つき横並び2〜3枚 ⇄ 🖼️ コンパクト一覧）
+    st.session_state.setdefault("oem3_cat_layout", "gallery")
+    ly_c1, ly_c2 = st.columns([2.2, 3.8], vertical_alignment="center")
+    layout_mode = ly_c1.segmented_control(
+        "表示切替",
+        ["gallery", "compact"],
+        default=st.session_state["oem3_cat_layout"],
+        format_func=lambda v: "📷 使用写真つき（横並び3枚）" if v == "gallery" else "🖼️ コンパクト一覧（4〜5列）",
+        label_visibility="collapsed",
+        key="oem3_cat_layout_seg",
     )
+    if layout_mode and layout_mode != st.session_state["oem3_cat_layout"]:
+        st.session_state["oem3_cat_layout"] = layout_mode
+    cur_layout = st.session_state["oem3_cat_layout"]
+    ly_c2.caption("💡 商品写真・商品名・『↗ 公式ページ』をクリックすると、スマイルキッズ公式商品ページが別タブで開きます。")
+
+    cards_html = ""
+    if cur_layout == "gallery":
+        # 📷 使用写真つき（2列カード：1商品ごとに メイン＋使用シーン写真 計2〜3枚を横並び表示）
+        for cd in active_pl["cards"]:
+            q_badge = f"<span style='position:absolute;top:5px;right:5px;background:#0f766e;color:#fff;font-size:11px;font-weight:800;padding:2px 7px;border-radius:999px;z-index:2;'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
+            purl = cd.get("product_url", "")
+            gals = cd.get("gallery_b64s") or []
+            if cd["is_bom_card"]:
+                photos_html = (
+                    f"<div style='position:relative;height:118px;background:#f0fdfa;border:1.5px dashed #0f766e;border-radius:8px;padding:10px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;'>"
+                    f"{q_badge}<span style='background:#0f766e;color:#fff;font-size:10.5px;font-weight:800;padding:2px 9px;border-radius:999px;'>✨ オリジナル仕様（BOM自作）</span>"
+                    f"<div style='font-size:12.5px;font-weight:800;color:#065f46;'>{html.escape(cd['spec_lines'][0])}</div>"
+                    f"<div style='font-size:11px;color:#475569;'>{html.escape(cd['spec_lines'][-1])}</div></div>"
+                )
+            else:
+                # メイン商品写真 ＋ 使用シーン写真2枚（計3枚を横並び。ギャラリーが無い商品はメイン1枚）
+                strip_b64s = ([cd["img_b64"]] if cd.get("img_b64") else []) + gals[:2]
+                if len(strip_b64s) == 1 and len(gals) >= 1:
+                    strip_b64s = gals[:3]
+                n_ph = max(1, len(strip_b64s))
+                ph_cells = ""
+                for idx_ph, b64s in enumerate(strip_b64s):
+                    lbl_ph = "商品正面" if idx_ph == 0 else f"使用イメージ{idx_ph}"
+                    badge_here = q_badge if idx_ph == 0 else ""
+                    cell_inner = (
+                        f"<div class='svc-gal-photo' style='position:relative;height:116px;background:#ffffff;border:1px solid #e2e8f0;border-radius:7px;padding:5px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
+                        f"{badge_here}<img src='data:image/jpeg;base64,{b64s}' alt='{lbl_ph}' style='max-width:100%;max-height:100%;object-fit:contain;' />"
+                        f"<span style='position:absolute;bottom:3px;left:4px;background:rgba(15,23,42,.62);color:#fff;font-size:9px;font-weight:700;padding:1px 5px;border-radius:4px;'>{lbl_ph}</span></div>"
+                    )
+                    if purl:
+                        ph_cells += f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' style='text-decoration:none;display:block;' title='クリックでスマイルキッズ公式ページを開く'>{cell_inner}</a>"
+                    else:
+                        ph_cells += cell_inner
+                photos_html = f"<div style='display:grid;grid-template-columns:repeat({n_ph}, minmax(0, 1fr));gap:6px;'>{ph_cells}</div>"
+
+            link_pill = (
+                f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' "
+                f"style='font-size:11px;font-weight:700;color:#0f766e;background:#f0fdfa;border:1px solid #99f6e4;padding:2px 9px;border-radius:999px;text-decoration:none;white-space:nowrap;'>↗ 公式ページを見る</a>"
+                if purl
+                else "<span style='font-size:10.5px;color:#0f766e;font-weight:700;'>OEM個別設計品</span>"
+            )
+            title_html = (
+                f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' style='font-size:13.5px;font-weight:800;color:#0f172a;text-decoration:none;line-height:1.3;'>{html.escape(cd['public_name'])}</a>"
+                if purl
+                else f"<div style='font-size:13.5px;font-weight:800;color:#0f172a;line-height:1.3;'>{html.escape(cd['public_name'])}</div>"
+            )
+            feat_html = f"<div style='font-size:11.5px;color:#475569;margin-top:2px;'>{html.escape(cd['short_feature'])}</div>" if cd.get("short_feature") else ""
+            cards_html += (
+                f"<div class='saas-card' style='padding:10px 11px;display:flex;flex-direction:column;gap:7px;'>"
+                f"{photos_html}"
+                f"<div style='display:flex;justify-content:space-between;align-items:flex-start;gap:8px;'>"
+                f"<div><span style='font-size:10.5px;color:#0f766e;font-weight:800;'>{html.escape(cd['cat_short'])}</span><br/>{title_html}{feat_html}</div>"
+                f"<div style='flex-shrink:0;margin-top:2px;'>{link_pill}</div>"
+                f"</div></div>"
+            )
+        st.markdown(
+            f"<div class='set-gal-grid' style='display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:10px;'>{cards_html}</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        # 🖼️ コンパクト一覧（4〜5列・メイン写真＋ミニ使用写真3枚バー＋公式ページリンク）
+        n_cards = len(active_pl["cards"])
+        web_cols = 5 if n_cards <= 5 else (4 if n_cards <= 8 else (5 if n_cards <= 12 else 6))
+        thumb_h = 132 if n_cards <= 8 else 118
+        for cd in active_pl["cards"]:
+            q_badge = f"<span style='position:absolute;top:5px;right:5px;background:#0f766e;color:#fff;font-size:11px;font-weight:800;padding:2px 7px;border-radius:999px;'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
+            feat_div = f"<div style='font-size:11px;color:#475569;margin-top:3px;line-height:1.3;'>{html.escape(cd['short_feature'])}</div>" if (active_pl["show_feature"] and cd["short_feature"]) else ""
+            purl = cd.get("product_url", "")
+            gals = cd.get("gallery_b64s") or []
+            if cd["is_bom_card"]:
+                thumb_div = (
+                    f"<div class='svc-thumb' style='position:relative;height:{thumb_h}px;background:#f0fdfa;border:1.5px dashed #0f766e;border-radius:8px;padding:10px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;'>"
+                    f"{q_badge}<span style='background:#0f766e;color:#fff;font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;'>✨ オリジナル仕様</span>"
+                    f"<div style='font-size:12px;font-weight:800;color:#065f46;line-height:1.25;'>{html.escape(cd['spec_lines'][0])}</div>"
+                    f"<div style='font-size:10.5px;color:#475569;'>{html.escape(cd['spec_lines'][-1])}</div></div>"
+                )
+                mini_strip = ""
+            else:
+                img_box = (
+                    f"<div class='svc-thumb' style='position:relative;height:{thumb_h}px;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
+                    f"{q_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' style='max-width:100%;max-height:100%;object-fit:contain;' /></div>"
+                )
+                thumb_div = f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' style='text-decoration:none;display:block;' title='クリックで公式商品ページを開く'>{img_box}</a>" if purl else img_box
+                if gals:
+                    m_imgs = "".join(
+                        f"<div style='height:40px;background:#fff;border:1px solid #e2e8f0;border-radius:5px;padding:2px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
+                        f"<img src='data:image/jpeg;base64,{gb}' style='max-width:100%;max-height:100%;object-fit:contain;' /></div>"
+                        for gb in gals[:3]
+                    )
+                    strip_box = f"<div style='display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:4px;margin-top:5px;'>{m_imgs}</div>"
+                    mini_strip = f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' style='text-decoration:none;display:block;'>{strip_box}</a>" if purl else strip_box
+                else:
+                    mini_strip = ""
+            link_small = (
+                f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' style='font-size:10px;color:#0f766e;font-weight:700;text-decoration:none;background:#f0fdfa;border:1px solid #99f6e4;padding:1px 6px;border-radius:999px;'>↗ 詳細</a>"
+                if purl
+                else ""
+            )
+            name_el = (
+                f"<a href='{html.escape(purl)}' target='_blank' rel='noopener noreferrer' style='font-size:12.5px;font-weight:800;color:#0f172a;line-height:1.3;margin-top:2px;text-decoration:none;display:block;'>{html.escape(cd['public_name'])}</a>"
+                if purl
+                else f"<div style='font-size:12.5px;font-weight:800;color:#0f172a;line-height:1.3;margin-top:2px;'>{html.escape(cd['public_name'])}</div>"
+            )
+            cards_html += (
+                f"<div class='saas-card' style='padding:8px 9px;display:flex;flex-direction:column;'>"
+                f"{thumb_div}{mini_strip}"
+                f"<div style='display:flex;justify-content:space-between;align-items:center;margin-top:6px;gap:4px;'>"
+                f"<span style='font-size:10.5px;color:#0f766e;font-weight:800;'>{html.escape(cd['cat_short'])}</span>{link_small}</div>"
+                f"{name_el}{feat_div}</div>"
+            )
+        st.markdown(
+            f"<div class='set-vis-grid' style='display:grid;grid-template-columns:repeat({web_cols}, minmax(0, 1fr));gap:10px;'>{cards_html}</div>",
+            unsafe_allow_html=True,
+        )
 
     with st.expander("📸 LINE・メール貼付用「1枚カタログPNG」プレビュー"):
         st.image(png_bytes, width=760)
@@ -4602,7 +4783,9 @@ def main() -> None:
             @media (max-width: 768px) {{
                 [data-testid="stColumn"]:has(.oem-cal-grid) {{ display: none !important; }}
                 .set-vis-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }}
+                .set-gal-grid {{ grid-template-columns: 1fr !important; }}
                 .svc-thumb {{ height: 118px !important; }}
+                .svc-gal-photo {{ height: 92px !important; }}
                 input, select, textarea {{ font-size: 16px !important; }}
             }}
             .pane-title {{ font-size: 13px; font-weight: 800; color: #0f172a; margin-bottom: 6px; }}

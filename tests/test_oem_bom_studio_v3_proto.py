@@ -387,6 +387,9 @@ class TestOemBomStudioV3Proto(unittest.TestCase):
         self.assertIn("C案：女性・シニア安心", html_out)
         self.assertIn("ADL-006", html_out)
         self.assertIn("ABO-3410", html_out)
+        self.assertIn("https://asahi-electro-chemical.com/products/smile-kids/light/adl-006/", html_out)
+        adl_card = next(c for c in plan_a["cards"] if c.get("sku") == "ADL-006")
+        self.assertGreaterEqual(len(adl_card["gallery_b64s"]), 2)
         self.assertNotIn("〇〇法人様様", html_out)
         for secret_word in ("原価", "粗利", "仕入先", "買切"):
             self.assertNotIn(secret_word, html_out)
