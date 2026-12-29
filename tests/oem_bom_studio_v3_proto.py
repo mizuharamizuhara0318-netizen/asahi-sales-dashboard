@@ -5686,7 +5686,7 @@ def main() -> None:
     st.set_page_config(page_title="OEMパズル v3（PCフルワイド・社内編集＆進行管理）", page_icon="🧩", layout="wide")
     _init_state()
 
-    # ?mode=client URL直通：お客様同席・物理ロックモード（🔒解除ボタン自体を非表示）
+    # ?mode=client URL直通：お客様同席・物理ロックモード（URLから外せば通常モードへ自動復帰）
     if str(st.query_params.get("mode", "")).lower() == "client":
         st.session_state["oem3_is_internal"] = False
         st.session_state["oem3_client_locked"] = True
@@ -5695,6 +5695,10 @@ def main() -> None:
         elif not st.session_state.get("_oem3_client_url_applied"):
             st.session_state["oem3_workspace"] = "set"
             st.session_state["_oem3_client_url_applied"] = True
+    elif st.session_state.get("oem3_client_locked"):
+        st.session_state["oem3_client_locked"] = False
+        st.session_state["oem3_is_internal"] = True
+        st.session_state["_oem3_client_url_applied"] = False
 
     if st.session_state.get("_oem3_pending_ws"):
         _next_ws = st.session_state.pop("_oem3_pending_ws")
@@ -5741,6 +5745,10 @@ def main() -> None:
                 .kpi-cell {{ border-bottom: 1px solid #e2e8f0; }}
             }}
             @media (max-width: 768px) {{
+                .block-container, [data-testid="stMainBlockContainer"] {{
+                    padding-left: 0.7rem !important;
+                    padding-right: 0.7rem !important;
+                }}
                 [data-testid="stColumn"]:has(.oem-cal-grid) {{ display: none !important; }}
                 .set-vis-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }}
                 .set-gal-grid {{ grid-template-columns: 1fr !important; }}
