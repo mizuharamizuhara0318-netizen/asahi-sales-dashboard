@@ -15,11 +15,12 @@ import zipfile
 from datetime import date, timedelta
 
 import openpyxl
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from tests.oem_bom_studio_v3_proto import (
     ClientLeakError,
     SET_STANDARD_ITEMS,
+    _load_catalog_image_index,
     _parts_index,
     build_client_payload,
     build_default_evidences,
@@ -30,7 +31,10 @@ from tests.oem_bom_studio_v3_proto import (
     build_schedule_board,
     build_set_visual_catalog_payload,
     calc_bom_plan,
+    dhash64,
     generate_three_bom_plans,
+    hamming_dist,
+    is_duplicate_product_image,
     merge_proposal_patch,
     recalculate_past_proposal,
     render_client_a4_html,
@@ -388,11 +392,45 @@ class TestOemBomStudioV3Proto(unittest.TestCase):
         self.assertIn("ADL-006", html_out)
         self.assertIn("ABO-3410", html_out)
         self.assertIn("https://asahi-electro-chemical.com/products/smile-kids/light/adl-006/", html_out)
+        self.assertIn("採用アイテム詳細カタログ", html_out)
+        self.assertIn("hide-detail-print", html_out)
+        # 後半ユニーク詳細カタログにより全3案含めても軽量（900KB未満）に収まること
+        self.assertLess(len(html_out.encode("utf-8")), 900_000)
+        # 黒ラベル（商品正面）は廃止済み
+        self.assertNotIn("商品正面", html_out)
         adl_card = next(c for c in plan_a["cards"] if c.get("sku") == "ADL-006")
         self.assertGreaterEqual(len(adl_card["gallery_b64s"]), 2)
         self.assertNotIn("〇〇法人様様", html_out)
         for secret_word in ("原価", "粗利", "仕入先", "買切"):
             self.assertNotIn(secret_word, html_out)
+
+    # --- 白・淡グレー余白トリム＋64bit dHash重複検知＆画像インデックスJSON検証 ---
+    def test_studio_trim_dhash_dedup_and_index_json(self) -> None:
+        # 同じ図形でも白余白幅が異なる2枚は重複(True)と判定されること
+        im1 = Image.new("RGB", (200, 200), (255, 255, 255))
+        d1 = ImageDraw.Draw(im1)
+        d1.rectangle([40, 40, 160, 160], fill=(15, 118, 110))
+        d1.rectangle([60, 60, 140, 100], fill=(245, 158, 11))
+
+        im2 = Image.new("RGB", (240, 240), (235, 236, 238))  # 淡グレースタジオ背景＋余白違い
+        d2 = ImageDraw.Draw(im2)
+        d2.rectangle([65, 65, 175, 175], fill=(15, 118, 110))
+        d2.rectangle([83, 83, 157, 120], fill=(245, 158, 11))
+
+        im_diff = Image.new("RGB", (200, 200), (255, 255, 255))
+        d3 = ImageDraw.Draw(im_diff)
+        d3.ellipse([30, 80, 170, 180], fill=(30, 41, 59))
+        d3.polygon([(100, 20), (160, 90), (40, 90)], fill=(220, 38, 38))
+
+        self.assertTrue(is_duplicate_product_image(im1, im2))
+        self.assertFalse(is_duplicate_product_image(im1, im_diff))
+        self.assertLessEqual(hamming_dist(dhash64(im1), dhash64(im2)), 16)
+
+        # バッチ生成済みインデックスJSONが読み込め、重複除去済みusageが返ること
+        idx = _load_catalog_image_index()
+        self.assertIn("ABO-3410", idx)
+        self.assertEqual(len(idx["ABO-3410"]["usage"]), 2)
+        self.assertEqual(len(idx["ADH-100"]["usage"]), 0)
 
 
 if __name__ == "__main__":
