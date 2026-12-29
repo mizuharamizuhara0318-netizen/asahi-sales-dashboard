@@ -34,11 +34,13 @@ OEM防災セット＆部材BOMパズル v3（5回壁打ち・完全確定版ダ�
 """
 from __future__ import annotations
 
+import base64
 import calendar
 import copy
 import html
 import io
 import math
+import os
 import re
 import zipfile
 from datetime import date, datetime, timedelta
@@ -47,6 +49,7 @@ from typing import Any
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 import pandas as pd
+from PIL import Image, ImageDraw, ImageFont
 import streamlit as st
 
 # =========================================================================
@@ -647,13 +650,574 @@ def build_default_evidences() -> list[dict[str, Any]]:
     ]
 
 
-SET_STANDARD_ITEMS = [
-    {"sku": "AST-LED01", "name": "乾電池式コンパクトLEDランタン", "cost": 480, "sell": 1100, "stock": 1450, "cat": "💡 明かり"},
-    {"sku": "AST-BLK02", "name": "静音アルミブランケット", "cost": 165, "sell": 420, "stock": 3200, "cat": "🛏️ 防寒"},
-    {"sku": "AST-WTR05", "name": "10年保存水 500ml×2本", "cost": 190, "sell": 460, "stock": 2100, "cat": "🍙 水・食料"},
-    {"sku": "AST-WHI01", "name": "大音量アルミホイッスル（ID付）", "cost": 95, "sell": 280, "stock": 4000, "cat": "🚨 連絡"},
-    {"sku": "AST-PCH01", "name": "A4スリム防水防災ポーチ", "cost": 310, "sell": 780, "stock": 820, "cat": "🎒 収納"},
+BALANCE_5_CATS = [
+    ("light", "💡", "明かり"),
+    ("toilet", "🚽", "トイレ"),
+    ("food", "🍙", "水・食"),
+    ("warm", "🛏️", "防寒"),
+    ("hygiene", "🚨", "衛生・連絡"),
 ]
+
+SET_STANDARD_ITEMS = [
+    {"sku": "AST-LED01", "name": "乾電池式コンパクトLEDランタン", "public_name": "乾電池式コンパクトLEDランタン", "short_feature": "単3乾電池で連続24時間点灯", "cost": 480, "sell": 1100, "stock": 1450, "cat": "💡 明かり", "bal": "light", "accent": "#f59e0b", "icon_txt": "LED"},
+    {"sku": "AST-MAG02", "name": "マグネット付停電自動点灯ライト", "public_name": "マグネット付・停電自動点灯ライト", "short_feature": "玄関や冷蔵庫に貼れて停電即点灯", "cost": 520, "sell": 1180, "stock": 980, "cat": "💡 明かり", "bal": "light", "accent": "#eab308", "icon_txt": "MAG"},
+    {"sku": "AST-TLT10", "name": "非常用トイレ抗菌10回セット", "public_name": "抗菌非常用トイレ（10回分）", "short_feature": "10年保存凝固剤＋黒色防臭袋", "cost": 430, "sell": 980, "stock": 2600, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0f766e", "icon_txt": "10回"},
+    {"sku": "AST-TLT30", "name": "非常用トイレA4スリム30回セット", "public_name": "A4スリム非常用トイレ（30回分）", "short_feature": "本棚に収まる長期保存トイレ", "cost": 880, "sell": 1980, "stock": 1120, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0b7285", "icon_txt": "30回"},
+    {"sku": "AST-WTR05", "name": "10年保存水 500ml×2本", "public_name": "10年長期保存水（500ml×2本）", "short_feature": "備蓄入れ替えの手間を減らす10年水", "cost": 190, "sell": 460, "stock": 2100, "cat": "🍙 水・食", "bal": "food", "accent": "#0284c7", "icon_txt": "水10年"},
+    {"sku": "AST-BRD01", "name": "5年保存ふわふわ防災パン（2個）", "public_name": "長期保存ソフトパン（プレーン）", "short_feature": "水なしでそのまま食べられる安心食", "cost": 260, "sell": 580, "stock": 1650, "cat": "🍙 水・食", "bal": "food", "accent": "#d97706", "icon_txt": "保存食"},
+    {"sku": "AST-BLK02", "name": "静音アルミブランケット", "public_name": "カサカサ音を抑えた静音アルミ毛布", "short_feature": "避難所でも気にならない静音仕様", "cost": 165, "sell": 420, "stock": 3200, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#4f46e5", "icon_txt": "静音毛布"},
+    {"sku": "AST-MAT01", "name": "コンパクト防災エアマット", "public_name": "断熱コンパクト防災エアマット", "short_feature": "床冷えを防ぎ耐荷重180kg対応", "cost": 540, "sell": 1280, "stock": 740, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#7c3aed", "icon_txt": "マット"},
+    {"sku": "AST-WHI01", "name": "大音量アルミホイッスル（ID付）", "public_name": "IDカード付・大音量アルミ笛", "short_feature": "軽い息でも響く緊急連絡用笛", "cost": 95, "sell": 280, "stock": 4000, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#dc2626", "icon_txt": "緊急笛"},
+    {"sku": "AST-WET01", "name": "5年保存からだ拭き大判シート", "public_name": "5年長期保存・大判からだ拭き", "short_feature": "断水時もお風呂代わりに全身さっぱり", "cost": 140, "sell": 360, "stock": 2850, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#059669", "icon_txt": "衛生"},
+    {"sku": "AST-MSK01", "name": "個包装不織布マスク（5枚）", "public_name": "衛生個包装マスク（5枚入）", "short_feature": "粉塵・感染症対策の定番個包装", "cost": 85, "sell": 240, "stock": 5200, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#0891b2", "icon_txt": "マスク"},
+    {"sku": "AST-GLV01", "name": "すべり止め付防災軍手", "public_name": "すべり止め付・厚手防災軍手", "short_feature": "ガラス片や瓦礫から手を守る", "cost": 75, "sell": 220, "stock": 3900, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#475569", "icon_txt": "軍手"},
+    {"sku": "AST-BOXA4", "name": "A4ファイル型備蓄化粧箱", "public_name": "A4ファイル型スリム備蓄ケース", "short_feature": "デスク引出し・本棚へ美しく収納", "cost": 210, "sell": 520, "stock": 1800, "cat": "🎒 収納", "bal": "storage", "accent": "#334155", "icon_txt": "A4箱"},
+    {"sku": "AST-PCH01", "name": "A4スリム防水防災ポーチ", "public_name": "防水スリム防災持出ポーチ", "short_feature": "車内や玄関にスッキリ収まる防水袋", "cost": 310, "sell": 780, "stock": 820, "cat": "🎒 収納", "bal": "storage", "accent": "#1e293b", "icon_txt": "ポーチ"},
+]
+
+_PIL_FONT_BOLD = [
+    r"C:\Windows\Fonts\YuGothB.ttc",
+    r"C:\Windows\Fonts\meiryob.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+]
+_PIL_FONT_REG = [
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+]
+_THUMB_B64_CACHE: dict[str, str] = {}
+
+
+def _pil_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for p in (_PIL_FONT_BOLD if bold else _PIL_FONT_REG):
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _pil_wrap_by_width(draw: ImageDraw.ImageDraw, text: str, font: Any, max_w: int, max_lines: int = 2) -> list[str]:
+    """日本語対応の描画幅ベース折り返し（最大行数超過時は末尾を … で丸める）。"""
+    s = str(text or "").strip()
+    if not s:
+        return [""]
+    lines: list[str] = []
+    cur = ""
+    for ch in s:
+        if draw.textlength(cur + ch, font=font) <= max_w:
+            cur += ch
+        else:
+            lines.append(cur)
+            cur = ch
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    elif cur and len(lines) == max_lines:
+        last = lines[-1]
+        while len(last) > 1 and draw.textlength(last + "…", font=font) > max_w:
+            last = last[:-1]
+        lines[-1] = last + "…"
+    return lines
+
+
+def _generate_dummy_product_thumb_b64(sku: str, title: str, icon_txt: str, accent: str) -> str:
+    """ダミー定番商品用の清潔な1:1白背景サムネ（320×320 JPEG base64・豆腐文字ゼロ）。"""
+    if sku in _THUMB_B64_CACHE:
+        return _THUMB_B64_CACHE[sku]
+    img = Image.new("RGB", (320, 320), "#ffffff")
+    draw = ImageDraw.Draw(img)
+    # 清潔な製品ボックス風イラスト
+    draw.rounded_rectangle([24, 24, 296, 296], radius=24, fill="#f8fafc", outline="#e2e8f0", width=3)
+    draw.rounded_rectangle([72, 54, 248, 214], radius=20, fill=accent)
+    draw.rounded_rectangle([86, 68, 234, 200], radius=14, outline="#ffffff", width=3)
+    f_big = _pil_font(36, bold=True)
+    f_sub = _pil_font(18, bold=True)
+    tw = draw.textlength(icon_txt, font=f_big)
+    draw.text(((320 - tw) / 2, 114), icon_txt, font=f_big, fill="#ffffff")
+    short_t = _pil_wrap_by_width(draw, title, f_sub, 250, max_lines=2)
+    yy = 230
+    for ln in short_t:
+        lw = draw.textlength(ln, font=f_sub)
+        draw.text(((320 - lw) / 2, yy), ln, font=f_sub, fill="#334155")
+        yy += 24
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=84)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    _THUMB_B64_CACHE[sku] = b64
+    return b64
+
+
+def _normalize_uploaded_image_to_400_jpeg_b64(raw_bytes: bytes) -> str:
+    """アップロード画像を白背景合成＋400×400正方形パディング＋JPEG圧縮する。"""
+    with Image.open(io.BytesIO(raw_bytes)) as src:
+        if src.mode in ("RGBA", "LA") or (src.mode == "P" and "transparency" in src.info):
+            bg = Image.new("RGB", src.size, (255, 255, 255))
+            rgba = src.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[3])
+            im = bg
+        else:
+            im = src.convert("RGB")
+        im.thumbnail((376, 376))
+        canvas = Image.new("RGB", (400, 400), (255, 255, 255))
+        ox = (400 - im.width) // 2
+        oy = (400 - im.height) // 2
+        canvas.paste(im, (ox, oy))
+        out = io.BytesIO()
+        canvas.save(out, format="JPEG", quality=82)
+        return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def build_default_set_plans() -> dict[str, dict[str, Any]]:
+    """営業がそのまま比較・組み替えできる3パターンの防災セット初期カタログ。"""
+    smap = {x["sku"]: x for x in SET_STANDARD_ITEMS}
+
+    def _mk(sku: str, qty: int = 1) -> dict[str, Any]:
+        s = smap[sku]
+        return {
+            "sku": s["sku"],
+            "name": s["name"],
+            "public_name": s["public_name"],
+            "short_feature": s["short_feature"],
+            "cost": float(s["cost"]),
+            "sell": float(s["sell"]),
+            "qty": qty,
+            "is_bom": False,
+            "base_lot": 0,
+            "cat": s["cat"],
+            "bal": s["bal"],
+        }
+
+    return {
+        "A": {
+            "key": "A",
+            "label": "A案：オフィス帰宅困難 7点セット",
+            "target_note": "従業員1名・1泊2日のオフィス待機向け（A4スリム収納）",
+            "storage_note": "A4ファイル箱（デスク引出し収納可）",
+            "items": [_mk("AST-BOXA4"), _mk("AST-LED01"), _mk("AST-TLT10"), _mk("AST-WTR05"), _mk("AST-BRD01"), _mk("AST-BLK02"), _mk("AST-WHI01")],
+        },
+        "B": {
+            "key": "B",
+            "label": "B案：車載コンパクト 5点セット",
+            "target_note": "大雪渋滞・営業車の常備向け（防水スリムポーチ）",
+            "storage_note": "防水ポーチ（シート下・グローブBOX収容）",
+            "items": [_mk("AST-PCH01"), _mk("AST-MAG02"), _mk("AST-TLT10"), _mk("AST-BLK02"), _mk("AST-WTR05")],
+        },
+        "C": {
+            "key": "C",
+            "label": "C案：女性・シニア安心 10点セット",
+            "target_note": "衛生・防寒・快適性を手厚くした生協・法人人気プラン",
+            "storage_note": "A4ファイル箱＋衛生ポーチ2段構成",
+            "items": [
+                _mk("AST-BOXA4"), _mk("AST-MAG02"), _mk("AST-TLT30"), _mk("AST-WTR05", 2),
+                _mk("AST-BRD01"), _mk("AST-BLK02"), _mk("AST-MAT01"), _mk("AST-WET01"),
+                _mk("AST-MSK01"), _mk("AST-WHI01"),
+            ],
+        },
+    }
+
+
+def build_green_shelf_payload(
+    standard_items: list[dict[str, Any]],
+    bom_catalog: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    お客様同席『グリーン編集』専用の完全ホワイトリスト棚データ。
+    原価(cost)・粗利・在庫(stock)・個別売価(sell)は一切含めない。
+    """
+    shelf: list[dict[str, Any]] = []
+    for bi in bom_catalog:
+        shelf.append({
+            "sku": bi["catalog_item_id"],
+            "public_name": str(bi["name"]).replace("自社オリジナル", "オリジナル"),
+            "cat": "🚽 トイレ",
+            "bal": "toilet",
+            "short_feature": "御社仕様のオリジナル帯・箱対応可",
+            "is_bom": True,
+            "spec_lines": ["50回分相当 ／ 白無地箱＋名入れ帯", "※デザイン・回数調整可"],
+        })
+    for s in standard_items:
+        shelf.append({
+            "sku": s["sku"],
+            "public_name": s["public_name"],
+            "cat": s["cat"],
+            "bal": s["bal"],
+            "short_feature": s["short_feature"],
+            "is_bom": False,
+            "spec_lines": [],
+        })
+    return shelf
+
+
+def build_set_visual_catalog_payload(
+    set_plans: dict[str, dict[str, Any]],
+    active_key: str,
+    customer_name: str,
+    staff: str,
+    lots: int,
+    target_margin_pct: float,
+    extra_cost: float,
+    custom_images: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """
+    防災セット・ビジュアル中身カタログ用の完全ホワイトリストPayloadを構築する。
+    ・原価・粗利・在庫・個別単体売価は1文字も含めない（バラ売り値切り防止＆社外秘遮断）。
+    ・点数に応じて列数（3/3/4/5列）と特長表示有無を自動切替。
+    ・BOM基準ロット割れ等は営業だけ気づける極小6pxドット用フラグ `has_secret_risk_dot` のみ保持。
+    """
+    cust_images = custom_images or {}
+    smap = {x["sku"]: x for x in SET_STANDARD_ITEMS}
+    cust_disp = _normalize_customer_honorific(customer_name)
+    m_rate = min(0.85, max(0.05, float(target_margin_pct) / 100.0))
+
+    plans_out: list[dict[str, Any]] = []
+    for pk in ("A", "B", "C", "D"):
+        if pk not in set_plans:
+            continue
+        pl = set_plans[pk]
+        items_raw = pl.get("items", [])
+        item_cost_sum = sum(float(x.get("cost", 0.0)) * int(x.get("qty", 1)) for x in items_raw)
+        tot_cost = item_cost_sum + float(extra_cost)
+        # 概算ご提供単価（目標粗利率から10円丸め自動算出）
+        unit_price = max(500, int(round((tot_cost / (1.0 - m_rate)) / 10.0) * 10))
+        has_secret_risk = any(
+            bool(x.get("is_bom")) and int(x.get("base_lot", 0)) > 0 and lots < int(x.get("base_lot", 0)) * 0.5
+            for x in items_raw
+        )
+
+        # 点数別の動的グリッド列数＆情報密度
+        n_items = len(items_raw)
+        if n_items <= 6:
+            grid_cols, grid_cls, show_feat = 3, "grid-6", True
+        elif n_items <= 9:
+            grid_cols, grid_cls, show_feat = 3, "grid-9", True
+        elif n_items <= 12:
+            grid_cols, grid_cls, show_feat = 4, "grid-12", False
+        else:
+            grid_cols, grid_cls, show_feat = 5, "grid-15", False
+
+        covered_bals = {str(x.get("bal", "")) for x in items_raw}
+        balance_list = [
+            {"code": code, "icon": ico, "label": lbl, "covered": (code in covered_bals)}
+            for code, ico, lbl in BALANCE_5_CATS
+        ]
+
+        cards: list[dict[str, Any]] = []
+        for it in items_raw:
+            sku = str(it.get("sku", ""))
+            pub_name = str(it.get("public_name") or it.get("name") or "防災アイテム")
+            leaks = scan_client_leaks(pub_name)
+            if leaks:
+                raise ClientLeakError(f"社外出力をブロックしました（セット内『{pub_name}』に社外秘NG語 {leaks} を検出）。")
+            is_bom = bool(it.get("is_bom", False))
+            img_b64 = cust_images.get(sku, "")
+            if not img_b64 and not is_bom and sku in smap:
+                s_src = smap[sku]
+                img_b64 = _generate_dummy_product_thumb_b64(sku, s_src["public_name"], s_src["icon_txt"], s_src["accent"])
+            cards.append({
+                "public_name": pub_name,
+                "cat_short": str(it.get("cat", "")).split(" ", 1)[-1],
+                "qty": int(it.get("qty", 1)),
+                "short_feature": str(it.get("short_feature", ""))[:22],
+                "is_bom_card": (is_bom and not img_b64),
+                "spec_lines": it.get("spec_lines") or ["オリジナル仕様（回数・箱デザイン調整可）", "※ご要望に合わせ個別設計"],
+                "img_b64": img_b64,
+            })
+
+        plans_out.append({
+            "key": pk,
+            "label": str(pl.get("label", f"{pk}案")),
+            "is_active": (pk == active_key),
+            "target_note": str(pl.get("target_note", "")),
+            "storage_note": str(pl.get("storage_note", "")),
+            "unit_price": unit_price,
+            "total_pieces": sum(int(x.get("qty", 1)) for x in items_raw),
+            "item_types_count": n_items,
+            "grid_cols": grid_cols,
+            "grid_cls": grid_cls,
+            "show_feature": show_feat,
+            "balance": balance_list,
+            "has_secret_risk_dot": has_secret_risk,
+            "cards": cards,
+        })
+
+    return {
+        "customer_display": cust_disp,
+        "proposal_date": date.today().strftime("%Y年%m月%d日"),
+        "staff": str(staff or "担当"),
+        "lots": int(lots),
+        "plans": plans_out,
+    }
+
+
+def render_set_catalog_png_bytes(plan_payload: dict[str, Any], customer_display: str, staff: str, lots: int) -> bytes:
+    """LINE・メール本文貼付用の1枚カタログ画像PNG（横1200px固定・Pillow日本語・豆腐文字ゼロ）。"""
+    cards = plan_payload.get("cards", [])
+    cols = 3
+    rows = max(1, math.ceil(len(cards) / cols))
+    W = 1200
+    card_w, card_h, gap = 368, 290, 18
+    top_h = 210
+    foot_h = 64
+    H = top_h + rows * (card_h + gap) + foot_h
+
+    img = Image.new("RGB", (W, H), "#f8fafc")
+    draw = ImageDraw.Draw(img)
+    f_eyebrow = _pil_font(20, bold=True)
+    f_title = _pil_font(34, bold=True)
+    f_price = _pil_font(44, bold=True)
+    f_card_t = _pil_font(20, bold=True)
+    f_badge = _pil_font(16, bold=True)
+    f_small = _pil_font(16, bold=False)
+
+    # 上部ティール帯ヒーロー
+    draw.rectangle([0, 0, W, 138], fill="#0f766e")
+    draw.text((30, 18), f"{customer_display} ご提案用 ｜ 防災セット中身カタログ（想定 {lots:,}セット）", font=f_eyebrow, fill="#ccfbf1")
+    draw.text((30, 54), str(plan_payload["label"])[:24], font=f_title, fill="#ffffff")
+    draw.text((30, 100), str(plan_payload.get("storage_note", ""))[:36], font=f_small, fill="#a7f3d0")
+
+    # 右上：大字単価
+    p_str = f"¥{plan_payload['unit_price']:,}"
+    pw = draw.textlength(p_str, font=f_price)
+    draw.text((W - pw - 34, 34), p_str, font=f_price, fill="#ffffff")
+    sub_p = f"参考ご提供単価(税別) ／ 計{plan_payload['total_pieces']}点"
+    sw = draw.textlength(sub_p, font=f_small)
+    draw.text((W - sw - 34, 92), sub_p, font=f_small, fill="#ccfbf1")
+
+    # 防災バランス5カテゴリ帯（豆腐防止のためテキストバッジ）
+    draw.rectangle([0, 138, W, 192], fill="#ffffff")
+    draw.line([0, 192, W, 192], fill="#e2e8f0", width=2)
+    draw.text((30, 155), "防災バランス：", font=f_badge, fill="#475569")
+    bx = 165
+    for b in plan_payload["balance"]:
+        fill_c = "#0f766e" if b["covered"] else "#e2e8f0"
+        txt_c = "#ffffff" if b["covered"] else "#94a3b8"
+        lbl = f"{'OK ' if b['covered'] else '未 '}{b['label']}"
+        bw = int(draw.textlength(lbl, font=f_badge)) + 26
+        draw.rounded_rectangle([bx, 150, bx + bw, 182], radius=14, fill=fill_c)
+        draw.text((bx + 13, 157), lbl, font=f_badge, fill=txt_c)
+        bx += bw + 12
+
+    # 3列写真グリッド
+    start_x = (W - (cols * card_w + (cols - 1) * gap)) // 2
+    for idx, cd in enumerate(cards):
+        r = idx // cols
+        c = idx % cols
+        x0 = start_x + c * (card_w + gap)
+        y0 = top_h + r * (card_h + gap)
+        is_bom_c = bool(cd.get("is_bom_card"))
+        bg_c = "#f0fdfa" if is_bom_c else "#ffffff"
+        bd_c = "#0f766e" if is_bom_c else "#cbd5e1"
+        draw.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=12, fill=bg_c, outline=bd_c, width=2)
+
+        # 上部サムネ枠（176px高）
+        if cd.get("img_b64"):
+            try:
+                raw = base64.b64decode(cd["img_b64"])
+                with Image.open(io.BytesIO(raw)) as th:
+                    th_rgb = th.convert("RGB")
+                    th_rgb.thumbnail((168, 168))
+                    px = x0 + (card_w - th_rgb.width) // 2
+                    py = y0 + 12 + (168 - th_rgb.height) // 2
+                    img.paste(th_rgb, (px, py))
+            except Exception:
+                pass
+        else:
+            # オリジナル仕様カード（NO IMAGE禁止！）
+            draw.rounded_rectangle([x0 + 24, y0 + 16, x0 + card_w - 24, y0 + 174], radius=10, fill="#ffffff", outline="#0f766e", width=2)
+            draw.rounded_rectangle([x0 + 100, y0 + 30, x0 + card_w - 100, y0 + 60], radius=12, fill="#0f766e")
+            draw.text((x0 + 120, y0 + 36), "オリジナル仕様", font=f_badge, fill="#ffffff")
+            draw.text((x0 + 42, y0 + 82), "御社仕様で個別設計可", font=f_card_t, fill="#0f766e")
+            draw.text((x0 + 42, y0 + 116), "※デザイン・入数調整可", font=f_small, fill="#475569")
+
+        # 2個以上のときだけ右上 ×N 丸バッジ
+        if int(cd.get("qty", 1)) >= 2:
+            q_lbl = f"x{cd['qty']}"
+            draw.rounded_rectangle([x0 + card_w - 58, y0 + 12, x0 + card_w - 12, y0 + 42], radius=14, fill="#0f766e")
+            draw.text((x0 + card_w - 46, y0 + 18), q_lbl, font=f_badge, fill="#ffffff")
+
+        # カテゴリ小タグ＋商品名（最大2行）
+        draw.text((x0 + 14, y0 + 190), f"[{cd['cat_short']}]", font=f_small, fill="#0f766e")
+        ty = y0 + 214
+        for ln in _pil_wrap_by_width(draw, cd["public_name"], f_card_t, card_w - 28, max_lines=2):
+            draw.text((x0 + 14, ty), ln, font=f_card_t, fill="#0f172a")
+            ty += 26
+
+    # フッター注記
+    draw.text((30, H - 40), f"※数量・仕様確定後に正式お見積りをご提示いたします。 ／ 担当：{staff}", font=f_small, fill="#64748b")
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def render_multi_set_catalog_html(catalog_payload: dict[str, Any]) -> str:
+    """
+    複数防災セットまとめHTMLカタログ（1頁目＝比較サマリー、2頁目以降＝1セット＝A4横1頁固定＋スマホ2列対応）。
+    企画カタログスタジオ（Chapter 2）と完全統一されたティール #0f766e 文法。
+    """
+    esc = html.escape
+    cust = esc(catalog_payload["customer_display"])
+    pdate = esc(catalog_payload["proposal_date"])
+    staff = esc(catalog_payload["staff"])
+    lots = int(catalog_payload["lots"])
+    plans = catalog_payload["plans"]
+
+    # 1頁目：A/B/C横並び比較表紙
+    comp_cards = ""
+    for pl in plans:
+        bal_str = " ".join(
+            f"<span class='b-pill {'b-on' if b['covered'] else 'b-off'}'>{b['icon']}{esc(b['label'])}</span>"
+            for b in pl["balance"]
+        )
+        comp_cards += f"""
+        <div class="sum-card {'sum-act' if pl['is_active'] else ''}">
+          <div class="sum-lbl">{esc(pl['label'])}</div>
+          <div class="sum-price">¥{pl['unit_price']:,}<span class="per"> / セット（税別）</span></div>
+          <div class="sum-meta">入り点数：計{pl['total_pieces']}点（{pl['item_types_count']}品目） ／ {esc(pl['storage_note'])}</div>
+          <div class="sum-note">{esc(pl['target_note'])}</div>
+          <div class="bal-row">{bal_str}</div>
+        </div>
+        """
+
+    # 2頁目以降：各セット中身写真カタログ（1セット＝A4横1頁固定）
+    pages_html = ""
+    for idx_p, pl in enumerate(plans):
+        is_last = (idx_p == len(plans) - 1)
+        bal_str = " ".join(
+            f"<span class='b-pill {'b-on' if b['covered'] else 'b-off'}'>{b['icon']} {esc(b['label'])}</span>"
+            for b in pl["balance"]
+        )
+        cards_html = ""
+        for cd in pl["cards"]:
+            qty_badge = f"<span class='q-badge'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
+            feat_html = f"<div class='c-feat'>{esc(cd['short_feature'])}</div>" if (pl["show_feature"] and cd["short_feature"]) else ""
+            if cd["is_bom_card"]:
+                thumb_html = (
+                    f"<div class='thumb bom-thumb'>{qty_badge}"
+                    f"<div class='bom-tag'>✨ オリジナル仕様</div>"
+                    f"<div class='bom-spec'>{esc(cd['spec_lines'][0])}</div>"
+                    f"<div class='bom-sub'>{esc(cd['spec_lines'][-1])}</div></div>"
+                )
+            else:
+                thumb_html = f"<div class='thumb'>{qty_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' alt='{esc(cd['public_name'])}' /></div>"
+            cards_html += f"""
+            <div class="item-card">
+              {thumb_html}
+              <div class="c-cat">{esc(cd['cat_short'])}</div>
+              <div class="c-name">{esc(cd['public_name'])}</div>
+              {feat_html}
+            </div>
+            """
+
+        pages_html += f"""
+        <section class="cat-page {'last-page' if is_last else ''}">
+          <div class="hero-band">
+            <div class="h-left">
+              <div class="h-cust">{cust} ご提案カタログ（想定 {lots:,}セット）</div>
+              <h2>{esc(pl['label'])}</h2>
+              <div class="h-sub">{esc(pl['target_note'])} ／ {esc(pl['storage_note'])}</div>
+            </div>
+            <div class="h-mid">{bal_str}</div>
+            <div class="h-right">
+              <div class="h-plbl">参考ご提供単価（税別）</div>
+              <div class="h-price">¥{pl['unit_price']:,}</div>
+              <div class="h-cnt">計 {pl['total_pieces']}点（{pl['item_types_count']}品目）</div>
+            </div>
+          </div>
+          <div class="item-grid {pl['grid_cls']}" style="grid-template-columns: repeat({pl['grid_cols']}, 1fr);">
+            {cards_html}
+          </div>
+          <div class="page-foot">※数量・仕様確定後に正式お見積りをご提示いたします。個別商品の単体販売価格は含みません。 ／ ご提案日：{pdate} ／ 担当：{staff}</div>
+        </section>
+        """
+
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{cust} 防災セット中身カタログ</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: "Yu Gothic UI", "Meiryo", sans-serif; color: #0f172a; margin: 0; padding: 14px; background: #f1f5f9; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  .print-bar {{ max-width: 1120px; margin: 0 auto 12px; display: flex; justify-content: space-between; align-items: center; background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; }}
+  .print-btn {{ background: #0f766e; color: #fff; border: none; padding: 7px 14px; border-radius: 6px; font-weight: 700; cursor: pointer; }}
+  .cat-page {{ max-width: 1120px; margin: 0 auto 18px; background: #ffffff; border-top: 6px solid #0f766e; border-radius: 10px; padding: 18px 22px; box-shadow: 0 2px 10px rgba(15,23,42,.06); }}
+  .cover-head {{ display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; margin-bottom: 16px; }}
+  .sum-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }}
+  .sum-card {{ border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px; background: #ffffff; }}
+  .sum-act {{ border: 2px solid #0f766e; background: #f0fdfa; }}
+  .sum-lbl {{ font-size: 15px; font-weight: 800; color: #0f172a; }}
+  .sum-price {{ font-size: 26px; font-weight: 900; color: #0f766e; margin: 6px 0; }}
+  .sum-price .per {{ font-size: 12px; color: #475569; font-weight: 600; }}
+  .sum-meta {{ font-size: 12px; color: #334155; font-weight: 700; }}
+  .sum-note {{ font-size: 12px; color: #475569; margin: 6px 0 8px; }}
+  .hero-band {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; margin-bottom: 12px; flex-wrap: wrap; }}
+  .h-cust {{ font-size: 12px; color: #0f766e; font-weight: 700; }}
+  .hero-band h2 {{ margin: 2px 0; font-size: 20px; color: #0f172a; }}
+  .h-sub {{ font-size: 12px; color: #475569; }}
+  .h-mid {{ display: flex; flex-wrap: wrap; gap: 5px; max-width: 340px; }}
+  .b-pill {{ font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; }}
+  .b-on {{ background: #0f766e; color: #ffffff; }}
+  .b-off {{ background: #f1f5f9; color: #94a3b8; }}
+  .h-right {{ text-align: right; }}
+  .h-plbl {{ font-size: 11px; color: #64748b; }}
+  .h-price {{ font-size: 28px; font-weight: 900; color: #0f172a; line-height: 1.1; }}
+  .h-cnt {{ font-size: 12px; color: #0f766e; font-weight: 700; }}
+  .item-grid {{ display: grid; gap: 10px; }}
+  .item-card {{ border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; background: #ffffff; display: flex; flex-direction: column; }}
+  .thumb {{ position: relative; aspect-ratio: 1 / 1; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }}
+  .thumb img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
+  .bom-thumb {{ background: #f0fdfa; border: 1.5px dashed #0f766e; flex-direction: column; text-align: center; gap: 4px; padding: 10px; }}
+  .bom-tag {{ background: #0f766e; color: #fff; font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; }}
+  .bom-spec {{ font-size: 12px; font-weight: 800; color: #065f46; }}
+  .bom-sub {{ font-size: 10.5px; color: #475569; }}
+  .q-badge {{ position: absolute; top: 5px; right: 5px; background: #0f766e; color: #fff; font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 999px; }}
+  .c-cat {{ font-size: 10.5px; color: #0f766e; font-weight: 700; margin-top: 6px; }}
+  .c-name {{ font-size: 12.5px; font-weight: 800; color: #0f172a; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }}
+  .c-feat {{ font-size: 11px; color: #475569; margin-top: 2px; }}
+  .page-foot {{ margin-top: auto; padding-top: 8px; font-size: 11px; color: #64748b; text-align: right; }}
+  @media screen and (max-width: 768px) {{
+    body {{ padding: 6px; }}
+    .sum-grid {{ grid-template-columns: 1fr; }}
+    .item-grid {{ grid-template-columns: repeat(2, 1fr) !important; }}
+    .h-right {{ text-align: left; }}
+  }}
+  @media print {{
+    @page {{ size: A4 landscape; margin: 8mm; }}
+    body {{ background: #fff; padding: 0; }}
+    .print-bar {{ display: none; }}
+    .cat-page {{ max-width: 100%; height: 190mm; overflow: hidden; break-after: page; page-break-after: always; display: flex; flex-direction: column; box-shadow: none; margin: 0; padding: 10px 14px; }}
+    .cat-page.last-page {{ break-after: auto; page-break-after: auto; }}
+    .grid-6 .thumb {{ height: 48mm; aspect-ratio: auto; }}
+    .grid-9 .thumb {{ height: 32mm; aspect-ratio: auto; }}
+    .grid-12 .thumb {{ height: 30mm; aspect-ratio: auto; }}
+    .grid-15 .thumb {{ height: 28mm; aspect-ratio: auto; }}
+  }}
+</style>
+</head>
+<body>
+<div class="print-bar">
+  <span>📄 {cust} 向け 防災セット中身ビジュアルカタログ（A4横1頁収まり最適化）</span>
+  <button class="print-btn" onclick="window.print()">🖨️ A4横 PDF印刷</button>
+</div>
+<section class="cat-page">
+  <div class="cover-head">
+    <div><div class="h-cust">{cust}</div><h1 style="margin:2px 0 0;font-size:22px;">オリジナル防災セット 比較カタログ（ご想定 {lots:,}セット）</h1></div>
+    <div style="font-size:12px;color:#475569;text-align:right;">ご提案日：{pdate}<br/>担当：{staff}</div>
+  </div>
+  <div class="sum-grid">{comp_cards}</div>
+  <div class="page-foot">次ページより各セットの中身写真一覧をご覧いただけます。 ／ ※価格はセット単位の参考ご提供単価（税別）です。</div>
+</section>
+{pages_html}
+</body>
+</html>"""
 
 
 # =========================================================================
@@ -1990,12 +2554,11 @@ def _init_state() -> None:
         st.session_state["oem3_staff"] = "水原"
         st.session_state["oem3_workspace"] = "parts"  # set | parts | history | schedule | master
         st.session_state["oem3_is_internal"] = True   # True=社内編集(紺) / False=お客様ご提案(緑)
+        st.session_state["oem3_client_locked"] = False
         st.session_state["oem3_cart_ver"] = 0
-        st.session_state["oem3_set_cart"] = [
-            {"sku": "AST-LED01", "name": "乾電池式コンパクトLEDランタン", "cost": 480.0, "sell": 1100.0, "qty": 1, "is_bom": False, "base_lot": 0, "cat": "💡 明かり"},
-            {"sku": "AST-BLK02", "name": "静音アルミブランケット", "cost": 165.0, "sell": 420.0, "qty": 1, "is_bom": False, "base_lot": 0, "cat": "🛏️ 防寒"},
-            {"sku": "AST-WTR05", "name": "10年保存水 500ml×2本", "cost": 190.0, "sell": 460.0, "qty": 1, "is_bom": False, "base_lot": 0, "cat": "🍙 水・食料"},
-        ]
+        st.session_state["oem3_set_plans"] = build_default_set_plans()
+        st.session_state["oem3_active_set_key"] = "A"
+        st.session_state["oem3_set_custom_images"] = {}
         st.session_state["oem3_set_lots"] = 1000
         st.session_state["oem3_set_target_margin"] = 35
         st.session_state["oem3_set_pack_cost"] = 120
@@ -2003,6 +2566,8 @@ def _init_state() -> None:
         st.session_state["oem3_set_ship_cost"] = 75
         st.session_state["oem3_lost_dialog_pid"] = None
         st.session_state["oem3_open_compare"] = False
+        st.session_state["oem3_open_green_edit"] = False
+        st.session_state["oem3_open_unlock"] = False
         st.session_state["oem3_sched_view"] = "calendar"
         st.session_state["oem3_cal_year"] = date.today().year
         st.session_state["oem3_cal_month"] = date.today().month
@@ -2600,28 +3165,259 @@ def _render_bom_cockpit() -> None:
             st.rerun()
 
 
-def _render_set_cockpit() -> None:
-    """🎒 防災セット組みパズル（PCフルワイド 4区画KPI＋左棚テーブル×右カート直接編集＋BOM基準ロット割れ警告）。"""
+@st.dialog("🔒 社内編集モード（原価表示）へ戻りますか？")
+def _unlock_internal_dialog() -> None:
+    st.warning("社内編集モードへ切り替えると、画面に **原価・粗利率・社内メモ** が表示されます。お客様の目の前・画面共有中ではないことを確認してください。")
+    c1, c2 = st.columns(2)
+    if c1.button("🔓 社内編集モードへ戻る", type="primary", use_container_width=True):
+        st.session_state["oem3_is_internal"] = True
+        st.rerun()
+    if c2.button("キャンセル（緑帯のまま）", use_container_width=True):
+        st.rerun()
+
+
+@st.dialog("🔄 中身をその場で調整（お客様同席・原価非表示）", width="large")
+def _green_set_edit_dialog() -> None:
+    """
+    完全ホワイトリスト棚（build_green_shelf_payload）のみを使うお客様同席安全組み替えダイアログ。
+    原価・粗利・在庫・個別売価はDOMに1文字も載らない。
+    """
     mb = st.session_state["oem3_master"]
-    cart = st.session_state["oem3_set_cart"]
+    set_plans = st.session_state["oem3_set_plans"]
+    ak = st.session_state["oem3_active_set_key"]
+    cur_plan = set_plans[ak]
+    items = cur_plan["items"]
+    smap = {x["sku"]: x for x in SET_STANDARD_ITEMS}
+    bmap = {b["catalog_item_id"]: b for b in mb.get("bom_set_catalog", [])}
+
+    st.caption(f"編集中：{cur_plan['label']}（追加・入替すると参考ご提供単価と写真カタログが3秒で自動更新されます）")
+
+    # 上段：現在の中身（個数 − / ＋ / 除外）
+    c_now, c_add = st.columns([1.05, 1.25], gap="medium")
+    with c_now:
+        st.markdown("**🛒 現在入っているアイテム**")
+        for idx, it in enumerate(items):
+            rc1, rc2, rc3, rc4 = st.columns([2.6, 0.55, 0.55, 0.55], vertical_alignment="center")
+            rc1.markdown(f"**{it.get('public_name') or it['name']}** (`×{it['qty']}`)")
+            if rc2.button("－", key=f"ge_m_{ak}_{idx}", use_container_width=True):
+                if it["qty"] <= 1:
+                    items.pop(idx)
+                else:
+                    it["qty"] -= 1
+                _bump_cart_ver()
+                st.rerun()
+            if rc3.button("＋", key=f"ge_p_{ak}_{idx}", use_container_width=True):
+                it["qty"] += 1
+                _bump_cart_ver()
+                st.rerun()
+            if rc4.button("✕", key=f"ge_x_{ak}_{idx}", use_container_width=True):
+                items.pop(idx)
+                _bump_cart_ver()
+                st.rerun()
+
+    with c_add:
+        st.markdown("**✨ 追加・入れ替え候補（写真・社外名のみ）**")
+        shelf = build_green_shelf_payload(SET_STANDARD_ITEMS, mb.get("bom_set_catalog", []))
+        cat_opts = ["すべて", "💡 明かり", "🚽 トイレ", "🍙 水・食", "🛏️ 防寒", "🚨 衛生・連絡", "🎒 収納"]
+        cat_pick = st.pills("カテゴリ絞込", cat_opts, default="すべて", label_visibility="collapsed", key="ge_cat_f")
+        for s_item in shelf:
+            if cat_pick and cat_pick != "すべて" and s_item["cat"] != cat_pick:
+                continue
+            sc1, sc2 = st.columns([3.2, 1.0], vertical_alignment="center")
+            bom_mark = " ✨オリジナル" if s_item["is_bom"] else ""
+            sc1.markdown(f"**{s_item['public_name']}**{bom_mark}\n\n<span style='font-size:11.5px;color:#64748b;'>{s_item['short_feature']}</span>", unsafe_allow_html=True)
+            if sc2.button("➕ 追加", key=f"ge_add_{s_item['sku']}", type="primary" if s_item["is_bom"] else "secondary", use_container_width=True):
+                existing = next((x for x in items if x["sku"] == s_item["sku"]), None)
+                if existing:
+                    existing["qty"] += 1
+                elif s_item["is_bom"] and s_item["sku"] in bmap:
+                    bi = bmap[s_item["sku"]]
+                    items.append({
+                        "sku": bi["catalog_item_id"], "name": bi["name"], "public_name": s_item["public_name"],
+                        "short_feature": s_item["short_feature"], "spec_lines": s_item["spec_lines"],
+                        "cost": float(bi["unit_cost_at_base_lot"]), "sell": round(float(bi["unit_cost_at_base_lot"]) / 0.65, -1),
+                        "qty": 1, "is_bom": True, "base_lot": int(bi["base_lot_sets"]), "cat": "🚽 トイレ", "bal": "toilet",
+                    })
+                elif s_item["sku"] in smap:
+                    src = smap[s_item["sku"]]
+                    items.append({
+                        "sku": src["sku"], "name": src["name"], "public_name": src["public_name"],
+                        "short_feature": src["short_feature"], "cost": float(src["cost"]), "sell": float(src["sell"]),
+                        "qty": 1, "is_bom": False, "base_lot": 0, "cat": src["cat"], "bal": src["bal"],
+                    })
+                _bump_cart_ver()
+                st.rerun()
+
+    if st.button("✅ 調整を反映してカタログを見る", type="primary", use_container_width=True):
+        st.rerun()
+
+
+def _render_set_visual_catalog_client_view() -> None:
+    """緑帯・お客様ご提案用『防災セット・ビジュアル中身カタログ』（原価1文字もなし・グリーン編集・1枚PNG・A4複数HTML）。"""
+    set_plans = st.session_state["oem3_set_plans"]
+    ak = st.session_state["oem3_active_set_key"]
+    if ak not in set_plans:
+        ak = next(iter(set_plans))
+        st.session_state["oem3_active_set_key"] = ak
+    lots = int(st.session_state["oem3_set_lots"])
+    t_mgn = float(st.session_state["oem3_set_target_margin"])
+    extra_c = float(st.session_state["oem3_set_pack_cost"]) + float(st.session_state["oem3_set_labor_cost"]) + float(st.session_state["oem3_set_ship_cost"])
+    cur_prop = st.session_state["oem3_proposals"][st.session_state["oem3_active_prop_id"]]
+
+    try:
+        cat_payload = build_set_visual_catalog_payload(
+            set_plans=set_plans,
+            active_key=ak,
+            customer_name=cur_prop.get("customer_name", "〇〇様"),
+            staff=cur_prop.get("staff", st.session_state["oem3_staff"]),
+            lots=lots,
+            target_margin_pct=t_mgn,
+            extra_cost=extra_c,
+            custom_images=st.session_state.get("oem3_set_custom_images", {}),
+        )
+    except ClientLeakError as e:
+        st.error(f"🛑 {e}")
+        return
+
+    active_pl = next((p for p in cat_payload["plans"] if p["key"] == ak), cat_payload["plans"][0])
+    png_bytes = render_set_catalog_png_bytes(active_pl, cat_payload["customer_display"], cat_payload["staff"], lots)
+    html_all = render_multi_set_catalog_html(cat_payload)
+    is_locked = bool(st.session_state.get("oem3_client_locked", False))
+
+    # 上部操作バー：A/B/C即切替 ＋ 🔄グリーン編集 ＋ 📸1枚PNG ＋ 📄A4複数HTML ＋ (任意)極小🔒
+    if is_locked:
+        t1, t2, t3, t4 = st.columns([2.8, 1.45, 1.25, 1.45], vertical_alignment="center")
+    else:
+        t1, t2, t3, t4, t5 = st.columns([2.7, 1.4, 1.2, 1.4, 0.45], vertical_alignment="center")
+
+    pk_pick = t1.segmented_control(
+        "セット案切替",
+        [p["key"] for p in cat_payload["plans"]],
+        default=ak,
+        format_func=lambda k: next(p["label"] for p in cat_payload["plans"] if p["key"] == k),
+        label_visibility="collapsed",
+        key=f"set_cl_seg_{st.session_state['oem3_cart_ver']}",
+    )
+    if pk_pick and pk_pick != ak:
+        st.session_state["oem3_active_set_key"] = pk_pick
+        st.rerun()
+
+    if t2.button("🔄 中身をその場で調整", type="primary", use_container_width=True):
+        st.session_state["oem3_open_green_edit"] = True
+        st.rerun()
+    t3.download_button("📸 1枚カタログPNG", data=png_bytes, file_name=f"防災セットカタログ_{active_pl['key']}案.png", mime="image/png", use_container_width=True)
+    t4.download_button("📄 A4複数セットHTML", data=html_all.encode("utf-8"), file_name="防災セット比較カタログ_A4印刷.html", mime="text/html", use_container_width=True)
+    if not is_locked:
+        if t5.button("🔒", type="tertiary", help="社内編集モード（原価表示）へ戻る"):
+            st.session_state["oem3_open_unlock"] = True
+            st.rerun()
+
+    # 1枚ヒーロー帯（左：セット名・保管サイズ ／ 中央：防災バランス5アイコン ／ 右：参考ご提供単価＋極小秘密ドット）
+    bal_html = "".join(
+        f"<span style='display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;"
+        f"background:{'#0f766e' if b['covered'] else '#f1f5f9'};color:{'#ffffff' if b['covered'] else '#94a3b8'};'>"
+        f"{b['icon']} {html.escape(b['label'])}</span>"
+        for b in active_pl["balance"]
+    )
+    secret_dot = (
+        "<span title='BOM基準ロット要確認' style='display:inline-block;width:6px;height:6px;border-radius:50%;background:#f59e0b;margin-left:5px;vertical-align:middle;'></span>"
+        if active_pl["has_secret_risk_dot"]
+        else "<span style='display:inline-block;width:6px;height:6px;border-radius:50%;background:#cbd5e1;margin-left:5px;vertical-align:middle;'></span>"
+    )
+    st.markdown(
+        f"""
+        <div class="saas-card" style="border-left:6px solid #0f766e;padding:16px 22px;margin:8px 0 14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;">
+          <div style="flex:1.4;min-width:240px;">
+            <div style="font-size:12px;color:#0f766e;font-weight:800;">{html.escape(cat_payload['customer_display'])} ご提案用カタログ（ご想定 {lots:,}セット）</div>
+            <div style="font-size:22px;font-weight:900;color:#0f172a;margin:2px 0;">{html.escape(active_pl['label'])}</div>
+            <div style="font-size:12.5px;color:#475569;">{html.escape(active_pl['target_note'])} ／ 収納：{html.escape(active_pl['storage_note'])}</div>
+          </div>
+          <div style="flex:1.1;min-width:240px;">
+            <div style="font-size:11px;font-weight:700;color:#64748b;margin-bottom:5px;">防災バランス 5要素チェック（不足カテゴリは薄表示）</div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">{bal_html}</div>
+          </div>
+          <div style="text-align:right;min-width:190px;">
+            <div style="font-size:11px;color:#64748b;font-weight:700;">参考ご提供単価（税別）{secret_dot}</div>
+            <div style="font-size:32px;font-weight:900;color:#0f172a;line-height:1.1;">¥{active_pl['unit_price']:,}</div>
+            <div style="font-size:12px;color:#0f766e;font-weight:700;">計 {active_pl['total_pieces']}点（{active_pl['item_types_count']}品目）</div>
+            <div style="font-size:10.5px;color:#94a3b8;margin-top:2px;">※数量・仕様確定後に正式お見積りをご提示いたします</div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # 動的ビジュアル商品写真グリッド（点数に応じて3/3/4/5列・1:1白マット額縁・個別単価ゼロ！）
+    g_cols = active_pl["grid_cols"]
+    cards_html = ""
+    for cd in active_pl["cards"]:
+        q_badge = f"<span style='position:absolute;top:6px;right:6px;background:#0f766e;color:#fff;font-size:12px;font-weight:800;padding:2px 8px;border-radius:999px;'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
+        feat_div = f"<div style='font-size:11.5px;color:#475569;margin-top:3px;'>{html.escape(cd['short_feature'])}</div>" if (active_pl["show_feature"] and cd["short_feature"]) else ""
+        if cd["is_bom_card"]:
+            thumb_div = (
+                f"<div style='position:relative;aspect-ratio:1/1;background:#f0fdfa;border:1.5px dashed #0f766e;border-radius:8px;padding:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:6px;'>"
+                f"{q_badge}<span style='background:#0f766e;color:#fff;font-size:11px;font-weight:800;padding:2px 9px;border-radius:999px;'>✨ オリジナル仕様</span>"
+                f"<div style='font-size:13px;font-weight:800;color:#065f46;'>{html.escape(cd['spec_lines'][0])}</div>"
+                f"<div style='font-size:11px;color:#475569;'>{html.escape(cd['spec_lines'][-1])}</div></div>"
+            )
+        else:
+            thumb_div = (
+                f"<div style='position:relative;aspect-ratio:1/1;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
+                f"{q_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' style='max-width:100%;max-height:100%;object-fit:contain;' /></div>"
+            )
+        cards_html += (
+            f"<div class='saas-card' style='padding:10px;display:flex;flex-direction:column;'>"
+            f"{thumb_div}"
+            f"<div style='font-size:11px;color:#0f766e;font-weight:800;margin-top:8px;'>{html.escape(cd['cat_short'])}</div>"
+            f"<div style='font-size:13.5px;font-weight:800;color:#0f172a;line-height:1.3;margin-top:2px;'>{html.escape(cd['public_name'])}</div>"
+            f"{feat_div}</div>"
+        )
+
+    st.markdown(
+        f"<div class='set-vis-grid' style='display:grid;grid-template-columns:repeat({g_cols}, minmax(0, 1fr));gap:12px;'>{cards_html}</div>",
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("📸 LINE・メール貼付用「1枚カタログPNG」プレビュー"):
+        st.image(png_bytes, use_container_width=True)
+    with st.expander("🖨️ 印刷（A4横1頁収まり）・スマホ閲覧用「複数セットHTML」プレビュー"):
+        st.components.v1.html(html_all, height=580, scrolling=True)
+
+
+def _render_set_cockpit() -> None:
+    """🎒 防災セット組みパズル（社内編集2ペイン ⇄ 緑帯ビジュアル中身カタログ＆グリーン編集）。"""
+    if not st.session_state["oem3_is_internal"]:
+        _render_set_visual_catalog_client_view()
+        return
+
+    mb = st.session_state["oem3_master"]
+    set_plans = st.session_state["oem3_set_plans"]
+    ak = st.session_state["oem3_active_set_key"]
+    if ak not in set_plans:
+        ak = next(iter(set_plans))
+        st.session_state["oem3_active_set_key"] = ak
+    cur_plan = set_plans[ak]
+    cart = cur_plan["items"]
     lots = int(st.session_state["oem3_set_lots"])
     t_mgn = int(st.session_state["oem3_set_target_margin"])
     extra_c = int(st.session_state["oem3_set_pack_cost"]) + int(st.session_state["oem3_set_labor_cost"]) + int(st.session_state["oem3_set_ship_cost"])
 
-    item_cost = sum(x["cost"] * x["qty"] for x in cart)
+    item_cost = sum(float(x["cost"]) * int(x["qty"]) for x in cart)
     tot_cost = item_cost + extra_c
-    tot_sell = sum(x["sell"] * x["qty"] for x in cart)
-    profit = tot_sell - tot_cost
-    margin = (profit / tot_sell * 100.0) if tot_sell else 0.0
+    # 目標粗利率からの推奨ご提供単価（10円丸め）
+    auto_sell = max(500, int(round((tot_cost / max(0.15, 1.0 - t_mgn / 100.0)) / 10.0) * 10))
+    profit = auto_sell - tot_cost
+    margin = (profit / auto_sell * 100.0) if auto_sell else 0.0
     m_col = "#065f46" if margin >= t_mgn else "#dc2626"
+    covered_cnt = len({str(x.get("bal", "")) for x in cart} & {c[0] for c in BALANCE_5_CATS})
 
     st.markdown(
         f"""
         <div class="kpi-strip">
-          <div class="kpi-cell"><div class="kpi-lbl">1セット 原価合計（諸掛¥{extra_c}込）</div><div class="kpi-val">¥{int(tot_cost):,}</div><div class="kpi-sub">商品原価 ¥{int(item_cost):,} ／ 登録品目 {len(cart)}点</div></div>
-          <div class="kpi-cell"><div class="kpi-lbl">1セット ご提供単価（税別）</div><div class="kpi-val">¥{int(tot_sell):,}</div><div class="kpi-sub">希望数量 {lots:,}セット</div></div>
-          <div class="kpi-cell"><div class="kpi-lbl">1セット 粗利 ／ 粗利率（目標 {t_mgn}%）</div><div class="kpi-val" style="color:{m_col};">¥{int(profit):,} <span style="font-size:15px;">({margin:.1f}%)</span></div><div class="kpi-sub">{'目標粗利クリア 🟢' if margin >= t_mgn else '目標未達 🟠'}</div></div>
-          <div class="kpi-cell"><div class="kpi-lbl">案件合計（{lots:,}セット）</div><div class="kpi-val" style="font-size:17px;">売上 ¥{int(tot_sell*lots):,}</div><div class="kpi-sub">合計粗利 ¥{int(profit*lots):,}</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">1セット 原価合計（諸掛¥{extra_c}込）</div><div class="kpi-val">¥{int(tot_cost):,}</div><div class="kpi-sub">商品原価 ¥{int(item_cost):,} ／ {len(cart)}品目（計{sum(int(x['qty']) for x in cart)}点）</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">参考ご提供単価（目標粗利{t_mgn}%逆算）</div><div class="kpi-val">¥{auto_sell:,}</div><div class="kpi-sub">希望数量 {lots:,}セット ／ 防災5要素 {covered_cnt}/5 充足</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">1セット 粗利 ／ 粗利率</div><div class="kpi-val" style="color:{m_col};">¥{int(profit):,} <span style="font-size:15px;">({margin:.1f}%)</span></div><div class="kpi-sub">{'目標粗利クリア 🟢' if margin >= t_mgn else '目標未達 🟠'}</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">案件合計（{lots:,}セット）</div><div class="kpi-val" style="font-size:17px;">売上 ¥{int(auto_sell*lots):,}</div><div class="kpi-sub">合計粗利 ¥{int(profit*lots):,}</div></div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -2630,72 +3426,123 @@ def _render_set_cockpit() -> None:
     left, right = st.columns([4.4, 5.6], gap="medium")
     with left:
         with st.container(border=True):
-            st.markdown('<div class="pane-title">🧪 自作BOM品（部材BOMで作ったオリジナル品を1クリック投入）</div>', unsafe_allow_html=True)
-            for bi in mb["bom_set_catalog"]:
-                bc1, bc2 = st.columns([3.0, 1.2], vertical_alignment="center")
-                bc1.markdown(f"**{bi['name']}**\n\n基準ロット:`{bi['base_lot_sets']:,}個` ／ 基準原価:`¥{bi['unit_cost_at_base_lot']:.1f}`")
-                if bc2.button("➕ 投入", key=f"put_{bi['catalog_item_id']}", type="primary", use_container_width=True):
-                    cart.append({"sku": bi["catalog_item_id"], "name": bi["name"], "cost": float(bi["unit_cost_at_base_lot"]), "sell": round(float(bi["unit_cost_at_base_lot"]) / 0.62, -1), "qty": 1, "is_bom": True, "base_lot": int(bi["base_lot_sets"]), "cat": "🚽 自作BOM"})
-                    _bump_cart_ver()
-                    st.rerun()
+            lt1, lt2 = st.tabs(["📦 自社定番商品棚", "🧪 自作BOM品・📷写真差替"])
+            with lt1:
+                rows = [{"選択": False, "個数": 1, "区分": s["cat"], "商品名": s["name"], "原価¥": s["cost"], "在庫": s["stock"], "sku": s["sku"]} for s in SET_STANDARD_ITEMS]
+                with st.form(f"set_shelf_{ak}_{st.session_state['oem3_cart_ver']}", border=False):
+                    ed_s = st.data_editor(
+                        pd.DataFrame(rows), hide_index=True, use_container_width=True, height=290,
+                        column_order=["選択", "個数", "区分", "商品名", "原価¥", "在庫"],
+                        disabled=["区分", "商品名", "原価¥", "在庫"],
+                    )
+                    if st.form_submit_button("➕ チェックした商品をセットへ追加", use_container_width=True, type="primary"):
+                        for _, rr in ed_s[ed_s["選択"] == True].iterrows():  # noqa: E712
+                            src = next(s for s in SET_STANDARD_ITEMS if s["sku"] == rr["sku"])
+                            ex = next((x for x in cart if x["sku"] == src["sku"]), None)
+                            if ex:
+                                ex["qty"] += int(rr["個数"])
+                            else:
+                                cart.append({**src, "qty": int(rr["個数"]), "is_bom": False, "base_lot": 0})
+                        _bump_cart_ver()
+                        st.rerun()
 
-        with st.container(border=True):
-            st.markdown('<div class="pane-title">📦 自社定番商品棚（チェックして一括追加）</div>', unsafe_allow_html=True)
-            rows = [{"選択": False, "個数": 1, "区分": s["cat"], "商品名": s["name"], "原価¥": s["cost"], "売価¥": s["sell"], "在庫": s["stock"], "sku": s["sku"]} for s in SET_STANDARD_ITEMS]
-            with st.form(f"set_shelf_{st.session_state['oem3_cart_ver']}", border=False):
-                ed_s = st.data_editor(
-                    pd.DataFrame(rows), hide_index=True, use_container_width=True, height=230,
-                    column_order=["選択", "個数", "区分", "商品名", "原価¥", "在庫"],
-                    disabled=["区分", "商品名", "原価¥", "在庫"],
-                )
-                if st.form_submit_button("➕ チェックした商品をまとめて追加", use_container_width=True):
-                    for _, rr in ed_s[ed_s["選択"] == True].iterrows():  # noqa: E712
-                        src = next(s for s in SET_STANDARD_ITEMS if s["sku"] == rr["sku"])
-                        cart.append({**src, "qty": int(rr["個数"]), "is_bom": False, "base_lot": 0})
-                    _bump_cart_ver()
+            with lt2:
+                st.markdown("**🧪 自作BOM品（オリジナル仕様カードでカタログ掲載）**")
+                for bi in mb["bom_set_catalog"]:
+                    bc1, bc2 = st.columns([3.0, 1.2], vertical_alignment="center")
+                    bc1.markdown(f"**{bi['name']}**\n\n基準ロット:`{bi['base_lot_sets']:,}個` ／ 基準原価:`¥{bi['unit_cost_at_base_lot']:.1f}`")
+                    if bc2.button("➕ 投入", key=f"put_{ak}_{bi['catalog_item_id']}", type="primary", use_container_width=True):
+                        cart.append({
+                            "sku": bi["catalog_item_id"], "name": bi["name"],
+                            "public_name": str(bi["name"]).replace("自社オリジナル", "オリジナル"),
+                            "short_feature": "御社仕様のオリジナル帯・箱対応可",
+                            "spec_lines": ["50回分相当 ／ 白無地箱＋名入れ帯", "※デザイン・回数調整可"],
+                            "cost": float(bi["unit_cost_at_base_lot"]), "sell": round(float(bi["unit_cost_at_base_lot"]) / 0.65, -1),
+                            "qty": 1, "is_bom": True, "base_lot": int(bi["base_lot_sets"]), "cat": "🚽 トイレ", "bal": "toilet",
+                        })
+                        _bump_cart_ver()
+                        st.rerun()
+                st.divider()
+                st.markdown("**📷 商品写真を1枚ドロップ差し替え（400px白背景へ自動整形）**")
+                sku_opts = [x["sku"] for x in cart] if cart else [s["sku"] for s in SET_STANDARD_ITEMS]
+                sku_lbls = {x["sku"]: x.get("public_name") or x["name"] for x in (cart or SET_STANDARD_ITEMS)}
+                up_sku = st.selectbox("差し替える商品", sku_opts, format_func=lambda k: sku_lbls.get(k, k), key=f"upsku_{ak}")
+                up_file = st.file_uploader("商品画像（PNG/JPG）", type=["png", "jpg", "jpeg", "webp"], key=f"upimg_{ak}")
+                if up_file is not None and st.button("📷 この写真でカタログ画像を更新", type="primary", use_container_width=True):
+                    st.session_state["oem3_set_custom_images"][up_sku] = _normalize_uploaded_image_to_400_jpeg_b64(up_file.getvalue())
+                    st.toast("商品写真を400px白背景へ自動整形して差し替えました！")
                     st.rerun()
 
     with right:
-        with st.container(border=True):
-            sc1, sc2 = st.columns([2.6, 1.4], vertical_alignment="center")
-            sc1.markdown('<div class="pane-title">🛒 作成中の防災セット（個数0で自動削除）</div>', unsafe_allow_html=True)
-            with sc2.popover("⚙️ 数量・包材・工賃", use_container_width=True):
-                st.session_state["oem3_set_lots"] = int(st.number_input("受注セット数", min_value=50, value=lots, step=100))
-                st.session_state["oem3_set_pack_cost"] = int(st.number_input("包材費(¥)", min_value=0, value=int(st.session_state["oem3_set_pack_cost"]), step=20))
-                st.session_state["oem3_set_labor_cost"] = int(st.number_input("セット工賃(¥)", min_value=0, value=int(st.session_state["oem3_set_labor_cost"]), step=10))
-                st.session_state["oem3_set_ship_cost"] = int(st.number_input("送料目安(¥)", min_value=0, value=int(st.session_state["oem3_set_ship_cost"]), step=10))
-                if st.button("反映", type="primary", use_container_width=True):
-                    st.rerun()
+        # 複数セットパターン切替（A/B/C）＋ 新規複製 ＋ 数量/諸掛/目標粗利
+        rc1, rc2, rc3 = st.columns([2.8, 1.1, 1.6], vertical_alignment="center")
+        picked_sk = rc1.segmented_control(
+            "セット案",
+            list(set_plans.keys()),
+            default=ak,
+            format_func=lambda k: f"{k}案({len(set_plans[k]['items'])}品目)",
+            label_visibility="collapsed",
+            key=f"set_pk_seg_{st.session_state['oem3_cart_ver']}",
+        )
+        if picked_sk and picked_sk != ak:
+            st.session_state["oem3_active_set_key"] = picked_sk
+            _bump_cart_ver()
+            st.rerun()
+        with rc2.popover("➕ 新規", use_container_width=True):
+            if st.button("今のセットを複製", use_container_width=True):
+                nk = next((ch for ch in ("A", "B", "C", "D") if ch not in set_plans), f"S{len(set_plans)+1}")
+                set_plans[nk] = copy.deepcopy(cur_plan)
+                set_plans[nk]["key"] = nk
+                set_plans[nk]["label"] = f"{nk}案：別パターン"
+                st.session_state["oem3_active_set_key"] = nk
+                _bump_cart_ver()
+                st.rerun()
+        with rc3.popover("⚙️ 数量・諸掛・目標粗利", use_container_width=True):
+            st.session_state["oem3_set_lots"] = int(st.number_input("受注セット数", min_value=50, value=lots, step=100))
+            st.session_state["oem3_set_target_margin"] = int(st.slider("目標粗利率(%)", 20, 55, t_mgn))
+            st.session_state["oem3_set_pack_cost"] = int(st.number_input("包材費(¥)", min_value=0, value=int(st.session_state["oem3_set_pack_cost"]), step=20))
+            st.session_state["oem3_set_labor_cost"] = int(st.number_input("セット工賃(¥)", min_value=0, value=int(st.session_state["oem3_set_labor_cost"]), step=10))
+            st.session_state["oem3_set_ship_cost"] = int(st.number_input("送料目安(¥)", min_value=0, value=int(st.session_state["oem3_set_ship_cost"]), step=10))
+            if st.button("設定を反映", type="primary", use_container_width=True):
+                st.rerun()
 
-            c_rows = [{"_i": i, "区分": x.get("cat", ""), "商品名": x["name"], "個数": int(x["qty"]), "原価¥": float(x["cost"]), "売価¥": float(x["sell"])} for i, x in enumerate(cart)]
+        with st.container(border=True):
+            n_c1, n_c2 = st.columns([2.3, 1.7])
+            cur_plan["label"] = n_c1.text_input("セット名（カタログ表紙見出し）", value=cur_plan["label"], key=f"slbl_{ak}")
+            cur_plan["storage_note"] = n_c2.text_input("収納・保管サイズ目安", value=cur_plan["storage_note"], key=f"sstg_{ak}")
+
+            c_rows = [{"_i": i, "区分": x.get("cat", ""), "商品名": x["name"], "個数": int(x["qty"]), "原価¥": float(x["cost"])} for i, x in enumerate(cart)]
             ed_sc = st.data_editor(
-                pd.DataFrame(c_rows), hide_index=True, use_container_width=True, height=280,
-                column_order=["区分", "商品名", "個数", "原価¥", "売価¥"],
+                pd.DataFrame(c_rows), hide_index=True, use_container_width=True, height=260,
+                column_order=["区分", "商品名", "個数", "原価¥"],
                 disabled=["区分", "商品名", "原価¥"],
-                key=f"set_cart_ed_{st.session_state['oem3_cart_ver']}",
+                column_config={"個数": st.column_config.NumberColumn("個数(0=削除)", min_value=0, step=1, width="small")},
+                key=f"set_cart_ed_{ak}_{st.session_state['oem3_cart_ver']}",
             )
             upd = []
             ch = False
             for _, rr in ed_sc.iterrows():
                 orig = cart[int(rr["_i"])]
                 nq = int(rr["個数"])
-                ns = float(rr["売価¥"])
                 if nq <= 0:
                     ch = True
                     continue
-                if nq != int(orig["qty"]) or ns != float(orig["sell"]):
+                if nq != int(orig["qty"]):
                     orig["qty"] = nq
-                    orig["sell"] = ns
                     ch = True
                 upd.append(orig)
             if ch:
-                st.session_state["oem3_set_cart"] = upd
+                cur_plan["items"] = upd
                 _bump_cart_ver()
                 st.rerun()
 
             for it in cart:
                 if it.get("is_bom") and lots < it.get("base_lot", 0) * 0.5:
                     st.warning(f"⚠️ 『{it['name']}』はBOM基準ロット（{it['base_lot']:,}個）の半分未満（現在{lots:,}セット）：単価再確認が必要です！")
+
+            if st.button("👁️ 写真入りビジュアル中身カタログ（緑帯・お客様モード）を開く →", type="primary", use_container_width=True):
+                st.session_state["oem3_is_internal"] = False
+                st.rerun()
 
 
 def _render_history_workspace() -> None:
@@ -3665,6 +4512,16 @@ def main() -> None:
     st.set_page_config(page_title="OEMパズル v3（PCフルワイド・社内編集＆進行管理）", page_icon="🧩", layout="wide")
     _init_state()
 
+    # ?mode=client URL直通：お客様同席・物理ロックモード（🔒解除ボタン自体を非表示）
+    if str(st.query_params.get("mode", "")).lower() == "client":
+        st.session_state["oem3_is_internal"] = False
+        st.session_state["oem3_client_locked"] = True
+        if st.session_state.get("oem3_workspace") not in ("set", "parts"):
+            st.session_state["oem3_workspace"] = "set"
+        elif not st.session_state.get("_oem3_client_url_applied"):
+            st.session_state["oem3_workspace"] = "set"
+            st.session_state["_oem3_client_url_applied"] = True
+
     if st.session_state.get("_oem3_pending_ws"):
         _next_ws = st.session_state.pop("_oem3_pending_ws")
         st.session_state["oem3_workspace"] = _next_ws
@@ -3711,6 +4568,7 @@ def main() -> None:
             }}
             @media (max-width: 768px) {{
                 [data-testid="stColumn"]:has(.oem-cal-grid) {{ display: none !important; }}
+                .set-vis-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }}
                 input, select, textarea {{ font-size: 16px !important; }}
             }}
             .pane-title {{ font-size: 13px; font-weight: 800; color: #0f172a; margin-bottom: 6px; }}
@@ -3730,6 +4588,21 @@ def main() -> None:
         st.session_state["oem3_active_prop_id"] = cur_pid
     prop = props[cur_pid]
     is_quote_ws = ws in ("parts", "set")
+
+    # ?mode=client ロック時は社内タブ・マスタ・原価戻しボタンを一切表示しない！
+    if st.session_state.get("oem3_client_locked") and not is_internal:
+        st.markdown(
+            '<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0 8px;">'
+            '<div style="display:flex;align-items:center;gap:8px;"><span style="font-size:17px;font-weight:900;color:#0f172a;">防災セット ご提案カタログ</span>'
+            '<span style="background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;">お客様専用モード</span></div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        if st.session_state.get("oem3_open_green_edit"):
+            st.session_state["oem3_open_green_edit"] = False
+            _green_set_edit_dialog()
+        _render_set_cockpit()
+        return
 
     # 1行スリム白ヘッダー：中央4択（部材BOM/セット/過去案/締切）＋右端⚙️マスタ、見積系のみ案件操作を表示！
     if is_quote_ws:
@@ -3803,9 +4676,14 @@ def main() -> None:
                 st.session_state["oem3_open_compare"] = True
                 st.rerun()
         with h_mode:
-            if st.button("ご提案画面" if is_internal else "社内編集へ", type="primary" if not is_internal else "secondary", use_container_width=True):
-                st.session_state["oem3_is_internal"] = not is_internal
-                st.rerun()
+            if is_internal:
+                if st.button("ご提案画面", type="secondary", use_container_width=True):
+                    st.session_state["oem3_is_internal"] = False
+                    st.rerun()
+            else:
+                if st.button("🔒", type="tertiary", use_container_width=True, help="社内編集モード（原価表示）へ戻る"):
+                    st.session_state["oem3_open_unlock"] = True
+                    st.rerun()
 
     with h_mst:
         if st.button("⚙️ マスタ", type="primary" if ws == "master" else "secondary", use_container_width=True):
@@ -3819,6 +4697,12 @@ def main() -> None:
     if st.session_state.get("oem3_open_compare"):
         st.session_state["oem3_open_compare"] = False
         _compare_plans_dialog()
+    if st.session_state.get("oem3_open_green_edit"):
+        st.session_state["oem3_open_green_edit"] = False
+        _green_set_edit_dialog()
+    if st.session_state.get("oem3_open_unlock"):
+        st.session_state["oem3_open_unlock"] = False
+        _unlock_internal_dialog()
 
     if ws == "parts":
         _render_bom_cockpit()

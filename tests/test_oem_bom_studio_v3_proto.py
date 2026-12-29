@@ -15,15 +15,20 @@ import zipfile
 from datetime import date, timedelta
 
 import openpyxl
+from PIL import Image
 
 from tests.oem_bom_studio_v3_proto import (
     ClientLeakError,
+    SET_STANDARD_ITEMS,
     _parts_index,
     build_client_payload,
     build_default_evidences,
     build_default_master_bundle,
     build_default_proposals,
+    build_default_set_plans,
+    build_green_shelf_payload,
     build_schedule_board,
+    build_set_visual_catalog_payload,
     calc_bom_plan,
     generate_three_bom_plans,
     merge_proposal_patch,
@@ -32,6 +37,8 @@ from tests.oem_bom_studio_v3_proto import (
     render_client_excel_bytes,
     render_client_follow_email,
     render_client_zip_bytes,
+    render_multi_set_catalog_html,
+    render_set_catalog_png_bytes,
 )
 
 
@@ -266,6 +273,121 @@ class TestOemBomStudioV3Proto(unittest.TestCase):
         board = build_schedule_board(props)
         self.assertTrue(any(z["proposal_id"] == "OEM-202611-003" for z in board["submission_zombie"]))
         self.assertFalse(any(a["proposal_id"] == "OEM-202611-003" for a in board["submission_active"]))
+
+    # --- 防災セット・グリーン編集ホワイトリスト境界テスト ---
+    def test_green_shelf_whitelist_no_secret_fields(self) -> None:
+        shelf = build_green_shelf_payload(SET_STANDARD_ITEMS, self.mb["bom_set_catalog"])
+        self.assertGreaterEqual(len(shelf), len(SET_STANDARD_ITEMS) + 1)
+        forbidden_keys = {"cost", "sell", "stock", "margin", "unit_cost", "setup_cost", "internal_memo"}
+        for item in shelf:
+            self.assertTrue(forbidden_keys.isdisjoint(item.keys()))
+            self.assertIn("public_name", item)
+
+    # --- 防災セット・ビジュアルカタログ動的グリッド＆シークレットドット＆NG遮断 ---
+    def test_set_visual_catalog_dynamic_grid_balance_and_secret_guard(self) -> None:
+        set_plans = build_default_set_plans()
+        # 13点（5列・特長非表示）を検証するためD案を追加
+        set_plans["D"] = {
+            "key": "D",
+            "label": "D案：大型13点フルセット",
+            "target_note": "自治体備蓄フル装備",
+            "storage_note": "大型防水リュック",
+            "items": [
+                {
+                    "sku": s["sku"],
+                    "name": s["name"],
+                    "public_name": s["public_name"],
+                    "short_feature": s["short_feature"],
+                    "cost": float(s["cost"]),
+                    "sell": float(s["sell"]),
+                    "qty": 1,
+                    "is_bom": False,
+                    "base_lot": 0,
+                    "cat": s["cat"],
+                    "bal": s["bal"],
+                }
+                for s in SET_STANDARD_ITEMS[:13]
+            ],
+        }
+        # A案にBOM自作トイレ（基準ロット1000）を混ぜて小ロット300時の極小オレンジドット検知を確認
+        set_plans["A"]["items"].append(
+            {
+                "sku": "BOM-SET-TOILET50-B",
+                "name": "オリジナル防災トイレ50回分",
+                "public_name": "オリジナル防災トイレ50回分（白無地箱＋帯）",
+                "short_feature": "御社仕様のオリジナル帯対応",
+                "cost": 933.0,
+                "sell": 1480.0,
+                "qty": 1,
+                "is_bom": True,
+                "base_lot": 1000,
+                "cat": "🚽 トイレ",
+                "bal": "toilet",
+            }
+        )
+        payload_small = build_set_visual_catalog_payload(set_plans, "A", "〇〇生協", "佐藤", 300, 35.0, 220.0)
+        pmap = {p["key"]: p for p in payload_small["plans"]}
+        self.assertEqual(pmap["B"]["grid_cols"], 3)
+        self.assertTrue(pmap["B"]["show_feature"])
+        self.assertEqual(pmap["C"]["grid_cols"], 4)
+        self.assertFalse(pmap["C"]["show_feature"])
+        self.assertEqual(pmap["D"]["grid_cols"], 5)
+        self.assertFalse(pmap["D"]["show_feature"])
+        self.assertTrue(pmap["A"]["has_secret_risk_dot"])
+
+        # 5カテゴリバランス＆個別単体売価・原価の完全排除を確認
+        a_bal = {b["code"]: b["covered"] for b in pmap["A"]["balance"]}
+        self.assertTrue(all(a_bal.values()))
+        for card in pmap["A"]["cards"]:
+            self.assertTrue({"cost", "sell", "stock", "unit_price"}.isdisjoint(card.keys()))
+
+        # ロット1000に戻すとドットが消える
+        payload_ok = build_set_visual_catalog_payload(set_plans, "A", "〇〇生協", "佐藤", 1000, 35.0, 220.0)
+        self.assertFalse(next(p for p in payload_ok["plans"] if p["key"] == "A")["has_secret_risk_dot"])
+
+        # NG語混入時は即ブロック
+        bad_plans = copy.deepcopy(set_plans)
+        bad_plans["B"]["items"][0]["public_name"] = "非常用ライト（〇〇工場 原価120円）"
+        with self.assertRaises(ClientLeakError):
+            build_set_visual_catalog_payload(bad_plans, "B", "〇〇生協", "佐藤", 500, 35.0, 220.0)
+
+    # --- 1枚カタログPNG＆複数案A4横HTML出力テスト ---
+    def test_set_catalog_png_and_multi_set_a4_html_outputs(self) -> None:
+        set_plans = build_default_set_plans()
+        set_plans["A"]["items"].append(
+            {
+                "sku": "BOM-SET-TOILET50-B",
+                "name": "オリジナル防災トイレ50回分",
+                "public_name": "オリジナル防災トイレ50回分（白無地箱＋帯）",
+                "short_feature": "御社仕様のオリジナル帯対応",
+                "cost": 933.0,
+                "sell": 1480.0,
+                "qty": 1,
+                "is_bom": True,
+                "base_lot": 1000,
+                "cat": "🚽 トイレ",
+                "bal": "toilet",
+            }
+        )
+        payload = build_set_visual_catalog_payload(set_plans, "A", "〇〇法人様", "佐藤", 500, 35.0, 220.0)
+        plan_a = next(p for p in payload["plans"] if p["key"] == "A")
+
+        png_bytes = render_set_catalog_png_bytes(plan_a, payload["customer_display"], payload["staff"], payload["lots"])
+        self.assertGreater(len(png_bytes), 15000)
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            self.assertEqual(im.format, "PNG")
+            self.assertEqual(im.width, 1200)
+
+        html_out = render_multi_set_catalog_html(payload)
+        self.assertIn("190mm", html_out)
+        self.assertIn("break-after: page", html_out)
+        self.assertIn("✨ オリジナル仕様", html_out)
+        self.assertIn("A案：オフィス帰宅困難", html_out)
+        self.assertIn("B案：車載コンパクト", html_out)
+        self.assertIn("C案：女性・シニア安心", html_out)
+        self.assertNotIn("〇〇法人様様", html_out)
+        for secret_word in ("原価", "粗利", "仕入先", "買切"):
+            self.assertNotIn(secret_word, html_out)
 
 
 if __name__ == "__main__":
