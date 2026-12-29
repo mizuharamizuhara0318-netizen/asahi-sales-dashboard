@@ -385,6 +385,8 @@ class TestOemBomStudioV3Proto(unittest.TestCase):
         self.assertIn("A案：オフィス帰宅困難", html_out)
         self.assertIn("B案：車載コンパクト", html_out)
         self.assertIn("C案：女性・シニア安心", html_out)
+        self.assertIn("ADL-006", html_out)
+        self.assertIn("ABO-3410", html_out)
         self.assertNotIn("〇〇法人様様", html_out)
         for secret_word in ("原価", "粗利", "仕入先", "買切"):
             self.assertNotIn(secret_word, html_out)

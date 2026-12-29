@@ -658,21 +658,34 @@ BALANCE_5_CATS = [
     ("hygiene", "🚨", "衛生・連絡"),
 ]
 
+_SMILEKIDS_THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "smilekids_thumbs")
+
 SET_STANDARD_ITEMS = [
-    {"sku": "AST-LED01", "name": "乾電池式コンパクトLEDランタン", "public_name": "乾電池式コンパクトLEDランタン", "short_feature": "単3乾電池で連続24時間点灯", "cost": 480, "sell": 1100, "stock": 1450, "cat": "💡 明かり", "bal": "light", "accent": "#f59e0b", "icon_txt": "LED"},
-    {"sku": "AST-MAG02", "name": "マグネット付停電自動点灯ライト", "public_name": "マグネット付・停電自動点灯ライト", "short_feature": "玄関や冷蔵庫に貼れて停電即点灯", "cost": 520, "sell": 1180, "stock": 980, "cat": "💡 明かり", "bal": "light", "accent": "#eab308", "icon_txt": "MAG"},
-    {"sku": "AST-TLT10", "name": "非常用トイレ抗菌10回セット", "public_name": "抗菌非常用トイレ（10回分）", "short_feature": "10年保存凝固剤＋黒色防臭袋", "cost": 430, "sell": 980, "stock": 2600, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0f766e", "icon_txt": "10回"},
-    {"sku": "AST-TLT30", "name": "非常用トイレA4スリム30回セット", "public_name": "A4スリム非常用トイレ（30回分）", "short_feature": "本棚に収まる長期保存トイレ", "cost": 880, "sell": 1980, "stock": 1120, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0b7285", "icon_txt": "30回"},
-    {"sku": "AST-WTR05", "name": "10年保存水 500ml×2本", "public_name": "10年長期保存水（500ml×2本）", "short_feature": "備蓄入れ替えの手間を減らす10年水", "cost": 190, "sell": 460, "stock": 2100, "cat": "🍙 水・食", "bal": "food", "accent": "#0284c7", "icon_txt": "水10年"},
-    {"sku": "AST-BRD01", "name": "5年保存ふわふわ防災パン（2個）", "public_name": "長期保存ソフトパン（プレーン）", "short_feature": "水なしでそのまま食べられる安心食", "cost": 260, "sell": 580, "stock": 1650, "cat": "🍙 水・食", "bal": "food", "accent": "#d97706", "icon_txt": "保存食"},
-    {"sku": "AST-BLK02", "name": "静音アルミブランケット", "public_name": "カサカサ音を抑えた静音アルミ毛布", "short_feature": "避難所でも気にならない静音仕様", "cost": 165, "sell": 420, "stock": 3200, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#4f46e5", "icon_txt": "静音毛布"},
-    {"sku": "AST-MAT01", "name": "コンパクト防災エアマット", "public_name": "断熱コンパクト防災エアマット", "short_feature": "床冷えを防ぎ耐荷重180kg対応", "cost": 540, "sell": 1280, "stock": 740, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#7c3aed", "icon_txt": "マット"},
-    {"sku": "AST-WHI01", "name": "大音量アルミホイッスル（ID付）", "public_name": "IDカード付・大音量アルミ笛", "short_feature": "軽い息でも響く緊急連絡用笛", "cost": 95, "sell": 280, "stock": 4000, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#dc2626", "icon_txt": "緊急笛"},
-    {"sku": "AST-WET01", "name": "5年保存からだ拭き大判シート", "public_name": "5年長期保存・大判からだ拭き", "short_feature": "断水時もお風呂代わりに全身さっぱり", "cost": 140, "sell": 360, "stock": 2850, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#059669", "icon_txt": "衛生"},
-    {"sku": "AST-MSK01", "name": "個包装不織布マスク（5枚）", "public_name": "衛生個包装マスク（5枚入）", "short_feature": "粉塵・感染症対策の定番個包装", "cost": 85, "sell": 240, "stock": 5200, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#0891b2", "icon_txt": "マスク"},
-    {"sku": "AST-GLV01", "name": "すべり止め付防災軍手", "public_name": "すべり止め付・厚手防災軍手", "short_feature": "ガラス片や瓦礫から手を守る", "cost": 75, "sell": 220, "stock": 3900, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#475569", "icon_txt": "軍手"},
-    {"sku": "AST-BOXA4", "name": "A4ファイル型備蓄化粧箱", "public_name": "A4ファイル型スリム備蓄ケース", "short_feature": "デスク引出し・本棚へ美しく収納", "cost": 210, "sell": 520, "stock": 1800, "cat": "🎒 収納", "bal": "storage", "accent": "#334155", "icon_txt": "A4箱"},
-    {"sku": "AST-PCH01", "name": "A4スリム防水防災ポーチ", "public_name": "防水スリム防災持出ポーチ", "short_feature": "車内や玄関にスッキリ収まる防水袋", "cost": 310, "sell": 780, "stock": 820, "cat": "🎒 収納", "bal": "storage", "accent": "#1e293b", "icon_txt": "ポーチ"},
+    # 💡 明かり
+    {"sku": "ADL-006", "name": "手回し・ソーラー充電式ライト", "public_name": "手回し・ソーラー充電式ライト（ADL-006）", "short_feature": "電池切れでも手回し＆ソーラーで点灯", "cost": 980, "sell": 2200, "stock": 1450, "cat": "💡 明かり", "bal": "light", "accent": "#f59e0b", "icon_txt": "充電灯"},
+    {"sku": "KLA-3404SA", "name": "LEDランタンライト（電池付）", "public_name": "LEDランタンライト 電池付（KLA-3404SA）", "short_feature": "届いてすぐ使える電池付コンパクトランタン", "cost": 540, "sell": 1280, "stock": 1820, "cat": "💡 明かり", "bal": "light", "accent": "#eab308", "icon_txt": "ランタン"},
+    {"sku": "ATP-20", "name": "地震ポンライトⅡ", "public_name": "地震ポンライトⅡ（ATP-20）", "short_feature": "揺れや衝撃で自動点灯する安心常備灯", "cost": 620, "sell": 1450, "stock": 980, "cat": "💡 明かり", "bal": "light", "accent": "#d97706", "icon_txt": "ポン灯"},
+    {"sku": "ACA-4307", "name": "スーパーワイドCOBヘッドライト", "public_name": "スーパーワイドCOBヘッドライト（ACA-4307）", "short_feature": "両手が空いて広範囲を照らすCOBライト", "cost": 680, "sell": 1580, "stock": 1100, "cat": "💡 明かり", "bal": "light", "accent": "#f59e0b", "icon_txt": "ヘッド灯"},
+    # 🚽 トイレ
+    {"sku": "ABO-3410", "name": "すぐに固まる災害時の緊急トイレ 10回分", "public_name": "すぐに固まる災害時の緊急トイレ 10回分（ABO-3410）", "short_feature": "W抗菌消臭・省スペース長期備蓄トイレ", "cost": 430, "sell": 980, "stock": 2600, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0f766e", "icon_txt": "10回"},
+    {"sku": "ABO-3430", "name": "すぐに固まる災害時の緊急トイレ 30回分", "public_name": "すぐに固まる災害時の緊急トイレ 30回分（ABO-3430）", "short_feature": "W抗菌消臭・家族で使える30回分セット", "cost": 890, "sell": 1980, "stock": 1350, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0b7285", "icon_txt": "30回"},
+    {"sku": "ABO-7010", "name": "水で洗える組立式簡易トイレ 10回分", "public_name": "水で洗える組立式簡易トイレ 10回分（ABO-7010）", "short_feature": "便器がなくても安心な耐荷重組立便座付", "cost": 1150, "sell": 2680, "stock": 640, "cat": "🚽 トイレ", "bal": "toilet", "accent": "#0d9488", "icon_txt": "組立便座"},
+    # 🍙 水・食
+    {"sku": "ABO-1906", "name": "背負えるウォーターバッグ 6L", "public_name": "背負えるウォーターバッグ 6L（ABO-1906）", "short_feature": "給水所から両手フリーで運べる6L給水袋", "cost": 260, "sell": 620, "stock": 2100, "cat": "🍙 水・食", "bal": "food", "accent": "#0284c7", "icon_txt": "給水6L"},
+    {"sku": "ABO-19", "name": "防災用薄型ウォーターバッグ 9L", "public_name": "防災用薄型ウォーターバッグ 9L（ABO-19）", "short_feature": "折り畳めて場所を取らない大容量9L水袋", "cost": 210, "sell": 520, "stock": 2400, "cat": "🍙 水・食", "bal": "food", "accent": "#0369a1", "icon_txt": "給水9L"},
+    # 🛏️ 防寒
+    {"sku": "ABO-094", "name": "静音アルミブランケット", "public_name": "静音アルミブランケット（ABO-094）", "short_feature": "避難所でも気にならないカサカサ音軽減仕様", "cost": 165, "sell": 420, "stock": 3200, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#4f46e5", "icon_txt": "静音毛布"},
+    {"sku": "ABO-099", "name": "厚手あったかブランケット", "public_name": "厚手あったかブランケット（ABO-099）", "short_feature": "底冷えする避難所でも安心の厚手保温毛布", "cost": 460, "sell": 1080, "stock": 940, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#6366f1", "icon_txt": "厚手毛布"},
+    {"sku": "ABO-181", "name": "コンパクト防災エアマット", "public_name": "コンパクト防災エアマット（ABO-181）", "short_feature": "床冷えと硬さを和らげる避難所用マット", "cost": 540, "sell": 1280, "stock": 740, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#7c3aed", "icon_txt": "エアマット"},
+    {"sku": "ABO-097", "name": "静音アルミポンチョ", "public_name": "静音アルミポンチョ（ABO-097）", "short_feature": "着替え・トイレ目隠しと防寒を1枚で両立", "cost": 240, "sell": 580, "stock": 1750, "cat": "🛏️ 防寒", "bal": "warm", "accent": "#4338ca", "icon_txt": "ポンチョ"},
+    # 🚨 衛生・連絡
+    {"sku": "ABO-1100", "name": "メディカル救急セット", "public_name": "メディカル救急セット（ABO-1100）", "short_feature": "応急処置の基本をコンパクトにまとめたポーチ", "cost": 380, "sell": 880, "stock": 1850, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#dc2626", "icon_txt": "救急"},
+    {"sku": "ABO-4030", "name": "防臭処理袋 30枚入", "public_name": "防臭処理袋 30枚入（ABO-4030）", "short_feature": "断水時の衛生管理・臭い対策に役立つ30枚", "cost": 220, "sell": 540, "stock": 2850, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#059669", "icon_txt": "防臭袋"},
+    {"sku": "ASK-14", "name": "巻きつく安全反射バンドⅡ", "public_name": "巻きつく安全反射バンドⅡ（ASK-14）", "short_feature": "夜間避難や停電時の視認性を高める反射材", "cost": 120, "sell": 320, "stock": 3900, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#0891b2", "icon_txt": "反射帯"},
+    {"sku": "ADH-100", "name": "車脱出用ハンマーⅢ", "public_name": "車脱出用ハンマーⅢ（ADH-100）", "short_feature": "水没・閉じ込め時のガラス破砕＆ベルト切断", "cost": 420, "sell": 980, "stock": 1400, "cat": "🚨 衛生・連絡", "bal": "hygiene", "accent": "#b91c1c", "icon_txt": "脱出槌"},
+    # 🎒 収納
+    {"sku": "ABO-3504", "name": "避難用防災リュック 防水タイプ", "public_name": "避難用防災リュック 防水タイプ（ABO-3504）", "short_feature": "雨天避難でも中身を守る防水仕様リュック", "cost": 980, "sell": 2280, "stock": 820, "cat": "🎒 収納", "bal": "storage", "accent": "#1e293b", "icon_txt": "防水リュック"},
+    {"sku": "KBO-3530", "name": "あると安心！スツールにもなる防災缶", "public_name": "スツールにもなる防災缶（KBO-3530）", "short_feature": "普段は腰掛け・非常時は備蓄庫の2Way収納", "cost": 1120, "sell": 2580, "stock": 620, "cat": "🎒 収納", "bal": "storage", "accent": "#334155", "icon_txt": "防災缶"},
 ]
 
 _PIL_FONT_BOLD = [
@@ -728,9 +741,18 @@ def _pil_wrap_by_width(draw: ImageDraw.ImageDraw, text: str, font: Any, max_w: i
 
 
 def _generate_dummy_product_thumb_b64(sku: str, title: str, icon_txt: str, accent: str) -> str:
-    """ダミー定番商品用の清潔な1:1白背景サムネ（320×320 JPEG base64・豆腐文字ゼロ）。"""
+    """スマイルキッズ公式テスト画像（ローカルキャッシュ）を優先読込し、未配置時のみ白背景ダミーを生成。"""
     if sku in _THUMB_B64_CACHE:
         return _THUMB_B64_CACHE[sku]
+    local_jpg = os.path.join(_SMILEKIDS_THUMB_DIR, f"{sku}.jpg")
+    if os.path.exists(local_jpg):
+        try:
+            with open(local_jpg, "rb") as fp:
+                b64 = base64.b64encode(fp.read()).decode("ascii")
+            _THUMB_B64_CACHE[sku] = b64
+            return b64
+        except Exception:
+            pass
     img = Image.new("RGB", (320, 320), "#ffffff")
     draw = ImageDraw.Draw(img)
     # 清潔な製品ボックス風イラスト
@@ -798,26 +820,26 @@ def build_default_set_plans() -> dict[str, dict[str, Any]]:
         "A": {
             "key": "A",
             "label": "A案：オフィス帰宅困難 7点セット",
-            "target_note": "従業員1名・1泊2日のオフィス待機向け（A4スリム収納）",
-            "storage_note": "A4ファイル箱（デスク引出し収納可）",
-            "items": [_mk("AST-BOXA4"), _mk("AST-LED01"), _mk("AST-TLT10"), _mk("AST-WTR05"), _mk("AST-BRD01"), _mk("AST-BLK02"), _mk("AST-WHI01")],
+            "target_note": "従業員1名・オフィスや玄関に置けるスマイルキッズ定番7点",
+            "storage_note": "スツールにもなる防災缶（KBO-3530）収納",
+            "items": [_mk("KBO-3530"), _mk("ADL-006"), _mk("ABO-3410"), _mk("ABO-1906"), _mk("ABO-094"), _mk("ABO-1100"), _mk("ASK-14")],
         },
         "B": {
             "key": "B",
             "label": "B案：車載コンパクト 5点セット",
-            "target_note": "大雪渋滞・営業車の常備向け（防水スリムポーチ）",
-            "storage_note": "防水ポーチ（シート下・グローブBOX収容）",
-            "items": [_mk("AST-PCH01"), _mk("AST-MAG02"), _mk("AST-TLT10"), _mk("AST-BLK02"), _mk("AST-WTR05")],
+            "target_note": "大雪渋滞・営業車の常備向け（脱出ハンマー＆自動点灯ライト付）",
+            "storage_note": "コンパクト収納（車内シート下・トランク常備）",
+            "items": [_mk("ATP-20"), _mk("ABO-3410"), _mk("ABO-094"), _mk("ABO-19"), _mk("ADH-100")],
         },
         "C": {
             "key": "C",
             "label": "C案：女性・シニア安心 10点セット",
-            "target_note": "衛生・防寒・快適性を手厚くした生協・法人人気プラン",
-            "storage_note": "A4ファイル箱＋衛生ポーチ2段構成",
+            "target_note": "防水リュック＋厚手毛布・エアマット・目隠しポンチョの充実プラン",
+            "storage_note": "避難用防水防災リュック（ABO-3504）一式収納",
             "items": [
-                _mk("AST-BOXA4"), _mk("AST-MAG02"), _mk("AST-TLT30"), _mk("AST-WTR05", 2),
-                _mk("AST-BRD01"), _mk("AST-BLK02"), _mk("AST-MAT01"), _mk("AST-WET01"),
-                _mk("AST-MSK01"), _mk("AST-WHI01"),
+                _mk("ABO-3504"), _mk("KLA-3404SA"), _mk("ACA-4307"), _mk("ABO-3430"),
+                _mk("ABO-1906", 2), _mk("ABO-099"), _mk("ABO-181"), _mk("ABO-097"),
+                _mk("ABO-1100"), _mk("ABO-4030"),
             ],
         },
     }
@@ -959,12 +981,15 @@ def build_set_visual_catalog_payload(
 def render_set_catalog_png_bytes(plan_payload: dict[str, Any], customer_display: str, staff: str, lots: int) -> bytes:
     """LINE・メール本文貼付用の1枚カタログ画像PNG（横1200px固定・Pillow日本語・豆腐文字ゼロ）。"""
     cards = plan_payload.get("cards", [])
-    cols = 3
+    cols = 4 if len(cards) >= 4 else 3
     rows = max(1, math.ceil(len(cards) / cols))
     W = 1200
-    card_w, card_h, gap = 368, 290, 18
-    top_h = 210
-    foot_h = 64
+    gap = 16
+    card_w = (W - 60 - (cols - 1) * gap) // cols
+    card_h = 248
+    thumb_box = 138
+    top_h = 204
+    foot_h = 56
     H = top_h + rows * (card_h + gap) + foot_h
 
     img = Image.new("RGB", (W, H), "#f8fafc")
@@ -972,9 +997,9 @@ def render_set_catalog_png_bytes(plan_payload: dict[str, Any], customer_display:
     f_eyebrow = _pil_font(20, bold=True)
     f_title = _pil_font(34, bold=True)
     f_price = _pil_font(44, bold=True)
-    f_card_t = _pil_font(20, bold=True)
-    f_badge = _pil_font(16, bold=True)
-    f_small = _pil_font(16, bold=False)
+    f_card_t = _pil_font(17, bold=True)
+    f_badge = _pil_font(15, bold=True)
+    f_small = _pil_font(14, bold=False)
 
     # 上部ティール帯ヒーロー
     draw.rectangle([0, 0, W, 138], fill="#0f766e")
@@ -991,20 +1016,20 @@ def render_set_catalog_png_bytes(plan_payload: dict[str, Any], customer_display:
     draw.text((W - sw - 34, 92), sub_p, font=f_small, fill="#ccfbf1")
 
     # 防災バランス5カテゴリ帯（豆腐防止のためテキストバッジ）
-    draw.rectangle([0, 138, W, 192], fill="#ffffff")
-    draw.line([0, 192, W, 192], fill="#e2e8f0", width=2)
+    draw.rectangle([0, 138, W, 190], fill="#ffffff")
+    draw.line([0, 190, W, 190], fill="#e2e8f0", width=2)
     draw.text((30, 155), "防災バランス：", font=f_badge, fill="#475569")
-    bx = 165
+    bx = 160
     for b in plan_payload["balance"]:
         fill_c = "#0f766e" if b["covered"] else "#e2e8f0"
         txt_c = "#ffffff" if b["covered"] else "#94a3b8"
         lbl = f"{'OK ' if b['covered'] else '未 '}{b['label']}"
-        bw = int(draw.textlength(lbl, font=f_badge)) + 26
-        draw.rounded_rectangle([bx, 150, bx + bw, 182], radius=14, fill=fill_c)
-        draw.text((bx + 13, 157), lbl, font=f_badge, fill=txt_c)
-        bx += bw + 12
+        bw = int(draw.textlength(lbl, font=f_badge)) + 24
+        draw.rounded_rectangle([bx, 149, bx + bw, 179], radius=14, fill=fill_c)
+        draw.text((bx + 12, 156), lbl, font=f_badge, fill=txt_c)
+        bx += bw + 10
 
-    # 3列写真グリッド
+    # コンパクト4列（〜3列）写真グリッド
     start_x = (W - (cols * card_w + (cols - 1) * gap)) // 2
     for idx, cd in enumerate(cards):
         r = idx // cols
@@ -1014,43 +1039,44 @@ def render_set_catalog_png_bytes(plan_payload: dict[str, Any], customer_display:
         is_bom_c = bool(cd.get("is_bom_card"))
         bg_c = "#f0fdfa" if is_bom_c else "#ffffff"
         bd_c = "#0f766e" if is_bom_c else "#cbd5e1"
-        draw.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=12, fill=bg_c, outline=bd_c, width=2)
+        draw.rounded_rectangle([x0, y0, x0 + card_w, y0 + card_h], radius=10, fill=bg_c, outline=bd_c, width=2)
 
-        # 上部サムネ枠（176px高）
+        # 上部サムネ枠（コンパクト138px高）
         if cd.get("img_b64"):
             try:
                 raw = base64.b64decode(cd["img_b64"])
                 with Image.open(io.BytesIO(raw)) as th:
                     th_rgb = th.convert("RGB")
-                    th_rgb.thumbnail((168, 168))
+                    th_rgb.thumbnail((thumb_box, thumb_box))
                     px = x0 + (card_w - th_rgb.width) // 2
-                    py = y0 + 12 + (168 - th_rgb.height) // 2
+                    py = y0 + 10 + (thumb_box - th_rgb.height) // 2
                     img.paste(th_rgb, (px, py))
             except Exception:
                 pass
         else:
             # オリジナル仕様カード（NO IMAGE禁止！）
-            draw.rounded_rectangle([x0 + 24, y0 + 16, x0 + card_w - 24, y0 + 174], radius=10, fill="#ffffff", outline="#0f766e", width=2)
-            draw.rounded_rectangle([x0 + 100, y0 + 30, x0 + card_w - 100, y0 + 60], radius=12, fill="#0f766e")
-            draw.text((x0 + 120, y0 + 36), "オリジナル仕様", font=f_badge, fill="#ffffff")
-            draw.text((x0 + 42, y0 + 82), "御社仕様で個別設計可", font=f_card_t, fill="#0f766e")
-            draw.text((x0 + 42, y0 + 116), "※デザイン・入数調整可", font=f_small, fill="#475569")
+            draw.rounded_rectangle([x0 + 16, y0 + 12, x0 + card_w - 16, y0 + thumb_box + 8], radius=8, fill="#ffffff", outline="#0f766e", width=2)
+            draw.rounded_rectangle([x0 + 52, y0 + 24, x0 + card_w - 52, y0 + 50], radius=12, fill="#0f766e")
+            tw_b = draw.textlength("オリジナル仕様", font=f_badge)
+            draw.text((x0 + (card_w - tw_b) / 2, y0 + 29), "オリジナル仕様", font=f_badge, fill="#ffffff")
+            draw.text((x0 + 28, y0 + 68), "御社仕様で個別設計可", font=f_card_t, fill="#0f766e")
+            draw.text((x0 + 28, y0 + 98), "※デザイン・入数調整可", font=f_small, fill="#475569")
 
         # 2個以上のときだけ右上 ×N 丸バッジ
         if int(cd.get("qty", 1)) >= 2:
             q_lbl = f"x{cd['qty']}"
-            draw.rounded_rectangle([x0 + card_w - 58, y0 + 12, x0 + card_w - 12, y0 + 42], radius=14, fill="#0f766e")
-            draw.text((x0 + card_w - 46, y0 + 18), q_lbl, font=f_badge, fill="#ffffff")
+            draw.rounded_rectangle([x0 + card_w - 52, y0 + 10, x0 + card_w - 10, y0 + 36], radius=12, fill="#0f766e")
+            draw.text((x0 + card_w - 41, y0 + 15), q_lbl, font=f_badge, fill="#ffffff")
 
         # カテゴリ小タグ＋商品名（最大2行）
-        draw.text((x0 + 14, y0 + 190), f"[{cd['cat_short']}]", font=f_small, fill="#0f766e")
-        ty = y0 + 214
-        for ln in _pil_wrap_by_width(draw, cd["public_name"], f_card_t, card_w - 28, max_lines=2):
-            draw.text((x0 + 14, ty), ln, font=f_card_t, fill="#0f172a")
-            ty += 26
+        draw.text((x0 + 12, y0 + thumb_box + 18), f"[{cd['cat_short']}]", font=f_small, fill="#0f766e")
+        ty = y0 + thumb_box + 40
+        for ln in _pil_wrap_by_width(draw, cd["public_name"], f_card_t, card_w - 24, max_lines=2):
+            draw.text((x0 + 12, ty), ln, font=f_card_t, fill="#0f172a")
+            ty += 22
 
     # フッター注記
-    draw.text((30, H - 40), f"※数量・仕様確定後に正式お見積りをご提示いたします。 ／ 担当：{staff}", font=f_small, fill="#64748b")
+    draw.text((30, H - 36), f"※数量・仕様確定後に正式お見積りをご提示いたします。 ／ 担当：{staff}", font=f_small, fill="#64748b")
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
@@ -1172,7 +1198,7 @@ def render_multi_set_catalog_html(catalog_payload: dict[str, Any]) -> str:
   .h-cnt {{ font-size: 12px; color: #0f766e; font-weight: 700; }}
   .item-grid {{ display: grid; gap: 10px; }}
   .item-card {{ border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px; background: #ffffff; display: flex; flex-direction: column; }}
-  .thumb {{ position: relative; aspect-ratio: 1 / 1; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }}
+  .thumb {{ position: relative; height: 142px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }}
   .thumb img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
   .bom-thumb {{ background: #f0fdfa; border: 1.5px dashed #0f766e; flex-direction: column; text-align: center; gap: 4px; padding: 10px; }}
   .bom-tag {{ background: #0f766e; color: #fff; font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; }}
@@ -2573,6 +2599,11 @@ def _init_state() -> None:
         st.session_state["oem3_cal_month"] = date.today().month
         st.session_state["oem3_sched_pid"] = "OEM-202611-002"
         st.session_state["oem3_init"] = True
+    # 既存セッションに旧ダミーSKU(AST-*)が残っている場合はスマイルキッズ実品番へ自動切替
+    _sp = st.session_state.get("oem3_set_plans", {})
+    if any(str(it.get("sku", "")).startswith("AST-") for pl in _sp.values() for it in pl.get("items", [])):
+        st.session_state["oem3_set_plans"] = build_default_set_plans()
+        st.session_state["oem3_active_set_key"] = "A"
 
 
 def _bump_cart_ver() -> None:
@@ -3347,39 +3378,41 @@ def _render_set_visual_catalog_client_view() -> None:
         unsafe_allow_html=True,
     )
 
-    # 動的ビジュアル商品写真グリッド（点数に応じて3/3/4/5列・1:1白マット額縁・個別単価ゼロ！）
-    g_cols = active_pl["grid_cols"]
+    # 動的ビジュアル商品写真グリッド（PC画面では1画面に収まるコンパクト列数＆固定高136〜148px・白マット額縁・個別単価ゼロ！）
+    n_cards = len(active_pl["cards"])
+    web_cols = 5 if n_cards <= 5 else (4 if n_cards <= 8 else (5 if n_cards <= 12 else 6))
+    thumb_h = 148 if n_cards <= 8 else 132
     cards_html = ""
     for cd in active_pl["cards"]:
-        q_badge = f"<span style='position:absolute;top:6px;right:6px;background:#0f766e;color:#fff;font-size:12px;font-weight:800;padding:2px 8px;border-radius:999px;'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
-        feat_div = f"<div style='font-size:11.5px;color:#475569;margin-top:3px;'>{html.escape(cd['short_feature'])}</div>" if (active_pl["show_feature"] and cd["short_feature"]) else ""
+        q_badge = f"<span style='position:absolute;top:5px;right:5px;background:#0f766e;color:#fff;font-size:11px;font-weight:800;padding:2px 7px;border-radius:999px;'>×{cd['qty']}</span>" if cd["qty"] >= 2 else ""
+        feat_div = f"<div style='font-size:11px;color:#475569;margin-top:3px;line-height:1.3;'>{html.escape(cd['short_feature'])}</div>" if (active_pl["show_feature"] and cd["short_feature"]) else ""
         if cd["is_bom_card"]:
             thumb_div = (
-                f"<div style='position:relative;aspect-ratio:1/1;background:#f0fdfa;border:1.5px dashed #0f766e;border-radius:8px;padding:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:6px;'>"
-                f"{q_badge}<span style='background:#0f766e;color:#fff;font-size:11px;font-weight:800;padding:2px 9px;border-radius:999px;'>✨ オリジナル仕様</span>"
-                f"<div style='font-size:13px;font-weight:800;color:#065f46;'>{html.escape(cd['spec_lines'][0])}</div>"
-                f"<div style='font-size:11px;color:#475569;'>{html.escape(cd['spec_lines'][-1])}</div></div>"
+                f"<div class='svc-thumb' style='position:relative;height:{thumb_h}px;background:#f0fdfa;border:1.5px dashed #0f766e;border-radius:8px;padding:10px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:5px;'>"
+                f"{q_badge}<span style='background:#0f766e;color:#fff;font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;'>✨ オリジナル仕様</span>"
+                f"<div style='font-size:12px;font-weight:800;color:#065f46;line-height:1.25;'>{html.escape(cd['spec_lines'][0])}</div>"
+                f"<div style='font-size:10.5px;color:#475569;'>{html.escape(cd['spec_lines'][-1])}</div></div>"
             )
         else:
             thumb_div = (
-                f"<div style='position:relative;aspect-ratio:1/1;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
+                f"<div class='svc-thumb' style='position:relative;height:{thumb_h}px;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:6px;display:flex;align-items:center;justify-content:center;overflow:hidden;'>"
                 f"{q_badge}<img src='data:image/jpeg;base64,{cd['img_b64']}' style='max-width:100%;max-height:100%;object-fit:contain;' /></div>"
             )
         cards_html += (
-            f"<div class='saas-card' style='padding:10px;display:flex;flex-direction:column;'>"
+            f"<div class='saas-card' style='padding:8px 9px;display:flex;flex-direction:column;'>"
             f"{thumb_div}"
-            f"<div style='font-size:11px;color:#0f766e;font-weight:800;margin-top:8px;'>{html.escape(cd['cat_short'])}</div>"
-            f"<div style='font-size:13.5px;font-weight:800;color:#0f172a;line-height:1.3;margin-top:2px;'>{html.escape(cd['public_name'])}</div>"
+            f"<div style='font-size:10.5px;color:#0f766e;font-weight:800;margin-top:6px;'>{html.escape(cd['cat_short'])}</div>"
+            f"<div style='font-size:12.5px;font-weight:800;color:#0f172a;line-height:1.3;margin-top:2px;'>{html.escape(cd['public_name'])}</div>"
             f"{feat_div}</div>"
         )
 
     st.markdown(
-        f"<div class='set-vis-grid' style='display:grid;grid-template-columns:repeat({g_cols}, minmax(0, 1fr));gap:12px;'>{cards_html}</div>",
+        f"<div class='set-vis-grid' style='display:grid;grid-template-columns:repeat({web_cols}, minmax(0, 1fr));gap:10px;'>{cards_html}</div>",
         unsafe_allow_html=True,
     )
 
     with st.expander("📸 LINE・メール貼付用「1枚カタログPNG」プレビュー"):
-        st.image(png_bytes, use_container_width=True)
+        st.image(png_bytes, width=760)
     with st.expander("🖨️ 印刷（A4横1頁収まり）・スマホ閲覧用「複数セットHTML」プレビュー"):
         st.components.v1.html(html_all, height=580, scrolling=True)
 
@@ -4569,6 +4602,7 @@ def main() -> None:
             @media (max-width: 768px) {{
                 [data-testid="stColumn"]:has(.oem-cal-grid) {{ display: none !important; }}
                 .set-vis-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }}
+                .svc-thumb {{ height: 118px !important; }}
                 input, select, textarea {{ font-size: 16px !important; }}
             }}
             .pane-title {{ font-size: 13px; font-weight: 800; color: #0f172a; margin-bottom: 6px; }}
