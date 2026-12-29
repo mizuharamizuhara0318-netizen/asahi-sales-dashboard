@@ -2789,10 +2789,10 @@ def _collect_calendar_events_by_day(
 
     def _urgent_style(dl: int) -> tuple[str, str, str, str]:
         if dl <= 0:
-            return "#fee2e2", "4px solid #dc2626", "#991b1b", "🔴"
+            return "#e03131", "none", "#ffffff", "!"
         if dl <= 3:
-            return "#ffffff", "2px solid #dc2626", "#b91c1c", "🔴"
-        return "#f1f5f9", "3px solid #94a3b8", "#334155", "•"
+            return "#ffc9c9", "none", "#991b1b", "!"
+        return "#b2f2bb", "none", "#064e3b", ""
 
     for pid, prop in proposals.items():
         st_code = prop.get("status", "draft")
@@ -2804,17 +2804,18 @@ def _collect_calendar_events_by_day(
                 if staff_filter != "全員" and p_staff != staff_filter:
                     continue
                 dl = (date.fromisoformat(sd["date"]) - today).days
-                bg, bd, tx, _ = _urgent_style(dl)
+                bg = "#e03131" if dl <= 0 else ("#ffe066" if dl <= 3 else "#fff3bf")
+                tx = "#ffffff" if dl <= 0 else "#7c2d12"
                 _push(
                     sd["date"],
                     {
                         "kind": "submission",
                         "pid": pid,
                         "bg": bg,
-                        "bd": bd,
+                        "bd": "none",
                         "tx": tx,
-                        "label": f"⭐ {cust[:8]} {str(sd.get('note', '提出'))[:10]}",
-                        "tooltip": f"⭐ 提出締切｜{cust}『{prop.get('title', '')}』：{sd.get('note', '')}（担当:{p_staff}）",
+                        "label": f"★ {cust[:8]} {str(sd.get('note', '提出'))[:10]}",
+                        "tooltip": f"★ 提出締切｜{cust}『{prop.get('title', '')}』：{sd.get('note', '')}（担当:{p_staff}）",
                     },
                 )
         elif st_code == "in_progress":
@@ -2826,10 +2827,10 @@ def _collect_calendar_events_by_day(
                     {
                         "kind": "delivery",
                         "pid": pid,
-                        "bg": "#065f46",
-                        "bd": "3px solid #047857",
+                        "bg": "#0b7285",
+                        "bd": "none",
                         "tx": "#ffffff",
-                        "label": f"🏁 {cust[:9]}",
+                        "label": f"完成 {cust[:10]}",
                         "tooltip": f"🏁 完成予定日｜{cust}『{prop.get('title', '')}』（{prop.get('target_sets', 0):,}個・主担当:{p_staff}）",
                     },
                 )
@@ -2844,9 +2845,10 @@ def _collect_calendar_events_by_day(
                     continue
                 dl = (date.fromisoformat(d_str) - today).days
                 if ms.get("ball") == "client":
-                    bg, bd, tx, ico = "#eff6ff", "3px solid #2563eb", "#1e40af", "📩"
+                    bg, bd, tx, ico = "#a5d8ff", "none", "#0c4a6e", "待 "
                 else:
                     bg, bd, tx, ico = _urgent_style(dl)
+                    ico = "急 " if ico == "!" else ""
                 _push(
                     d_str,
                     {
@@ -2856,8 +2858,8 @@ def _collect_calendar_events_by_day(
                         "bg": bg,
                         "bd": bd,
                         "tx": tx,
-                        "label": f"{ico} {str(ms.get('name', ''))[:11]} ({asgn})",
-                        "tooltip": f"{ico} {ms.get('name', '')}｜{cust}（担当:{asgn}／{'先方待ち' if ms.get('ball')=='client' else '自社'}）{(' メモ:' + str(ms.get('comment', ''))) if ms.get('comment') else ''}",
+                        "label": f"{ico}{str(ms.get('name', ''))[:12]}({asgn})",
+                        "tooltip": f"{ms.get('name', '')}｜{cust}（担当:{asgn}／{'先方待ち' if ms.get('ball')=='client' else '自社'}）{(' メモ:' + str(ms.get('comment', ''))) if ms.get('comment') else ''}",
                     },
                 )
     return events_by_day
@@ -3081,7 +3083,7 @@ def _render_schedule_workspace() -> None:
         st.code(build_morning_chat_reminder(board), language="text")
 
     # =====================================================================
-    # ビュー①：左26%「🔥 今すぐ対応 ＋ 🏁 完成予定」 × 右74%「📅 Google/Notion風スッキリカレンダー」
+    # ビュー①：左76%「📅 mitoco風シームレス月間カレンダー」 × 右24%「🔥 今すぐ対応 ＋ 🏁 完成予定 ＋ カラー凡例」
     # =====================================================================
     if st.session_state["oem3_sched_view"] == "calendar":
         cy = int(st.session_state["oem3_cal_year"])
@@ -3089,12 +3091,108 @@ def _render_schedule_workspace() -> None:
         today = date.today()
         events_by_day = _collect_calendar_events_by_day(props, staff_filter=staff_f, base_date=today)
 
-        col_left, col_cal = st.columns([2.7, 7.3], gap="medium")
+        col_cal, col_right = st.columns([7.6, 2.4], gap="medium")
 
-        with col_left:
-            lh1, lh2 = st.columns([2.3, 1.5], vertical_alignment="center")
-            lh1.markdown("#### 🔥 今すぐ対応")
-            with lh2.popover("➕ 予定追加", use_container_width=True):
+        with col_cal:
+            # スマホ幅(<=768px)時にこのカラムだけ非表示にするマーカー
+            st.markdown('<span class="oem-cal-grid"></span>', unsafe_allow_html=True)
+
+            # 画像と同じスッキリ上部カレンダーバー（左：月タイトル ／ 右：＜ ＞ 今日 ＋ 新規予定 ＋ 案件別編集）
+            n1, n2, n3, n4, n5, n6 = st.columns([2.8, 0.52, 0.52, 0.72, 1.15, 1.35], vertical_alignment="center")
+            n1.markdown(
+                f"<div style='display:flex;align-items:center;gap:10px;'>"
+                f"<span style='display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:#8b5cf6;color:#fff;font-size:15px;'>📅</span>"
+                f"<div><div style='font-size:11px;color:#64748b;line-height:1;'>スケジュールカレンダー</div>"
+                f"<div style='font-size:19px;font-weight:900;color:#0f172a;line-height:1.2;'>{cm}月 {cy}</div></div></div>",
+                unsafe_allow_html=True,
+            )
+            if n2.button("‹", use_container_width=True, help="前月"):
+                d_prev = date(cy, cm, 1) - timedelta(days=1)
+                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = d_prev.year, d_prev.month
+                st.rerun()
+            if n3.button("›", use_container_width=True, help="翌月"):
+                d_next = date(cy, cm, 28) + timedelta(days=5)
+                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = d_next.year, d_next.month
+                st.rerun()
+            if n4.button("今日", use_container_width=True):
+                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = today.year, today.month
+                st.rerun()
+            with n5.popover("＋ 新規予定", use_container_width=True):
+                pick_d_top = st.date_input("追加する日付", value=today, key="cal_top_add_d")
+                if st.button("この日の予定を追加", type="primary", use_container_width=True):
+                    st.session_state["_oem3_open_day_iso"] = pick_d_top.isoformat()
+                    st.rerun()
+            if n6.button("📋 案件別編集 →", type="primary", use_container_width=True):
+                st.session_state["_oem3_pending_sv"] = "projects"
+                st.rerun()
+
+            # 隙間ゼロのシームレス月間グリッド（日〜土：画像完全準拠）
+            with st.container():
+                st.markdown('<span class="mtc-cal-wrap"></span>', unsafe_allow_html=True)
+                dow_cols = st.columns(7, gap="small")
+                for i, dow in enumerate(["日", "月", "火", "水", "木", "金", "土"]):
+                    dcol = "#dc2626" if i == 0 else ("#2563eb" if i == 6 else "#475569")
+                    dow_cols[i].markdown(
+                        f"<span class='mtc-cal-head'></span>"
+                        f"<div style='text-align:center;font-size:12.5px;font-weight:700;color:{dcol};background:#ffffff;padding:7px 0;border-top:1px solid #cbd5e1;border-bottom:1px solid #cbd5e1;'>{dow}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                cal = calendar.Calendar(firstweekday=6)  # 日曜始まり（日〜土）
+                weeks = cal.monthdatescalendar(cy, cm)
+                for w_idx, wk in enumerate(weeks):
+                    wcols = st.columns(7, gap="small")
+                    for idx, d in enumerate(wk):
+                        in_m = (d.month == cm)
+                        is_today = (d == today)
+                        d_iso = d.isoformat()
+                        day_evs = events_by_day.get(d_iso, [])
+                        with wcols[idx]:
+                            with st.container(border=True):
+                                # 隙間ゼロ＆背景色分け用マーカー
+                                m_cls = '<span class="mtc-cal-cell"></span>'
+                                if not in_m:
+                                    m_cls += '<span class="cal-out"></span>'
+                                elif is_today:
+                                    m_cls += '<span class="cal-today"></span>'
+                                st.markdown(m_cls, unsafe_allow_html=True)
+
+                                # 左上スッキリ日付（月初・先頭マスは「12月 1」「1月 1」表記）
+                                if d.day == 1 or (w_idx == 0 and idx == 0):
+                                    btn_lbl = f"{d.month}月 {d.day}"
+                                else:
+                                    btn_lbl = f"{d.day}"
+                                if is_today:
+                                    btn_lbl = f"{btn_lbl}  今日"
+
+                                if st.button(
+                                    btn_lbl,
+                                    key=f"calday_{d_iso}",
+                                    type="tertiary",
+                                    use_container_width=True,
+                                    help=f"{d_iso} の予定を直接編集・追加",
+                                ):
+                                    st.session_state["_oem3_open_day_iso"] = d_iso
+                                    st.rerun()
+
+                                # パステル角丸ベタ塗り1行バー（最大3件＋青字「さらに N 件表示」）
+                                pills_html = "<div style='min-height:78px;'>"
+                                for ev in day_evs[:3]:
+                                    pills_html += (
+                                        f"<div title='{html.escape(ev['tooltip'])}' style='background:{ev['bg']};color:{ev['tx']};"
+                                        f"border-radius:4px;padding:3px 6px;margin-top:3px;font-size:12px;font-weight:600;line-height:1.35;"
+                                        f"white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'>{html.escape(ev['label'])}</div>"
+                                    )
+                                if len(day_evs) > 3:
+                                    pills_html += f"<div style='font-size:11px;color:#2563eb;margin-top:4px;padding-left:2px;font-weight:600;'>さらに {len(day_evs)-3} 件表示</div>"
+                                pills_html += "</div>"
+                                st.markdown(pills_html, unsafe_allow_html=True)
+
+        with col_right:
+            # 右サイドバー：🔥 今すぐ対応 ＋ 🏁 直近の完成予定 ＋ カレンダー色凡例
+            rh1, rh2 = st.columns([2.2, 1.4], vertical_alignment="center")
+            rh1.markdown("#### 🔥 今すぐ対応")
+            with rh2.popover("➕ 予定追加", use_container_width=True):
                 pick_d = st.date_input("追加する日付", value=today, key="mob_add_d")
                 if st.button("この日の編集画面を開く", type="primary", use_container_width=True):
                     st.session_state["_oem3_open_day_iso"] = pick_d.isoformat()
@@ -3106,8 +3204,9 @@ def _render_schedule_workspace() -> None:
                     continue
                 if it["days_left"] <= 3:
                     urgent_items.append({
-                        "date": it["due_date"], "dl": it["days_left"], "ico": "⭐",
-                        "bd": "#dc2626", "title": f"{it['customer_name']}｜{it['note']}",
+                        "date": it["due_date"], "dl": it["days_left"], "ico": "★",
+                        "bd": "#e03131" if it["days_left"] <= 0 else "#f59e0b",
+                        "title": f"{it['customer_name']}｜{it['note']}",
                         "sub": f"提出締切・担当:{it['staff']}", "comment": "", "pid": it["proposal_id"],
                     })
             for it in board["in_progress"]:
@@ -3118,7 +3217,7 @@ def _render_schedule_workspace() -> None:
                     continue
                 if it["ball"] == "client" or it["days_left"] <= 3:
                     ico = "📩" if it["ball"] == "client" else "🔴"
-                    bd = "#2563eb" if it["ball"] == "client" else "#dc2626"
+                    bd = "#2563eb" if it["ball"] == "client" else "#e03131"
                     urgent_items.append({
                         "date": it["due_date"], "dl": it["days_left"], "ico": ico,
                         "bd": bd, "title": f"{it['ms_name']}",
@@ -3128,12 +3227,12 @@ def _render_schedule_workspace() -> None:
             urgent_items.sort(key=lambda x: x["dl"])
 
             if not urgent_items:
-                st.caption("3日以内・先方待ちの緊急対応はありません 🟢")
+                st.caption("3日以内・先方待ちの緊急対応はありません")
             for idx_u, u in enumerate(urgent_items[:6]):
                 with st.container(border=True):
                     uc1, uc2 = st.columns([4.2, 0.9], vertical_alignment="top")
                     dl_txt = f"あと{u['dl']}日" if u["dl"] >= 0 else f"{abs(u['dl'])}日超過"
-                    cm_html = f"<div style='font-size:11.5px;color:#475569;margin-top:2px;'>📝 {html.escape(u['comment'][:26])}</div>" if u["comment"] else ""
+                    cm_html = f"<div style='font-size:11.5px;color:#475569;margin-top:2px;'>📝 {html.escape(u['comment'][:24])}</div>" if u["comment"] else ""
                     uc1.markdown(
                         f"<div style='border-left:4px solid {u['bd']};padding-left:8px;line-height:1.35;'>"
                         f"<div style='font-size:12.5px;font-weight:800;color:#0f172a;'>{u['ico']} {u['date'][5:]}（{dl_txt}）</div>"
@@ -3145,7 +3244,6 @@ def _render_schedule_workspace() -> None:
                         st.session_state["_oem3_open_day_iso"] = u["date"]
                         st.rerun()
 
-            # 下段ブロック：🏁 直近の完成予定
             st.markdown("#### 🏁 直近の完成予定")
             fin_items = []
             for pid, prop_ref in props.items():
@@ -3165,8 +3263,8 @@ def _render_schedule_workspace() -> None:
                 with st.container(border=True):
                     fc1, fc2 = st.columns([4.2, 0.9], vertical_alignment="top")
                     fc1.markdown(
-                        f"<div style='border-left:4px solid #065f46;padding-left:8px;line-height:1.35;'>"
-                        f"<div style='font-size:12.5px;font-weight:800;color:#065f46;'>🏁 {fi['date'][5:]}（あと{fi['dl']}日）</div>"
+                        f"<div style='border-left:4px solid #0b7285;padding-left:8px;line-height:1.35;'>"
+                        f"<div style='font-size:12.5px;font-weight:800;color:#0b7285;'>🏁 {fi['date'][5:]}（あと{fi['dl']}日）</div>"
                         f"<div style='font-size:13.5px;font-weight:800;color:#0f172a;'>{html.escape(fi['cust'])}</div>"
                         f"<div style='font-size:11.5px;color:#475569;'>{html.escape(fi['title'][:16])}・{fi['sets']:,}個（{fi['staff']}）</div></div>",
                         unsafe_allow_html=True,
@@ -3175,96 +3273,22 @@ def _render_schedule_workspace() -> None:
                         st.session_state["_oem3_open_day_iso"] = fi["date"]
                         st.rerun()
 
-        with col_cal:
-            # スマホ幅(<=768px)時にこのカラムだけ非表示にするマーカー
-            st.markdown('<span class="oem-cal-grid"></span>', unsafe_allow_html=True)
-
-            n1, n2, n3, n4, n5 = st.columns([0.75, 0.65, 0.75, 3.65, 1.7], vertical_alignment="center")
-            if n1.button("◀ 前月", use_container_width=True):
-                d_prev = date(cy, cm, 1) - timedelta(days=1)
-                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = d_prev.year, d_prev.month
-                st.rerun()
-            if n2.button("今月", use_container_width=True):
-                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = today.year, today.month
-                st.rerun()
-            if n3.button("翌月 ▶", use_container_width=True):
-                d_next = date(cy, cm, 28) + timedelta(days=5)
-                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = d_next.year, d_next.month
-                st.rerun()
-            n4.markdown(
-                f"<div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap;'>"
-                f"<strong style='font-size:20px;color:#0f172a;'>📅 {cy}年 {cm}月</strong>"
-                f"<span style='font-size:12px;color:#64748b;'>日付クリックで直接編集・追加</span></div>",
-                unsafe_allow_html=True,
-            )
-            if n5.button("📋 案件別編集・メモ →", type="primary", use_container_width=True):
-                st.session_state["_oem3_pending_sv"] = "projects"
-                st.rerun()
-
-            # 3色＋無彩色のスッキリ凡例
+            # 画像右下の「カレンダー色凡例」
             st.markdown(
-                "<div style='font-size:12px;color:#475569;margin:2px 0 8px 0;font-weight:600;'>"
-                "<span style='background:#065f46;color:#fff;padding:2px 8px;border-radius:4px;'>🏁 完成予定</span>　"
-                "<span style='background:#fee2e2;color:#991b1b;border-left:3px solid #dc2626;padding:2px 8px;border-radius:4px;'>🔴 緊急(超過/3日以内)</span>　"
-                "<span style='background:#eff6ff;color:#1e40af;border-left:3px solid #2563eb;padding:2px 8px;border-radius:4px;'>📩 先方待ち</span>　"
-                "<span style='background:#f1f5f9;color:#334155;border-left:3px solid #94a3b8;padding:2px 8px;border-radius:4px;'>• 通常(4日以上先)</span>　"
-                "<span>⭐＝提出締切</span></div>",
+                """
+                <div class="saas-card" style="padding:12px 14px;margin-top:8px;">
+                  <div style="font-size:12.5px;font-weight:800;color:#0f172a;margin-bottom:8px;">カレンダー色分け</div>
+                  <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:#334155;">
+                    <div><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#0b7285;vertical-align:-2px;margin-right:7px;"></span>完成予定日（納品）</div>
+                    <div><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#e03131;vertical-align:-2px;margin-right:7px;"></span>緊急・期限超過</div>
+                    <div><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#a5d8ff;vertical-align:-2px;margin-right:7px;"></span>先方待ち（催促対象）</div>
+                    <div><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#b2f2bb;vertical-align:-2px;margin-right:7px;"></span>通常工程（自社）</div>
+                    <div><span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:#ffe066;vertical-align:-2px;margin-right:7px;"></span>提出締切（商談）</div>
+                  </div>
+                </div>
+                """,
                 unsafe_allow_html=True,
             )
-
-            dow_cols = st.columns(7, gap="small")
-            for i, dow in enumerate(["月", "火", "水", "木", "金", "土", "日"]):
-                dcol = "#2563eb" if i == 5 else ("#dc2626" if i == 6 else "#334155")
-                dow_cols[i].markdown(
-                    f"<div style='text-align:center;font-size:13px;font-weight:800;color:{dcol};background:#f1f5f9;padding:5px;border-radius:6px;'>{dow}</div>",
-                    unsafe_allow_html=True,
-                )
-
-            cal = calendar.Calendar(firstweekday=0)
-            for wk in cal.monthdatescalendar(cy, cm):
-                wcols = st.columns(7, gap="small")
-                for idx, d in enumerate(wk):
-                    in_m = (d.month == cm)
-                    is_today = (d == today)
-                    is_wknd = (idx >= 5)
-                    d_iso = d.isoformat()
-                    day_evs = events_by_day.get(d_iso, [])
-                    with wcols[idx]:
-                        with st.container(border=True):
-                            # CSS :has() 用の極小マーカー
-                            markers = ""
-                            if not in_m:
-                                markers += '<span class="cal-out"></span>'
-                            elif is_today:
-                                markers += '<span class="cal-today"></span>'
-                            elif is_wknd:
-                                markers += '<span class="cal-wknd"></span>'
-                            if markers:
-                                st.markdown(markers, unsafe_allow_html=True)
-
-                            btn_lbl = f"{d.day} 今日" if is_today else (f"{d.day}" if in_m else f"{d.month}/{d.day}")
-                            if st.button(
-                                btn_lbl,
-                                key=f"calday_{d_iso}",
-                                type="primary" if is_today else "tertiary",
-                                use_container_width=True,
-                                help=f"{d_iso} の予定を直接編集・追加",
-                            ):
-                                st.session_state["_oem3_open_day_iso"] = d_iso
-                                st.rerun()
-
-                            # 1行省略（ellipsis）＋ホバーツールチップで全週の高さをピシッと揃える！
-                            pills_html = "<div style='min-height:66px;'>"
-                            for ev in day_evs[:3]:
-                                pills_html += (
-                                    f"<div title='{html.escape(ev['tooltip'])}' style='background:{ev['bg']};border-left:{ev['bd']};color:{ev['tx']};"
-                                    f"border-radius:4px;padding:3px 6px;margin-top:3px;font-size:12px;font-weight:700;"
-                                    f"white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'>{html.escape(ev['label'])}</div>"
-                                )
-                            if len(day_evs) > 3:
-                                pills_html += f"<div style='font-size:11px;color:#64748b;margin-top:2px;font-weight:700;'>+{len(day_evs)-3}件</div>"
-                            pills_html += "</div>"
-                            st.markdown(pills_html, unsafe_allow_html=True)
         return
 
     # =====================================================================
@@ -3541,17 +3565,51 @@ def main() -> None:
                 .kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
                 .kpi-cell {{ border-bottom: 1px solid #e2e8f0; }}
             }}
-            /* カレンダーマス :has() 背景＆枠の洗練 */
-            [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-out) {{
-                background: #f8fafc !important;
-                opacity: 0.42;
+            /* 参考画像(mitoco)風の隙間ゼロ・エッジtoエッジ カレンダーグリッド */
+            [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .mtc-cal-wrap) {{
+                gap: 0 !important;
             }}
-            [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-wknd) {{
-                background: #fafafa !important;
+            [data-testid="stHorizontalBlock"]:has(.mtc-cal-cell),
+            [data-testid="stHorizontalBlock"]:has(.mtc-cal-head) {{
+                gap: 0 !important;
+            }}
+            [data-testid="stColumn"]:has(.mtc-cal-cell),
+            [data-testid="stColumn"]:has(.mtc-cal-head) {{
+                padding: 0 !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) {{
+                border-radius: 0 !important;
+                border: 0.5px solid #cbd5e1 !important;
+                padding: 4px 5px !important;
+                background: #ffffff !important;
+                margin: 0 !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) [data-testid="stVerticalBlock"] {{
+                gap: 0.15rem !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.mtc-cal-cell) button {{
+                justify-content: flex-start !important;
+                padding: 0px 3px !important;
+                min-height: 22px !important;
+                height: 22px !important;
+                font-size: 12px !important;
+                font-weight: 600 !important;
+                color: #475569 !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-out) {{
+                background: #f3f4f6 !important;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-out) button {{
+                color: #94a3b8 !important;
             }}
             [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-today) {{
-                background: #f8fafc !important;
-                border: 1.5px solid #0f172a !important;
+                background: #ffffff !important;
+                border: 1.5px solid #2563eb !important;
+                z-index: 2;
+            }}
+            [data-testid="stVerticalBlockBorderWrapper"]:has(.cal-today) button {{
+                color: #2563eb !important;
+                font-weight: 800 !important;
             }}
             @media (max-width: 768px) {{
                 [data-testid="stColumn"]:has(.oem-cal-grid) {{ display: none !important; }}
