@@ -34,6 +34,7 @@ OEM防災セット＆部材BOMパズル v3（5回壁打ち・完全確定版ダ�
 """
 from __future__ import annotations
 
+import calendar
 import copy
 import html
 import io
@@ -696,11 +697,11 @@ def calc_reverse_schedule(
     spec_limit = _shift_weekend_prev_friday(proof_limit - timedelta(days=4))
 
     milestones = [
-        {"ms_id": "MS-1", "name": "仕様・価格確定", "due_date": spec_limit.isoformat(), "ball": "client", "done": False, "custom": False},
-        {"ms_id": "MS-2", "name": "デザイン・版下校了", "due_date": proof_limit.isoformat(), "ball": "client", "done": False, "custom": False},
-        {"ms_id": "MS-3", "name": "部材発注リミット", "due_date": order_limit.isoformat(), "ball": "self", "done": False, "custom": False},
-        {"ms_id": "MS-4", "name": "アッセンブリ・サンプル確認", "due_date": asm_start.isoformat(), "ball": "self", "done": False, "custom": False},
-        {"ms_id": "MS-5", "name": "検品・出荷", "due_date": ship_date.isoformat(), "ball": "self", "done": False, "custom": False},
+        {"ms_id": "MS-1", "name": "仕様・価格確定", "due_date": spec_limit.isoformat(), "ball": "client", "assignee": "水原", "comment": "", "done": False, "custom": False},
+        {"ms_id": "MS-2", "name": "デザイン・版下校了", "due_date": proof_limit.isoformat(), "ball": "client", "assignee": "企画", "comment": "ロゴAIデータ受領後に校了", "done": False, "custom": False},
+        {"ms_id": "MS-3", "name": "部材発注リミット", "due_date": order_limit.isoformat(), "ball": "self", "assignee": "発注", "comment": "", "done": False, "custom": False},
+        {"ms_id": "MS-4", "name": "アッセンブリ・サンプル確認", "due_date": asm_start.isoformat(), "ball": "self", "assignee": "倉庫", "comment": "", "done": False, "custom": False},
+        {"ms_id": "MS-5", "name": "検品・出荷", "due_date": ship_date.isoformat(), "ball": "self", "assignee": "事務", "comment": "送り状番号を先方へ連絡", "done": False, "custom": False},
     ]
     is_past_due_order = order_limit < today
     return {
@@ -1830,10 +1831,12 @@ def build_default_proposals(master_bundle: dict[str, Any], evidences: list[dict[
     # 進行中案件の逆算スケジュール
     sched_inprog = calc_reverse_schedule(today + timedelta(days=28), 14, 7, today)
     sched_inprog["milestones"][0]["done"] = True
+    sched_inprog["milestones"][0]["comment"] = "12/26 先方決裁OK"
     sched_inprog["milestones"][1]["ball"] = "client"
     sched_inprog["milestones"][1]["due_date"] = (today + timedelta(days=2)).isoformat()
+    sched_inprog["milestones"][1]["comment"] = "先方広報部の帯ロゴ修正待ち"
     sched_inprog["milestones"].append(
-        {"ms_id": "MS-C1", "name": "抗菌試験成績書PDFを先方へメール提出", "due_date": (today + timedelta(days=1)).isoformat(), "ball": "self", "done": False, "custom": True}
+        {"ms_id": "MS-C1", "name": "抗菌試験成績書PDFを先方へメール提出", "due_date": (today + timedelta(days=1)).isoformat(), "ball": "self", "assignee": "水原", "comment": "黒塗り済版を添付すること", "done": False, "custom": True}
     )
 
     # 過去成約案件（旧凝固剤 PRT-COAG-OLD を含む → タブ2で代替品＆値上げ差額デモ）
@@ -1893,6 +1896,7 @@ def build_default_proposals(master_bundle: dict[str, Any], evidences: list[dict[
             "submission_due": {"date": "", "note": "", "done": True},
             "schedule": {
                 "final_delivery_date": sched_inprog["final_delivery_date"],
+                "project_memo": "生協春号向けオリジナル帯案件。1/10までに抗菌試験書と最終箱サイズ確定を先方バイヤーへ報告すること。",
                 "milestones": sched_inprog["milestones"],
                 "part_procurement": [
                     {"part_id": "PRT-COAG-B", "name": "汎用凝固剤B", "status": "secured", "eta_date": ""},
@@ -1999,6 +2003,10 @@ def _init_state() -> None:
         st.session_state["oem3_set_ship_cost"] = 75
         st.session_state["oem3_lost_dialog_pid"] = None
         st.session_state["oem3_open_compare"] = False
+        st.session_state["oem3_sched_view"] = "calendar"
+        st.session_state["oem3_cal_year"] = date.today().year
+        st.session_state["oem3_cal_month"] = date.today().month
+        st.session_state["oem3_sched_pid"] = "OEM-202611-002"
         st.session_state["oem3_init"] = True
 
 
@@ -2733,6 +2741,138 @@ def _render_history_workspace() -> None:
                 st.rerun()
 
 
+ASSIGNEE_OPTIONS = ["水原", "佐藤", "高橋", "企画", "発注", "倉庫", "事務", "未定"]
+
+
+def render_monthly_schedule_calendar_html(
+    proposals: dict[str, dict[str, Any]],
+    year: int,
+    month: int,
+    staff_filter: str = "全員",
+    base_date: date | None = None,
+) -> str:
+    """PCフルワイドで見やすい白基調・7列月間スケジュールカレンダーHTMLを生成する。"""
+    today = base_date or date.today()
+    events_by_day: dict[str, list[dict[str, str]]] = {}
+
+    def _push(d_str: str, ev: dict[str, str]) -> None:
+        if not d_str:
+            return
+        events_by_day.setdefault(d_str, []).append(ev)
+
+    for pid, prop in proposals.items():
+        st_code = prop.get("status", "draft")
+        cust = str(prop.get("customer_name", ""))[:9]
+        p_staff = str(prop.get("staff", ""))
+        if st_code == "submission_due":
+            sd = prop.get("submission_due", {})
+            if not sd.get("done") and sd.get("date"):
+                if staff_filter != "全員" and p_staff != staff_filter:
+                    continue
+                _push(
+                    sd["date"],
+                    {
+                        "bg": "#fff7ed",
+                        "bd": "#fb923c",
+                        "tx": "#9a3412",
+                        "label": f"⭐ {cust}｜{str(sd.get('note', '提出'))[:11]}",
+                        "sub": f"担当:{p_staff}",
+                    },
+                )
+        elif st_code == "in_progress":
+            sched = prop.get("schedule", {})
+            fin_d = str(sched.get("final_delivery_date", ""))
+            if fin_d and (staff_filter == "全員" or p_staff == staff_filter):
+                _push(
+                    fin_d,
+                    {
+                        "bg": "#065f46",
+                        "bd": "#047857",
+                        "tx": "#ffffff",
+                        "label": f"🏁 完成予定：{cust}",
+                        "sub": f"{prop.get('target_sets', 0):,}個・{p_staff}",
+                    },
+                )
+            for ms in sched.get("milestones", []):
+                if ms.get("done"):
+                    continue
+                asgn = str(ms.get("assignee") or p_staff or "未定")
+                if staff_filter != "全員" and asgn != staff_filter and p_staff != staff_filter:
+                    continue
+                d_str = str(ms.get("due_date", ""))
+                if not d_str:
+                    continue
+                dl = (date.fromisoformat(d_str) - today).days
+                if ms.get("ball") == "client":
+                    bg, bd, tx, ico = "#eff6ff", "#60a5fa", "#1d4ed8", "📩"
+                elif dl <= 0:
+                    bg, bd, tx, ico = "#fef2f2", "#f87171", "#b91c1c", "🔴"
+                elif dl <= 3:
+                    bg, bd, tx, ico = "#fffbeb", "#f59e0b", "#92400e", "🟠"
+                else:
+                    bg, bd, tx, ico = "#f0fdf4", "#34d399", "#065f46", "🟢"
+                _push(
+                    d_str,
+                    {
+                        "bg": bg,
+                        "bd": bd,
+                        "tx": tx,
+                        "label": f"{ico} {str(ms.get('name', ''))[:12]}",
+                        "sub": f"{cust}・{asgn}",
+                    },
+                )
+
+    cal = calendar.Calendar(firstweekday=0)  # 月曜始まり
+    weeks = cal.monthdatescalendar(year, month)
+    dow_heads = ["月", "火", "水", "木", "金", "土", "日"]
+    th_html = "".join(
+        f"<th style='padding:7px 4px;font-size:12px;font-weight:800;text-align:center;"
+        f"color:{'#2563eb' if i==5 else ('#dc2626' if i==6 else '#334155')};background:#f8fafc;border-bottom:1px solid #e2e8f0;'>{d}</th>"
+        for i, d in enumerate(dow_heads)
+    )
+
+    tr_list: list[str] = []
+    for wk in weeks:
+        td_list: list[str] = []
+        for idx, d in enumerate(wk):
+            in_m = (d.month == month)
+            is_today = (d == today)
+            bg_cell = "#ffffff" if in_m else "#f8fafc"
+            if idx == 5 and in_m:
+                bg_cell = "#f8fbff"
+            elif idx == 6 and in_m:
+                bg_cell = "#fff9f9"
+            day_badge = (
+                f"<span style='display:inline-block;background:#0f766e;color:#fff;font-weight:800;border-radius:999px;padding:1px 7px;font-size:11px;'>{d.day} 今日</span>"
+                if is_today
+                else f"<span style='font-size:12px;font-weight:700;color:{'#94a3b8' if not in_m else ('#2563eb' if idx==5 else ('#dc2626' if idx==6 else '#334155'))};'>{d.day}</span>"
+            )
+            evs_html = ""
+            for ev in events_by_day.get(d.isoformat(), [])[:4]:
+                evs_html += (
+                    f"<div style='background:{ev['bg']};border-left:3px solid {ev['bd']};color:{ev['tx']};"
+                    f"border-radius:4px;padding:3px 5px;margin-top:3px;font-size:11px;line-height:1.25;'>"
+                    f"<div style='font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'>{html.escape(ev['label'])}</div>"
+                    f"<div style='font-size:10px;opacity:0.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'>{html.escape(ev['sub'])}</div>"
+                    f"</div>"
+                )
+            more_cnt = len(events_by_day.get(d.isoformat(), [])) - 4
+            if more_cnt > 0:
+                evs_html += f"<div style='font-size:10px;color:#64748b;margin-top:2px;'>＋他{more_cnt}件</div>"
+            td_list.append(
+                f"<td style='vertical-align:top;width:14.28%;height:106px;padding:5px 6px;background:{bg_cell};"
+                f"border:1px solid #e2e8f0;{'box-shadow:inset 0 0 0 2px #0f766e;' if is_today else ''}'>"
+                f"<div>{day_badge}</div>{evs_html}</td>"
+            )
+        tr_list.append("<tr>" + "".join(td_list) + "</tr>")
+
+    return (
+        f"<div class='saas-card' style='overflow:hidden;margin-top:4px;'>"
+        f"<table style='width:100%;border-collapse:collapse;table-layout:fixed;'>"
+        f"<thead><tr>{th_html}</tr></thead><tbody>{''.join(tr_list)}</tbody></table></div>"
+    )
+
+
 def _render_schedule_workspace() -> None:
     props = st.session_state["oem3_proposals"]
     board = build_schedule_board(props)
@@ -2741,92 +2881,270 @@ def _render_schedule_workspace() -> None:
         f"""
         <div class="kpi-strip">
           <div class="kpi-cell"><div class="kpi-lbl">⭐ 提出締切あり商談</div><div class="kpi-val" style="color:#ea580c;">{len(board['submission_active'])} 件</div><div class="kpi-sub">見積中のノイズを除外</div></div>
-          <div class="kpi-cell"><div class="kpi-lbl">🚀 進行中タスク（未完了）</div><div class="kpi-val" style="color:#0f172a;">{len(board['in_progress'])} 件</div><div class="kpi-sub">5マイルストーン＋1行自由追記</div></div>
-          <div class="kpi-cell"><div class="kpi-lbl">📩 先方ボール（催促対象）</div><div class="kpi-val" style="color:#1d4ed8;">{sum(1 for x in board['in_progress'] if x['ball']=='client')} 件</div><div class="kpi-sub">赤警告の代わりに催促メールコピー</div></div>
-          <div class="kpi-cell"><div class="kpi-lbl">💤 7日超過 自動退避</div><div class="kpi-val" style="color:#64748b;">{len(board['submission_zombie'])} 件</div><div class="kpi-sub">ゾンビ商談を自動隔離して視界を清潔維持</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">🚀 進行中タスク（未完了）</div><div class="kpi-val" style="color:#0f172a;">{len(board['in_progress'])} 件</div><div class="kpi-sub">カレンダー＆1枚テーブルで一括管理</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">📩 先方ボール（催促対象）</div><div class="kpi-val" style="color:#1d4ed8;">{sum(1 for x in board['in_progress'] if x['ball']=='client')} 件</div><div class="kpi-sub">先方待ちは催促メールを1クリック作成</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">💤 7日超過 自動退避</div><div class="kpi-val" style="color:#64748b;">{len(board['submission_zombie'])} 件</div><div class="kpi-sub">放置商談を自動隔離して視界を清潔維持</div></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.expander("📋 朝チャット用リマインド文（1クリックコピー）", expanded=False):
+    # スッキリ1行ツールバー（カレンダー ⇄ 案件別編集 ⇄ 提出締切 ＋ 担当者フィルタ ＋ 朝チャット）
+    tb1, tb2, tb3 = st.columns([2.8, 1.3, 1.3], vertical_alignment="center")
+    cur_sv = st.session_state.get("oem3_sched_view", "calendar")
+    sv_sel = tb1.segmented_control(
+        "表示切替",
+        ["calendar", "projects", "submissions"],
+        default=cur_sv,
+        format_func=lambda v: {
+            "calendar": "📅 カレンダー表示",
+            "projects": f"📋 案件別編集・メモ({sum(1 for p in props.values() if p['status']=='in_progress')})",
+            "submissions": f"⭐ 提出締切商談({len(board['submission_active'])})",
+        }[v],
+        label_visibility="collapsed",
+        key="oem3_sv_seg",
+    )
+    if sv_sel and sv_sel != cur_sv:
+        st.session_state["oem3_sched_view"] = sv_sel
+        st.rerun()
+
+    staff_f = tb2.selectbox("担当者で絞込", ["全員"] + ASSIGNEE_OPTIONS[:-1], label_visibility="collapsed", key="oem3_sched_staff_f")
+    with tb3.popover("📋 朝チャット用リマインド", use_container_width=True):
         st.code(build_morning_chat_reminder(board), language="text")
 
-    col_sub, col_prog = st.columns([4.2, 5.8], gap="medium")
-    with col_sub:
-        st.markdown(f"#### ⭐ ① 提出締切あり商談（{len(board['submission_active'])}件）")
-        for item in board["submission_active"]:
-            pid = item["proposal_id"]
-            color = "#dc2626" if item["days_left"] <= 0 else ("#ea580c" if item["days_left"] <= 3 else "#0f766e")
-            with st.container(border=True):
-                st.markdown(
-                    f"<div style='border-left:5px solid {color}; padding-left:10px;'>"
-                    f"<strong>{item['due_date']}（あと{item['days_left']}日）</strong>｜{html.escape(item['customer_name'])}『{html.escape(item['title'])}』<br/>"
-                    f"<span style='color:#475569;font-size:13px;'>提出物：{html.escape(item['note'])}（担当:{html.escape(item['staff'])}）</span></div>",
-                    unsafe_allow_html=True,
-                )
-                b1, b2, b3 = st.columns(3)
-                if b1.button("✅ 提出済", key=f"subdone_{pid}", use_container_width=True):
-                    props[pid]["submission_due"]["done"] = True
-                    st.rerun()
-                if b2.button("🚀 受注昇格", key=f"subwin_{pid}", type="primary", use_container_width=True):
-                    sched = calc_reverse_schedule(date.today() + timedelta(days=30), 14, 7)
-                    merge_proposal_patch(props, pid, {"status": "in_progress", "schedule": {"final_delivery_date": sched["final_delivery_date"], "milestones": sched["milestones"], "part_procurement": []}}, lane="schedule")
-                    st.rerun()
-                if b3.button("📦 見送り", key=f"sublost_{pid}", use_container_width=True):
-                    st.session_state["oem3_lost_dialog_pid"] = pid
-                    st.rerun()
+    # =====================================================================
+    # ビュー①：📅 月間カレンダー ＋ 右側直近タイムライン
+    # =====================================================================
+    if st.session_state["oem3_sched_view"] == "calendar":
+        cy = int(st.session_state["oem3_cal_year"])
+        cm = int(st.session_state["oem3_cal_month"])
+        col_cal, col_side = st.columns([7.2, 2.8], gap="medium")
+        with col_cal:
+            n1, n2, n3, n4 = st.columns([0.8, 0.8, 0.8, 4.6], vertical_alignment="center")
+            if n1.button("◀ 前月", use_container_width=True):
+                d_prev = date(cy, cm, 1) - timedelta(days=1)
+                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = d_prev.year, d_prev.month
+                st.rerun()
+            if n2.button("今月", use_container_width=True):
+                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = date.today().year, date.today().month
+                st.rerun()
+            if n3.button("翌月 ▶", use_container_width=True):
+                d_next = date(cy, cm, 28) + timedelta(days=5)
+                st.session_state["oem3_cal_year"], st.session_state["oem3_cal_month"] = d_next.year, d_next.month
+                st.rerun()
+            n4.markdown(
+                f"<div style='display:flex;align-items:center;justify-content:space-between;'>"
+                f"<strong style='font-size:18px;color:#0f172a;'>📅 {cy}年 {cm}月</strong>"
+                f"<span style='font-size:11px;color:#64748b;'>🏁完成予定 ｜ 🔴超過 ｜ 🟠3日以内 ｜ 📩先方待ち ｜ ⭐提出締切</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            st.markdown(render_monthly_schedule_calendar_html(props, cy, cm, staff_filter=staff_f), unsafe_allow_html=True)
 
-        if board["submission_zombie"]:
-            with st.expander(f"💤 要結果確認：7日超過退避中（{len(board['submission_zombie'])}件）"):
-                for z in board["submission_zombie"]:
-                    st.markdown(f"- **{z['due_date']}**｜{z['customer_name']}『{z['title']}』")
-                    if st.button("📦 見送り記録で整理", key=f"zlost_{z['proposal_id']}"):
-                        st.session_state["oem3_lost_dialog_pid"] = z["proposal_id"]
-                        st.rerun()
-
-    with col_prog:
-        st.markdown("#### 🚀 ② 受注・進行中案件（いつまでに何が必要 ＋ 3色手配信号機）")
-        for prop in [p for p in props.values() if p["status"] == "in_progress"]:
-            pid = prop["proposal_id"]
+        with col_side:
             with st.container(border=True):
-                st.markdown(f"**🚀 {prop['customer_name']}｜{prop['title']}**（{prop['target_sets']:,}セット ／ 納品日：**{prop['schedule'].get('final_delivery_date', '未定')}**）")
-                for ms in prop["schedule"].get("milestones", []):
-                    mc1, mc2, mc3, mc4 = st.columns([0.4, 2.8, 1.15, 1.45], vertical_alignment="center")
-                    done_v = mc1.checkbox("完", value=bool(ms["done"]), key=f"msd_{pid}_{ms['ms_id']}", label_visibility="collapsed")
-                    ms["done"] = done_v
-                    dl = (date.fromisoformat(ms["due_date"]) - date.today()).days
-                    if done_v:
-                        mc2.markdown(f"~~{ms['due_date']}｜{ms['name']}~~ ✅")
-                    elif ms["ball"] == "client":
-                        mc2.markdown(f"📩 **【先方】{ms['due_date']}｜{ms['name']}**")
+                st.markdown('<div class="pane-title">📌 直近の締切・完成予定</div>', unsafe_allow_html=True)
+                upcoming: list[dict[str, Any]] = []
+                for it in board["submission_active"]:
+                    if staff_f != "全員" and it["staff"] != staff_f:
+                        continue
+                    upcoming.append({"date": it["due_date"], "dl": it["days_left"], "ico": "⭐", "title": f"{it['customer_name']}｜{it['note']}", "sub": f"提出締切・担当:{it['staff']}", "pid": it["proposal_id"], "kind": "sub"})
+                for it in board["in_progress"]:
+                    prop_ref = props[it["proposal_id"]]
+                    ms_ref = next((m for m in prop_ref["schedule"]["milestones"] if m["ms_id"] == it["ms_id"]), {})
+                    asgn = ms_ref.get("assignee") or it["staff"]
+                    if staff_f != "全員" and asgn != staff_f and it["staff"] != staff_f:
+                        continue
+                    ico = "📩" if it["ball"] == "client" else ("🔴" if it["days_left"] <= 0 else ("🟠" if it["days_left"] <= 3 else "🟢"))
+                    upcoming.append({"date": it["due_date"], "dl": it["days_left"], "ico": ico, "title": f"{it['ms_name']}", "sub": f"{it['customer_name']}・担当:{asgn}", "pid": it["proposal_id"], "kind": "prog"})
+                upcoming.sort(key=lambda x: x["dl"])
+
+                if not upcoming:
+                    st.caption("該当する未完了の締切はありません。")
+                for idx_u, u in enumerate(upcoming[:10]):
+                    st.markdown(
+                        f"<div style='padding:6px 8px;border-bottom:1px solid #f1f5f9;'>"
+                        f"<div style='font-size:12px;font-weight:700;color:#0f172a;'>{u['ico']} {u['date']}（あと{u['dl']}日）</div>"
+                        f"<div style='font-size:12.5px;color:#1e293b;'>{html.escape(u['title'])}</div>"
+                        f"<div style='font-size:11px;color:#64748b;'>{html.escape(u['sub'])}</div></div>",
+                        unsafe_allow_html=True,
+                    )
+                if st.button("📋 案件別編集・メモを開く →", type="primary", use_container_width=True):
+                    st.session_state["oem3_sched_view"] = "projects"
+                    st.rerun()
+        return
+
+    # =====================================================================
+    # ビュー②：📋 案件別スッキリ編集・メモ（横幅100%フル活用！）
+    # =====================================================================
+    if st.session_state["oem3_sched_view"] == "projects":
+        in_prog_list = [p for p in props.values() if p["status"] == "in_progress"]
+        if not in_prog_list:
+            st.info("現在、受注・進行中の案件はありません。見積画面または『提出締切商談』から案件を「🚀 受注昇格」してください。")
+            return
+
+        sel_spid = st.session_state.get("oem3_sched_pid")
+        in_prog_ids = [p["proposal_id"] for p in in_prog_list]
+        if sel_spid not in in_prog_ids:
+            sel_spid = in_prog_ids[0]
+            st.session_state["oem3_sched_pid"] = sel_spid
+
+        picked_spid = st.pills(
+            "進行中案件を選択",
+            in_prog_ids,
+            default=sel_spid,
+            format_func=lambda pid: f"🚀 {props[pid]['customer_name']}｜{props[pid]['title']}（完成予定:{props[pid]['schedule'].get('final_delivery_date', '未定')}）",
+            label_visibility="collapsed",
+        )
+        if picked_spid and picked_spid != sel_spid:
+            st.session_state["oem3_sched_pid"] = picked_spid
+            st.rerun()
+
+        prop = props[sel_spid]
+        sched = prop["schedule"]
+
+        # 上段：案件サマリー（主担当・完成予定日・数量）＋ 案件コメント/メモ書き
+        with st.container(border=True):
+            p1, p2, p3, p4 = st.columns([2.2, 1.1, 1.3, 1.2], vertical_alignment="center")
+            p1.markdown(f"<div style='font-size:17px;font-weight:900;color:#0f172a;'>🚀 {html.escape(prop['customer_name'])}｜{html.escape(prop['title'])}</div><div style='font-size:12px;color:#64748b;'>案件ID：`{sel_spid}` ／ 受注数量：{prop['target_sets']:,}セット</div>", unsafe_allow_html=True)
+            cur_stf = prop.get("staff", "水原")
+            prop["staff"] = p2.selectbox("主担当", ASSIGNEE_OPTIONS[:-1], index=ASSIGNEE_OPTIONS[:-1].index(cur_stf) if cur_stf in ASSIGNEE_OPTIONS[:-1] else 0, key=f"sp_stf_{sel_spid}")
+            cur_fin = date.fromisoformat(sched["final_delivery_date"]) if sched.get("final_delivery_date") else (date.today() + timedelta(days=28))
+            new_fin = p3.date_input("🏁 完成予定日（納品日）", value=cur_fin, key=f"sp_fin_{sel_spid}")
+            sched["final_delivery_date"] = new_fin.isoformat()
+            if p4.button("🔄 完成日から再逆算", use_container_width=True, help="未完了の標準工程を新しい完成予定日に合わせて自動調整します"):
+                recalc_s = calc_reverse_schedule(new_fin, 14, 7)
+                done_custom = [m for m in sched.get("milestones", []) if m.get("done") or m.get("custom")]
+                existing_ids = {m["ms_id"] for m in done_custom}
+                sched["milestones"] = done_custom + [m for m in recalc_s["milestones"] if m["ms_id"] not in existing_ids]
+                sched["milestones"].sort(key=lambda x: x["due_date"])
+                st.toast("完成予定日に合わせてスケジュールを再計算しました！")
+                st.rerun()
+
+            sched["project_memo"] = st.text_area(
+                "📝 案件コメント・申し送りメモ（社内共有）",
+                value=str(sched.get("project_memo", "")),
+                height=72,
+                placeholder="例：箱の色見本は1/8必着。抗菌試験書（黒塗り済）を納品前にメール送付すること。",
+                key=f"sp_memo_{sel_spid}",
+            )
+
+        # 中段：1枚の超スッキリ工程編集テーブル（完了・期限日・必要事項・担当者・ボール・コメント・行追加自由！）
+        with st.container(border=True):
+            th_l, th_r = st.columns([3.5, 1.5], vertical_alignment="center")
+            th_l.markdown('<div class="pane-title">📋 工程・いつまでに何が必要（直接編集・下端「＋」から自由に行追加OK）</div>', unsafe_allow_html=True)
+            client_waiting = [m for m in sched.get("milestones", []) if m.get("ball") == "client" and not m.get("done")]
+            if client_waiting:
+                with th_r.popover(f"📩 先方催促メール作成({len(client_waiting)})", use_container_width=True):
+                    pick_m = st.selectbox("催促する項目", client_waiting, format_func=lambda m: f"{m['due_date']}｜{m['name']}")
+                    st.code(build_client_nudge_email(prop["customer_name"], prop["title"], pick_m["name"], pick_m["due_date"], prop["staff"]), language="text")
+
+            ms_rows = []
+            for m in sched.get("milestones", []):
+                ms_rows.append({
+                    "完": bool(m.get("done", False)),
+                    "期限日": date.fromisoformat(m["due_date"]) if m.get("due_date") else date.today(),
+                    "必要事項・工程": str(m.get("name", "")),
+                    "担当者": str(m.get("assignee") or prop.get("staff") or "未定"),
+                    "ボール": "先方待ち" if m.get("ball") == "client" else "自社",
+                    "コメント・メモ": str(m.get("comment", "")),
+                    "_ms_id": m.get("ms_id", ""),
+                    "_custom": bool(m.get("custom", False)),
+                })
+
+            ed_ms = st.data_editor(
+                pd.DataFrame(ms_rows),
+                hide_index=True,
+                use_container_width=True,
+                num_rows="dynamic",
+                column_order=["完", "期限日", "必要事項・工程", "担当者", "ボール", "コメント・メモ"],
+                column_config={
+                    "完": st.column_config.CheckboxColumn("完", width="small"),
+                    "期限日": st.column_config.DateColumn("期限日", format="YYYY-MM-DD", width="small"),
+                    "必要事項・工程": st.column_config.TextColumn("必要事項・工程（いつまでに何が必要）", width="large"),
+                    "担当者": st.column_config.SelectboxColumn("担当者", options=ASSIGNEE_OPTIONS, width="small"),
+                    "ボール": st.column_config.SelectboxColumn("ボール", options=["自社", "先方待ち"], width="small"),
+                    "コメント・メモ": st.column_config.TextColumn("コメント・メモ", width="large"),
+                },
+                key=f"ms_table_{sel_spid}",
+            )
+            if st.button("💾 工程テーブルの変更を保存（カレンダーへ即反映）", type="primary"):
+                rebuilt = []
+                for idx_r, rr in ed_ms.iterrows():
+                    nm = str(rr.get("必要事項・工程") or "").strip()
+                    if not nm:
+                        continue
+                    d_val = rr.get("期限日")
+                    if hasattr(d_val, "strftime"):
+                        d_iso = d_val.strftime("%Y-%m-%d")
                     else:
-                        mk = "🔴" if dl <= 0 else ("🟠" if dl <= 3 else "🟢")
-                        mc2.markdown(f"{mk} **{ms['due_date']}（あと{dl}日）｜{ms['name']}**")
-                    if mc3.button("先方 ⇄" if ms["ball"] == "client" else "自社 ⇄", key=f"msb_{pid}_{ms['ms_id']}", use_container_width=True):
-                        ms["ball"] = "self" if ms["ball"] == "client" else "client"
-                        st.rerun()
-                    if ms["ball"] == "client" and not done_v:
-                        with mc4.popover("📩 催促メール", use_container_width=True):
-                            st.code(build_client_nudge_email(prop["customer_name"], prop["title"], ms["name"], ms["due_date"], prop["staff"]), language="text")
+                        d_iso = str(d_val or date.today().isoformat())[:10]
+                    rebuilt.append({
+                        "ms_id": str(rr.get("_ms_id") or f"MS-C{idx_r+1}"),
+                        "name": nm,
+                        "due_date": d_iso,
+                        "assignee": str(rr.get("担当者") or prop.get("staff") or "未定"),
+                        "ball": "client" if rr.get("ボール") == "先方待ち" else "self",
+                        "comment": str(rr.get("コメント・メモ") or ""),
+                        "done": bool(rr.get("完", False)),
+                        "custom": bool(rr.get("_custom", True)),
+                    })
+                rebuilt.sort(key=lambda x: x["due_date"])
+                sched["milestones"] = rebuilt
+                st.toast("工程・担当者・コメントを保存しました（カレンダーへ即反映）！")
+                st.rerun()
 
-                ac1, ac2, ac3 = st.columns([2.6, 1.3, 1.1])
-                new_ms_name = ac1.text_input("必要事項を追加", placeholder="例：JANコード取得／ロゴデータ受領", key=f"nms_{pid}", label_visibility="collapsed")
-                new_ms_date = ac2.date_input("期限", value=date.today() + timedelta(days=5), key=f"nmsd_{pid}", label_visibility="collapsed")
-                if ac3.button("＋ 期限追加", key=f"addms_{pid}", use_container_width=True):
-                    if new_ms_name.strip():
-                        prop["schedule"]["milestones"].append({"ms_id": f"MS-C{len(prop['schedule']['milestones'])+1}", "name": new_ms_name.strip(), "due_date": new_ms_date.isoformat(), "ball": "self", "done": False, "custom": True})
-                        st.rerun()
+        # 下段：部材3色手配信号機（スッキリ横1行）
+        if sched.get("part_procurement"):
+            with st.container(border=True):
+                st.markdown('<div class="pane-title">📦 部材手配信号機（クリックで 🟡要手配 → 🔵発注済 → 🟢確保済）</div>', unsafe_allow_html=True)
+                pcols = st.columns(min(4, len(sched["part_procurement"])))
+                for idx_p, pr in enumerate(sched["part_procurement"]):
+                    with pcols[idx_p % len(pcols)]:
+                        nxt = {"to_order": "ordered", "ordered": "secured", "secured": "to_order"}[pr["status"]]
+                        eta_s = f"（入庫:{pr['eta_date']}）" if pr.get("eta_date") else ""
+                        if st.button(f"{PROCUREMENT_LABELS[pr['status']]}｜{pr['name']}{eta_s}", key=f"proc_{sel_spid}_{idx_p}", use_container_width=True):
+                            pr["status"] = nxt
+                            st.rerun()
+        return
 
-                if prop["schedule"].get("part_procurement"):
-                    st.markdown("**📦 部材手配信号機（クリックで 🟡要手配 → 🔵発注済 → 🟢確保済）**")
-                    pcols = st.columns(min(3, len(prop["schedule"]["part_procurement"])))
-                    for idx, pr in enumerate(prop["schedule"]["part_procurement"]):
-                        with pcols[idx % len(pcols)]:
-                            nxt = {"to_order": "ordered", "ordered": "secured", "secured": "to_order"}[pr["status"]]
-                            if st.button(f"{PROCUREMENT_LABELS[pr['status']]}\n{pr['name']}", key=f"proc_{pid}_{idx}", use_container_width=True):
-                                pr["status"] = nxt
-                                st.rerun()
+    # =====================================================================
+    # ビュー③：⭐ 提出締切あり商談（＋7日超過自動退避）
+    # =====================================================================
+    st.markdown(f"#### ⭐ 提出締切あり商談（{len(board['submission_active'])}件）")
+    for item in board["submission_active"]:
+        pid = item["proposal_id"]
+        color = "#dc2626" if item["days_left"] <= 0 else ("#ea580c" if item["days_left"] <= 3 else "#0f766e")
+        with st.container(border=True):
+            sc1, sc2 = st.columns([3.8, 2.2], vertical_alignment="center")
+            sc1.markdown(
+                f"<div style='border-left:5px solid {color}; padding-left:10px;'>"
+                f"<strong>{item['due_date']}（あと{item['days_left']}日）</strong>｜{html.escape(item['customer_name'])}『{html.escape(item['title'])}』<br/>"
+                f"<span style='color:#475569;font-size:13px;'>提出物：{html.escape(item['note'])}（担当:{html.escape(item['staff'])}）</span></div>",
+                unsafe_allow_html=True,
+            )
+            b1, b2, b3 = sc2.columns(3)
+            if b1.button("✅ 提出済", key=f"subdone_{pid}", use_container_width=True):
+                props[pid]["submission_due"]["done"] = True
+                st.rerun()
+            if b2.button("🚀 受注昇格", key=f"subwin_{pid}", type="primary", use_container_width=True):
+                sched = calc_reverse_schedule(date.today() + timedelta(days=30), 14, 7)
+                merge_proposal_patch(props, pid, {"status": "in_progress", "schedule": {"final_delivery_date": sched["final_delivery_date"], "project_memo": "", "milestones": sched["milestones"], "part_procurement": []}}, lane="schedule")
+                st.session_state["oem3_sched_pid"] = pid
+                st.session_state["oem3_sched_view"] = "projects"
+                st.rerun()
+            if b3.button("📦 見送り", key=f"sublost_{pid}", use_container_width=True):
+                st.session_state["oem3_lost_dialog_pid"] = pid
+                st.rerun()
+
+    if board["submission_zombie"]:
+        with st.expander(f"💤 要結果確認：提出日から7日以上超過して自動退避中（{len(board['submission_zombie'])}件）"):
+            for z in board["submission_zombie"]:
+                zc1, zc2 = st.columns([4.0, 1.4], vertical_alignment="center")
+                zc1.markdown(f"- **{z['due_date']}**｜{z['customer_name']}『{z['title']}』：{z['note']}")
+                if zc2.button("📦 見送り記録で整理", key=f"zlost_{z['proposal_id']}", use_container_width=True):
+                    st.session_state["oem3_lost_dialog_pid"] = z["proposal_id"]
+                    st.rerun()
 
 
 def _render_master_workspace() -> None:
