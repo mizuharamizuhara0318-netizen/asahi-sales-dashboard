@@ -674,61 +674,98 @@ def render_a5_insert_card_png(
 
 
 # =========================================================================
-# 4. Streamlit UI（原価ゼロ・外向きパートナー＆法人提案ポータル）
+# 4. Streamlit UI（PCフルワイド・スリム白ヘッダー・1画面一望レイアウト）
 # =========================================================================
 def main() -> None:
     st.set_page_config(page_title="スマイルキッズ パートナー＆法人提案ポータル", page_icon="🌐", layout="wide")
+    st.session_state.setdefault("pt1_mode", "partner")
+
     st.markdown(
         """
         <style>
           .stApp { background-color: #f8fafc; }
-          .block-container { max-width: 1260px; padding-top: 2.2rem !important; }
-          .hero-top { background: linear-gradient(135deg, #0f766e 0%, #115e59 100%); color: #fff; padding: 16px 22px; border-radius: 12px; margin-bottom: 14px; }
-          .saas-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; }
+          header[data-testid="stHeader"] { background: rgba(248, 250, 252, 0.85) !important; height: 2.5rem !important; }
+          .block-container, [data-testid="stMainBlockContainer"] {
+              max-width: 100% !important;
+              width: 100% !important;
+              padding-top: 2.9rem !important;
+              padding-left: 1.4rem !important;
+              padding-right: 1.4rem !important;
+              padding-bottom: 1.5rem !important;
+          }
+          .top-accent { height: 4px; background: #0f766e; border-radius: 999px; margin: 0 0 10px 0; }
+          .kpi-strip {
+              display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+              background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
+              margin: 4px 0 12px 0; overflow: hidden;
+          }
+          .kpi-cell { padding: 10px 14px; border-right: 1px solid #e2e8f0; }
+          .kpi-cell:last-child { border-right: none; }
+          .kpi-lbl { font-size: 11px; font-weight: 700; color: #64748b; }
+          .kpi-val { font-size: 20px; font-weight: 800; color: #0f172a; margin-top: 2px; }
+          .kpi-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+          @media (max-width: 900px) {
+              .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+              .block-container, [data-testid="stMainBlockContainer"] { padding-left: 0.7rem !important; padding-right: 0.7rem !important; }
+          }
         </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        """
-        <div class="hero-top">
-          <div style="font-size:12px;color:#ccfbf1;font-weight:700;">SMILE KIDS 社外公開用クリーンポータル（原価・社内データ完全非搭載）</div>
-          <div style="font-size:22px;font-weight:900;margin-top:2px;">🌐 パートナー代理店 ＆ 法人防災ご提案ポータル</div>
-          <div style="font-size:12.5px;color:#e2e8f0;margin-top:3px;">① 代理店名義で10秒カタログ作成　／　② 1分BCP防災備蓄診断＆稟議書　／　③ 御社ロゴ帯モック＆A5同梱カード</div>
-        </div>
+        <div class="top-accent"></div>
         """,
         unsafe_allow_html=True,
     )
 
-    t1, t2, t3 = st.tabs([
-        "🤝 代理店名義カタログ工房",
-        "🧭 1分BCP診断＆稟議書",
-        "🎁 正面ロゴ帯モック＆A5同梱カード",
-    ])
+    # スリム1行白ヘッダー（PCで縦幅を食わないSaaS構成）
+    h1, h2, h3 = st.columns([2.2, 3.6, 1.8], vertical_alignment="center")
+    h1.markdown(
+        '<div style="display:flex;align-items:center;gap:8px;">'
+        '<span style="font-size:17px;font-weight:900;color:#0f172a;white-space:nowrap;">🌐 パートナー＆法人提案ポータル</span>'
+        '<span style="background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;">原価物理ゼロ</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    mode_sel = h2.segmented_control(
+        "機能切替",
+        ["partner", "bcp", "mock"],
+        default=st.session_state["pt1_mode"],
+        format_func=lambda v: {
+            "partner": "🤝 代理店名義カタログ",
+            "bcp": "🧭 1分BCP診断＆稟議書",
+            "mock": "🎁 正面ロゴ帯＆A5同梱カード",
+        }[v],
+        label_visibility="collapsed",
+        key="pt1_mode_seg",
+    )
+    if mode_sel and mode_sel != st.session_state["pt1_mode"]:
+        st.session_state["pt1_mode"] = mode_sel
+    h3.markdown('<div style="text-align:right;font-size:11.5px;color:#64748b;">SMILE KIDS 社外公開クリーン版</div>', unsafe_allow_html=True)
 
-    # --- タブ1：代理店名義カタログ工房 ---
-    with t1:
-        c_left, c_right = st.columns([4.2, 5.8], gap="medium")
+    cur_mode = st.session_state["pt1_mode"]
+
+    # --- モード1：代理店名義カタログ工房（左3.8：名義＆商品選定 × 右6.2：ワイドライブプレビュー） ---
+    if cur_mode == "partner":
+        c_left, c_right = st.columns([3.8, 6.2], gap="medium")
         with c_left:
             with st.container(border=True):
-                st.markdown("**① ご提案元（代理店・商社様）の名義情報**")
-                p_comp = st.text_input("御社名（提案元）", value="株式会社〇〇商事 防災営業部")
-                p_rep = st.text_input("ご担当者名", value="山田 太郎")
-                p_tel = st.text_input("連絡先（TEL / Mail）", value="TEL: 03-1234-5678 / yamada@example.co.jp")
-                p_logo = st.file_uploader("御社ロゴ画像（任意・PNG/JPG）", type=["png", "jpg", "jpeg"], key="pt_logo")
-                st.divider()
-                st.markdown("**② 提案先・価格表示モード（3択）**")
-                c_comp = st.text_input("ご提案先の会社名", value="〇〇生協 共同購入部")
+                st.markdown("**① ご提案元（代理店・商社）＆ 価格3択**")
+                r1a, r1b = st.columns(2)
+                p_comp = r1a.text_input("御社名（提案元）", value="株式会社〇〇商事 防災営業部")
+                p_rep = r1b.text_input("ご担当者名", value="山田 太郎")
+                r2a, r2b = st.columns(2)
+                p_tel = r2a.text_input("連絡先", value="TEL: 03-1234-5678")
+                c_comp = r2b.text_input("ご提案先の会社名", value="〇〇生協 共同購入部")
                 c_title = st.text_input("カタログタイトル", value="2026年 法人・防災備蓄おすすめ商品ご提案")
-                p_mode = st.segmented_control(
+                r3a, r3b = st.columns([1.6, 1.0], vertical_alignment="bottom")
+                p_mode = r3a.segmented_control(
                     "価格表示",
                     ["hidden", "msrp", "custom"],
                     default="msrp",
-                    format_func=lambda v: {"hidden": "価格非表示", "msrp": "参考上代のみ", "custom": "自社単価を手入力"}[v],
+                    format_func=lambda v: {"hidden": "非表示", "msrp": "参考上代", "custom": "自社単価入力"}[v],
                 ) or "hidden"
+                with r3b.popover("🖼️ 御社ロゴ", use_container_width=True):
+                    p_logo = st.file_uploader("ロゴ画像（PNG/JPG）", type=["png", "jpg", "jpeg"], key="pt_logo")
 
             with st.container(border=True):
-                st.markdown("**③ 掲載商品の選択＆任意単価・コメント**")
+                st.markdown("**② 掲載商品を選択（スマイルキッズ実写真19品番）**")
                 default_skus = ["ADL-006", "ABO-3410", "ABO-1906", "ABO-094", "ABO-1100", "KBO-3530"]
                 rows = [
                     {
@@ -745,7 +782,7 @@ def main() -> None:
                     pd.DataFrame(rows),
                     hide_index=True,
                     use_container_width=True,
-                    height=300,
+                    height=330,
                     column_order=["掲載", "区分", "商品名", "提案単価¥", "おすすめメモ"] if p_mode == "custom" else ["掲載", "区分", "商品名", "おすすめメモ"],
                     disabled=["区分", "商品名"],
                 )
@@ -754,73 +791,75 @@ def main() -> None:
                 c_prices = {r["品番"]: int(r["提案単価¥"] or 0) for _, r in sel_df.iterrows()}
                 c_notes = {r["品番"]: str(r["おすすめメモ"] or "") for _, r in sel_df.iterrows()}
 
-        logo_b64 = ""
-        if p_logo is not None:
-            logo_b64 = base64.b64encode(p_logo.getvalue()).decode("ascii")
-
+        logo_b64 = base64.b64encode(p_logo.getvalue()).decode("ascii") if p_logo is not None else ""
         payload = build_partner_catalog_payload(
-            partner_company=p_comp,
-            partner_rep=p_rep,
-            partner_contact=p_tel,
-            client_company=c_comp,
-            catalog_title=c_title,
-            price_mode=p_mode,
-            selected_skus=sel_skus or default_skus[:4],
-            custom_prices=c_prices,
-            custom_notes=c_notes,
-            logo_b64=logo_b64,
+            partner_company=p_comp, partner_rep=p_rep, partner_contact=p_tel,
+            client_company=c_comp, catalog_title=c_title, price_mode=p_mode,
+            selected_skus=sel_skus or default_skus[:4], custom_prices=c_prices,
+            custom_notes=c_notes, logo_b64=logo_b64,
         )
         html_str = render_partner_catalog_html(payload)
         png_bytes = render_partner_flyer_png(payload)
 
         with c_right:
-            dl1, dl2 = st.columns(2)
-            dl1.download_button("📄 代理店名義 A4 HTMLをダウンロード", data=html_str.encode("utf-8"), file_name="代理店名義_ご提案カタログ.html", mime="text/html", type="primary", use_container_width=True)
-            dl2.download_button("📸 1枚チラシPNGをダウンロード", data=png_bytes, file_name="代理店名義_1枚チラシ.png", mime="image/png", use_container_width=True)
-            st.caption(f"オフライン完結HTMLサイズ：**{len(html_str.encode('utf-8')) / 1024:.1f} KB** ／ 原価・卸値データ：物理ゼロ")
-            st.components.v1.html(html_str, height=660, scrolling=True)
+            dl1, dl2, dl3 = st.columns([1.8, 1.5, 1.7], vertical_alignment="center")
+            dl1.download_button("📄 代理店名義 A4 HTMLを保存", data=html_str.encode("utf-8"), file_name="代理店名義_ご提案カタログ.html", mime="text/html", type="primary", use_container_width=True)
+            dl2.download_button("📸 1枚チラシPNGを保存", data=png_bytes, file_name="代理店名義_1枚チラシ.png", mime="image/png", use_container_width=True)
+            dl3.caption(f"📦 {len(html_str.encode('utf-8')) / 1024:.1f} KB（オフライン完結・原価ゼロ）")
+            st.components.v1.html(html_str, height=710, scrolling=True)
 
-    # --- タブ2：1分BCP防災備蓄診断＆稟議書 ---
-    with t2:
-        b_left, b_right = st.columns([3.8, 6.2], gap="medium")
+    # --- モード2：1分BCP診断＆稟議書（左2.6：5問フォーム × 右7.4：KPI帯＋診断カルテ＆稟議書横並び） ---
+    elif cur_mode == "bcp":
+        b_left, b_right = st.columns([2.6, 7.4], gap="medium")
         with b_left:
             with st.container(border=True):
-                st.markdown("**🧭 5問で完了！BCP防災備蓄 診断フォーム**")
+                st.markdown("**🧭 5問で完了！BCP備蓄診断**")
                 b_comp = st.text_input("貴社名（任意）", value="株式会社〇〇テクノロジー")
                 b_emp = st.number_input("① 従業員数（名）", min_value=5, max_value=5000, value=80, step=10)
-                b_fem = st.slider("② 女性比率（目隠しポンチョ等の配慮用）", 0, 100, 40, format="%d%%")
-                b_days = st.segmented_control("③ 想定待機日数（東京都条例は3日推奨）", [1, 3], default=3, format_func=lambda v: f"{v}日間待機") or 3
+                b_fem = st.slider("② 女性比率（目隠し配慮）", 0, 100, 40, format="%d%%")
+                b_days = st.segmented_control("③ 想定待機日数", [1, 3], default=3, format_func=lambda v: f"{v}日間待機") or 3
                 b_place = st.selectbox("④ 主な保管場所", ["デスク周り・オフィス常設", "防災倉庫・キャビネット一括", "営業車・車両常備"])
-                b_bud = st.number_input("⑤ 1名あたり予算目安（参考上代・税別）", min_value=1500, max_value=20000, value=5000, step=500)
+                b_bud = st.number_input("⑤ 1名あたり予算目安(上代¥)", min_value=1500, max_value=20000, value=5000, step=500)
 
         diag = calc_bcp_diagnosis(b_comp, int(b_emp), int(b_fem), int(b_days), b_place, int(b_bud))
         bcp_html = render_bcp_report_html(diag)
 
         with b_right:
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("必要トイレ回数", f"{diag['req_toilet_uses']:,}回", f"{diag['employees']}名×{diag['stay_days']}日×5回")
-            k2.metric("推奨品目数", f"{len(diag['lines'])}品目", diag["storage_place"][:8])
-            k3.metric("参考上代合計", f"¥{diag['msrp_total']:,}", "法人特別見積は別途")
-            k4.metric("1名あたり目安", f"¥{diag['msrp_per_person']:,}", "予算内 🟢" if diag["within_budget"] else "上代目安 🟠")
+            st.markdown(
+                f"""
+                <div class="kpi-strip">
+                  <div class="kpi-cell"><div class="kpi-lbl">必要トイレ回数（条例目安）</div><div class="kpi-val" style="color:#0f766e;">{diag['req_toilet_uses']:,} 回</div><div class="kpi-sub">{diag['employees']}名 × {diag['stay_days']}日 × 5回/日</div></div>
+                  <div class="kpi-cell"><div class="kpi-lbl">推奨アイテム数</div><div class="kpi-val">{len(diag['lines'])} 品目</div><div class="kpi-sub">{html.escape(diag['storage_place'])}</div></div>
+                  <div class="kpi-cell"><div class="kpi-lbl">参考上代合計（税別）</div><div class="kpi-val">¥{diag['msrp_total']:,}</div><div class="kpi-sub">法人一括の特別見積は別途提示</div></div>
+                  <div class="kpi-cell"><div class="kpi-lbl">1名あたり上代目安</div><div class="kpi-val">¥{diag['msrp_per_person']:,}</div><div class="kpi-sub">{'予算レンジ内 🟢' if diag['within_budget'] else '上代目安（法人値引前）🟠'}</div></div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            br1, br2 = st.columns([5.6, 4.4], gap="medium")
+            with br1:
+                st.download_button("📄 診断カルテ＆稟議書HTML（そのまま印刷OK）", data=bcp_html.encode("utf-8"), file_name="BCP防災備蓄診断カルテ_稟議書付.html", mime="text/html", type="primary", use_container_width=True)
+                st.components.v1.html(bcp_html, height=580, scrolling=True)
+            with br2:
+                with st.container(border=True):
+                    st.markdown("**📋 そのまま上司へ回せる「社内稟議書（たたき台）」**")
+                    st.caption("右上のコピーボタンでWordやワークフローへそのまま貼れます。")
+                    st.code(diag["ringi_text"], language="text")
 
-            st.download_button("📄 診断カルテ＆稟議書HTML（そのまま印刷OK）", data=bcp_html.encode("utf-8"), file_name="BCP防災備蓄診断カルテ_稟議書付.html", mime="text/html", type="primary", use_container_width=True)
-            st.markdown("##### 📋 そのまま上司へ回せる「社内稟議書（たたき台）」")
-            st.code(diag["ringi_text"], language="text")
-            with st.expander("🖨️ 診断カルテHTMLプレビューを見る", expanded=True):
-                st.components.v1.html(bcp_html, height=480, scrolling=True)
-
-    # --- タブ3：正面ロゴ帯モック＆A5同梱チェックカード ---
-    with t3:
-        m_left, m_right = st.columns([3.8, 6.2], gap="medium")
-        with m_left:
+    # --- モード3：正面ロゴ帯モック＆A5同梱カード（PC 3カラム一望レイアウト！） ---
+    else:
+        m_cfg, m_obi, m_a5 = st.columns([2.8, 3.8, 3.4], gap="medium")
+        with m_cfg:
             with st.container(border=True):
-                st.markdown("**🎁 オリジナル帯＆A5同梱カード 設定**")
+                st.markdown("**🎁 オリジナル帯＆A5カード設定**")
                 m_comp = st.text_input("貴社名・団体名", value="株式会社〇〇ホールディングス", key="mk_comp")
                 m_title = st.text_input("セット名（帯の中央見出し）", value="オフィス帰宅困難 防災7点セット", key="mk_title")
                 m_slogan = st.text_input("防災標語・メッセージ", value="もしもの時も、社員と家族の安心を守る。", key="mk_slo")
-                m_tel = st.text_input("緊急連絡先・避難場所", value="総務部 03-0000-1111 ／ 避難先：〇〇公園", key="mk_tel")
-                m_col = st.color_picker("オリジナル帯のテーマカラー", value="#0f766e")
-                m_logo = st.file_uploader("貴社ロゴ（任意・PNG推奨）", type=["png", "jpg", "jpeg"], key="mk_logo")
+                m_tel = st.text_input("緊急連絡先・避難場所", value="総務部 03-0000-1111 ／ 〇〇公園", key="mk_tel")
+                c_col, c_lg = st.columns([1.0, 1.8], vertical_alignment="center")
+                m_col = c_col.color_picker("帯カラー", value="#0f766e")
+                with c_lg.popover("🖼️ 貴社ロゴを合成", use_container_width=True):
+                    m_logo = st.file_uploader("ロゴ（PNG推奨）", type=["png", "jpg", "jpeg"], key="mk_logo")
                 m_skus = st.multiselect(
                     "A5同梱カードへ載せる中身（最大10品目）",
                     [x["sku"] for x in PUBLIC_SMILEKIDS_CATALOG],
@@ -829,31 +868,26 @@ def main() -> None:
                 )
 
         obi_png = render_front_obi_mock_png(
-            client_name=m_comp,
-            set_title=m_title,
-            slogan=m_slogan,
-            emergency_contact=m_tel,
-            obi_color_hex=m_col,
-            logo_bytes=(m_logo.getvalue() if m_logo is not None else None),
+            client_name=m_comp, set_title=m_title, slogan=m_slogan, emergency_contact=m_tel,
+            obi_color_hex=m_col, logo_bytes=(m_logo.getvalue() if m_logo is not None else None),
         )
         a5_png = render_a5_insert_card_png(
-            client_name=m_comp,
-            set_title=m_title,
-            emergency_contact=m_tel,
-            skus=m_skus or ["ADL-006", "ABO-3410"],
-            accent_hex=m_col,
+            client_name=m_comp, set_title=m_title, emergency_contact=m_tel,
+            skus=m_skus or ["ADL-006", "ABO-3410"], accent_hex=m_col,
         )
 
-        with m_right:
-            p1, p2 = st.columns(2)
-            with p1:
-                st.markdown("**📦 ① 真正面2D 白無地箱＋名入れ帯モック**")
+        with m_obi:
+            with st.container(border=True):
+                o1, o2 = st.columns([2.2, 1.4], vertical_alignment="center")
+                o1.markdown("**📦 ① 真正面2D 白無地箱＋名入れ帯モック**")
+                o2.download_button("📸 帯モックPNG保存", data=obi_png, file_name="オリジナル名入れ帯モック.png", mime="image/png", type="primary", use_container_width=True)
                 st.image(obi_png, use_container_width=True)
-                st.download_button("📸 帯モックPNGを保存", data=obi_png, file_name="オリジナル名入れ帯モック.png", mime="image/png", type="primary", use_container_width=True)
-            with p2:
-                st.markdown("**📋 ② A5 同梱中身チェックリストカード（印刷入稿可）**")
+        with m_a5:
+            with st.container(border=True):
+                a1, a2 = st.columns([2.2, 1.4], vertical_alignment="center")
+                a1.markdown("**📋 ② A5同梱チェックリストカード（入稿可）**")
+                a2.download_button("🖨️ A5カードPNG保存", data=a5_png, file_name="A5同梱中身チェックリストカード.png", mime="image/png", type="primary", use_container_width=True)
                 st.image(a5_png, use_container_width=True)
-                st.download_button("🖨️ A5同梱カードPNGを保存", data=a5_png, file_name="A5同梱中身チェックリストカード.png", mime="image/png", type="primary", use_container_width=True)
 
 
 if __name__ == "__main__":

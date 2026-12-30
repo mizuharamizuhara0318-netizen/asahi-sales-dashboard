@@ -367,17 +367,41 @@ def render_stockout_alt_html(risk: dict[str, Any], customer_name: str, staff: st
 
 
 # =========================================================================
-# 3. Streamlit UI
+# 3. Streamlit UI（PCフルワイド・スリム白ヘッダー・1行KPIストリップ・横3カラム一望）
 # =========================================================================
 def main() -> None:
     st.set_page_config(page_title="在庫レスキュー＆利益防衛コックピット", page_icon="🔥", layout="wide")
+    st.session_state.setdefault("ir2_mode", "rescue")
     st.markdown(
         """
         <style>
           .stApp { background-color: #f8fafc; }
-          .block-container { max-width: 1320px; padding-top: 2.2rem !important; }
-          .hero-bar { background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); color: #fff; padding: 15px 22px; border-radius: 12px; margin-bottom: 12px; }
+          header[data-testid="stHeader"] { background: rgba(248, 250, 252, 0.85) !important; height: 2.5rem !important; }
+          .block-container, [data-testid="stMainBlockContainer"] {
+              max-width: 100% !important;
+              width: 100% !important;
+              padding-top: 2.9rem !important;
+              padding-left: 1.4rem !important;
+              padding-right: 1.4rem !important;
+              padding-bottom: 1.5rem !important;
+          }
+          .top-accent { height: 4px; background: #1e293b; border-radius: 999px; margin: 0 0 10px 0; }
+          .kpi-strip {
+              display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+              background: #fff; border: 1px solid #e2e8f0; border-radius: 10px;
+              margin: 4px 0 12px 0; overflow: hidden;
+          }
+          .kpi-cell { padding: 10px 14px; border-right: 1px solid #e2e8f0; font-variant-numeric: tabular-nums; }
+          .kpi-cell:last-child { border-right: none; }
+          .kpi-lbl { font-size: 11px; font-weight: 700; color: #64748b; }
+          .kpi-val { font-size: 20px; font-weight: 800; color: #0f172a; margin-top: 2px; }
+          .kpi-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+          @media (max-width: 900px) {
+              .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+              .block-container, [data-testid="stMainBlockContainer"] { padding-left: 0.7rem !important; padding-right: 0.7rem !important; }
+          }
         </style>
+        <div class="top-accent"></div>
         """,
         unsafe_allow_html=True,
     )
@@ -391,54 +415,81 @@ def main() -> None:
     tot_zmb_erosion = sum(evaluate_zombie_price(z)["annual_erosion"] for z in zombies)
     tot_churn_sales = sum(c["annual_sales"] for c in churns)
 
+    # スリム1行白ヘッダー
+    h1, h2, h3 = st.columns([2.3, 3.8, 1.5], vertical_alignment="center")
+    h1.markdown(
+        '<div style="display:flex;align-items:center;gap:8px;">'
+        '<span style="font-size:17px;font-weight:900;color:#0f172a;white-space:nowrap;">🔥 在庫レスキュー＆利益防衛</span>'
+        '<span style="background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;">キャッシュ司令室</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    m_sel = h2.segmented_control(
+        "切替",
+        ["rescue", "zombie", "churn"],
+        default=st.session_state["ir2_mode"],
+        format_func=lambda v: {
+            "rescue": f"🔥 滞留現金化＆欠品({len(stagnants)+len(risks)})",
+            "zombie": f"🛡️ ゾンビ特値({len(zombies)})",
+            "churn": f"🕵️ サイレント離脱({len(churns)})",
+        }[v],
+        label_visibility="collapsed",
+        key="ir2_mode_seg",
+    )
+    if m_sel and m_sel != st.session_state["ir2_mode"]:
+        st.session_state["ir2_mode"] = m_sel
+    h3.markdown('<div style="text-align:right;font-size:11.5px;color:#64748b;">発注検討表 × 売上30万行</div>', unsafe_allow_html=True)
+
+    # 1行4連コンパクトKPIストリップ
     st.markdown(
-        """
-        <div class="hero-bar">
-          <div style="font-size:12px;color:#fca5a5;font-weight:700;">社内経営・仕入・営業司令室（ダミーデータ試作）</div>
-          <div style="font-size:22px;font-weight:900;margin-top:2px;">🔥 在庫レスキュー ＆ 利益防衛コックピット</div>
-          <div style="font-size:12.5px;color:#cbd5e1;margin-top:3px;">発注検討表 × 売上30万行 × 得意先特値 × OEMセットを「キャッシュと粗利」へ直結させる司令塔</div>
+        f"""
+        <div class="kpi-strip">
+          <div class="kpi-cell"><div class="kpi-lbl">倉庫の滞留在庫（現金化対象）</div><div class="kpi-val">¥{tot_stag_val:,}</div><div class="kpi-sub">{len(stagnants)}品番・90日以上不動</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">欠品もったいない推定粗利</div><div class="kpi-val" style="color:#dc2626;">¥{tot_opp_loss:,}</div><div class="kpi-sub">{len(risks)}品番が14日以内欠品予報</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">ゾンビ特値 年間粗利毀損</div><div class="kpi-val" style="color:#dc2626;">-¥{tot_zmb_erosion:,}</div><div class="kpi-sub">{len(zombies)}社が粗利率22%割れ</div></div>
+          <div class="kpi-cell"><div class="kpi-lbl">サイレント離脱 防衛対象売上</div><div class="kpi-val" style="color:#0f766e;">¥{tot_churn_sales:,}</div><div class="kpi-sub">{len(churns)}件が平均周期1.8倍超沈黙</div></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("倉庫の滞留在庫（現金化対象）", f"¥{tot_stag_val:,}", f"{len(stagnants)}品番・90日以上不動")
-    k2.metric("欠品もったいない推定粗利", f"¥{tot_opp_loss:,}", f"{len(risks)}品番が14日以内欠品予報", delta_color="inverse")
-    k3.metric("ゾンビ特値 年間粗利毀損", f"-¥{tot_zmb_erosion:,}", f"{len(zombies)}社が粗利率22%割れ", delta_color="inverse")
-    k4.metric("サイレント離脱 防衛対象売上", f"¥{tot_churn_sales:,}", f"{len(churns)}件が平均周期の1.8倍超沈黙")
+    cur_m = st.session_state["ir2_mode"]
 
-    t1, t2, t3 = st.tabs([
-        "🔥 滞留在庫レスキュー ＆ 欠品ガード",
-        "🛡️ ゾンビ特値パトロール（切り返し3択）",
-        "🕵️ サイレント離脱見張り番（周期アラート）",
-    ])
-
-    # --- タブ1：滞留現金化 ＆ 欠品ガード ---
-    with t1:
-        c_left, c_right = st.columns([5.3, 4.7], gap="medium")
-        with c_left:
+    # --- モード1：滞留現金化（左3.4：対象＆試算 ＋ 中3.3：未導入TOP5＆10秒チラシ） × 欠品ガード（右3.3）のPC3カラム一望！ ---
+    if cur_m == "rescue":
+        col_a, col_b, col_c = st.columns([3.3, 3.4, 3.3], gap="medium")
+        with col_a:
             with st.container(border=True):
-                st.markdown("#### 💰 滞留在庫「逆引きマッチング」＆ OEM現金化")
-                st_pick = st.selectbox("動かしたい滞留在庫を選択", stagnants, format_func=lambda x: f"{x['name']}（残{x['free_stock']:,}個 ／ 滞留{x['idle_days']}日 ／ 在庫額¥{x['stock_value']:,}）")
-                ic1, ic2 = st.columns([1.2, 2.8], vertical_alignment="center")
-                ic1.image(base64.b64decode(_load_thumb_b64(st_pick["sku"])), width=120)
-                ic2.markdown(
-                    f"**{st_pick['name']}**\n\n"
-                    f"在庫数：**{st_pick['free_stock']:,}個** ／ 原価：`¥{st_pick['unit_cost']:,}` ／ 通常下代：`¥{st_pick['std_wholesale']:,}`\n\n"
-                    f"滞留理由：{st_pick['reason']}"
+                st.markdown("**💰 ① 滞留在庫選択 ＆ OEM現金化試算**")
+                st_pick = st.selectbox(
+                    "動かす滞留品",
+                    stagnants,
+                    format_func=lambda x: f"{x['sku']}｜{x['free_stock']:,}個・{x['idle_days']}日不動（¥{x['stock_value']:,}）",
+                    label_visibility="collapsed",
+                )
+                ia1, ia2 = st.columns([1.0, 2.2], vertical_alignment="center")
+                ia1.image(base64.b64decode(_load_thumb_b64(st_pick["sku"])), width=95)
+                ia2.markdown(
+                    f"**{st_pick['name']}**\n\n在庫 **{st_pick['free_stock']:,}個** ／ 原価 `¥{st_pick['unit_cost']:,}` ／ 通常下代 `¥{st_pick['std_wholesale']:,}`\n\n_{st_pick['reason']}_"
                 )
                 s1, s2 = st.columns(2)
-                rescue_p = s1.number_input("在庫一掃・特価下代（¥）", min_value=50, value=int(round(st_pick["std_wholesale"] * 0.78 / 10) * 10), step=20)
-                q_set = s2.number_input("OEM防災セット組込（1セット入数）", min_value=1, max_value=5, value=1)
+                rescue_p = s1.number_input("在庫一掃・特価下代(¥)", min_value=50, value=int(round(st_pick["std_wholesale"] * 0.78 / 10) * 10), step=20)
+                q_set = s2.number_input("OEMセット組込(個)", min_value=1, max_value=5, value=1)
                 rcalc = calc_stagnant_set_rescue(st_pick, int(q_set), int(rescue_p))
                 st.success(
-                    f"🧩 **OEMセット現金化試算**：**{rcalc['sets_needed']:,}セット**で倉庫ゼロ！ "
-                    f"回収キャッシュ **¥{rcalc['cash_recovered']:,}**（粗利 ¥{rcalc['gross_profit']:,} ／ 粗利率 {rcalc['margin_pct']}%）"
+                    f"🧩 **{rcalc['sets_needed']:,}セット**で倉庫ゼロ！\n\n"
+                    f"回収キャッシュ **¥{rcalc['cash_recovered']:,}**（粗利 ¥{rcalc['gross_profit']:,} ／ {rcalc['margin_pct']}%）"
                 )
-                st.markdown("**🎯 同カテゴリ購入・未導入先 TOP5（逆引きマッチング）**")
-                st.dataframe(pd.DataFrame(st_pick["prospects"]), hide_index=True, use_container_width=True, height=205)
-                target_cust = st.selectbox("10秒特価チラシを作る得意先", [p["customer"] for p in st_pick["prospects"]])
+                st.markdown("**🎯 同カテゴリ購入・未導入先 TOP5**")
+                st.dataframe(
+                    pd.DataFrame([{"得意先": p["customer"], "担当": p["staff"], "相性理由": p["match_reason"]} for p in st_pick["prospects"]]),
+                    hide_index=True, use_container_width=True, height=210,
+                )
+
+        with col_b:
+            with st.container(border=True):
+                st.markdown("**📸 ② 10秒ゲリラ特価チラシ（LINE・メール即送付）**")
+                target_cust = st.selectbox("チラシを作る得意先", [p["customer"] for p in st_pick["prospects"]])
                 flyer_png = render_guerrilla_flyer_png(
                     customer_name=target_cust,
                     headline="在庫限り・特別ご奉仕のご案内",
@@ -447,24 +498,25 @@ def main() -> None:
                     staff="水原",
                     banner_hex="#b91c1c",
                 )
-                st.download_button("📸 10秒特価チラシPNGを保存（LINE/メール貼付用）", data=flyer_png, file_name=f"限定特価チラシ_{st_pick['sku']}.png", mime="image/png", type="primary", use_container_width=True)
-                with st.expander("📸 生成した特価チラシプレビュー"):
-                    st.image(flyer_png, width=680)
+                st.download_button("📸 10秒特価チラシPNGを保存", data=flyer_png, file_name=f"限定特価チラシ_{st_pick['sku']}.png", mime="image/png", type="primary", use_container_width=True)
+                st.image(flyer_png, use_container_width=True)
 
-        with c_right:
+        with col_c:
             with st.container(border=True):
-                st.markdown("#### ⏳ 14日以内欠品ガード ＆ 代替品ご提案")
+                st.markdown("**⏳ ③ 14日以内欠品ガード ＆ 代替品ご提案**")
                 for r in risks:
                     loss = calc_stockout_opportunity_loss(r)
                     with st.container(border=True):
-                        st.markdown(
-                            f"**🔴 {r['name']}** — 残 **{r['free_stock']:,}個（あと{r['days_left']}日）** ／ 次回入庫 `{r['next_inbound_date']}`\n\n"
-                            f"💸 欠品空白 **{loss['gap_days']}日** → もったいない推定粗利：**¥{loss['lost_margin']:,}**（推定{loss['lost_qty']:,}個機会損失）"
+                        rc1, rc2 = st.columns([0.85, 2.5], vertical_alignment="center")
+                        rc1.image(base64.b64decode(_load_thumb_b64(r["sku"])), width=72)
+                        rc2.markdown(
+                            f"**🔴 {r['sku']}** 残 **{r['free_stock']:,}個（あと{r['days_left']}日）**\n\n"
+                            f"入庫 `{r['next_inbound_date'][5:]}` ／ 機会損失 **¥{loss['lost_margin']:,}**\n\n"
+                            f"➡️ 即納代替：**`{r['alt_sku']}`**（在庫{r['alt_stock']:,}）"
                         )
-                        st.info(f"✅ 即納代替品：**{r['alt_name']}**（在庫 {r['alt_stock']:,}個）\n\n{r['alt_pitch']}")
                         alt_html = render_stockout_alt_html(r, "〇〇様", "水原")
                         st.download_button(
-                            f"📄 『{r['sku']}』欠品お詫び＆代替品ご提案HTML",
+                            f"📄 代替品ご提案HTML（{r['sku']}→{r['alt_sku']}）",
                             data=alt_html.encode("utf-8"),
                             file_name=f"代替品ご提案_{r['sku']}_to_{r['alt_sku']}.html",
                             mime="text/html",
@@ -472,33 +524,45 @@ def main() -> None:
                             use_container_width=True,
                         )
 
-    # --- タブ2：ゾンビ特値パトロール ---
-    with t2:
-        st.caption("仕入原価上昇により、過去の特値がそのまま放置されて粗利率が危険水域（22%未満）へ落ちている案件を自動検知します。")
+    # --- モード2：ゾンビ特値パトロール（上段ワイド一覧テーブル＋下段切り返し3択＆交渉文面） ---
+    elif cur_m == "zombie":
+        z_rows = []
         for z in zombies:
             ev = evaluate_zombie_price(z)
-            with st.container(border=True):
-                z1, z2 = st.columns([1.1, 4.9], vertical_alignment="center")
-                z1.image(base64.b64decode(_load_thumb_b64(z["sku"])), width=105)
-                with z2:
-                    st.markdown(
-                        f"#### ⚠️ {z['customer']}（担当:{z['staff']}）｜{z['name']}\n"
-                        f"特値：**¥{z['special_price']:,}** ／ 原価 `¥{z['old_cost']:,} → ¥{z['current_cost']:,}` ／ "
-                        f"粗利率：**{ev['old_margin_pct']}% → :red[{ev['cur_margin_pct']}%]**（-{ev['margin_drop_pt']}pt）／ 年間粗利毀損 **-¥{ev['annual_erosion']:,}**"
-                    )
-                    o1, o2, o3 = st.columns(3)
-                    o1.success(f"**① ケース増・物流費圧縮**\n\n発注単位アップ＋5%調整\n→ 粗利率 **{ev['opt1_case_margin']}%** へ回復")
-                    o2.info(f"**② 同区分・代替品スライド**\n\n{z['alt_name']}へ切替\n→ 粗利率 **{ev['opt2_alt_margin']}%**")
-                    o3.warning(f"**③ 高粗利品と抱き合わせ**\n\n+{z['bundle_name']}で ¥{ev['opt3_bundle_price']:,}\n→ 合算粗利率 **{ev['opt3_bundle_margin']}%**")
+            z_rows.append({
+                "ID": z["id"], "得意先": z["customer"], "担当": z["staff"], "品番・商品名": z["name"],
+                "現行特値": f"¥{z['special_price']:,}", "原価推移": f"¥{z['old_cost']:,}→¥{z['current_cost']:,}",
+                "粗利率変化": f"{ev['old_margin_pct']}% → 🔴 {ev['cur_margin_pct']}%", "年間粗利毀損": f"-¥{ev['annual_erosion']:,}",
+            })
+        st.dataframe(pd.DataFrame(z_rows), hide_index=True, use_container_width=True)
 
-    # --- タブ3：サイレント離脱見張り番 ---
-    with t3:
-        st.caption("失注ではなく「気づいたら注文が止まっている（平均周期の1.6倍以上経過）」リピート定番を自動検知し、1枚チラシで即フォローします。")
+        z_pick = st.selectbox("切り返し3択を詳しく見る案件", zombies, format_func=lambda x: f"{x['customer']}｜{x['name']}（特値¥{x['special_price']:,}）")
+        ev = evaluate_zombie_price(z_pick)
+        zl, zr = st.columns([5.8, 4.2], gap="medium")
+        with zl:
+            with st.container(border=True):
+                st.markdown(f"**🛡️ {z_pick['customer']}（担当:{z_pick['staff']}）｜粗利回復の切り返し3択**")
+                o1, o2, o3 = st.columns(3)
+                o1.success(f"**① ケース増・物流費圧縮**\n\n発注単位アップ＋5%調整\n→ 粗利率 **{ev['opt1_case_margin']}%**")
+                o2.info(f"**② 同区分・代替スライド**\n\n{z_pick['alt_name']}へ切替\n→ 粗利率 **{ev['opt2_alt_margin']}%**")
+                o3.warning(f"**③ 高粗利品とセット化**\n\n+{z_pick['bundle_name']}\n→ 合算 **{ev['opt3_bundle_margin']}%**")
+        with zr:
+            with st.container(border=True):
+                st.markdown("**📋 訪問・メール交渉トーク（コピー可）**")
+                st.code(
+                    f"{z_pick['customer']} 御中\nいつもお世話になっております。{z_pick['staff']}です。\n"
+                    f"ご愛顧いただいております『{z_pick['name']}』につきまして、原材料・物流費高騰に伴い現行条件の維持が難しくなっております。\n"
+                    f"単純値上げではなく、①ケース単位おまとめによる物流効率化、または②『{z_pick['alt_name']}』／③セット企画でのご提案をご用意いたしましたので、ぜひご相談させてください。",
+                    language="text",
+                )
+
+    # --- モード3：サイレント離脱見張り番（上段ワイド一覧＋下段左右2ペイン） ---
+    else:
         c_rows = [
             {
                 "得意先": c["customer"], "担当": c["staff"], "止まっている定番": c["name"],
-                "平均周期": f"{c['avg_cycle_days']}日", "経過日数": f"🔴 {c['elapsed_days']}日（{calc_churn_delay_ratio(c)}倍）",
-                "年間実績": f"¥{c['annual_sales']:,}",
+                "平均周期": f"{c['avg_cycle_days']}日", "無注文経過": f"🔴 {c['elapsed_days']}日（{calc_churn_delay_ratio(c)}倍）",
+                "平均発注数": f"{c['avg_order_qty']:,}個", "年間実績": f"¥{c['annual_sales']:,}",
             }
             for c in churns
         ]
@@ -522,18 +586,21 @@ def main() -> None:
             staff=ch_pick["staff"],
             banner_hex="#0f766e",
         )
-        fc1, fc2 = st.columns([1.2, 1.8])
+        fc1, fc2 = st.columns([4.2, 5.8], gap="medium")
         with fc1:
-            st.download_button("📸 補充ご提案チラシPNGを保存", data=ch_png, file_name=f"補充ご提案_{ch_pick['sku']}.png", mime="image/png", type="primary", use_container_width=True)
-            st.code(
-                f"{ch_pick['customer']} 御中\n\nいつも大変お世話になっております。{ch_pick['staff']}です。\n"
-                f"定番でお取り扱いいただいております『{ch_pick['name']}』ですが、前回納品から約{ch_pick['elapsed_days']}日経過しており、"
-                f"そろそろ在庫補充のタイミングかと存じご連絡いたしました。\n"
-                f"即納可能な在庫を確保しておりますので、添付のついで買いおすすめ2品とあわせぜひご検討ください。",
-                language="text",
-            )
+            with st.container(border=True):
+                st.download_button("📸 補充ご提案チラシPNGを保存", data=ch_png, file_name=f"補充ご提案_{ch_pick['sku']}.png", mime="image/png", type="primary", use_container_width=True)
+                st.markdown("**📋 フォローメール文面（そのまま送信OK）**")
+                st.code(
+                    f"{ch_pick['customer']} 御中\n\nいつも大変お世話になっております。{ch_pick['staff']}です。\n"
+                    f"定番でお取り扱いいただいております『{ch_pick['name']}』ですが、前回納品から約{ch_pick['elapsed_days']}日経過しており、"
+                    f"そろそろ在庫補充のタイミングかと存じご連絡いたしました。\n"
+                    f"即納可能な在庫を確保しておりますので、添付のついで買いおすすめ2品とあわせぜひご検討ください。",
+                    language="text",
+                )
         with fc2:
-            st.image(ch_png, use_container_width=True)
+            with st.container(border=True):
+                st.image(ch_png, use_container_width=True)
 
 
 if __name__ == "__main__":
