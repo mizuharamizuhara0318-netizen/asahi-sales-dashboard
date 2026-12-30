@@ -788,6 +788,8 @@ def render_concierge_home(
     screen_key: str,
     context_packet: dict[str, Any],
     tool_registry: dict[str, Callable[..., Any]] | None = None,
+    chips: list[dict[str, Any]] | None = None,
+    header_label: str = "🧭 3秒ナビ＆AI相談（月額0円・今開いている画面と連動）",
 ) -> None:
     """総合玄関用の4大目的メニュー入口（誰でも迷わず押せるホームUI）。"""
     _ensure_state()
@@ -807,4 +809,10 @@ def render_concierge_home(
                 if st.button("開く", key=f"cng_home_{screen_key}_{title}", use_container_width=True):
                     st.session_state[_KEY_OPEN_REQ] = {"screen_key": screen_key, "seed_chip": chip, "context": context_packet}
                     st.rerun()
-    render_concierge_bar(screen_key, context_packet, [], tool_registry=tool_registry)
+    render_concierge_bar(
+        screen_key,
+        context_packet,
+        chips or [],
+        tool_registry=tool_registry,
+        header_label=header_label,
+    )
