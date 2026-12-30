@@ -1047,6 +1047,65 @@
 - **自宅PCでの体感ダミー試作（作業ブランチ `feat/sports-news-hunter-proto`・100%ダミーデータ専用）**
   - ファイル：`tests/oem_bom_studio_v3_proto.py` ＋ `tests/test_oem_bom_studio_v3_proto.py`（Round 3 検算＋社外秘境界テスト8本＋過去案再計算＋2系統同時保存・ゾンビ退避の全11件自動テスト搭載）。
 
+### 2026-12-29〜31（自宅PC・年末総仕上げ）：OEMパズルv3実写真カタログ完成 ＆ 独立アプリ新3本試作 ＆ 「社内3本＋社外1本＋文脈連動コンシェルジュ」次世代グランドデザイン確定
+- **1. 作業ブランチ `feat/sports-news-hunter-proto` へ完成・検証・プッシュ済みの追加試作（最新 `3af73cd`／`main` 未変更）**
+  1. **OEMパズル v3 最終仕上げ（`tests/oem_bom_studio_v3_proto.py` ＋ `tests/test_oem_bom_studio_v3_proto.py` 16/16 OK・port `8508`）**
+     - **PCフルワイドSaaS UI ＆ mitoco風シームレスHTMLカレンダー（PC＆スマホ640px以下両対応）**：`st.components.v2.component` で隙間0px・日付左上・予定バー直タップ編集を実現。
+     - **防災セット・ビジュアル中身カタログ ＋ 緑帯グリーン編集 ＋ `?mode=client` 物理ロック（通常URLへ戻すと自動解除）**：A/B/C比較・防災バランス5アイコン・BOM自作の「✨オリジナル仕様カード」・1枚カタログPNG（1200px）・オフライン完結2部構成A4 HTML（**580.7KB**：前半セット構成＋後半「採用アイテム詳細カタログ」重複なし1品番1回・印刷ON/OFFチェック付）。
+     - **スマイルキッズ公式実写真19品番＆画像被りゼロ選別**：`tests/assets/smilekids_thumbs/catalog_image_index.json`（メイン280px＋使用画像①②200px）。純白＆淡グレースタジオ背景の四隅オートトリム＋`BILINEAR` 64bit dHash＋RGBカラーヒストグラムの2重重複排除で同一正面カットを完全除去。黒ラベル廃止・`1.35fr : 1fr : 1fr` 比率・写真誤タップ防止（右下 `↗ 公式ページ` のみリンク）・使用写真0枚品番の2カラム自動フォールバック・`@functools.lru_cache(maxsize=80)` で1GBメモリ防衛。
+     - **🛍️ 単品ピックアップ・商品提案カタログモード（セット価格なし）**：`🎒 防災セット提案` ⇄ `🛍️ 単品ピックアップ提案` を1クリック切替。3季節テーマ即切替・グリーン編集・1枚チラシPNG・オフライン完結A4 HTML（**181.2KB**）・おすすめ一言メモNG語検閲。
+  2. **独立アプリ新試作 3本（`tests/test_three_standalone_protos.py` 4/4 OK・全PCフルワイドSaaS UI）**
+     - **① 🌐 パートナー＆法人BCP提案ポータル（`tests/partner_bcp_portal_proto.py`・port `8509`）**：原価・社内データ物理ゼロ。代理店名義3択カタログ（非表示／参考上代／代理店手入力）・5問BCP防災備蓄診断＆社内稟議書HTML・真正面2D白無地箱＋名入れ帯モックPNG・印刷入稿可A5同梱チェックリストカードPNG（PC3カラム一望）。
+     - **② 🔥 在庫レスキュー＆利益防衛コックピット（`tests/inventory_rescue_profit_proto.py`・port `8510`）**：滞留在庫のOEMセット現金化試算＆未導入先TOP5逆引き＆10秒特価チラシPNG・14日以内欠品のもったいない推定粗利＆即納代替品提案HTML・ゾンビ特値パトロール（切り返し3択＆交渉トーク）・サイレント離脱見張り番（発注周期アラート＆補充1枚PNG）。
+     - **③ ☎️ 電話口3秒即答カウンター＆📦確保商品・発送カレンダー（`tests/quick_counter_calendar_proto.py`・port `8511`）**：検索窓1本で大阪/関東フリー在庫・**確保中（取り置き）内訳**・次回入庫・ケース入数・代替品・黒塗り試験書・ツッコミ切り返しFAQを3秒表示＋その場で確保予約。タブ2はPC/スマホ両対応mitoco風カレンダーで、**確保商品の発送予定（日別ケース数`c/s`・分納・確保済/ピッキング/出荷完了）・確保期限切れ催促コピー・入庫/欠品予報・季節仕込み・OEM締切**を一元管理。
+
+- **2. 確定した「旭電機化成・次世代アプリ全体設計図（社内3本＋社外1本＋文脈連動コンシェルジュ）」**
+  - **独立アプリの黄金構成（社内3本 ＋ 社外1本 ＝ 計4本）**
+    | アプリ（エントリ例） | 束ねる機能 | メモリ特性・狙い | 主な利用者 |
+    | :--- | :--- | :--- | :--- |
+    | **社内① 経営・売上＆総合コンシェルジュ**（`app.py` スリム版） | AI総合コンシェルジュ ＋ 売上30万行・特値・B2B出荷・スマホ4タブ ＋ 発注検討表 ＋ **在庫レスキュー＆利益防衛** | 30万行Parquet共用（約300〜450MB・2重ロード回避）。企画380件・OEM・電話検索を切り出して軽量化。 | 営業・仕入・経営 |
+    | **社内② 現場3秒即答＆全社スケジュール**（`ops_counter_app.py`） | **電話口3秒即答カウンター**（在庫・確保内訳・入庫・代替・試験書・FAQ） ＋ **📦確保商品・発送カレンダー＆全社タイムマシン** | 超軽量（約100〜150MB・売上30万行非読込で爆速起動）。 | 事務・倉庫・新人・営業全員 |
+    | **社内③ 企画カタログ＆OEMスタジオ**（`proposal_oem_studio.py`） | 企画提案カタログ380件 ＋ OEMパズルv3（部材BOM／防災セット実写真／単品181KB／過去案／試験DB） ＋ 新商品アイデア工房 | 画像・Pillow・JSON書込中心（完全遅延ロードで約250〜400MB）。 | 営業・商品企画・開発 |
+    | **社外④ パートナー＆法人BCPポータル**（`partner_portal_app.py`） | 代理店名義3択カタログ ＋ 1分BCP診断＆稟議書 ＋ 正面ロゴ帯モック＆A5同梱カード ＋ 安全セルフ組み替え | クリーンJSON＋公式軽量画像のみ。**別サービスアカウントで社内フォルダと物理エアギャップ隔離**。 | 代理店・問屋営業・法人総務 |
+    - ※社内①〜③のヘッダー右上に共通3アプリ切替リンクを1行常設してURL迷子を防止。週刊社内スポーツ新聞は会社PC週次バッチの静的HTML配信（常駐メモリ0MB）。
+  - **「共有 `core/` × 文脈連動コンシェルジュ」設計方針（最重要決定）**
+    - **モノレポ共有 `core/` 鉄則**：`core/` 内は `import streamlit` 禁止の純Python関数のみとし、全4アプリとAIチャットが同一ロジック・同一JSONを参照（数値ズレゼロ・1回のテストで全アプリ防衛）。
+    - **ハイブリッド2層コンシェルジュ（`core/ai_concierge.py`）**：第1層＝品番・得意先・意図キーワードの高速確定ルーター（**0.2秒・0円・100%確定値**）、第2層＝戦略相談・アイデア出し・文面生成のみAI連携。
+    - **「必要な場所に生える文脈連動コンシェルジュ」（`views/shared_concierge.py`）**：チャット専用タブに閉じ込めず、共通ミニ部品を各画面の横に1行埋め込み、今見ている画面・品番・企画・得意先を自動連携させる（トップ＝総合コンシェルジュ ／ 企画画面＝アイデア工房呼出で新企画ブレスト ／ OEM画面＝原価ワザ＆試験DB即答 ／ 在庫画面＝確保・代替・滞留先即答）。
+    - **ディープリンク安全則**：別アプリ遷移（`?sku=` / `?pid=` / `?cid=`）はログイン前に `st.session_state["_pending_deeplink"]` へ退避し、チャット画面内に必ず「答え本体」を完結表示したうえで編集・出力用出口としてリンクを添える。
+  - **Google Drive 3ゾーンデータ基盤（Single Source of Truth）**
+    1. **①読取専用バッチマスター（会社PC定期上書き）**：`sales_master.parquet` ／ `inventory_order_snapshot.parquet` ／ `smilekids_media_index.json`（＋軽量画像ZIP） ／ `market_research_summary.parquet`
+    2. **②社内書込JSON（既存 `file_id` 上書き＆部分マージ・主役アプリ1本原則）**：`reserved_shipping_schedule.json`（社内②主役） ／ `oem_parts_and_recipes.json`・`oem_spec_evidence.json`・`oem_proposals.json`（社内③主役） ／ `proposal_ai_catalog.json`・`rep_catalogs.json`・`catalog_sent_history.json`・`ai_generated_ideas.json`・`rep_ai_ideas.json`（社内③主役・既存 `saved_proposals.json` は読取参照のみ）
+    3. **③社外エアギャップ専用フォルダ（`Public_Portal_Data/`・別SA読取専用）**：`public_partner_catalog.json` ／ `public_evidences_masked/` ／ `public_thumbs/`（`build_client_payload()`＋境界テスト通過データのみ同期）
+
+- **3. 年明け（会社PC）ゼロダウンタイム段階移行ロードマップ（次のアクション）**
+  - [ ] **Phase 1（1月前半・最速で全社が楽になる）**：共有 `core/inventory_lookup.py`・`core/schedule_hub.py` を純Python抽出し、`reserved_shipping_schedule.json` を事前配置 → **社内②（`ops_counter_app.py`：3秒即答＆確保発送カレンダー）** を単独公開 ＋ 本番 `app.py` チャットへハイブリッド第1層（0円即答＋社内②ディープリンク）を接続。
+  - [ ] **Phase 2（1月後半〜2月前半・営業＆企画の主力武器化）**：380件Excelテスト抽出（`dryrun`→`gemini`）＆スマイルキッズ公式画像dHashバッチを稼働 → **社内③（`proposal_oem_studio.py`：企画380件＋OEMパズルv3＋アイデア工房）** を公開 → `app.py` へ在庫レスキュー組込＆旧企画UIスリム化 ＋ 各画面へ **文脈連動コンシェルジュ** を横展開。
+  - [ ] **Phase 3（2月後半〜3月・売上レバレッジ解放）**：Driveに `Public_Portal_Data/` 物理隔離フォルダ＋専用SAを作成 → 社外秘境界テスト通過同期バッチを整備し、**社外④（`partner_portal_app.py`）** を代理店1〜2社・タブレット商談から段階展開。
+
+### 2026-12-31（自宅PC・5回壁打ち確定版）：完全無料コンシェルジュ（🧭 3秒ナビ＆AI相談）最終マスター仕様書
+- **絶対条件**：月額0円・API課金ゼロ（有料API・無料API・常駐ローカルLLM不採用）。現行チャット18本の「確定抽出（手足）」を活かしつつ、相談力・雑メモ8割先入れ・横断お節介・無料Gemini Web往復ブリッジを1つの共通部品へ統合。
+- **ファイル構成＆単方向依存ルール（本番 `app.py` 無改変で自宅試作→年明けそのまま本番流用）**
+  - `core/synonym_map.json`（6領域・40概念グループ静的辞書、`Path(__file__).resolve().parent` 相対解決）
+  - `core/ai_concierge.py`（**`import streamlit` 厳禁**・完全読み取り専用・`tool_registry` DI注入で循環importゼロ・0件ログもコールバック注入）
+  - `views/shared_concierge.py`（社内①〜③専用・3行接続 `consume_concierge_apply` / `render_concierge_apply_feedback` / `render_concierge_bar` ＋ トップ用 `render_concierge_home` ※社外④からの import 物理禁止）
+  - `tests/test_ai_concierge.py`（必須10本自動テスト：純Pythonユニット8本＋`AppTest`結合2本）
+- **確定した7領域仕様**
+  1. **2本柱構成**：柱①（85%・0円0.2秒ローカル対話：既存18本［第1陣5本専用アダプタ＋残り13本汎用ラッパー］＋選択肢ドリルダウン2〜3往復）／ 柱②（15%・無料Gemini Web往復ブリッジ：新企画3案・柔らかメール・キャッチコピーの3モード限定）。
+  2. **雑メモ8割先入れ（8段階逐次マスキング）**：`NFKC → 品番 → スペック数値（50回・10年等隔離）→ 日付（月曜始まり翌週・年跨ぎ繰上・土日→前金曜）→ 金額（前後10字でtarget/rejected判定＋切替チップ）→ 単位付き数量のみ → 最長一致顧客 → 節分割（否定打消＋推測語 checked_default=False）` → 最大4枚のチェック付き仮カード＋不足項目赤枠。
+  3. **同義語＆曖昧検索**：6領域40概念グループ＋3段階スコア（完全+100／概念+35／助詞除外2-gram+0〜25）＋複数候補は `disambiguation` 写真付きカード（56pxサムネ＋見分け1行・最大2列）＋0件ログ月1回メンテ。
+  4. **アプリ横断お節介（`warnings`枠・最大2件＋当日スヌーズ `✕`）**：P1（欠品残14日以内／期限超過）→ P2（ゾンビ特値-3pt超／18ヶ月以内過去見送り／黒塗り未登録）→ P3（同カテゴリ滞留90日超＆原価減／サイレント離脱）→ P4（季節ピーク3〜5ヶ月前）。
+  5. **無料Gemini往復＆社外秘防御**：`nda_strict=True` は柱②物理非表示。実品番・実原価・粗利・掛率・仕入先・実売上は物理カット＆レンジ抽象化。固有名詞は `{{CLIENT_A}}` / `{{STAFF_A}}` / `{{ITEM_A}}` 置換＋自由入力NG語検知でコピーボタン `disabled=True` 物理ロック。横並び2ボタン（コピー＋`st.link_button`）＋返答丸ごと貼付OKの3段寛容パーサー（Stage1 `===タグ===` → Stage2 Markdown → Stage3 全文安全レスキュー）＋ `rehydrate_text()`（括弧揺れ吸収・長いトークン順・敬称重複除去）。
+  6. **Streamlit UI状態管理＆非破壊Apply**：1回消費トリガー `_cng_open_req` → `@st.dialog(width="large")` ＋ 中身 `@st.fragment`（2〜3往復は `st.rerun(scope="fragment")`、Apply時のみ `st.rerun(scope="app")`、`dlg_seq` キー分離）。`ConciergeApplyBundle` による3段部分失敗ガード（不足時無効化／1件独立 try-except＋失敗分のみ再挑戦／`bundle_id` 冪等性）。
+  7. **iPhone 375px 5原則**：候補カード最大2列（スマホ1列）／仮フォーム最大2列／ダイアログ内 `st.dataframe` 禁止（軽量HTML `FactCard`）／過去ターン自動折りたたみ／`font-size: 16px !important`。
+- **自宅PC試作1号機 Step 1〜Step 4 合格ライン**
+  - [ ] Step 1：`core/synonym_map.json` ＋ `core/ai_concierge.py`（`streamlit` 非依存インポート0.1秒以内）
+  - [ ] Step 2：純Pythonユニットテスト8本全PASS（1秒未満）
+  - [ ] Step 3：`views/shared_concierge.py` 実装（3行接続＋375px対応＋4枚入口カード総合UI）
+  - [ ] Step 4：`tests/oem_bom_studio_v3_proto.py` ＋ `tests/quick_counter_calendar_proto.py` へ3行接続 ＋ `AppTest` 2本含む全10本PASS（既存回帰テスト全PASS）
+
+
+
 
 
 

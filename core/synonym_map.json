@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-31",
+  "groups": [
+    {"domain": "light", "concept": "light_portable", "canonical": ["ライト", "ランタン", "懐中電灯", "LED"], "colloquial": ["光る", "明かり", "あかり", "停電", "暗い", "照らす", "ランプ", "電灯"]},
+    {"domain": "light", "concept": "light_round_push", "canonical": ["ポンライト", "タッチライト", "スタンドライト", "地震ポンライト"], "colloquial": ["丸い", "丸くて", "押す", "ポン", "ペタッと", "丸型", "揺れで点灯", "揺れたら"]},
+    {"domain": "light", "concept": "light_sensor", "canonical": ["センサーライト", "自動点灯"], "colloquial": ["人感", "勝手に点く", "近づくと光る", "廊下", "足元"]},
+    {"domain": "light", "concept": "light_head", "canonical": ["ヘッドライト", "ヘッドランプ", "COB"], "colloquial": ["頭につける", "両手が空く", "おでこ", "ヘルメット", "作業用"]},
+    {"domain": "light", "concept": "light_dynamo_solar", "canonical": ["手回し", "ソーラー", "充電式", "ダイナモ"], "colloquial": ["電池不要", "電池いらない", "ハンドル", "太陽光", "スマホ充電", "ぐるぐる"]},
+    {"domain": "light", "concept": "battery_check", "canonical": ["電池チェッカー", "残量計"], "colloquial": ["電池測る", "電池確認", "チェッカー", "残量", "電池切れ"]},
+    {"domain": "light", "concept": "battery_type", "canonical": ["単1", "単2", "単3", "単4", "乾電池"], "colloquial": ["電池付", "電池あり", "電池別売", "アルカリ"]},
+    {"domain": "light", "concept": "light_waterproof", "canonical": ["防雨", "防滴", "防水ライト"], "colloquial": ["雨の日", "濡れても", "屋外", "水に強い"]},
+
+    {"domain": "toilet", "concept": "toilet_emergency", "canonical": ["緊急トイレ", "防災トイレ", "簡易トイレ", "携帯トイレ"], "colloquial": ["トイレ", "断水", "排泄", "便", "用を足す", "非常用トイレ"]},
+    {"domain": "toilet", "concept": "toilet_coagulant", "canonical": ["凝固剤", "高分子ポリマー"], "colloquial": ["固める", "粉", "すぐ固まる", "ゼリー", "吸水"]},
+    {"domain": "toilet", "concept": "toilet_bag", "canonical": ["汚物袋", "処理袋", "黒袋", "排泄袋"], "colloquial": ["黒い袋", "中身見えない", "ごみ袋", "トイレ袋"]},
+    {"domain": "toilet", "concept": "toilet_seat", "canonical": ["組立式簡易トイレ", "便座", "水で洗える"], "colloquial": ["座れるトイレ", "便器がない", "折りたたみ便座", "洗える"]},
+    {"domain": "toilet", "concept": "odor_care", "canonical": ["防臭袋", "消臭", "W抗菌", "ダブル抗菌"], "colloquial": ["臭い", "ニオイ", "におい", "匂い", "臭わない", "抗菌", "菌"]},
+    {"domain": "toilet", "concept": "privacy_cover", "canonical": ["目隠しポンチョ", "アルミポンチョ", "ポンチョ"], "colloquial": ["着替え", "目隠し", "見られない", "プライバシー", "被る"]},
+    {"domain": "toilet", "concept": "long_storage", "canonical": ["10年保存", "長期保存", "5年保存"], "colloquial": ["長持ち", "賞味期限", "使用期限", "備蓄年数", "入れ替え"]},
+    {"domain": "toilet", "concept": "hygiene_medical", "canonical": ["救急セット", "メディカル", "衛生", "からだ拭き"], "colloquial": ["絆創膏", "けが", "応急処置", "消毒", "マスク", "軍手", "お風呂"]},
+
+    {"domain": "warm_water", "concept": "warm_blanket", "canonical": ["静音アルミブランケット", "アルミブランケット", "厚手ブランケット", "毛布"], "colloquial": ["ブランケ", "防寒", "寒い", "カサカサしない", "音が静か", "アルミシート", "あったか"]},
+    {"domain": "warm_water", "concept": "warm_mat", "canonical": ["エアマット", "防災マット", "寝袋"], "colloquial": ["床冷え", "硬い床", "寝る", "断熱", "体育館", "クッション"]},
+    {"domain": "warm_water", "concept": "water_bag", "canonical": ["ウォーターバッグ", "給水袋", "給水バッグ", "保存水"], "colloquial": ["水袋", "水を運ぶ", "背負える水", "6L", "9L", "断水の水", "タンク"]},
+    {"domain": "warm_water", "concept": "contact_whistle", "canonical": ["ホイッスル", "笛", "反射バンド"], "colloquial": ["救助", "助けを呼ぶ", "光るバンド", "夜道", "腕に巻く", "反射材"]},
+    {"domain": "warm_water", "concept": "car_escape", "canonical": ["車脱出用ハンマー", "脱出ハンマー", "車載"], "colloquial": ["窓を割る", "ガラス破砕", "シートベルト切る", "水没", "閉じ込め", "車の中"]},
+    {"domain": "warm_water", "concept": "crime_alarm", "canonical": ["防犯ブザー", "振動アラーム", "防犯"], "colloquial": ["大音量", "窓ロック", "ダミーカメラ", "泥棒", "不審者"]},
+
+    {"domain": "storage", "concept": "storage_a4", "canonical": ["A4", "スリム", "ファイル型", "薄型"], "colloquial": ["本棚", "ぺたんこ", "引き出し", "省スペース", "かさばらない", "デスク"]},
+    {"domain": "storage", "concept": "storage_backpack", "canonical": ["防災リュック", "防水リュック", "リュック", "ポーチ"], "colloquial": ["背負う", "持ち出し袋", "雨でも濡れない", "かばん", "バッグ"]},
+    {"domain": "storage", "concept": "storage_stool_can", "canonical": ["スツールにもなる防災缶", "防災缶", "スツール"], "colloquial": ["座れる缶", "椅子になる", "バケツ", "腰掛け", "玄関に置ける"]},
+    {"domain": "storage", "concept": "box_white_obi", "canonical": ["白無地箱", "帯", "オリジナル帯", "名入れ"], "colloquial": ["安くする箱", "版代抑える", "シール", "小ロット", "ロゴ入れ"]},
+    {"domain": "storage", "concept": "box_fullcolor", "canonical": ["フルカラー化粧箱", "特注箱", "専用箱"], "colloquial": ["オリジナル箱", "印刷箱", "見栄え重視", "ギフト箱"]},
+    {"domain": "storage", "concept": "outer_carton", "canonical": ["外箱", "輸送箱", "カートン", "入数"], "colloquial": ["ケース", "段ボール", "1ケース何個", "荷姿", "パレット"]},
+    {"domain": "storage", "concept": "magnet_hang", "canonical": ["マグネット", "吊り下げ", "フック"], "colloquial": ["磁石", "冷蔵庫に貼る", "玄関ドア", "引っ掛ける"]},
+
+    {"domain": "target", "concept": "use_office_bcp", "canonical": ["オフィス", "法人備蓄", "帰宅困難", "BCP"], "colloquial": ["会社", "従業員", "総務", "稟議", "自治体", "学校", "マンション"]},
+    {"domain": "target", "concept": "use_car_drive", "canonical": ["車載", "ドライブ", "渋滞", "車中泊"], "colloquial": ["営業車", "大雪", "立ち往生", "トランク", "カー用品"]},
+    {"domain": "target", "concept": "use_senior_female", "canonical": ["女性", "シニア", "高齢者", "介護"], "colloquial": ["お年寄り", "ママ", "安心", "快適", "生協"]},
+    {"domain": "target", "concept": "use_outdoor_daily", "canonical": ["アウトドア", "キャンプ", "普段使い", "フェーズフリー"], "colloquial": ["レジャー", "日常", "インテリア", "おしゃれ"]},
+    {"domain": "target", "concept": "use_novelty", "canonical": ["ノベルティ", "販促", "景品", "粗品"], "colloquial": ["配布用", "展示会", "記念品", "郵送", "メール便"]},
+    {"domain": "target", "concept": "channel_retail", "canonical": ["生協", "量販", "ホームセンター", "EC", "Amazon"], "colloquial": ["コープ", "ドラスト", "ドラッグストア", "通販", "ネット"]},
+
+    {"domain": "ops", "concept": "ops_reserve", "canonical": ["確保", "取り置き", "発送予定", "分納"], "colloquial": ["押さえて", "確保しといて", "とっておいて", "出荷", "納品日"]},
+    {"domain": "ops", "concept": "ops_stock_inbound", "canonical": ["在庫", "欠品", "入庫予定", "滞留"], "colloquial": ["いくつある", "足りる", "いつ入る", "余ってる", "不動", "眠ってる"]},
+    {"domain": "ops", "concept": "ops_evidence", "canonical": ["試験書", "試験成績書", "仕様書", "エビデンス"], "colloquial": ["抗菌試験", "消臭試験", "証明", "黒塗り", "提出書類", "入札"]},
+    {"domain": "ops", "concept": "ops_price_quote", "canonical": ["見積", "特値", "下代", "予算", "価格"], "colloquial": ["いくら", "安く", "高い", "単価", "値上げ", "原価下げる"]},
+    {"domain": "ops", "concept": "ops_lost_tip", "canonical": ["見送り", "失注", "ワザ", "コツ"], "colloquial": ["断られた", "負けた", "高すぎ", "こうすればいける", "工夫"]},
+    {"domain": "ops", "concept": "ops_alternative", "canonical": ["代替", "類似", "代わり", "差し替え"], "colloquial": ["他にある", "似てるやつ", "違い", "比較", "入替"]}
+  ]
+}

@@ -35,12 +35,25 @@ import html
 import json
 import math
 import os
+import sys
 import unicodedata
 from datetime import date, timedelta
 from typing import Any
 
+_PROJ_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJ_ROOT not in sys.path:
+    sys.path.insert(0, _PROJ_ROOT)
+
 import pandas as pd
 import streamlit as st
+
+from core.ai_concierge import ConciergeApplyItem, FactCard, NextChip
+from views.shared_concierge import (
+    apply_concierge_bundle_safe,
+    consume_concierge_apply,
+    render_concierge_apply_feedback,
+    render_concierge_bar,
+)
 
 _THUMB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "smilekids_thumbs")
 _INDEX_PATH = os.path.join(_THUMB_DIR, "catalog_image_index.json")
@@ -480,6 +493,83 @@ def _day_ship_dialog(target_iso: str) -> None:
                 st.rerun()
 
 
+def _build_ops_concierge_context_and_tools(
+    catalog: list[dict[str, Any]],
+    res_list: list[dict[str, Any]],
+    rsv_by_sku: dict[str, int],
+    expired_holds: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """試作③（電話口3秒即答＆確保カレンダー）用のDIツールとコンテキストを構築する。"""
+    cat_by_sku = {str(x["sku"]).upper(): x for x in catalog}
+    cat_items_for_cng = [
+        {
+            "sku": x["sku"],
+            "name": x["name"],
+            "cat": x["cat"],
+            "short_feature": x.get("alt_note", ""),
+            "case_qty": int(x.get("case_qty", 0)),
+            "thumb_b64": _load_thumb_b64(x["sku"]),
+        }
+        for x in catalog
+    ]
+    cust_names = list(dict.fromkeys([r["customer"] for r in res_list] + ["関西生協", "〇〇生協", "〇〇自治体", "△△ホームセンター", "〇〇商事"]))
+
+    def _lookup_stock(sku: str) -> dict[str, Any]:
+        it = cat_by_sku.get(str(sku or "").upper())
+        if not it:
+            return {"answer_md": f"🔍 品番 `{sku}` はマスタに見つかりませんでした。", "fact_cards": [], "next_chips": []}
+        sk = it["sku"]
+        tot_free = int(it["free_osaka"]) + int(it["free_kanto"])
+        tot_rsv = int(rsv_by_sku.get(sk, 0))
+        sku_rsvs = [r for r in res_list if r["sku"] == sk and r["status"] != "出荷完了"]
+        rsv_note = " ／ ".join(f"{r['customer']}({r['qty']}個・{r['ship_date'][5:]})" for r in sku_rsvs) or "現在取り置きなし"
+        card = FactCard(
+            title=f"📦 {sk}｜{it['name']}",
+            tone="warn" if tot_free < 500 else "ok",
+            metrics=[
+                ("即納フリー計", f"{tot_free:,}個"),
+                ("大阪 / 関東", f"{it['free_osaka']:,} / {it['free_kanto']:,}"),
+                ("現在確保中", f"{tot_rsv:,}個（{len(sku_rsvs)}件）"),
+                ("次回入庫予定", f"{it['next_inbound']} (+{it['inbound_qty']:,})"),
+            ],
+            footnote=f"1c/s={it['case_qty']}入 ／ 代替品：{it['alt_sku']}（{it['alt_note']}） ／ 確保内訳：{rsv_note}",
+        )
+        return {
+            "answer_md": f"☎️ **{sk}（{it['name']}）** の即答データです。このまま確保予約や代替確認へ進めます。",
+            "fact_cards": [card],
+            "next_chips": [
+                NextChip("📦 この商品を確保予約する", "create_reserve_draft", {"sku": sk, "item_name": it["name"]}),
+                NextChip(f"🔄 代替品 {it['alt_sku']} を見る", "lookup_stock_sku", {"sku": it["alt_sku"]}),
+                NextChip("✉️ 欠品・代替案内メール(AI)", "open_bridge_email", {"extra_note": f"{it['name']}の在庫・代替案内"}),
+            ],
+        }
+
+    cross_signals = {
+        "overdue_items": [
+            {"id": r["res_id"], "label": f"確保期限超過：{r['customer']} {r['sku']}({r['qty']}個)", "due_date": r["hold_until"]}
+            for r in expired_holds
+        ],
+        "stockout_risks": [
+            {"sku": "ABO-3410", "name": "緊急トイレ10回分", "days_left": 9, "free_stock": 1860, "reserved_qty": rsv_by_sku.get("ABO-3410", 0), "has_recent_or_reserved": True}
+        ],
+    }
+    ctx = {
+        "screen_key": "ops_counter",
+        "staff": "水原",
+        "item_category_label": "防災用品（在庫・確保確認）",
+        "catalog_items": cat_items_for_cng,
+        "customer_names": cust_names,
+        "cross_signals": cross_signals,
+        "nda_strict": False,
+    }
+    chips = [
+        {"label": "📝 LINEから確保予約", "action_id": "memo_intake_prompt"},
+        {"label": "🔍 ABO-3410 在庫3秒確認", "action_id": "lookup_stock_sku", "params": {"sku": "ABO-3410"}},
+        {"label": "✉️ 欠品お詫び＆代替案内(AI)", "action_id": "open_bridge_email"} if expired_holds else {"label": "🔄 代替・仕様をすぐ聞く", "action_id": "lookup_stock_sku", "params": {"sku": "ADL-006"}},
+    ]
+    return ctx, chips, {"lookup_stock": _lookup_stock}
+
+
 def main() -> None:
     st.set_page_config(page_title="3秒即答＆確保商品・発送カレンダー", page_icon="☎️", layout="wide")
     _init_state()
@@ -506,6 +596,44 @@ def main() -> None:
     comp_evs = st.session_state["qc3_company_events"]
     rsv_by_sku = calc_reserved_qty_by_sku(res_list)
     expired_holds = find_expired_holds(res_list)
+
+    # 🧭 3秒ナビ＆AI相談（3行接続：①Apply消費＆反映 ②フィードバック ③文脈バー）
+    ops_ctx, ops_chips, ops_tools = _build_ops_concierge_context_and_tools(catalog, res_list, rsv_by_sku, expired_holds)
+    _cat_by_sku_apply = {str(x["sku"]).upper(): x for x in catalog}
+
+    def _apply_reserve_stock(item: ConciergeApplyItem) -> None:
+        f = item.fields
+        cust = str(f.get("customer") or "").strip()
+        sku = str(f.get("sku") or "").strip().upper()
+        qty = int(f.get("qty") or 0)
+        ship_d = str(f.get("ship_date") or "").strip()
+        if not cust or not sku or qty <= 0 or not ship_d:
+            raise ValueError("得意先・品番・数量・発送日のいずれかが未入力です")
+        m_item = _cat_by_sku_apply.get(sku, {})
+        sd_obj = date.fromisoformat(ship_d)
+        res_list.append({
+            "res_id": f"RSV-{len(res_list)+1:03d}",
+            "customer": cust,
+            "staff": "水原",
+            "sku": sku,
+            "item_name": str(m_item.get("name") or f.get("item_name") or sku),
+            "qty": qty,
+            "case_qty": int(m_item.get("case_qty", 12)),
+            "warehouse": "東大阪",
+            "ship_date": ship_d,
+            "hold_until": (sd_obj + timedelta(days=2)).isoformat(),
+            "status": "確保済",
+            "split_note": "3秒ナビ登録",
+            "memo": str(f.get("memo") or ""),
+        })
+
+    _cng_bundle = consume_concierge_apply("ops_counter")
+    _cng_report = apply_concierge_bundle_safe(_cng_bundle, {"reserve_stock": _apply_reserve_stock})
+    if _cng_report and _cng_report.applied_items:
+        rsv_by_sku = calc_reserved_qty_by_sku(res_list)
+        expired_holds = find_expired_holds(res_list)
+        ops_ctx, ops_chips, ops_tools = _build_ops_concierge_context_and_tools(catalog, res_list, rsv_by_sku, expired_holds)
+
     active_rsv_cnt = sum(1 for r in res_list if r["status"] != "出荷完了")
 
     st.markdown(
@@ -517,6 +645,8 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
+    render_concierge_apply_feedback(_cng_report, "ops_counter", ops_ctx)
+    render_concierge_bar("ops_counter", ops_ctx, ops_chips, tool_registry=ops_tools)
 
     t1, t2 = st.tabs([
         "☎️ 電話口 3秒即答カウンター（在庫・確保内訳・代替・FAQ）",

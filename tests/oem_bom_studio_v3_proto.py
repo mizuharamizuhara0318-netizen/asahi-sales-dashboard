@@ -43,6 +43,17 @@ import io
 import json
 import math
 import os
+import sys
+_PROJ_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJ_ROOT not in sys.path:
+    sys.path.insert(0, _PROJ_ROOT)
+from core.ai_concierge import ConciergeApplyItem, DraftAction, FactCard, NextChip
+from views.shared_concierge import (
+    apply_concierge_bundle_safe,
+    consume_concierge_apply,
+    render_concierge_apply_feedback,
+    render_concierge_bar,
+)
 import re
 import zipfile
 from datetime import date, datetime, timedelta
@@ -3426,6 +3437,202 @@ def _render_client_presentation_view(prop: dict[str, Any], plan_calcs: dict[str,
         st.components.v1.html(html_out, height=580, scrolling=True)
 
 
+def _build_oem_concierge_context_and_tools(
+    prop: dict[str, Any],
+    ak: str,
+    active_plan: dict[str, Any],
+    active_calc: dict[str, Any],
+    mb: dict[str, Any],
+    pmap: dict[str, dict[str, Any]],
+    evs: list[dict[str, Any]],
+    props: dict[str, dict[str, Any]],
+    def_d: date,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """OEMパズル v3（社内編集）用のDIツールとコンテキストを構築する。"""
+    fmode = prop["fixed_fee_mode"]
+    target_m = prop["target_margin_rate"] * 100.0
+    cur_m = (active_calc["repeat_margin_rate"] if fmode == "separate" else active_calc["amortized_margin_rate"]) * 100.0
+    cur_cost = active_calc["var_cost_per_set"] if fmode == "separate" else active_calc["amortized_cost_per_set"]
+    target_cost = float(active_plan["sell_price"]) * (1.0 - float(prop["target_margin_rate"]))
+    cost_over = round(cur_cost - target_cost, 1)
+    sp = active_calc.get("schedule_preview") or {}
+    is_lt_danger = bool(sp.get("is_past_due_order", False))
+    is_mgn_miss = cur_m < target_m
+
+    def _oem_diagnose(_ctx: dict[str, Any]) -> dict[str, Any]:
+        moq_w = active_calc.get("moq_warnings") or []
+        causes = []
+        if moq_w:
+            causes.append(f"特注MOQ買切：{moq_w[0]['name']}（余剰 ¥{int(moq_w[0]['surplus_cost']):,}）")
+        if is_lt_danger:
+            causes.append(f"最長LT：{active_calc['max_material_lt_name']}（{active_calc['max_material_lt_days']}日・発注期限超過）")
+        if not causes:
+            causes.append("特段の赤字・納期超過はありません（さらなる利益UP余地を試算できます）")
+        tips = recommend_cost_tips(active_plan["lines"], prop["target_sets"], mb.get("cost_tips", []), prioritize_lt=is_lt_danger)
+        tip_str = " ／ ".join(f"{str(t.get('title') or t.get('summary') or t.get('text') or '')[:28]}({t['effective_unit_delta']:+.0f}円)" for t in tips[:2]) or "登録ワザ確認OK"
+        fc = FactCard(
+            title=f"🔥 現行 {active_plan['label']} のボトルネック診断（{prop['target_sets']:,}セット）",
+            tone="danger" if (is_lt_danger or is_mgn_miss) else "ok",
+            metrics=[
+                ("目標原価との差", f"{cost_over:+.1f}円/個"),
+                ("現行粗利率", f"{cur_m:.1f}% (目標{target_m:.0f}%)"),
+                ("最長部材LT", f"{active_calc['max_material_lt_days']}日"),
+                ("発注リミット", str(sp.get("order_limit", "—"))),
+            ],
+            footnote=f"主な原因：{' ／ '.join(causes)} ｜ 該当ワザ：{tip_str}",
+        )
+        return {
+            "answer_md": f"現在 **{active_plan['label']}** は目標原価比 **{cost_over:+.1f}円/個**、最長LT **{active_calc['max_material_lt_days']}日** です。下のチップで改善案を1タップ試算できます。",
+            "fact_cards": [fc],
+            "next_chips": [
+                NextChip("⚡ 白無地箱＋帯へ差替試算", "sim_oem_swap", {"preset": "white_box_obi"}),
+                NextChip("🛡️ バイヤー予想ツッコミ3選", "buyer_pushback_3", {}),
+                NextChip("✉️ 納期・3案フォローメール(AI)", "open_bridge_email", {"extra_note": "白無地箱＋帯による短納期＆コスト提案"}),
+            ],
+        }
+
+    def _oem_sim_swap(_ctx: dict[str, Any], _params: dict[str, Any]) -> dict[str, Any]:
+        # 白無地箱＋オリジナル帯へ差し替えた実BOM計算を実行
+        sim_lines = copy.deepcopy(active_plan["lines"])
+        has_obi = any(l.get("part_id") == "PRT-OBI-OEM" for l in sim_lines)
+        for ln in sim_lines:
+            pid = str(ln.get("part_id", ""))
+            p_info = pmap.get(pid, {})
+            if p_info.get("alt_group") == "toilet_box" and "PRT-BOX-WHT" in pmap:
+                ln["part_id"] = "PRT-BOX-WHT"
+            if p_info.get("alt_group") == "toilet_labor" and "PRT-LAB-OBI" in pmap:
+                ln["part_id"] = "PRT-LAB-OBI"
+        if not has_obi and "PRT-OBI-OEM" in pmap:
+            sim_lines.append({"line_id": "L-OBI-SIM", "is_spot": False, "part_id": "PRT-OBI-OEM", "qty_per_set": 1})
+        sim_setup = sum(float(pmap[l["part_id"]].get("setup_cost", 0.0)) for l in sim_lines if l.get("part_id") in pmap)
+        sim_c = calc_bom_plan(
+            sim_lines, prop["target_sets"], active_plan["sell_price"], sim_setup,
+            prop["fixed_fee_mode"], prop["delivery"], pmap, evs, final_delivery_date=def_d,
+        )
+        sim_m = (sim_c["repeat_margin_rate"] if fmode == "separate" else sim_c["amortized_margin_rate"]) * 100.0
+        sim_cost = sim_c["var_cost_per_set"] if fmode == "separate" else sim_c["amortized_cost_per_set"]
+        diff_cost = round(sim_cost - cur_cost, 1)
+        sim_sp = sim_c.get("schedule_preview") or {}
+        fc = FactCard(
+            title="⚡ 試算結果：白無地箱＋オリジナル帯へ差替（実BOMエンジン計算）",
+            tone="ok" if sim_m >= target_m else "info",
+            metrics=[
+                ("1個原価の変化", f"¥{cur_cost:.1f} → ¥{sim_cost:.1f} ({diff_cost:+.1f}円)"),
+                ("粗利率の変化", f"{cur_m:.1f}% → {sim_m:.1f}%"),
+                ("初期固定費", f"¥{int(active_calc['setup_cost_total']):,} → ¥{int(sim_c['setup_cost_total']):,}"),
+                ("発注リミット", f"{sp.get('order_limit', '—')} → {sim_sp.get('order_limit', '—')}"),
+            ],
+            footnote="※下の「元画面へ反映」を押すと、現行案のBOM構成へ安全に一括反映します。",
+        )
+        drf = DraftAction(
+            draft_id=f"drf_bom_swap_{ak}",
+            action_type="update_bom",
+            target_app="oem_studio",
+            title=f"⚡ {active_plan['label']} へ『白無地箱＋オリジナル帯』差替を反映",
+            fields={
+                "plan_key": ak,
+                "preset": "white_box_obi",
+                "summary": f"化粧箱→白無地箱＋帯へ置換（1個 {diff_cost:+.1f}円 ／ 粗利率 {sim_m:.1f}% ／ 発注期限 {sim_sp.get('order_limit', '—')}）",
+            },
+            missing_fields=[],
+            checked_default=True,
+        )
+        return {
+            "answer_md": f"✅ **白無地箱＋オリジナル帯** へ差し替えると、1個原価 **{diff_cost:+.1f}円**・粗利率 **{sim_m:.1f}%** まで改善します！",
+            "fact_cards": [fc],
+            "draft_actions": [drf],
+            "next_chips": [
+                NextChip("✉️ 差替提案メールを作る(AI)", "open_bridge_email", {"extra_note": "白無地箱＋オリジナル帯によるコスト＆短納期のご提案"}),
+            ],
+        }
+
+    def _buyer_pushback(_ctx: dict[str, Any]) -> dict[str, Any]:
+        ev_cnt = len(active_calc.get("matched_evidences", []))
+        fc = FactCard(
+            title="🛡️ バイヤー想定ツッコミ3選 ＆ 鉄壁切り返し（商談直前30秒メモ）",
+            tone="info",
+            metrics=[
+                ("① 価格が高い", "白無地箱＋オリジナル帯で初期版代と単価を同時圧縮できます（B案即提示）"),
+                ("② 納期が間に合う？", "特注箱LT25日→白無地箱＋帯ならLT14日へ短縮可能です"),
+                ("③ 10年保存のエビデンス", f"該当試験書 {ev_cnt}件 を確認済。黒塗り済PDFを本日中に提出可能です"),
+            ],
+            footnote="※すべて社内専用メモ（社外HTML・Excelへは1文字も出力されません）",
+        )
+        return {
+            "answer_md": "🛡️ 現行のBOM構成・試験DB・LTから想定されるバイヤーのツッコミ3問と切り返し案です。",
+            "fact_cards": [fc],
+            "next_chips": [
+                NextChip("⚡ 白無地箱＋帯へ差替試算", "sim_oem_swap", {"preset": "white_box_obi"}),
+                NextChip("✉️ 3案フォローメール(AI)", "open_bridge_email", {}),
+            ],
+        }
+
+    # 横断お節介シグナル（発注期限超過・過去見送り・黒塗り未登録）
+    overdue_sig = []
+    if is_lt_danger:
+        overdue_sig.append({"id": prop["proposal_id"], "label": f"{active_plan['label']} 発注リミット超過", "due_date": sp.get("order_limit", "")})
+    lost_sig = [
+        {"proposal_id": pid, "customer": p["customer_name"], "months_ago": 3, "lost_reasons": p.get("lost_reasons", []), "lost_memo": p.get("lost_memo", "")}
+        for pid, p in props.items()
+        if p.get("status") == "lost" and p.get("lost_reasons")
+    ]
+    unmasked_sig = [
+        {"evidence_id": e["evidence_id"], "title": e["title"]}
+        for e in active_calc.get("matched_evidences", [])
+        if e.get("disclosure_level") == "masked_required" and not str(e.get("file_ref_masked", "")).strip()
+    ]
+
+    issue_tags = []
+    if is_mgn_miss:
+        issue_tags.append("目標粗利未達")
+    if is_lt_danger:
+        issue_tags.append("発注リミット超過")
+    if active_calc.get("moq_warnings"):
+        issue_tags.append("特注MOQ買切")
+
+    ctx = {
+        "screen_key": "oem_parts",
+        "customer_name": prop.get("customer_name", ""),
+        "staff": prop.get("staff", "水原"),
+        "item_category_label": prop.get("title", "防災トイレOEMセット"),
+        "target_sell_price": int(active_plan.get("sell_price", 1500)),
+        "target_sets": int(prop.get("target_sets", 1000)),
+        "issue_tags": issue_tags or ["OEM提案最適化"],
+        "channel_hint": "自治体・生協・法人向け",
+        "catalog_items": [
+            {"sku": s["sku"], "name": s["name"], "cat": s["cat"], "short_feature": s["short_feature"], "case_qty": 12}
+            for s in SET_STANDARD_ITEMS
+        ],
+        "customer_names": list(dict.fromkeys([p["customer_name"] for p in props.values()] + ["〇〇自治体", "関西生協"])),
+        "cross_signals": {
+            "overdue_items": overdue_sig,
+            "past_lost_hits": lost_sig[:2],
+            "unmasked_evidences": unmasked_sig[:2],
+        },
+        "nda_strict": bool(prop.get("nda_strict", False)),
+    }
+
+    if is_mgn_miss or is_lt_danger or bool(active_calc.get("moq_warnings")):
+        chips = [
+            {"label": "🔥 原価・納期を一発改善する", "action_id": "oem_improve_cost_lt"},
+            {"label": "📝 商談メモから4箇所仕分け", "action_id": "memo_intake_prompt"},
+            {"label": "✉️ 3案フォローメール(AI)", "action_id": "open_bridge_email"},
+        ]
+    else:
+        chips = [
+            {"label": "🛡️ バイヤー予想ツッコミ3選", "action_id": "buyer_pushback_3"},
+            {"label": "📝 商談メモから4箇所仕分け", "action_id": "memo_intake_prompt"},
+            {"label": "✉️ 3案フォローメール(AI)", "action_id": "open_bridge_email"},
+        ]
+
+    tools = {
+        "oem_diagnose": _oem_diagnose,
+        "oem_sim_swap": _oem_sim_swap,
+        "buyer_pushback": _buyer_pushback,
+    }
+    return ctx, chips, tools
+
+
 def _render_bom_cockpit() -> None:
     """PCフルワイド・以前の快適な社内編集2ペインUI＋5回壁打ち新機能全部入り。"""
     mb = st.session_state["oem3_master"]
@@ -3436,6 +3643,75 @@ def _render_bom_cockpit() -> None:
     prop = props[sel_pid]
 
     def_d = date.fromisoformat(prop["schedule"]["final_delivery_date"]) if prop.get("schedule", {}).get("final_delivery_date") else (date.today() + timedelta(days=34))
+
+    # 🧭 3秒ナビ＆AI相談（社内編集モードのみ：Apply消費＆反映）
+    _oem_cng_report = None
+    if st.session_state["oem3_is_internal"]:
+        _oem_bundle = consume_concierge_apply("oem_parts")
+        if _oem_bundle is not None:
+            def _h_update_bom(item: ConciergeApplyItem) -> None:
+                pk = str(item.fields.get("plan_key") or prop["active_plan_key"])
+                tgt_pl = prop["plans"].get(pk)
+                if not tgt_pl:
+                    raise ValueError(f"対象案 {pk} が見つかりません")
+                has_obi = any(l.get("part_id") == "PRT-OBI-OEM" for l in tgt_pl["lines"])
+                for ln in tgt_pl["lines"]:
+                    p_info = pmap.get(str(ln.get("part_id", "")), {})
+                    if p_info.get("alt_group") == "toilet_box" and "PRT-BOX-WHT" in pmap:
+                        ln["part_id"] = "PRT-BOX-WHT"
+                    if p_info.get("alt_group") == "toilet_labor" and "PRT-LAB-OBI" in pmap:
+                        ln["part_id"] = "PRT-LAB-OBI"
+                if not has_obi and "PRT-OBI-OEM" in pmap:
+                    tgt_pl["lines"].append({"line_id": f"L-OBI-{len(tgt_pl['lines'])+1}", "is_spot": False, "part_id": "PRT-OBI-OEM", "qty_per_set": 1})
+                tgt_pl["setup_sell_price"] = sum(float(pmap[l["part_id"]].get("setup_cost", 0.0)) for l in tgt_pl["lines"] if l.get("part_id") in pmap)
+                _bump_cart_ver()
+
+            def _h_add_tip(item: ConciergeApplyItem) -> None:
+                txt = str(item.fields.get("tip_text") or "").strip()
+                if not txt:
+                    raise ValueError("ワザ本文が空です")
+                mb.setdefault("cost_tips", []).append({
+                    "tip_id": f"TIP-CNG-{len(mb.get('cost_tips', []))+1:03d}",
+                    "category": "防災トイレ",
+                    "min_qty": 0,
+                    "trigger_part_ids": [],
+                    "unit_cost_delta": -30,
+                    "setup_fee_delta": 0,
+                    "lead_time_delta_days": 0,
+                    "title": txt[:30],
+                    "summary": txt,
+                    "text": txt,
+                })
+
+            def _h_add_deadline(item: ConciergeApplyItem) -> None:
+                dd = str(item.fields.get("due_date") or "").strip()
+                if not dd:
+                    raise ValueError("提出締切日が未入力です")
+                prop["submission_due"] = {"date": dd, "note": str(item.fields.get("note") or "3秒ナビ登録"), "done": False}
+                if prop.get("status") == "draft":
+                    prop["status"] = "submission_due"
+
+            def _h_log_lost(item: ConciergeApplyItem) -> None:
+                merge_proposal_patch(
+                    props,
+                    sel_pid,
+                    {"status": "lost", "lost_reasons": list(item.fields.get("reasons") or ["価格NG"]), "lost_memo": str(item.fields.get("memo") or "")},
+                    lane="schedule",
+                )
+
+            def _h_check_ev(_item: ConciergeApplyItem) -> None:
+                st.toast("🏅 試験書確認メモを反映しました（右の仕様・試験DBをご確認ください）")
+
+            _oem_cng_report = apply_concierge_bundle_safe(
+                _oem_bundle,
+                {
+                    "update_bom": _h_update_bom,
+                    "add_tip": _h_add_tip,
+                    "add_deadline": _h_add_deadline,
+                    "log_lost": _h_log_lost,
+                    "check_evidence": _h_check_ev,
+                },
+            )
 
     # 全案計算
     plan_calcs = {
@@ -3508,6 +3784,11 @@ def _render_bom_cockpit() -> None:
         st.error(f"🔥 **納期危険**：最長部材『{active_calc['max_material_lt_name']}（LT{active_calc['max_material_lt_days']}日）』の発注リミットが **{sp['order_limit']}（超過）** です！納期調整または短納期仕様（B案：白無地箱＋帯）を推奨します。")
     if active_calc["moq_warnings"]:
         st.warning(" ／ ".join(w["message"] for w in active_calc["moq_warnings"]))
+
+    # 🧭 3秒ナビ＆AI相談バー（社内編集モードのみ表示・文脈連動チップ動的差し替え）
+    _oem_ctx, _oem_chips, _oem_tools = _build_oem_concierge_context_and_tools(prop, ak, active_plan, active_calc, mb, pmap, evs, props, def_d)
+    render_concierge_apply_feedback(_oem_cng_report, "oem_parts", _oem_ctx)
+    render_concierge_bar("oem_parts", _oem_ctx, _oem_chips, tool_registry=_oem_tools)
 
     # =====================================================================
     # PCフルワイド 左右2ペイン（左44%：選ぶ・差し替える・ワザ棚 × 右56%：編集カート＆1本レール）
