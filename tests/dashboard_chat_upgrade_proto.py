@@ -1,18 +1,15 @@
 # -*- coding: utf-8 -*-
 """
 既存ダッシュボード（案B：調べる専用）× OEM・企画スタジオ（案A：相談チャット）
-超シンプル比較テスト環境（100%ダミーデータ・月額0円・本番app.py無改変）
+PCフルワイド 2ペインSaaS UI版（100%ダミーデータ・月額0円・本番app.py無改変）
 ==========================================================================
-IT・チャット入力が苦手な社員でも「何をする場所か」が0.5秒で分かる設計：
+PCモニターでスクロール最小限・ひと目で全体が見える2ペイン設計：
   - タブ①（既存ダッシュボード用＝案B：調べる専用）
-      ・ゾンビ特値・離脱・ポップアップ・専門用語を全廃
-      ・「1行入力」でも「打たずに選ぶだけ」でも、
-        ①得意先の売上・登録単価 ②品番の在庫・入庫・確保 ③過去の企画書
-        の確定数字だけをパッと表示する。
+      左28%：1行まとめて検索 ＋ 打たずに「選ぶだけ」パネル（得意先／品番／企画書）
+      右72%：横長4区画KPIストリップ ＋ 登録単価＆売上／在庫＆確保内訳をワイドに一望
   - タブ②（OEM・企画スタジオ用＝案A：相談＆メール作成チャット）
-      ・ポップアップに隠さず、画面内にChatGPT型の1本チャット欄を常時表示
-      ・具体的な質問ボタン3つ（3案試算／想定質問／メール下書き）から1タップで会話開始
-      ・文章・企画相談は社名・原価を自動マスクして無料Geminiへ安全連携＆貼戻し自動復元
+      左30%：相談先の前提（得意先・担当・NDAロック）＋ ワンクリック質問ボタン
+      右70%：スクロール枠付きワイド会話エリア ＋ 常時表示の下部入力バー
 
 起動コマンド:
     python -m streamlit run tests/dashboard_chat_upgrade_proto.py --server.port 8512
@@ -156,11 +153,25 @@ def _init_state() -> None:
         st.session_state["plan_a_nda"] = False
         st.session_state["plan_a_customer"] = "関西生協"
         st.session_state["plan_a_staff"] = "水原"
+        st.session_state["active_ws"] = "plan_b"  # "plan_b" | "plan_a"
         st.session_state["simple_db_init"] = True
+    st.session_state.setdefault("active_ws", "plan_b")
 
 
 def _norm(s: str) -> str:
     return unicodedata.normalize("NFKC", str(s or "")).strip().lower()
+
+
+def _kpi_strip_html(cells: list[tuple[str, str, str]]) -> str:
+    inner = "".join(
+        f"<div class='kpi-cell'>"
+        f"<div class='kpi-lbl'>{html.escape(k)}</div>"
+        f"<div class='kpi-val'>{html.escape(v)}</div>"
+        f"<div class='kpi-sub'>{html.escape(sub)}</div>"
+        f"</div>"
+        for k, v, sub in cells
+    )
+    return f"<div class='kpi-strip' style='grid-template-columns:repeat({len(cells)},minmax(0,1fr));'>{inner}</div>"
 
 
 def _render_copy_btn(text: str, label: str, key_id: str) -> None:
@@ -198,135 +209,217 @@ def _render_copy_btn(text: str, label: str, key_id: str) -> None:
 
 
 # =========================================================================
-# 2. タブ①：案B（既存ダッシュボード用・調べる専用）
+# 2. ワークスペース①：案B（既存ダッシュボード用・調べる専用 / PC左右2ペイン）
 # =========================================================================
-def _render_inventory_card(item: dict[str, Any]) -> None:
+def _render_inventory_wide_panel(item: dict[str, Any]) -> None:
     tot_free = int(item["free_osaka"]) + int(item["free_kanto"])
     holds = item.get("holds", [])
     tot_hold = sum(int(h["確保数"]) for h in holds)
-    with st.container(border=True):
-        st.markdown(f"#### `{item['sku']}` {item['name']}  `{item['cat']}`")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("即納フリー在庫（計）", f"{tot_free:,}個", f"大阪 {item['free_osaka']:,} ／ 関東 {item['free_kanto']:,}")
-        c2.metric("現在確保中（取置）", f"{tot_hold:,}個", f"{len(holds)}件 予定あり" if holds else "取り置きなし")
-        c3.metric("1ケース入数 ／ 出荷目安", f"{item['case_qty']}個入", f"{item['lt_days']}営業日")
-        c4.metric("次回入庫予定", str(item["next_inbound"]), f"+{item['inbound_qty']:,}個" if item["inbound_qty"] else "潤沢")
-        st.caption(f"🔄 代替品：`{item['alt_sku']}` {item['alt_note']}　｜　📄 試験書・仕様書：{item['evidences']}")
-        if holds:
-            st.markdown("**📌 現在の確保内訳**")
-            st.dataframe(pd.DataFrame(holds), hide_index=True, use_container_width=True)
+
+    st.markdown(f"#### 📦 `{item['sku']}` {item['name']}  `{item['cat']}`")
+    st.markdown(
+        _kpi_strip_html([
+            ("即納フリー在庫（計）", f"{tot_free:,}個", f"大阪 {item['free_osaka']:,} ／ 関東 {item['free_kanto']:,}"),
+            ("現在確保中（取置）", f"{tot_hold:,}個", f"{len(holds)}件 発送予定あり" if holds else "取り置きなし"),
+            ("1ケース入数 ／ 出荷目安", f"{item['case_qty']}個入", f"出荷目安 {item['lt_days']}営業日"),
+            ("次回入庫予定", str(item["next_inbound"]), f"+{item['inbound_qty']:,}個" if item["inbound_qty"] else "在庫潤沢"),
+        ]),
+        unsafe_allow_html=True,
+    )
+
+    c_left, c_right = st.columns([1.05, 1.35], gap="medium")
+    with c_left:
+        with st.container(border=True):
+            st.markdown("<div class='pane-title'>📄 商品ポイント・代替品・試験書</div>", unsafe_allow_html=True)
+            st.markdown(f"- **特長**：{item['short_feature']}")
+            st.markdown(f"- **🔄 代替品**：`{item['alt_sku']}` {item['alt_note']}")
+            st.markdown(f"- **🏅 試験書・仕様書**：{item['evidences']}")
+    with c_right:
+        with st.container(border=True):
+            st.markdown(f"<div class='pane-title'>📌 現在の確保内訳（{len(holds)}件）</div>", unsafe_allow_html=True)
+            if holds:
+                st.dataframe(pd.DataFrame(holds), hide_index=True, use_container_width=True)
+            else:
+                st.caption("現在、取り置き（確保）中の案件はありません。フリー在庫から即出荷可能です。")
 
 
-def _render_plan_b_lookup_tab() -> None:
+def _render_plan_b_pc_workspace() -> None:
     db = st.session_state["simple_db"]
     sales_df: pd.DataFrame = db["sales_df"]
     prices_df: pd.DataFrame = db["unit_prices_df"]
     inv_list: list[dict[str, Any]] = db["inventory"]
     prop_list: list[dict[str, Any]] = db["proposals"]
 
-    st.markdown("### 🔍 売上・単価・在庫・企画書を調べる（調べる専用）")
-    st.caption("調べたいことを **1行打つ** か、下の **選ぶだけメニュー** から選ぶと、正確な数字と一覧がすぐ出ます。")
+    # PCワイド 左右2ペイン（左28%：検索＆選ぶだけ ／ 右72%：結果を一望）
+    col_l, col_r = st.columns([2.8, 7.2], gap="medium", vertical_alignment="top")
 
-    # --- ① 1行まとめて検索（慣れた人向け） ---
-    with st.container(border=True):
-        s_col1, s_col2 = st.columns([5.0, 1.1], vertical_alignment="bottom")
-        q_raw = s_col1.text_input(
-            "🔎 キーワード・品番・得意先名でまとめて調べる",
-            placeholder="例：関西生協 ／ ABO-3410 ／ トイレ ／ 丸くて光る",
-            key="plan_b_query",
-        )
-        s_col2.button("調べる", type="primary", use_container_width=True, key="plan_b_go")
+    with col_l:
+        # 1) 1行まとめて検索（慣れた人向け）
+        with st.container(border=True):
+            st.markdown("<div class='pane-title'>🔎 キーワードでまとめて調べる</div>", unsafe_allow_html=True)
+            q_raw = st.text_input(
+                "検索キーワード",
+                placeholder="例：関西生協 ／ ABO-3410 ／ 丸くて光る",
+                label_visibility="collapsed",
+                key="plan_b_query",
+            )
+            qb1, qb2 = st.columns([1.6, 1.0])
+            qb1.button("🔍 調べる", type="primary", use_container_width=True, key="plan_b_go")
+            qb2.button(
+                "クリア",
+                use_container_width=True,
+                key="plan_b_clr",
+                on_click=lambda: st.session_state.__setitem__("plan_b_query", ""),
+            )
+            st.caption("💡 入力すると右側へ「在庫・単価・売上・企画書」をまとめて表示します。")
 
-    q = _norm(q_raw)
-    if q:
-        # 1行検索ヒット：売上・単価・在庫・企画書を1画面にスッキリ出す
-        sales_hit = sales_df[
-            sales_df.apply(lambda r: q in _norm(f"{r['得意先']} {r['品番']} {r['商品名']} {r['担当']}"), axis=1)
-        ]
-        price_hit = prices_df[
-            prices_df.apply(lambda r: q in _norm(f"{r['得意先']} {r['品番']} {r['商品名']}"), axis=1)
-        ]
-        inv_hits = [it for it, _sc in fuzzy_search_catalog(q_raw, inv_list, max_results=5)]
-        prop_hits = [
-            p for p in prop_list
-            if q in _norm(f"{p['企画ID']} {p['タイトル']} {p['カテゴリ']} {p['想定販路']} {p['特長']} {p['起案者']}")
-        ]
+        # 2) 打たずに「選ぶだけ」パネル（IT苦手な社員向け）
+        with st.container(border=True):
+            st.markdown("<div class='pane-title'>👇 打たずに「選ぶだけ」で調べる</div>", unsafe_allow_html=True)
+            lookup_kind = st.radio(
+                "何を調べますか？",
+                ["sales", "stock", "proposals"],
+                format_func=lambda x: {
+                    "sales": "📊 得意先の売上・登録単価",
+                    "stock": "📦 品番の在庫・入庫・確保",
+                    "proposals": "📄 過去の企画書",
+                }[x],
+                key="plan_b_kind",
+            )
+            st.divider()
+            sel_c = None
+            sel_sku = None
+            sel_cat = "すべて"
+            if lookup_kind == "sales":
+                custs = sorted(sales_df["得意先"].unique().tolist())
+                sel_c = st.selectbox("得意先を選択", custs, key="plan_b_sel_cust")
+            elif lookup_kind == "stock":
+                sel_sku = st.selectbox(
+                    "商品（品番）を選択",
+                    [x["sku"] for x in inv_list],
+                    format_func=lambda sk: f"{sk}｜{next(x['name'] for x in inv_list if x['sku']==sk)}",
+                    key="plan_b_sel_sku",
+                )
+            else:
+                cats = ["すべて"] + sorted(list({p["カテゴリ"] for p in prop_list}))
+                sel_cat = st.selectbox("カテゴリで絞り込む", cats, key="plan_b_sel_pcat")
 
-        if sales_hit.empty and price_hit.empty and not inv_hits and not prop_hits:
-            st.warning(f"「{q_raw}」に一致するデータが見つかりませんでした。下の『選ぶだけメニュー』からも探せます。")
-        else:
-            st.success(f"🔎 「**{q_raw}**」の検索結果：在庫 **{len(inv_hits)}件** ／ 売上明細 **{len(sales_hit)}件** ／ 登録単価 **{len(price_hit)}件** ／ 過去企画書 **{len(prop_hits)}件**")
-            if inv_hits:
-                st.markdown("#### 📦 在庫・入庫・確保")
-                for it in inv_hits:
-                    _render_inventory_card(it)
-            if not price_hit.empty:
-                st.markdown("#### 💴 登録単価")
-                st.dataframe(price_hit, hide_index=True, use_container_width=True)
-            if not sales_hit.empty:
-                tot_s = int(sales_hit["売上"].sum())
-                tot_q = int(sales_hit["数量"].sum())
-                st.markdown(f"#### 📊 売上実績（合計：**¥{tot_s:,}** ／ 数量：**{tot_q:,}個**）")
-                st.dataframe(sales_hit, hide_index=True, use_container_width=True)
+    with col_r:
+        q = _norm(q_raw)
+        if q:
+            # --- 1行まとめて検索の結果ボード（ワイド表示） ---
+            sales_hit = sales_df[
+                sales_df.apply(lambda r: q in _norm(f"{r['得意先']} {r['品番']} {r['商品名']} {r['担当']}"), axis=1)
+            ]
+            price_hit = prices_df[
+                prices_df.apply(lambda r: q in _norm(f"{r['得意先']} {r['品番']} {r['商品名']}"), axis=1)
+            ]
+            inv_hits = [it for it, _sc in fuzzy_search_catalog(q_raw, inv_list, max_results=4)]
+            prop_hits = [
+                p for p in prop_list
+                if q in _norm(f"{p['企画ID']} {p['タイトル']} {p['カテゴリ']} {p['想定販路']} {p['特長']} {p['起案者']}")
+            ]
+
+            if sales_hit.empty and price_hit.empty and not inv_hits and not prop_hits:
+                st.warning(f"「{q_raw}」に一致するデータが見つかりませんでした。左の『選ぶだけ』メニューからも探せます。")
+                return
+
+            st.markdown(
+                _kpi_strip_html([
+                    (f"検索ワード『{q_raw}』", f"計 {len(inv_hits)+len(sales_hit)+len(price_hit)+len(prop_hits)} 件ヒット", "社内データ横断結果"),
+                    ("📦 在庫・確保", f"{len(inv_hits)} 品番", "大阪/関東フリー＋取置"),
+                    ("💴 登録単価 ／ 売上", f"{len(price_hit)}件 ／ {len(sales_hit)}件", f"売上計 ¥{int(sales_hit['売上'].sum()):,}" if not sales_hit.empty else "該当なし"),
+                    ("📄 過去の企画書", f"{len(prop_hits)} 件", "生協・法人・量販"),
+                ]),
+                unsafe_allow_html=True,
+            )
+
+            for it in inv_hits:
+                _render_inventory_wide_panel(it)
+
+            if not price_hit.empty or not sales_hit.empty:
+                t_l, t_r = st.columns(2, gap="medium")
+                with t_l:
+                    with st.container(border=True):
+                        st.markdown(f"<div class='pane-title'>💴 登録単価（{len(price_hit)}件）</div>", unsafe_allow_html=True)
+                        if not price_hit.empty:
+                            st.dataframe(price_hit, hide_index=True, use_container_width=True)
+                        else:
+                            st.caption("該当する登録単価はありません。")
+                with t_r:
+                    with st.container(border=True):
+                        st.markdown(f"<div class='pane-title'>📊 売上明細（{len(sales_hit)}件）</div>", unsafe_allow_html=True)
+                        if not sales_hit.empty:
+                            st.dataframe(sales_hit[["年月", "得意先", "品番", "数量", "単価", "売上"]], hide_index=True, use_container_width=True)
+                        else:
+                            st.caption("該当する売上明細はありません。")
+
             if prop_hits:
-                st.markdown("#### 📄 関連する過去の企画書")
-                st.dataframe(pd.DataFrame(prop_hits), hide_index=True, use_container_width=True)
-        st.divider()
+                with st.container(border=True):
+                    st.markdown(f"<div class='pane-title'>📄 関連する過去の企画書（{len(prop_hits)}件）</div>", unsafe_allow_html=True)
+                    st.dataframe(pd.DataFrame(prop_hits), hide_index=True, use_container_width=True)
+            return
 
-    # --- ② 打たずに「選ぶだけ」メニュー（IT苦手な社員向け・1文字も打たなくてOK！） ---
-    st.markdown("#### 👇 文字を打たずに「選ぶだけ」で調べる")
-    lookup_kind = st.segmented_control(
-        "調べたい項目",
-        ["sales", "stock", "proposals"],
-        default="sales",
-        format_func=lambda x: {
-            "sales": "📊 得意先の売上・登録単価",
-            "stock": "📦 品番の在庫・入庫・確保",
-            "proposals": "📄 過去の企画書を探す",
-        }[x],
-        label_visibility="collapsed",
-        key="plan_b_kind",
-    )
+        # --- 打たずに「選ぶだけ」の結果ボード（ワイド表示） ---
+        if lookup_kind == "sales" and sel_c:
+            c_sales = sales_df[sales_df["得意先"] == sel_c]
+            c_prices = prices_df[prices_df["得意先"] == sel_c]
+            st.markdown(f"#### 📊 {sel_c} — 売上実績 ＆ 登録単価")
+            st.markdown(
+                _kpi_strip_html([
+                    ("直近3ヶ月 売上合計", f"¥{int(c_sales['売上'].sum()):,}", f"担当：{c_sales['担当'].iloc[0]}"),
+                    ("出荷数量 合計", f"{int(c_sales['数量'].sum()):,}個", f"明細 {len(c_sales)}件"),
+                    ("平均粗利率", f"{c_sales['粗利率%'].mean():.1f}%", "直近3ヶ月平均"),
+                    ("登録単価 品番数", f"{len(c_prices)} 品番", "現行マスタ登録済"),
+                ]),
+                unsafe_allow_html=True,
+            )
+            r_l, r_r = st.columns(2, gap="medium")
+            with r_l:
+                with st.container(border=True):
+                    st.markdown(f"<div class='pane-title'>💴 {sel_c} の登録単価一覧</div>", unsafe_allow_html=True)
+                    st.dataframe(c_prices[["品番", "商品名", "登録単価", "参考上代", "備考"]], hide_index=True, use_container_width=True, height=280)
+            with r_r:
+                with st.container(border=True):
+                    st.markdown(f"<div class='pane-title'>📊 {sel_c} の直近売上明細</div>", unsafe_allow_html=True)
+                    st.dataframe(c_sales[["年月", "品番", "商品名", "数量", "単価", "売上"]], hide_index=True, use_container_width=True, height=280)
 
-    if lookup_kind == "sales":
-        custs = sorted(sales_df["得意先"].unique().tolist())
-        sel_c = st.selectbox("得意先を選んでください", custs, key="plan_b_sel_cust")
-        c_sales = sales_df[sales_df["得意先"] == sel_c]
-        c_prices = prices_df[prices_df["得意先"] == sel_c]
-        k1, k2, k3 = st.columns(3)
-        k1.metric("直近3ヶ月 売上合計", f"¥{int(c_sales['売上'].sum()):,}")
-        k2.metric("出荷数量 合計", f"{int(c_sales['数量'].sum()):,}個")
-        k3.metric("平均粗利率", f"{c_sales['粗利率%'].mean():.1f}%")
-        col_l, col_r = st.columns(2, gap="medium")
-        with col_l:
-            st.markdown(f"**💴 {sel_c} の登録単価一覧**")
-            st.dataframe(c_prices[["品番", "商品名", "登録単価", "参考上代", "備考"]], hide_index=True, use_container_width=True)
-        with col_r:
-            st.markdown(f"**📊 {sel_c} の直近売上明細**")
-            st.dataframe(c_sales[["年月", "品番", "商品名", "数量", "単価", "売上"]], hide_index=True, use_container_width=True)
+        elif lookup_kind == "stock" and sel_sku:
+            target_item = next(x for x in inv_list if x["sku"] == sel_sku)
+            _render_inventory_wide_panel(target_item)
+            with st.container(border=True):
+                st.markdown("<div class='pane-title'>📋 全品番フリー在庫クイック一覧（比較用）</div>", unsafe_allow_html=True)
+                ov_df = pd.DataFrame([
+                    {
+                        "品番": x["sku"], "商品名": x["name"], "カテゴリ": x["cat"],
+                        "大阪フリー": x["free_osaka"], "関東フリー": x["free_kanto"],
+                        "確保中": sum(int(h["確保数"]) for h in x.get("holds", [])),
+                        "入数": x["case_qty"], "次回入庫": x["next_inbound"],
+                    }
+                    for x in inv_list
+                ])
+                st.dataframe(ov_df, hide_index=True, use_container_width=True)
 
-    elif lookup_kind == "stock":
-        sel_sku = st.selectbox(
-            "商品（品番）を選んでください",
-            [x["sku"] for x in inv_list],
-            format_func=lambda sk: f"{sk}｜{next(x['name'] for x in inv_list if x['sku']==sk)}",
-            key="plan_b_sel_sku",
-        )
-        target_item = next(x for x in inv_list if x["sku"] == sel_sku)
-        _render_inventory_card(target_item)
-
-    else:
-        cats = ["すべて"] + sorted(list({p["カテゴリ"] for p in prop_list}))
-        sel_cat = st.selectbox("カテゴリで絞り込む", cats, key="plan_b_sel_pcat")
-        show_p = prop_list if sel_cat == "すべて" else [p for p in prop_list if p["カテゴリ"] == sel_cat]
-        st.dataframe(pd.DataFrame(show_p), hide_index=True, use_container_width=True)
+        else:
+            show_p = prop_list if sel_cat == "すべて" else [p for p in prop_list if p["カテゴリ"] == sel_cat]
+            st.markdown(f"#### 📄 過去の企画書一覧（{sel_cat}：{len(show_p)}件）")
+            st.markdown(
+                _kpi_strip_html([
+                    ("該当企画書", f"{len(show_p)} 件", f"カテゴリ：{sel_cat}"),
+                    ("1課 / 2課", f"{sum(1 for p in show_p if p['部署']=='1課')}件 / {sum(1 for p in show_p if p['部署']=='2課')}件", "部署内訳"),
+                    ("主な販路", "生協・自治体・法人・量販", "社外提案ベース"),
+                    ("データ状態", "原価カット済", "そのまま提案検討可"),
+                ]),
+                unsafe_allow_html=True,
+            )
+            with st.container(border=True):
+                st.dataframe(pd.DataFrame(show_p), hide_index=True, use_container_width=True, height=340)
 
 
 # =========================================================================
-# 3. タブ②：案A（OEM・企画スタジオ用・ChatGPT型の1本相談チャット）
+# 3. ワークスペース②：案A（OEM・企画スタジオ用・PC左右2ペイン相談チャット）
 # =========================================================================
 def _answer_plan_a_chat(user_text: str, customer: str, staff: str, nda_strict: bool) -> dict[str, Any]:
-    """OEM・企画の相談チャット応答（確定試算は0円0.2秒・文章作成は無料Geminiへ安全連携）。"""
     q = str(user_text or "").strip()
     ctx = {
         "customer_name": customer,
@@ -339,7 +432,6 @@ def _answer_plan_a_chat(user_text: str, customer: str, staff: str, nda_strict: b
         "nda_strict": nda_strict,
     }
 
-    # 1) OEM 3案試算・原価/数量の相談
     if any(k in q for k in ("3案", "1,500", "1500", "1,000", "1000", "トイレ", "見積", "原価", "安く", "予算")):
         tbl = pd.DataFrame([
             {"案": "A：王道バランス（オリジナル箱）", "提案売価": "¥1,600", "1個原価": "¥1,114", "粗利率": "30.4%", "納期目安": "約25日（箱MOQ3,000買切注意）"},
@@ -350,15 +442,13 @@ def _answer_plan_a_chat(user_text: str, customer: str, staff: str, nda_strict: b
             "role": "assistant",
             "text": (
                 f"🧩 **防災トイレ50回分 × 1,000個（目標 ¥1,500）の3案** です。\n\n"
-                f"特注の化粧箱（A案）だとMOQ 3,000個の買切で原価が上がりますが、**B案（白無地箱＋オリジナル帯）** に切り替えると **売価¥1,480・粗利率35.9%・最短14日出荷** で予算と納期を両方クリアできます。"
+                f"特注の化粧箱（A案）はMOQ 3,000個の買切で原価が上がりますが、**B案（白無地箱＋オリジナル帯）** に切り替えると **売価¥1,480・粗利率35.9%・最短14日出荷** で予算と納期を両方クリアできます。"
             ),
             "table": tbl,
-            "bridge_mode": None,
             "nda_blocked": False,
             "bridge_seed": None,
         }
 
-    # 2) 商談前の想定質問・切り返し
     if any(k in q for k in ("質問", "ツッコミ", "切り返し", "商談", "反論")):
         tbl = pd.DataFrame([
             {"バイヤーからの想定質問": "① もう少し安くならないか？（¥1,500以内）", "おすすめの切り返し": "化粧箱を白無地箱＋オリジナル帯に変えるだけで初期版代を5万円→1万円へ圧縮し、¥1,480でご提案できます。"},
@@ -369,12 +459,10 @@ def _answer_plan_a_chat(user_text: str, customer: str, staff: str, nda_strict: b
             "role": "assistant",
             "text": f"🛡️ **{customer}** との商談前に想定される質問3つと、そのまま使える切り返し案です。",
             "table": tbl,
-            "bridge_mode": None,
             "nda_blocked": False,
             "bridge_seed": None,
         }
 
-    # 3) メール作成・企画アイデア・キャッチコピー → 無料Geminiへ安全連携
     b_mode = "client_email" if any(k in q for k in ("メール", "案内", "お詫び", "フォロー", "返信")) else (
         "copywriting" if any(k in q for k in ("キャッチ", "コピー", "POP", "見出し")) else "ideation"
     )
@@ -384,7 +472,6 @@ def _answer_plan_a_chat(user_text: str, customer: str, staff: str, nda_strict: b
             "role": "assistant",
             "text": "🔒 **社外秘（NDA）案件がON** になっているため、外部の無料Geminiへ送る機能は自動でロックしています（社内データ内の試算のみ利用できます）。",
             "table": None,
-            "bridge_mode": b_mode,
             "nda_blocked": True,
             "bridge_seed": None,
         }
@@ -392,55 +479,117 @@ def _answer_plan_a_chat(user_text: str, customer: str, staff: str, nda_strict: b
         "role": "assistant",
         "text": (
             "✉️ **無料Geminiで自然な文章を作る準備ができました**（社名・担当名・原価は自動で隠しています）。\n"
-            "下の **①コピー → ②無料Geminiを開く** で貼り付けるだけで、そのまま使える文章が作れます。"
+            "下の **①文章をコピー → ②無料Geminiを開く** で貼り付けるだけで、そのまま使える文章が作れます。"
         ),
         "table": None,
-        "bridge_mode": b_mode,
         "nda_blocked": False,
         "bridge_seed": seed,
     }
 
 
-def _render_plan_a_chat_tab() -> None:
-    st.markdown("### 💬 OEM・企画の相談 ＆ メール下書きチャット（相談専用）")
-    st.caption("見積の相談・商談の想定質問・お客様向けメールの下書きを、ポップアップなしでそのまま会話しながら作れます。")
-
-    # 上部：対象案件の前提だけスリムに1行設定
-    p1, p2, p3, p4 = st.columns([1.8, 1.2, 1.6, 1.0], vertical_alignment="center")
-    st.session_state["plan_a_customer"] = p1.selectbox(
-        "相談している得意先",
-        ["関西生協", "〇〇自治体 危機管理課", "△△ホームセンター", "□□オフィス備蓄サービス"],
-        index=["関西生協", "〇〇自治体 危機管理課", "△△ホームセンター", "□□オフィス備蓄サービス"].index(st.session_state["plan_a_customer"]),
-        key="pa_cust_sel",
-    )
-    st.session_state["plan_a_staff"] = p2.selectbox("担当", ["水原", "佐藤", "高橋"], key="pa_staff_sel")
-    st.session_state["plan_a_nda"] = p3.checkbox("🔒 社外秘(NDA)案件として外部AIを止める", value=st.session_state["plan_a_nda"], key="pa_nda_chk")
-    if p4.button("🧹 会話を消す", use_container_width=True, key="pa_clear"):
-        st.session_state["plan_a_messages"] = []
-        st.rerun()
-
-    # 押すだけで会話が始まる「具体的な質問例」3つだけ
-    st.caption("👇 最初は下のボタンを1つ押すだけで試せます（自分で下の入力欄に打ってもOK）")
-    ex1, ex2, ex3 = st.columns(3, gap="small")
+def _render_plan_a_pc_workspace() -> None:
+    # PCワイド 左右2ペイン（左30%：前提＆質問ボタン ／ 右70%：固定高さチャット＋下部入力欄）
+    col_l, col_r = st.columns([3.0, 7.0], gap="medium", vertical_alignment="top")
     clicked_prompt = ""
-    if ex1.button("🧩 防災トイレ50回を1,500円で1,000個の3案を出して", use_container_width=True, key="pa_ex1"):
-        clicked_prompt = "防災トイレ50回を1,500円で1,000個作りたい。3案出して"
-    if ex2.button("🛡️ 商談前にバイヤーから突っ込まれそうな質問を3つ教えて", use_container_width=True, key="pa_ex2"):
-        clicked_prompt = "商談前にバイヤーから突っ込まれそうな質問を3つ教えて"
-    if ex3.button("✉️ 白無地箱＋帯の提案フォローメールを作って", use_container_width=True, key="pa_ex3"):
-        clicked_prompt = "白無地箱＋オリジナル帯でのコスト・短納期提案のフォローメールを作って"
 
-    # チャット入力欄（画面内に常時表示・ポップアップなし！）
-    with st.form("plan_a_input_form", clear_on_submit=True):
-        fi1, fi2 = st.columns([5.2, 1.0], vertical_alignment="bottom")
-        typed = fi1.text_input(
-            "相談内容を入力してください",
-            placeholder="例：防災トイレ50回を1,500円で1,000個 ／ この提案のフォローメールを作って ／ 新商品の企画案を3つ",
-            label_visibility="collapsed",
-            key="pa_typed",
-        )
-        if fi2.form_submit_button("送信", type="primary", use_container_width=True) and typed.strip():
-            clicked_prompt = typed.strip()
+    with col_l:
+        with st.container(border=True):
+            st.markdown("<div class='pane-title'>⚙️ 相談の前提（社名・担当）</div>", unsafe_allow_html=True)
+            st.session_state["plan_a_customer"] = st.selectbox(
+                "相談している得意先",
+                ["関西生協", "〇〇自治体 危機管理課", "△△ホームセンター", "□□オフィス備蓄サービス"],
+                index=["関西生協", "〇〇自治体 危機管理課", "△△ホームセンター", "□□オフィス備蓄サービス"].index(st.session_state["plan_a_customer"]),
+                key="pa_cust_sel",
+            )
+            st.session_state["plan_a_staff"] = st.selectbox("担当営業", ["水原", "佐藤", "高橋"], key="pa_staff_sel")
+            st.session_state["plan_a_nda"] = st.checkbox(
+                "🔒 社外秘(NDA)案件（外部AIを止める）",
+                value=st.session_state["plan_a_nda"],
+                key="pa_nda_chk",
+            )
+
+        with st.container(border=True):
+            st.markdown("<div class='pane-title'>💬 ワンクリックで質問する</div>", unsafe_allow_html=True)
+            st.caption("押すだけで右のチャットへ質問が送られます。")
+            if st.button("🧩 防災トイレ50回を1,500円で1,000個の3案", use_container_width=True, key="pa_ex1"):
+                clicked_prompt = "防災トイレ50回を1,500円で1,000個作りたい。3案出して"
+            if st.button("🛡️ 商談前にバイヤーから突っ込まれる質問3つ", use_container_width=True, key="pa_ex2"):
+                clicked_prompt = "商談前にバイヤーから突っ込まれそうな質問を3つ教えて"
+            if st.button("✉️ 白無地箱＋帯の提案フォローメールを作る", use_container_width=True, key="pa_ex3"):
+                clicked_prompt = "白無地箱＋オリジナル帯でのコスト・短納期提案のフォローメールを作って"
+            if st.button("💡 生協・法人向けの新企画アイデアを3案", use_container_width=True, key="pa_ex4"):
+                clicked_prompt = "生協・法人向けの新企画アイデアを3案出して"
+            st.divider()
+            if st.button("🧹 会話履歴をクリア", use_container_width=True, key="pa_clear"):
+                st.session_state["plan_a_messages"] = []
+                st.rerun()
+
+    with col_r:
+        # 固定高さスクロール会話枠（PCモニターで入力欄が常に画面内に収まる！）
+        chat_box = st.container(height=510, border=True)
+        with chat_box:
+            msgs = st.session_state["plan_a_messages"]
+            if not msgs:
+                st.markdown(
+                    "<div style='padding:40px 20px;text-align:center;color:#64748b;'>"
+                    "<div style='font-size:28px;margin-bottom:8px;'>💬</div>"
+                    "<div style='font-size:15px;font-weight:700;color:#0f172a;'>OEM見積・企画・メール作成の相談スペース</div>"
+                    "<div style='font-size:13px;margin-top:6px;'>左の「ワンクリック質問」を押すか、下の入力欄から話しかけてください。</div>"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+            for idx, m in enumerate(msgs):
+                with st.chat_message("user" if m["role"] == "user" else "assistant"):
+                    st.markdown(m["text"])
+                    if m.get("table") is not None:
+                        st.dataframe(m["table"], hide_index=True, use_container_width=True)
+                    seed = m.get("bridge_seed")
+                    if seed is not None:
+                        if seed.blocked_reasons:
+                            st.error(
+                                "🚫 社外秘の言葉が含まれているためコピーを止めました："
+                                + "・".join(seed.blocked_reasons)
+                                + "（原価や工場名を外してもう一度送ってください）"
+                            )
+                        else:
+                            with st.expander("🔍 Geminiに送る文章を確認する（社名・原価は自動で隠しています）", expanded=False):
+                                st.code(seed.masked_prompt, language="text")
+                            bc1, bc2 = st.columns(2, vertical_alignment="center")
+                            with bc1:
+                                _render_copy_btn(seed.masked_prompt, "📋 ① 文章をコピー", f"pa_cp_{idx}")
+                            with bc2:
+                                st.link_button("✨ ② 無料Geminiを開く", "https://gemini.google.com/app", use_container_width=True)
+
+                            with st.expander("📥 ③ Geminiの返答を貼って社名を自動でもどす（任意）", expanded=False):
+                                pasted = st.text_area(
+                                    "Geminiの返答を貼り付け",
+                                    height=100,
+                                    placeholder="Geminiの返答をそのまま貼ってください（{{CLIENT_A}} が自動で得意先名に戻ります）",
+                                    key=f"pa_paste_{idx}",
+                                    label_visibility="collapsed",
+                                )
+                                if st.button("社名をもどして表示する", key=f"pa_rest_{idx}", type="primary"):
+                                    parsed = parse_gemini_response(pasted, seed.mode, seed.mask_map)
+                                    st.session_state[f"pa_parsed_{idx}"] = parsed
+                                parsed_res = st.session_state.get(f"pa_parsed_{idx}")
+                                if parsed_res and parsed_res.get("items"):
+                                    for it in parsed_res["items"]:
+                                        if seed.mode == "client_email":
+                                            st.code(f"件名: {it.get('subject','')}\n\n{it.get('body','')}", language="text")
+                                        else:
+                                            st.code(it.get("body") or it.get("copy", ""), language="text")
+
+        # 下部常時表示の入力バー
+        with st.form("plan_a_input_form", clear_on_submit=True):
+            fi1, fi2 = st.columns([5.6, 1.0], vertical_alignment="bottom")
+            typed = fi1.text_input(
+                "相談内容",
+                placeholder="相談内容を入力してEnter（例：防災トイレ50回を1,500円で1,000個 ／ この提案のフォローメールを作って）",
+                label_visibility="collapsed",
+                key="pa_typed",
+            )
+            if fi2.form_submit_button("送信", type="primary", use_container_width=True) and typed.strip():
+                clicked_prompt = typed.strip()
 
     if clicked_prompt:
         st.session_state["plan_a_messages"].append({"role": "user", "text": clicked_prompt})
@@ -453,95 +602,85 @@ def _render_plan_a_chat_tab() -> None:
         st.session_state["plan_a_messages"].append(reply)
         st.rerun()
 
-    # 会話ログ表示（ChatGPTと同じ自然な縦流れ）
-    msgs = st.session_state["plan_a_messages"]
-    if not msgs:
-        st.info("💬 上の3つの質問例を押すか、入力欄へ相談したいことを書いて送信してください。")
-        return
-
-    for idx, m in enumerate(msgs):
-        with st.chat_message("user" if m["role"] == "user" else "assistant"):
-            st.markdown(m["text"])
-            if m.get("table") is not None:
-                st.dataframe(m["table"], hide_index=True, use_container_width=True)
-            seed = m.get("bridge_seed")
-            if seed is not None:
-                if seed.blocked_reasons:
-                    st.error(
-                        "🚫 社外秘の言葉が含まれているためコピーを止めました："
-                        + "・".join(seed.blocked_reasons)
-                        + "（原価や工場名を外してもう一度送ってください）"
-                    )
-                else:
-                    with st.expander("🔍 Geminiに送る文章を確認する（社名・原価は自動で隠しています）", expanded=False):
-                        st.code(seed.masked_prompt, language="text")
-                    bc1, bc2 = st.columns(2, vertical_alignment="center")
-                    with bc1:
-                        _render_copy_btn(seed.masked_prompt, "📋 ① 文章をコピー", f"pa_cp_{idx}")
-                    with bc2:
-                        st.link_button("✨ ② 無料Geminiを開く", "https://gemini.google.com/app", use_container_width=True)
-
-                    with st.expander("📥 ③ Geminiの返答を貼って社名を自動でもどす（任意）", expanded=False):
-                        pasted = st.text_area(
-                            "Geminiの返答を貼り付け",
-                            height=110,
-                            placeholder="Geminiの返答をそのまま貼ってください（{{CLIENT_A}} が自動で得意先名に戻ります）",
-                            key=f"pa_paste_{idx}",
-                            label_visibility="collapsed",
-                        )
-                        if st.button("社名をもどして表示する", key=f"pa_rest_{idx}", type="primary"):
-                            parsed = parse_gemini_response(pasted, seed.mode, seed.mask_map)
-                            st.session_state[f"pa_parsed_{idx}"] = parsed
-                        parsed_res = st.session_state.get(f"pa_parsed_{idx}")
-                        if parsed_res and parsed_res.get("items"):
-                            for it in parsed_res["items"]:
-                                if seed.mode == "client_email":
-                                    st.code(f"件名: {it.get('subject','')}\n\n{it.get('body','')}", language="text")
-                                else:
-                                    st.code(it.get("body") or it.get("copy", ""), language="text")
-
 
 # =========================================================================
-# 4. メイン画面（超スッキリ2タブ構成）
+# 4. メイン（PCフルワイド・スリム1行白ヘッダー）
 # =========================================================================
 def main() -> None:
-    st.set_page_config(page_title="調べる専用（案B）× 相談チャット（案A）比較", page_icon="🔍", layout="wide")
+    st.set_page_config(page_title="調べる専用（案B）× 相談チャット（案A）PC版", page_icon="🔍", layout="wide")
     _init_state()
 
     st.markdown(
         """
         <style>
           .stApp { background-color: #f8fafc; }
-          .block-container { max-width: 1180px !important; padding-top: 2.0rem !important; }
-          .top-banner {
-            background: linear-gradient(135deg, #0f172a 0%, #0f766e 100%);
-            color: #ffffff;
-            padding: 14px 20px;
-            border-radius: 12px;
-            margin-bottom: 12px;
+          header[data-testid="stHeader"] { background: rgba(248, 250, 252, 0.85) !important; height: 2.4rem !important; }
+          .block-container, [data-testid="stMainBlockContainer"] {
+              max-width: 100% !important;
+              width: 100% !important;
+              padding-top: 2.8rem !important;
+              padding-left: 1.5rem !important;
+              padding-right: 1.5rem !important;
+              padding-bottom: 1.5rem !important;
+          }
+          .top-accent { height: 4px; background: #0f766e; border-radius: 999px; margin-bottom: 8px; }
+          .pane-title { font-size: 13px; font-weight: 800; color: #0f172a; margin-bottom: 6px; }
+          .kpi-strip {
+              display: grid;
+              background: #ffffff;
+              border: 1px solid #e2e8f0;
+              border-radius: 10px;
+              box-shadow: 0 1px 2px rgba(15,23,42,.04);
+              margin: 0 0 12px 0;
+              overflow: hidden;
+          }
+          .kpi-cell { padding: 10px 14px; border-right: 1px solid #e2e8f0; font-variant-numeric: tabular-nums; }
+          .kpi-cell:last-child { border-right: none; }
+          .kpi-lbl { font-size: 11px; font-weight: 700; color: #64748b; }
+          .kpi-val { font-size: 20px; font-weight: 800; color: #0f172a; line-height: 1.25; margin-top: 2px; }
+          .kpi-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+          @media (max-width: 900px) {
+              .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+              .kpi-cell { border-bottom: 1px solid #e2e8f0; }
           }
           @media (max-width: 640px) {
-            input, select, textarea { font-size: 16px !important; }
+              .block-container, [data-testid="stMainBlockContainer"] { padding-left: 0.7rem !important; padding-right: 0.7rem !important; }
+              input, select, textarea { font-size: 16px !important; }
           }
         </style>
-        <div class="top-banner">
-          <div style="font-size:12px;color:#ccfbf1;font-weight:700;">ITが苦手な社員でも0.5秒で分かる役割分担テスト（100%ダミーデータ・月額0円）</div>
-          <div style="font-size:20px;font-weight:900;margin-top:2px;">🔍 数字は「調べる専用（案B）」 ／ 企画・メールは「相談チャット（案A）」</div>
-        </div>
+        <div class="top-accent"></div>
         """,
         unsafe_allow_html=True,
     )
 
-    tab_b, tab_a = st.tabs([
-        "🔍 既存ダッシュボード用：売上・単価・在庫を調べる（案B）",
-        "💬 OEM・企画スタジオ用：相談 ＆ メール下書きチャット（案A）",
-    ])
+    # スリム1行ヘッダー（左：タイトル＆バッジ ／ 右：案B ⇄ 案A 切替）
+    h1, h2 = st.columns([2.6, 3.4], vertical_alignment="center")
+    with h1:
+        st.markdown(
+            "<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;'>"
+            "<span style='font-size:18px;font-weight:900;color:#0f172a;'>🔍 調べる専用（案B）× 💬 相談チャット（案A）</span>"
+            "<span style='background:#f0fdfa;color:#0f766e;border:1px solid #99f6e4;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;'>PCワイド版・ダミー</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    with h2:
+        ws = st.segmented_control(
+            "画面切替",
+            ["plan_b", "plan_a"],
+            default=st.session_state["active_ws"],
+            format_func=lambda v: "🔍 既存ダッシュボード用：調べる専用（案B）" if v == "plan_b" else "💬 OEM・企画用：相談＆メールチャット（案A）",
+            label_visibility="collapsed",
+            key="ws_seg_pc",
+        )
+        if ws and ws != st.session_state["active_ws"]:
+            st.session_state["active_ws"] = ws
+            st.rerun()
 
-    with tab_b:
-        _render_plan_b_lookup_tab()
-
-    with tab_a:
-        _render_plan_a_chat_tab()
+    st.divider()
+    if st.session_state["active_ws"] == "plan_b":
+        _render_plan_b_pc_workspace()
+    else:
+        _render_plan_a_pc_workspace()
 
 
 if __name__ == "__main__":
